@@ -1,0 +1,20 @@
+---
+paths:
+  - "crates/emax-gpu/**"
+  - "crates/emax-hle/src/d3d12x/**"
+---
+
+# GPU backend — D3D12
+
+- Title memory ownership is per resource, never per page: CPU-written and streamed data in place (`OpenExistingHeapFromAddress` heaps), GPU-only and GPU-hot data in VRAM as 64 KiB pages, shared resources moved only at fence boundaries.
+- Opened heaps are split into windows under 4 GiB (probe the limit per adapter in phase 0; 4,095 MiB on RDNA4 per XCL). Shaders select the window from the address's high 32 bits.
+- An opened heap pins its pages: the title can no longer decommit or reprotect them. Track that state; don't open ranges the title will later reprotect.
+- Never map tiles into a heap opened from an address — it removes the device.
+- Evaluate `OpenExistingHeapFromFileMapping` (needs `SEC_COMMIT` sections) before adding new in-place paths; record the result in an ADR.
+- GPU upload heaps are for descriptor records, constants and upload arenas only — never for memory the CPU reads back.
+- Indirect execution: native `ExecuteIndirect`, plus a cheap batched bound on arguments in release builds. A full argument validator exists only behind a debug profile.
+- Recording and submission run on their own threads; the title's render thread never blocks inside submit.
+- Pipelines: first-use compile in a background worker with a disk cache; a stand-in pipeline is bound on a miss instead of stalling.
+- AGS intrinsics (`LoadDwordAtAddr`) only behind AMD vendor detection, with a non-AGS path that WARP tests exercise.
+- Every GPU test runs on WARP by default with the debug layer and GPU-based validation on; `EMAX_TEST_ADAPTER=hw` switches to the real card.
+- On device removal, log `GetDeviceRemovedReason` and DRED breadcrumbs through `tracing` before tearing down; the ring-buffer layer dumps the last frames into the crash report.

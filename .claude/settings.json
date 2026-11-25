@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "model": "sonnet",
+  "permissions": {
+    "allow": [
+      "Bash(cargo fetch)",
+      "Bash(cargo check *)",
+      "Bash(cargo build *)",
+      "Bash(cargo nextest run *)",
+      "Bash(cargo nextest list *)",
+      "Bash(cargo test *)",
+      "Bash(cargo clippy *)",
+      "Bash(cargo fmt *)",
+      "Bash(cargo insta test *)",
+      "Bash(cargo insta pending-snapshots *)",
+      "Bash(cargo xtask policy)",
+      "Bash(cargo tree *)",
+      "Bash(cargo metadata *)",
+      "Bash(cargo doc *)",
+      "Bash(rustc --version)",
+      "Bash(cargo --version)",
+      "Bash(git status)",
+      "Bash(git diff *)",
+      "Bash(git log *)",
+      "Bash(git add *)",
+      "Bash(git commit *)",
+      "Bash(git branch)",
+      "Bash(git branch --show-current)",
+      "Bash(gh pr *)",
+      "Bash(gh issue *)",
+      "Bash(gh run list *)",
+      "Bash(gh run view *)",
+      "mcp__codebase-memory-mcp",
+      "Skill",
+      "Read(**)",
+      "Edit(**)",
+      "Write(**)"
+    ],
+    "ask": [
+      "Bash(cargo add *)",
+      "Bash(cargo remove *)",
+      "Bash(cargo install *)",
+      "Bash(cargo update *)",
+      "Bash(cargo insta accept *)",
+      "Bash(cargo insta review *)",
+      "Bash(git push *)",
+      "Edit(.github/workflows/**)",
+      "Write(.github/workflows/**)"
+    ],
+    "deny": [
+      "Bash(git push --force *)",
+      "Bash(git push -f *)",
+      "Bash(git reset --hard *)",
+      "Bash(git checkout -- *)",
+      "Bash(git checkout .)",
+      "Bash(git clean -f*)",
+      "Bash(*--no-verify*)",
+      "Bash(rm -rf *)",
+      "Read(.env*)",
+      "Read(**/secrets/**)",
+      "Read(**/*.pem)",
+      "Read(**/*.key)",
+      "Read(**/*.pfx)",
+      "Edit(**/*.xvd)",
+      "Edit(**/*.xvc)",
+      "Write(**/*.xvd)",
+      "Write(**/*.xvc)"
+    ]
+  },
+  "env": {
+    "FORCE_COLOR": "1",
+    "CARGO_TERM_COLOR": "always"
+  },
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f Cargo.toml ] && cargo fmt --all >/dev/null 2>&1; true"
+          }
+        ]
+      }
+    ]
+  }
+}
