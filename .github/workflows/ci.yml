@@ -1,0 +1,75 @@
+# Hosted CI: every push and pull request, on GitHub-hosted windows-latest (WARP, no GPU).
+# The self-hosted AMD runner is never used here; see gpu-amd.yml and .claude/docs/ci-runner.md.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hosted:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Install Graphics Tools (D3D12 debug layer)
+        shell: pwsh
+        run: |
+          $dll = 'C:\Windows\System32\d3d12SDKLayers.dll'
+          if (-not (Test-Path -LiteralPath $dll)) {
+            DISM /Online /Add-Capability /CapabilityName:Tools.Graphics.DirectX~~~~0.0.1.0
+          }
+          if (-not (Test-Path -LiteralPath $dll)) {
+            Write-Host "d3d12SDKLayers.dll is still missing after installing Graphics Tools"
+            exit 1
+          }
+          exit 0
+
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-nextest
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Check
+        shell: pwsh
+        run: cargo check --workspace --all-targets
+
+      - name: Test (nextest on WARP)
+        shell: pwsh
+        run: cargo nextest run --workspace --profile ci
+
+      - name: Doctests
+        shell: pwsh
+        run: cargo test --doc --workspace
+
+      - name: Clippy
+        shell: pwsh
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Clippy (emax-diag with tracy)
+        shell: pwsh
+        run: cargo clippy -p emax-diag --all-targets --features tracy -- -D warnings
+
+      - name: Format check
+        shell: pwsh
+        run: cargo fmt --all -- --check
+
+      - name: Policy
+        shell: pwsh
+        run: cargo xtask policy

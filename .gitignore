@@ -1,0 +1,34 @@
+# Claude Code — personal
+.claude/settings.local.json
+.claude/memory/
+
+# Rust
+target/
+
+# Python research scripts
+__pycache__/
+.venv/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Game data and anything derived from it — never commit
+/game/
+/dumps/
+*.xvd
+*.xvc
+*.xex
+bcpack*.bin
+bcpack*.tbl
+*.dmp
+*.etl
+*.tracy
+/captures/
+/crash-reports/
+
+# insta pending snapshots
+*.snap.new
+*.pending-snap
+
+# Env
+.env*

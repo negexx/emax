@@ -1,0 +1,11 @@
+[package]
+name = "emax-launcher"
+description = "Launcher binary: run a title, inspect it and write report.json."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

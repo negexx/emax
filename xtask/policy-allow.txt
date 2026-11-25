@@ -1,0 +1,12 @@
+# Reviewed exceptions to `cargo xtask policy`.
+#
+# One entry per line, fields separated by tabs:
+#   <repo-relative path>	<rule>	<reason>
+# Rules: binary, extension, bcpack, hex-run, hex-bytes, base64-run, large-file.
+# hex-bytes covers both byte-token and literal-table findings.
+# Paths match exactly (no globs). An empty reason or an unknown rule fails the check.
+# An entry that matches nothing is reported on stderr.
+#
+# An extension, bcpack or large-file entry also skips content scanning for that file,
+# because the file is never read. GUID-shaped values (8-4-4-4-12 hex groups) are
+# exempt without an entry. Symlinks cannot be allowlisted.
