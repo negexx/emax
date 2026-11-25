@@ -1,0 +1,19 @@
+[package]
+name = "basic"
+description = "Synthetic console-shaped test title: imports, TLS and relocations, no game code."
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Built by `cargo xtask gen-test-title`; not a member of the root workspace.
+
+[profile.dev]
+panic = "abort"
+opt-level = "s"
+lto = false
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = false

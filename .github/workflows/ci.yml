@@ -50,9 +50,17 @@ jobs:
         shell: pwsh
         run: cargo check --workspace --all-targets
 
+      - name: Generate test title
+        shell: pwsh
+        run: cargo xtask gen-test-title
+
       - name: Test (nextest on WARP)
         shell: pwsh
         run: cargo nextest run --workspace --profile ci
+
+      - name: Test title (nextest)
+        shell: pwsh
+        run: cargo nextest run --workspace --profile ci --run-ignored only -E 'test(/test_title/)' --no-tests=fail
 
       - name: Doctests
         shell: pwsh
@@ -73,3 +81,11 @@ jobs:
       - name: Policy
         shell: pwsh
         run: cargo xtask policy
+
+      - name: Test-title format check
+        shell: pwsh
+        run: cargo fmt --manifest-path test-titles/basic/Cargo.toml -- --check
+
+      - name: Test-title clippy
+        shell: pwsh
+        run: cargo clippy --manifest-path test-titles/basic/Cargo.toml --target-dir target/test-titles-build -- -D warnings
