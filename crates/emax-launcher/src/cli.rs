@@ -1,0 +1,385 @@
+//! Command-line front end: `emax-launcher inspect <title-dir> [--out <path>]`.
+
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use crate::inspect::{self, InspectError};
+
+const USAGE: &str = "usage: emax-launcher inspect <title-dir> [--out <path>]";
+const DEFAULT_OUT: &str = "report.json";
+
+#[derive(Debug)]
+pub enum CliError {
+    Usage(String),
+    Inspect(InspectError),
+    Write {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    Stdout(std::io::Error),
+    Serialize(serde_json::Error),
+}
+
+impl CliError {
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::Usage(_) => 2,
+            Self::Inspect(_) | Self::Write { .. } | Self::Stdout(_) | Self::Serialize(_) => 1,
+        }
+    }
+}
+
+impl fmt::Display for CliError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Usage(message) => f.write_str(message),
+            Self::Inspect(err) => write!(f, "{err}"),
+            Self::Write { path, source } => write!(f, "cannot write {}: {source}", path.display()),
+            Self::Stdout(source) => write!(f, "cannot write output: {source}"),
+            Self::Serialize(err) => write!(f, "cannot serialise report: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for CliError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Usage(_) => None,
+            Self::Inspect(err) => Some(err),
+            Self::Write { source, .. } | Self::Stdout(source) => Some(source),
+            Self::Serialize(err) => Some(err),
+        }
+    }
+}
+
+pub fn run<W: Write>(args: &[OsString], stdout: &mut W) -> Result<(), CliError> {
+    let InspectArgs { title_dir, out } = match parse_args(args)? {
+        Command::Help => {
+            writeln!(stdout, "{USAGE}").map_err(CliError::Stdout)?;
+            return Ok(());
+        }
+        Command::Inspect(inspect_args) => inspect_args,
+    };
+    if !title_dir.is_dir() {
+        return Err(CliError::Usage(format!(
+            "not a title folder: {}",
+            title_dir.display()
+        )));
+    }
+    check_out(&title_dir, &out)?;
+    let report = inspect::inspect_dir(&title_dir).map_err(CliError::Inspect)?;
+    let mut json = serde_json::to_string_pretty(&report).map_err(CliError::Serialize)?;
+    json.push('\n');
+    fs::write(&out, json).map_err(|source| CliError::Write {
+        path: out.clone(),
+        source,
+    })?;
+    for image in &report.images {
+        writeln!(stdout, "{}", image.summary()).map_err(CliError::Stdout)?;
+    }
+    Ok(())
+}
+
+enum Command {
+    Help,
+    Inspect(InspectArgs),
+}
+
+struct InspectArgs {
+    title_dir: PathBuf,
+    out: PathBuf,
+}
+
+fn parse_args(args: &[OsString]) -> Result<Command, CliError> {
+    let usage = || CliError::Usage(USAGE.to_string());
+    let first = args.first().map(OsString::as_os_str);
+    if first == Some(OsStr::new("-h")) || first == Some(OsStr::new("--help")) {
+        return Ok(Command::Help);
+    }
+    if first != Some(OsStr::new("inspect")) {
+        return Err(usage());
+    }
+    let mut title_dir = None;
+    let mut out = None;
+    let mut positional_only = false;
+    let mut rest = args.iter().skip(1);
+    while let Some(arg) = rest.next() {
+        if !positional_only {
+            if arg == "--" {
+                positional_only = true;
+                continue;
+            }
+            if arg == "-h" || arg == "--help" {
+                return Ok(Command::Help);
+            }
+            if arg == "--out" {
+                let value = rest.next().ok_or_else(usage)?;
+                if out.replace(PathBuf::from(value)).is_some() {
+                    return Err(usage());
+                }
+                continue;
+            }
+            if arg.to_string_lossy().starts_with('-') {
+                return Err(usage());
+            }
+        }
+        if title_dir.replace(PathBuf::from(arg)).is_some() {
+            return Err(usage());
+        }
+    }
+    Ok(Command::Inspect(InspectArgs {
+        title_dir: title_dir.ok_or_else(usage)?,
+        out: out.unwrap_or_else(|| PathBuf::from(DEFAULT_OUT)),
+    }))
+}
+
+fn check_out(title_dir: &Path, out: &Path) -> Result<(), CliError> {
+    if fs::symlink_metadata(out).is_ok_and(|meta| is_link_or_reparse(&meta)) {
+        return Err(CliError::Usage(format!(
+            "refusing to write through a symbolic link or reparse point: {}",
+            out.display()
+        )));
+    }
+    let root = fs::canonicalize(title_dir).map_err(|source| {
+        CliError::Inspect(InspectError::Io {
+            path: title_dir.to_path_buf(),
+            source,
+        })
+    })?;
+    let parent = match out.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let parent = fs::canonicalize(parent).map_err(|source| CliError::Write {
+        path: out.to_path_buf(),
+        source,
+    })?;
+    let existing = fs::canonicalize(out).ok();
+    if parent.starts_with(&root) || existing.is_some_and(|target| target.starts_with(&root)) {
+        return Err(CliError::Usage(format!(
+            "refusing to write {} inside the title folder",
+            out.display()
+        )));
+    }
+    Ok(())
+}
+
+fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT: set for symbolic links and junctions.
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{ScratchDir, pe32plus_with_export_dir};
+
+    fn run_args(items: &[&OsStr]) -> Result<(), CliError> {
+        let owned: Vec<OsString> = items.iter().map(|item| item.to_os_string()).collect();
+        run(&owned, &mut Vec::new())
+    }
+
+    #[test]
+    fn out_inside_title_dir_is_refused() {
+        let dir = ScratchDir::new("out-inside");
+        dir.write("sub/keep.txt", b"x");
+        let out_top = dir.path().join("report.json");
+        let out_nested = dir.path().join("sub").join("report.json");
+
+        for out in [&out_top, &out_nested] {
+            let err = run_args(&[
+                OsStr::new("inspect"),
+                dir.path().as_os_str(),
+                OsStr::new("--out"),
+                out.as_os_str(),
+            ])
+            .expect_err("an --out inside the title folder must be refused");
+
+            assert!(matches!(err, CliError::Usage(_)));
+            assert_eq!(err.exit_code(), 2);
+            assert!(!out.exists());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[allow(clippy::print_stderr)]
+    fn out_that_is_a_dangling_symlink_is_refused() {
+        use std::os::windows::fs::symlink_file;
+
+        let dir = ScratchDir::new("dangling-out");
+        let target = dir.path().join("written.json");
+        let out = dir.path().join("link.json");
+        if let Err(err) = symlink_file(&target, &out) {
+            eprintln!("skipping dangling-symlink test: cannot create symlinks ({err})");
+            return;
+        }
+
+        let err = run_args(&[
+            OsStr::new("inspect"),
+            dir.path().as_os_str(),
+            OsStr::new("--out"),
+            out.as_os_str(),
+        ])
+        .expect_err("an --out that is a symlink must be refused");
+
+        assert!(matches!(err, CliError::Usage(_)));
+        assert_eq!(err.exit_code(), 2);
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn out_through_dotdot_into_title_dir_is_refused() {
+        let dir = ScratchDir::new("dotdot-out");
+        let title = dir.path().join("title");
+        dir.write("title/keep.txt", b"x");
+        let out = title.join("..").join("title").join("x.json");
+
+        let err = run_args(&[
+            OsStr::new("inspect"),
+            title.as_os_str(),
+            OsStr::new("--out"),
+            out.as_os_str(),
+        ])
+        .expect_err("a ../ path back into the title folder must be refused");
+
+        assert!(matches!(err, CliError::Usage(_)));
+        assert!(!title.join("x.json").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[allow(clippy::print_stderr)]
+    fn out_through_symlinked_parent_into_title_dir_is_refused() {
+        use std::os::windows::fs::symlink_dir;
+
+        let dir = ScratchDir::new("linked-parent");
+        let title = dir.path().join("title");
+        dir.write("title/keep.txt", b"x");
+        let link = dir.path().join("link");
+        if let Err(err) = symlink_dir(&title, &link) {
+            eprintln!("skipping symlinked-parent test: cannot create symlinks ({err})");
+            return;
+        }
+        let out = link.join("x.json");
+
+        let err = run_args(&[
+            OsStr::new("inspect"),
+            title.as_os_str(),
+            OsStr::new("--out"),
+            out.as_os_str(),
+        ])
+        .expect_err("an --out whose parent links into the title folder must be refused");
+
+        assert!(matches!(err, CliError::Usage(_)));
+        assert!(!title.join("x.json").exists());
+    }
+
+    #[test]
+    fn help_prints_usage_and_succeeds() {
+        for args in [vec!["-h"], vec!["--help"], vec!["inspect", "--help"]] {
+            let owned: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+            let mut stdout = Vec::new();
+
+            run(&owned, &mut stdout).expect("help is not an error");
+
+            assert!(String::from_utf8_lossy(&stdout).starts_with("usage: emax-launcher inspect"));
+        }
+    }
+
+    #[test]
+    fn end_of_options_treats_dash_args_as_positional() {
+        for positional in ["-nope", "--out"] {
+            let err = run_args(&[
+                OsStr::new("inspect"),
+                OsStr::new("--"),
+                OsStr::new(positional),
+            ])
+            .expect_err("a missing folder must fail");
+
+            match err {
+                CliError::Usage(message) => {
+                    assert_eq!(message, format!("not a title folder: {positional}"));
+                }
+                other => panic!("expected a usage error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn cli_run_writes_report_in_schema_field_order() {
+        let dir = ScratchDir::new("field-order");
+        dir.write("title/packed.dll", &pe32plus_with_export_dir(0x5000, 0x40));
+        let title = dir.path().join("title");
+        let out = dir.path().join("report.json");
+        let args = [
+            OsString::from("inspect"),
+            title.into_os_string(),
+            OsString::from("--out"),
+            out.clone().into_os_string(),
+        ];
+        let mut stdout = Vec::new();
+
+        run(&args, &mut stdout).expect("inspect succeeds");
+
+        let raw = fs::read_to_string(&out).expect("report.json is written");
+        assert!(
+            raw.ends_with("}\n"),
+            "report must end with a brace and a newline"
+        );
+        let at = |key: &str| {
+            raw.find(key)
+                .unwrap_or_else(|| panic!("{key} is missing from the report"))
+        };
+        assert!(at("\"schema_version\": ") < at("\"images\": "));
+        let image_keys = [
+            "\"result\": ",
+            "\"path\": ",
+            "\"machine\": ",
+            "\"image_base\": ",
+            "\"entry_rva\": ",
+            "\"subsystem\": ",
+            "\"sections\": ",
+            "\"imports\": ",
+            "\"delay_imports\": ",
+            "\"exports\": ",
+            "\"tls\": ",
+            "\"relocations\": ",
+            "\"exception_functions\": ",
+        ];
+        let positions: Vec<usize> = image_keys.iter().map(|key| at(key)).collect();
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "image keys out of schema order: {positions:?}"
+        );
+
+        let summary = String::from_utf8(stdout).expect("summary is UTF-8");
+        assert_eq!(
+            summary,
+            "packed.dll: ok, 1 sections, 0 import modules, failed: exports\n"
+        );
+    }
+
+    #[test]
+    fn missing_title_dir_is_usage_error() {
+        let dir = ScratchDir::new("missing");
+        let missing = dir.path().join("no-such-title");
+
+        let err = run_args(&[OsStr::new("inspect"), missing.as_os_str()])
+            .expect_err("a missing title folder must fail");
+
+        assert!(matches!(err, CliError::Usage(_)));
+        assert_eq!(err.exit_code(), 2);
+    }
+}

@@ -1,0 +1,63 @@
+use std::fmt;
+
+use crate::headers::MAX_SECTIONS;
+
+/// Why a PE image was rejected. Each variant names the field or structure that failed and, where it has one, its file offset.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeError {
+    /// A read or range would extend past the end of the input.
+    Truncated { what: &'static str, offset: usize },
+    /// The file does not start with `MZ`.
+    BadDosMagic,
+    /// The NT headers do not start with `PE\0\0`.
+    BadNtSignature,
+    /// The machine field is not `IMAGE_FILE_MACHINE_AMD64`.
+    UnsupportedMachine(u16),
+    /// The optional header magic is not `0x20b` (PE32+).
+    NotPe32Plus(u16),
+    /// The section count exceeds the parser's cap.
+    TooManySections(u16),
+    /// An RVA does not fall inside any mapped range.
+    RvaOutOfBounds { rva: u32 },
+    /// A table has more entries than the parser accepts.
+    TooManyEntries { what: &'static str, limit: usize },
+    /// A structure is internally inconsistent.
+    Malformed { what: &'static str, offset: usize },
+}
+
+impl fmt::Display for PeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Truncated { what, offset } => {
+                write!(f, "truncated {what} at offset {offset:#x}")
+            }
+            Self::BadDosMagic => f.write_str("missing MZ signature"),
+            Self::BadNtSignature => f.write_str("missing PE signature at e_lfanew"),
+            Self::UnsupportedMachine(machine) => {
+                write!(
+                    f,
+                    "unsupported machine {machine:#06x}; only AMD64 (0x8664) is supported"
+                )
+            }
+            Self::NotPe32Plus(magic) => {
+                write!(
+                    f,
+                    "optional header magic {magic:#06x} is not PE32+ (0x020b)"
+                )
+            }
+            Self::TooManySections(count) => {
+                write!(f, "{count} sections exceeds the limit of {MAX_SECTIONS}")
+            }
+            Self::RvaOutOfBounds { rva } => {
+                write!(f, "RVA {rva:#x} is not mapped by any section or header")
+            }
+            Self::TooManyEntries { what, limit } => write!(f, "more than {limit} {what}"),
+            Self::Malformed { what, offset } => {
+                write!(f, "malformed {what} at offset {offset:#x}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PeError {}

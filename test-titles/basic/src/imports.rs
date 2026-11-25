@@ -1,0 +1,62 @@
+//! Console-shaped import table, declared with `raw-dylib` so no `.lib` file or SDK
+//! header is involved. Ordinals appear only on the synthetic DLL.
+
+use core::ffi::c_void;
+
+pub type ThreadStart = unsafe extern "system" fn(*mut c_void) -> u32;
+
+// The DLL name `kernelx` comes from the project spec (audit: "kernelx memory and threads").
+// The functions are illustrative Win32 prototypes from the public Win32 docs; the title
+// does not claim they match the console's real kernelx exports.
+#[link(name = "kernelx", kind = "raw-dylib")]
+unsafe extern "system" {
+    // source: public Win32 docs, VirtualAlloc (learn.microsoft.com)
+    pub fn VirtualAlloc(
+        address: *mut c_void,
+        size: usize,
+        allocation_type: u32,
+        protect: u32,
+    ) -> *mut c_void;
+
+    // source: public Win32 docs, CreateThread (learn.microsoft.com)
+    pub fn CreateThread(
+        attributes: *mut c_void,
+        stack_size: usize,
+        start: Option<ThreadStart>,
+        parameter: *mut c_void,
+        flags: u32,
+        thread_id: *mut u32,
+    ) -> *mut c_void;
+}
+
+// The audit lists XGameRuntime as passed through to the PC's own library.
+#[link(name = "xgameruntime", kind = "raw-dylib")]
+unsafe extern "system" {
+    // source: public GDK docs, XGameRuntimeInitialize
+    pub fn XGameRuntimeInitialize() -> i32;
+
+    // source: public GDK docs, XTaskQueueCreate
+    pub fn XTaskQueueCreate(
+        work_dispatch_mode: u32,
+        completion_dispatch_mode: u32,
+        queue: *mut *mut c_void,
+    ) -> i32;
+}
+
+// The audit lists console XAudio2 as passed through to the system XAudio2.9.
+#[link(name = "xaudio2_9", kind = "raw-dylib")]
+unsafe extern "system" {
+    // source: public docs, XAudio2Create (learn.microsoft.com)
+    pub fn XAudio2Create(xaudio2: *mut *mut c_void, flags: u32, processor: u32) -> i32;
+}
+
+// Synthetic DLL that exists only for this project's tests: the ordinals mean nothing
+// outside it, so no real console DLL ever gets an invented ordinal.
+#[link(name = "emax_synthetic_ordinals", kind = "raw-dylib")]
+unsafe extern "system" {
+    #[link_ordinal(1)]
+    pub fn synthetic_ordinal_1() -> u32;
+
+    #[link_ordinal(7)]
+    pub fn synthetic_ordinal_7(value: u32) -> u32;
+}

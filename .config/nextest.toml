@@ -4,11 +4,18 @@ fail-fast = false
 
 [test-groups]
 gpu = { max-threads = 1 }
+# Every ignored test that reads target/test-titles/basic/basic.exe. gen-test-title
+# replaces that file, so these must not run beside one another.
+test_title = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(emax-gpu)'
 test-group = "gpu"
 slow-timeout = { period = "60s", terminate-after = 2 }
+
+[[profile.default.overrides]]
+filter = 'test(/test_title/)'
+test-group = "test_title"
 
 [profile.ci]
 fail-fast = false

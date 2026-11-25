@@ -3,6 +3,7 @@
 
 mod allow;
 mod files;
+mod gen_test_title;
 mod policy;
 #[cfg(test)]
 mod testdir;
@@ -19,8 +20,9 @@ fn main() -> ExitCode {
 fn run(args: &[String], root: &Path) -> u8 {
     match args.first().map(String::as_str) {
         Some("policy") => run_policy(root),
+        Some("gen-test-title") => run_gen_test_title(root),
         _ => {
-            eprintln!("usage: cargo xtask policy");
+            eprintln!("usage: cargo xtask <policy|gen-test-title>");
             2
         }
     }
@@ -38,6 +40,19 @@ fn run_policy(root: &Path) -> u8 {
         Err(error) => {
             eprintln!("policy: {error}");
             2
+        }
+    }
+}
+
+fn run_gen_test_title(root: &Path) -> u8 {
+    match gen_test_title::run(root) {
+        Ok(path) => {
+            println!("{}", path.display());
+            0
+        }
+        Err(error) => {
+            eprintln!("gen-test-title: {error}");
+            1
         }
     }
 }
