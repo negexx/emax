@@ -1,0 +1,19 @@
+[package]
+name = "emax-diag"
+description = "Tracing setup: Tracy layer and in-memory ring-buffer crash layer."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+tracing-tracy = { workspace = true, optional = true }
+
+[features]
+tracy = ["dep:tracing-tracy"]

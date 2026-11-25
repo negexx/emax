@@ -1,0 +1,11 @@
+[package]
+name = "emax-shader"
+description = "RDNA2 shader decoder and recompiler to DXIL."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

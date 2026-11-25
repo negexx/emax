@@ -1,0 +1,92 @@
+# Self-hosted AMD GPU CI. Read .claude/docs/ci-runner.md before changing anything here:
+# this runner holds a copy of the game.
+#
+# Triggers: push to main, schedule, workflow_dispatch ONLY. Never pull_request,
+# pull_request_target, issue_comment or workflow_run.
+# Uploads: none. No actions/upload-artifact, no actions/cache, no rust-cache, no secrets.
+# Results are numbers written to the job summary.
+#
+# Assumes the runner already has: rustup, cargo-nextest, PowerShell 7 (pwsh), and a
+# runner version that supports actions/checkout v7.
+# EMAX_GAME_DIR lives in the runner's own .env; it is never set or echoed here.
+name: gpu-amd
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  amd:
+    runs-on: [self-hosted, windows, amd-gpu]
+    if: github.repository == 'negexx/emax' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    timeout-minutes: 90
+    concurrency:
+      group: gpu-amd
+      cancel-in-progress: false
+    env:
+      EMAX_TEST_ADAPTER: hw
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test (nextest on AMD GPU)
+        shell: pwsh
+        run: |
+          # Game-data tests run in the next step with output suppressed; keep the
+          # game path out of this step's process so failing-test output cannot print it.
+          Remove-Item Env:EMAX_GAME_DIR -ErrorAction SilentlyContinue
+          cargo nextest run --workspace --profile ci
+          exit $LASTEXITCODE
+
+      - name: Game-data tests (counts only)
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrEmpty($env:EMAX_GAME_DIR)) {
+            "Game-data tests: skipped (no game directory configured on this runner)." >> $env:GITHUB_STEP_SUMMARY
+            exit 0
+          }
+
+          $junit = Join-Path $env:GITHUB_WORKSPACE 'target\nextest\ci\junit.xml'
+          Remove-Item -LiteralPath $junit -ErrorAction SilentlyContinue
+
+          cargo nextest run --workspace --profile ci --run-ignored only --failure-output never --success-output never
+          $code = $LASTEXITCODE
+
+          if ($code -eq 4) {
+            "Game-data tests: none found." >> $env:GITHUB_STEP_SUMMARY
+            exit 0
+          }
+          if (-not (Test-Path -LiteralPath $junit)) {
+            "Game-data tests: no result file produced (exit code $code)." >> $env:GITHUB_STEP_SUMMARY
+            exit 1
+          }
+
+          # Read only the root attributes; never print the file or an exception, either may hold game paths.
+          try {
+            $reader = [System.Xml.XmlReader]::Create($junit)
+            try {
+              [void]$reader.MoveToContent()
+              $total = [int]$reader.GetAttribute('tests')
+              $failed = [int]$reader.GetAttribute('failures') + [int]$reader.GetAttribute('errors')
+            } finally {
+              $reader.Dispose()
+            }
+          } catch {
+            "Game-data tests: result file unreadable (exit code $code)." >> $env:GITHUB_STEP_SUMMARY
+            Remove-Item -LiteralPath $junit -ErrorAction SilentlyContinue
+            exit 1
+          }
+          Remove-Item -LiteralPath $junit -ErrorAction SilentlyContinue
+
+          $passed = $total - $failed
+          "Game-data tests: $passed passed, $failed failed, $total total." >> $env:GITHUB_STEP_SUMMARY
+
+          if ($code -ne 0 -or $failed -gt 0) { exit 1 }
+          exit 0
