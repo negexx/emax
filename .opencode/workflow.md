@@ -4,7 +4,21 @@ This file adapts `.claude/CLAUDE.md` for opencode sessions. Where the two differ
 
 ## What does not apply here
 
-`.claude/CLAUDE.md` names Claude models (Haiku/Sonnet/Opus), Claude Code agents, `superpowers:` skills, the codebase-memory MCP tools and `ctx7`. opencode has none of these. Ignore those instructions; use ordinary file reading and search instead of the codebase-memory tools.
+`.claude/CLAUDE.md` and the global `~/.claude/CLAUDE.md` name Claude models (Haiku/Sonnet/Opus), Claude Code agents (`planner`, `researcher`, `branch-reviewer`) and the codebase-memory MCP tools. opencode has none of these: ignore the model-dispatch tables and agent names, and use ordinary file reading and search instead of the codebase-memory tools. Subagents inherit the session's model.
+
+## Superpowers (installed in opencode)
+
+Use the superpowers skills that `.claude/CLAUDE.md` names, through opencode's skill tool (their IDs may appear without the `superpowers:` prefix):
+- `subagent-driven-development` drives the plan. For its implementer role launch this project's `implementer` agent, and for its review roles launch a fresh `reviewer` agent; skip its model-selection advice. The checkpoints, done gate and never-list below still apply.
+- `test-driven-development` inside every task; `systematic-debugging` on any failure; `verification-before-completion` before any "done" claim.
+- Do **not** run `brainstorming` or `writing-plans` for slice A1: the design and plan are already approved. If a task cannot be done as written, stop and ask the user instead of re-planning.
+
+## ctx7 (installed in opencode)
+
+Before writing code against a crate or tool API (`windows`, `serde`, `serde_json`, `insta`, `cargo-nextest`, Win32 functions), fetch current docs with the `ctx7` CLI:
+1. `npx ctx7@latest library <name> "<what to look up>"` → pick the best `/org/project` match.
+2. `npx ctx7@latest docs <libraryId> "<what to look up>"`, one concept per call, at most 3 calls per question.
+Never put secrets in a query. If ctx7 hits a quota error, tell the user; don't silently fall back to memory. `windows` crate feature names and function signatures (`windows` 0.62) are the most likely thing to be wrong in the plan: confirm them with ctx7 before writing the code, and report any plan correction in the task report.
 
 ## Roles
 
