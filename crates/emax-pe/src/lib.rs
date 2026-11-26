@@ -23,6 +23,6 @@ pub use exports::Exports;
 pub use headers::{DataDirectory, DirectoryIndex, Headers, Rva};
 pub use image::PeImage;
 pub use imports::{ImportEntry, ImportModule};
-pub use relocs::RelocSummary;
+pub use relocs::{RelocSummary, Relocation};
 pub use sections::Section;
 pub use tls::TlsInfo;
