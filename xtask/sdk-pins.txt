@@ -1,0 +1,23 @@
+# Pinned SDK downloads for `cargo xtask fetch-sdks`. Nothing here is redistributed: files are
+# fetched into the ignored target/sdks/ and never committed.
+#
+# One record per line, fields separated by tabs:
+#   name  version  url  sha256  <archive path>=><destination>[;<archive path>=><destination>...]
+# Each SDK is unpacked into target/sdks/<name>-<version>/ and only the listed members are copied,
+# to the destination paths later tasks rely on. A hash mismatch is a hard error: the bad download
+# is kept as target/sdks/.downloads/<name>-<version>.rejected for inspection.
+# To re-pin: re-download the new archive, diff its extracted members against the old ones, then
+# update the version, URL and hash here (and the extract list if members moved).
+#
+# Licences (no SDK file is committed or redistributed):
+#   agility  Microsoft DirectX Agility SDK, NuGet Microsoft.Direct3D.D3D12 (Microsoft software
+#            licence terms for DirectX, LICENSE.txt inside the package). Needs 1.613+ for GPU upload heaps.
+#   dxc      Microsoft DirectX Shader Compiler, NuGet Microsoft.Direct3D.DXC (Microsoft licence terms
+#            in LICENSE-MS.txt; the compiler is LLVM, University of Illinois/NCSA, LICENSE-LLVM.txt).
+#            Test oracle and probe tool only: never on the shipping path.
+#   ags      AMD GPU Services (AGS) SDK 6.x, GPUOpen-LibrariesAndSDKs/AGS_SDK, MIT licence
+#            (ags_lib/LICENSE.txt). The release has no uploaded assets, so this pins the GitHub tag
+#            archive; if GitHub ever regenerates it with different bytes the fetch fails loudly.
+agility	1.620.2	https://www.nuget.org/api/v2/package/Microsoft.Direct3D.D3D12/1.620.2	70489669c2bbeaf318b62d72b0ac3e753d521387bfc848c9763791c4e920bfcc	build/native/bin/x64/D3D12Core.dll=>bin/x64/D3D12Core.dll;build/native/bin/x64/d3d12SDKLayers.dll=>bin/x64/d3d12SDKLayers.dll
+dxc	1.9.2609.5	https://www.nuget.org/api/v2/package/Microsoft.Direct3D.DXC/1.9.2609.5	73cfa082245918c2cc1ec6740250eb7377e83a757b3b3a3e16e0d71535bfbfc3	build/native/bin/x64/dxcompiler.dll=>bin/x64/dxcompiler.dll;build/native/bin/x64/dxil.dll=>bin/x64/dxil.dll
+ags	6.3.1	https://github.com/GPUOpen-LibrariesAndSDKs/AGS_SDK/archive/refs/tags/v6.3.1.zip	46d5390997144516a919f63925c4584e2160305e81ee6fb3007149b7926daa75	AGS_SDK-6.3.1/ags_lib/lib/amd_ags_x64.dll=>amd_ags_x64.dll;AGS_SDK-6.3.1/ags_lib/inc/amd_ags.h=>amd_ags.h;AGS_SDK-6.3.1/ags_lib/hlsl/ags_shader_intrinsics_dx12.hlsl=>hlsl/ags_shader_intrinsics_dx12.hlsl

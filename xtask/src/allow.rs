@@ -116,6 +116,8 @@ fn rule_name(kind: &FindingKind) -> &'static str {
         FindingKind::Base64Run { .. } => "base64-run",
         FindingKind::LargeFile { .. } => "large-file",
         FindingKind::Symlink => "symlink",
+        FindingKind::ProbeShadersEnabled => "probe-shaders",
+        FindingKind::UnfilteredRunIgnored => "run-ignored",
     }
 }
 

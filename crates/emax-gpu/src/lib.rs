@@ -3,6 +3,7 @@
 
 mod device;
 mod error;
+pub mod probe;
 
-pub use device::{AdapterInfo, GpuDevice, create_device};
+pub use device::{AdapterInfo, GpuDevice, create_device, create_device_with_debug};
 pub use error::GpuError;
