@@ -548,6 +548,10 @@ fn stage(root: &Path, examples: &Path, pins: &[Pin], stage_tests: bool) -> Resul
     for (name, file) in SHADER_FILES {
         let source = pin_dir(root, pins, name)?.join(file);
         copy_into(&source, examples)?;
+        // Assumes test binaries run from `target/<profile>/deps` under the workspace target dir.
+        // Newer cargo releases no longer guarantee that, so these copies may not sit next to the
+        // test exe. The example lookup does not use them (see `example_candidates` in
+        // crates/emax-gpu/tests/probe.rs).
         if stage_tests {
             for profile in ["debug", "release"] {
                 copy_into(&source, &root.join(TARGET_DIR).join(profile).join("deps"))?;

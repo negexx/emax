@@ -335,24 +335,108 @@ fn gpu_upload_heap_on_warp_returns_a_status() {
     }
 }
 
-/// The example binary next to the test binary: `target/<profile>/examples/<name>.exe`.
+#[test]
+fn example_candidates_try_the_env_target_dir_then_the_workspace_then_the_exe() {
+    let candidates = example_candidates(
+        Some(std::path::PathBuf::from("/scratch/target")),
+        std::path::Path::new("/repo/crates/emax-gpu"),
+        std::path::Path::new("/repo/target/debug/deps/probe-1234.exe"),
+        "debug",
+        "probe",
+    );
+    assert_eq!(
+        candidates,
+        [
+            std::path::PathBuf::from("/scratch/target/debug/examples/probe.exe"),
+            std::path::PathBuf::from("/repo/crates/emax-gpu/../../target/debug/examples/probe.exe"),
+            std::path::PathBuf::from("/repo/target/debug/examples/probe.exe"),
+        ]
+    );
+}
+
+#[test]
+fn example_candidates_skip_the_env_target_dir_when_it_is_unset() {
+    let candidates = example_candidates(
+        None,
+        std::path::Path::new("/repo/crates/emax-gpu"),
+        std::path::Path::new("/repo/target/release/deps/probe_agility-1234.exe"),
+        "release",
+        "probe_agility",
+    );
+    assert_eq!(
+        candidates,
+        [
+            std::path::PathBuf::from(
+                "/repo/crates/emax-gpu/../../target/release/examples/probe_agility.exe"
+            ),
+            std::path::PathBuf::from("/repo/target/release/examples/probe_agility.exe"),
+        ]
+    );
+}
+
+/// Where `built_example` looks for `<name>.exe`, in the order it tries them. The exe-relative path
+/// comes last because test binaries have moved between cargo versions.
+fn example_candidates(
+    env_target_dir: Option<std::path::PathBuf>,
+    manifest_dir: &std::path::Path,
+    current_exe: &std::path::Path,
+    profile: &str,
+    name: &str,
+) -> Vec<std::path::PathBuf> {
+    let file = format!("{name}.exe");
+    let mut candidates = Vec::with_capacity(3);
+    candidates.extend(env_target_dir.map(|dir| dir.join(profile).join("examples").join(&file)));
+    candidates.push(
+        manifest_dir
+            .join("../../target")
+            .join(profile)
+            .join("examples")
+            .join(&file),
+    );
+    candidates.extend(
+        current_exe
+            .parent()
+            .and_then(std::path::Path::parent)
+            .map(|profile_dir| profile_dir.join("examples").join(&file)),
+    );
+    candidates
+}
+
+/// The example binary `target/<profile>/examples/<name>.exe`, from the first candidate that exists.
 ///
 /// The tests read these exes, so they must exist before the test run: CI builds them in a separate
 /// step. Locally, run `cargo build -p emax-gpu --examples` first (with the same profile).
 fn built_example(name: &str) -> std::path::PathBuf {
-    let test_exe = std::env::current_exe().expect("test exe path");
-    let profile_dir = test_exe
-        .parent()
-        .and_then(std::path::Path::parent)
-        .expect("test exe lives in <profile>/deps");
-    profile_dir.join("examples").join(format!("{name}.exe"))
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let current_exe = std::env::current_exe().expect("test exe path");
+    let candidates = example_candidates(
+        std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+        &current_exe,
+        profile,
+        name,
+    );
+    if let Some(found) = candidates.iter().find(|path| path.is_file()) {
+        return found.clone();
+    }
+    let tried = candidates
+        .iter()
+        .map(|path| format!("  {}", path.display()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    panic!(
+        "example {name} is not built; tried:\n{tried}\ncurrent_exe: {}\nrun `cargo build -p emax-gpu --examples`",
+        current_exe.display()
+    );
 }
 
 fn example_bytes(example: &str) -> Vec<u8> {
     let path = built_example(example);
-    std::fs::read(&path).unwrap_or_else(|e| {
-        panic!("example {example} is not built ({e}); run cargo build --example {example}")
-    })
+    std::fs::read(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()))
 }
 
 fn exported_names(example: &str) -> Vec<String> {
