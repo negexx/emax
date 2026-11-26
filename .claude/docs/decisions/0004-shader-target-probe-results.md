@@ -1,7 +1,7 @@
 # ADR 0004 — Shader target: probe results for shader model, wave64, AGS and WARP coverage
 
-**Status:** Proposed
-**Date:** 2026-11-26
+**Status:** Accepted
+**Date:** 2026-11-26 (accepted 2026-11-26)
 
 ## Context
 

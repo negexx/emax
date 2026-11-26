@@ -1,7 +1,7 @@
 # ADR 0003 — Memory model: probe results for heap windows, file-mapping heaps and GPU upload heaps
 
-**Status:** Proposed
-**Date:** 2026-11-26
+**Status:** Accepted
+**Date:** 2026-11-26 (accepted 2026-11-26)
 
 ## Context
 
