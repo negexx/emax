@@ -18,6 +18,23 @@ pub enum LoaderError {
     UnsupportedRelocation { rva: u32, kind: u8 },
     /// Setting the protection of the section at `rva` failed.
     Protect { rva: u32, code: i32 },
+    /// Binding the import table failed.
+    Bind(BindError),
+}
+
+/// Why binding failed. A missing passthrough DLL is not one of these: it binds a reported stub instead.
+#[derive(Debug)]
+pub enum BindError {
+    /// The import or delay-import table does not parse.
+    ImportTable(PeError),
+    /// Loading the system DLL named `dll` failed (`code` is the Win32 error). A missing DLL or symbol is a reported
+    /// stub, so this is a load failure no stub can paper over — naming System32 itself failed.
+    SystemDll { dll: String, code: i32 },
+    /// Reserving or protecting the thunk page failed.
+    ThunkPage(i32),
+    /// An import address table slot at `rva` is outside the mapped image — including RVA 0, which a delay descriptor
+    /// with `rvaIAT == 0` reports and which a range check alone would accept.
+    IatOutOfRange { rva: u32 },
 }
 
 impl fmt::Display for LoaderError {
@@ -47,6 +64,27 @@ impl fmt::Display for LoaderError {
                 f,
                 "cannot set the protection of the section at RVA {rva:#x} (Win32 error {code})"
             ),
+            Self::Bind(error) => write!(f, "cannot bind the imports: {error}"),
+        }
+    }
+}
+
+impl fmt::Display for BindError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ImportTable(error) => write!(f, "cannot list the import table: {error}"),
+            Self::SystemDll { dll, code } => {
+                write!(f, "cannot load {dll} (Win32 error {code})")
+            }
+            Self::ThunkPage(code) => {
+                write!(f, "cannot build the thunk page (Win32 error {code})")
+            }
+            Self::IatOutOfRange { rva } => {
+                write!(
+                    f,
+                    "an import address table slot at RVA {rva:#x} is outside the image"
+                )
+            }
         }
     }
 }
@@ -55,10 +93,20 @@ impl Error for LoaderError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Parse(error) => Some(error),
+            Self::Bind(error) => Some(error),
             Self::Reserve { .. }
             | Self::PreferredBaseUnavailable { .. }
             | Self::UnsupportedRelocation { .. }
             | Self::Protect { .. } => None,
+        }
+    }
+}
+
+impl Error for BindError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::ImportTable(error) => Some(error),
+            Self::SystemDll { .. } | Self::ThunkPage(_) | Self::IatOutOfRange { .. } => None,
         }
     }
 }
@@ -75,8 +123,30 @@ mod tests {
     }
 
     #[test]
-    fn only_the_parse_variant_wraps_an_inner_error() {
+    fn only_an_inner_error_variant_wraps_a_source() {
         assert!(LoaderError::Parse(truncated()).source().is_some());
+        assert!(
+            LoaderError::Bind(BindError::ImportTable(truncated()))
+                .source()
+                .is_some()
+        );
+        assert!(
+            BindError::ImportTable(truncated()).source().is_some(),
+            "the import-table failure keeps the parse detail"
+        );
+        assert!(
+            BindError::ThunkPage(8).source().is_none(),
+            "a Win32 code is not an inner error"
+        );
+        assert!(BindError::IatOutOfRange { rva: 0 }.source().is_none());
+        assert!(
+            BindError::SystemDll {
+                dll: "xaudio2_9.dll".to_owned(),
+                code: 2,
+            }
+            .source()
+            .is_none()
+        );
         for error in [
             LoaderError::Reserve {
                 base: 0x1_4000_0000,
@@ -134,5 +204,23 @@ mod tests {
         };
         assert!(protect.to_string().contains("0x1000"), "{protect}");
         assert!(protect.to_string().contains('5'), "{protect}");
+    }
+
+    #[test]
+    fn bind_errors_name_the_failing_resource() {
+        let table = BindError::ImportTable(truncated());
+        assert!(table.to_string().contains("headers"), "{table}");
+        let dll = BindError::SystemDll {
+            dll: "xaudio2_9.dll".to_owned(),
+            code: 126,
+        };
+        assert!(dll.to_string().contains("xaudio2_9.dll"), "{dll}");
+        assert!(dll.to_string().contains("126"), "{dll}");
+        let page = BindError::ThunkPage(8);
+        assert!(page.to_string().contains('8'), "{page}");
+        let slot = BindError::IatOutOfRange { rva: 0 };
+        assert!(slot.to_string().contains("0x0"), "{slot}");
+        let wrapped = LoaderError::Bind(slot);
+        assert!(wrapped.to_string().contains("0x0"), "{wrapped}");
     }
 }
