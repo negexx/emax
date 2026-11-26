@@ -88,6 +88,11 @@ dependencies = [
 [[package]]
 name = "emax-loader"
 version = "0.0.0"
+dependencies = [
+ "emax-hle",
+ "emax-pe",
+ "windows",
+]
 
 [[package]]
 name = "emax-pe"
