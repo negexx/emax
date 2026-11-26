@@ -84,6 +84,9 @@ pub(crate) fn find_hlsl_dir(exe: &Path) -> Option<PathBuf> {
 /// up); without one, [`find_hlsl_dir`] from `exe`.
 fn include_dir(tool_dirs: &ToolDirs, exe: &Path) -> Option<PathBuf> {
     match &tool_dirs.sdks {
+        // A relative root would resolve against the current directory: refuse it, as `in_dir`
+        // does for the DLL directory.
+        Some(sdks) if !sdks.is_absolute() => None,
         Some(sdks) => {
             let dir = sdks.join(pinned_sdk_dir()).join("hlsl");
             dir.join(INCLUDE_FILE).is_file().then_some(dir)
@@ -449,6 +452,12 @@ mod tests {
         scratch.stub("sdks/ags-6.2.0/hlsl");
         let dirs = ToolDirs::under_sdks(scratch.0.join("sdks"));
         assert_eq!(include_dir(&dirs, &scratch.0.join("probe.exe")), None);
+    }
+
+    #[test]
+    fn a_relative_sdks_root_is_never_resolved_against_the_current_directory() {
+        let dirs = ToolDirs::under_sdks(PathBuf::from("target/sdks"));
+        assert_eq!(include_dir(&dirs, Path::new(r"C:\x\probe.exe")), None);
     }
 
     #[test]

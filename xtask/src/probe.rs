@@ -609,9 +609,16 @@ fn example_executable(message: &Json, name: &str) -> Option<PathBuf> {
 fn absolute_sdks_dir(root: &Path) -> Result<PathBuf, String> {
     let canonical = fs::canonicalize(root)
         .map_err(|error| format!("repository root {}: {error}", root.display()))?;
-    let text = canonical.to_string_lossy();
-    let plain = text.strip_prefix(r"\\?\").unwrap_or(&text);
-    Ok(Path::new(plain).join(sdks::SDKS_DIR))
+    Ok(without_verbatim_prefix(&canonical.to_string_lossy()).join(sdks::SDKS_DIR))
+}
+
+/// `\\?\C:\x` → `C:\x` and `\\?\UNC\server\share` → `\\server\share`; anything else unchanged.
+fn without_verbatim_prefix(text: &str) -> PathBuf {
+    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{share}"))
+    } else {
+        PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text))
+    }
 }
 
 /// Copies the pinned DLLs next to the examples; with `stage_tests`, the shader DLLs also go to
@@ -2258,6 +2265,22 @@ mod tool_dir_tests {
         assert!(sdks.ends_with(Path::new("target").join("sdks")), "{text}");
         assert!(!text.contains(".."), "{text}");
         assert!(!text.starts_with(r"\\?\"), "{text}");
+    }
+
+    #[test]
+    fn verbatim_prefixes_are_dropped_without_making_the_path_relative() {
+        assert_eq!(
+            without_verbatim_prefix(r"\\?\C:\repo"),
+            PathBuf::from(r"C:\repo")
+        );
+        assert_eq!(
+            without_verbatim_prefix(r"\\?\UNC\server\share\repo"),
+            PathBuf::from(r"\\server\share\repo")
+        );
+        assert_eq!(
+            without_verbatim_prefix(r"\\server\share\repo"),
+            PathBuf::from(r"\\server\share\repo")
+        );
     }
 
     #[test]
