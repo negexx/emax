@@ -337,9 +337,8 @@ fn gpu_upload_heap_on_warp_returns_a_status() {
 
 /// The example binary next to the test binary: `target/<profile>/examples/<name>.exe`.
 ///
-/// These tests need the examples built. A plain `cargo test`/`cargo nextest run` of the package
-/// builds them, but `--test probe` alone does not; run `cargo build -p emax-gpu --examples`
-/// first (with the same profile) in that case.
+/// The tests read these exes, so they must exist before the test run: CI builds them in a separate
+/// step. Locally, run `cargo build -p emax-gpu --examples` first (with the same profile).
 fn built_example(name: &str) -> std::path::PathBuf {
     let test_exe = std::env::current_exe().expect("test exe path");
     let profile_dir = test_exe

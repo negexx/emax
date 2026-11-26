@@ -54,6 +54,10 @@ jobs:
         shell: pwsh
         run: cargo xtask gen-test-title
 
+      - name: Build probe examples (tests inspect them)
+        shell: pwsh
+        run: cargo build -p emax-gpu --examples
+
       - name: Test (nextest on WARP)
         shell: pwsh
         run: cargo nextest run --workspace --profile ci
