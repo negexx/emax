@@ -26,7 +26,8 @@ use windows::core::{HRESULT, Interface};
 use super::MAX_SAFE_COPY_BYTES;
 use super::bisect::largest_success;
 use super::context::{
-    Halt, ProbeContext, alive, commit_headroom, halt_from_gpu_error, record_commit_snapshot, step,
+    Halt, InjectedOom, ProbeContext, alive, commit_headroom, halt_from_gpu_error, physical_free,
+    record_commit_snapshot, step,
 };
 use super::outcome::{MeasuredValue, Measurements, Record, Verdict, hresult_hex};
 use super::stress_copy::{STRESS_CHUNK_BYTES, StressReport, chunked_copy, stress_mismatch};
@@ -404,6 +405,8 @@ fn search<S: HeapSource>(
 struct FinalPlan {
     /// Size of the heap to open for the copy check; `None` means the margin leaves no room.
     heap_bytes: Option<u64>,
+    /// Why a smaller heap than the plan wanted was chosen, if one was.
+    fell_back: Option<&'static str>,
     stress: StressPlan,
 }
 
@@ -415,35 +418,210 @@ enum StressPlan {
 }
 
 const STRESS_SKIPPED_FOR_COMMIT: &str = "commit headroom below max_bytes + chunk + margin";
+const STRESS_SKIPPED_FOR_PHYSICAL: &str = "free physical memory below max_bytes + chunk + margin";
+const COMMIT_FALLBACK_REASON: &str =
+    "commit headroom below max_bytes + margin; copied into a copy_bytes heap";
+const PHYSICAL_FALLBACK_REASON: &str =
+    "free physical memory below max_bytes + margin; copied into a copy_bytes heap";
+/// An opened heap pins its pages in physical memory, which the commit headroom does not show
+/// (a runner with little RAM had 8 GB of commit free and still ran out of memory). The big
+/// copy-check heap is only opened with this much physical memory to spare.
+const PHYSICAL_MARGIN: u64 = 1024 * MIB;
 
 fn final_heap_plan(
     headroom: Option<u64>,
+    physical_free: Option<u64>,
     max_bytes: u64,
     copy_bytes: u64,
     at_max: bool,
     stress: bool,
 ) -> FinalPlan {
-    let fits = |bytes: u64| headroom.is_none_or(|headroom| headroom >= bytes + COMMIT_MARGIN);
-    let stress_plan = match (stress, fits(max_bytes + STRESS_CHUNK_BYTES)) {
-        (false, _) => StressPlan::Off,
-        (true, true) => StressPlan::Run,
-        (true, false) => StressPlan::Skip(STRESS_SKIPPED_FOR_COMMIT),
+    let fits_commit =
+        |bytes: u64| headroom.is_none_or(|headroom| headroom >= bytes + COMMIT_MARGIN);
+    let fits_physical =
+        |bytes: u64| physical_free.is_none_or(|free| free >= bytes + PHYSICAL_MARGIN);
+    let stress_plan = if !stress {
+        StressPlan::Off
+    } else if !fits_commit(max_bytes + STRESS_CHUNK_BYTES) {
+        StressPlan::Skip(STRESS_SKIPPED_FOR_COMMIT)
+    } else if !fits_physical(max_bytes + STRESS_CHUNK_BYTES) {
+        StressPlan::Skip(STRESS_SKIPPED_FOR_PHYSICAL)
+    } else {
+        StressPlan::Run
     };
     let desired = if stress_plan == StressPlan::Run || at_max {
         max_bytes
     } else {
         copy_bytes
     };
-    let heap_bytes = if fits(desired) {
-        Some(desired)
-    } else if fits(copy_bytes) {
-        Some(copy_bytes)
+    let (heap_bytes, fell_back) = if fits_commit(desired) && fits_physical(desired) {
+        (Some(desired), None)
+    } else if fits_commit(copy_bytes) {
+        let reason = if fits_commit(desired) {
+            PHYSICAL_FALLBACK_REASON
+        } else {
+            COMMIT_FALLBACK_REASON
+        };
+        (Some(copy_bytes), Some(reason))
     } else {
-        None
+        (None, None)
     };
     FinalPlan {
         heap_bytes,
+        fell_back,
         stress: stress_plan,
+    }
+}
+
+const HR_E_OUTOFMEMORY: i32 = 0x8007_000E_u32 as i32;
+const HR_NOT_ENOUGH_MEMORY: i32 = 0x8007_0008_u32 as i32;
+
+/// Out-of-memory in the sense that matters here: the machine ran out of something, not the
+/// driver refusing a request. Covers E_OUTOFMEMORY, ERROR_NOT_ENOUGH_MEMORY and the commit
+/// limit.
+fn is_out_of_memory(hresult: i32) -> bool {
+    hresult == HR_E_OUTOFMEMORY
+        || hresult == HR_NOT_ENOUGH_MEMORY
+        || hresult == ERROR_COMMITMENT_LIMIT
+}
+
+/// What to do when the copy check fails with `hresult` at `stage`, against a heap of
+/// `heap_bytes`.
+#[derive(Debug, PartialEq, Eq)]
+enum OomAction {
+    /// A real failure: report it.
+    Fail,
+    /// Retry the copy against a heap of just `copy_bytes`; carries the reason to record.
+    Fallback(String),
+    /// Out of memory even at the smallest heap: an environment limit, not a failure.
+    Skip,
+}
+
+/// Safe mode treats running out of memory as a limit of the machine. Against a bigger-than-needed
+/// heap it falls back to a copy-sized one; if that is already what failed, it gives up without
+/// calling it a failure. Stress mode, and every other error, stays a failure.
+fn on_copy_oom(
+    stage: &str,
+    hresult: i32,
+    stress: bool,
+    heap_bytes: u64,
+    copy_bytes: u64,
+) -> OomAction {
+    if stress || !is_out_of_memory(hresult) {
+        OomAction::Fail
+    } else if heap_bytes > copy_bytes {
+        OomAction::Fallback(format!(
+            "out of memory at {stage} with a max_bytes heap; copied into a copy_bytes heap"
+        ))
+    } else {
+        OomAction::Skip
+    }
+}
+
+/// The failure [`InjectedOom`] stands in for.
+fn injected_oom(ctx: &ProbeContext, heap_bytes: u64, copy_bytes: u64) -> Option<Halt> {
+    let inject = match ctx.injected_oom {
+        InjectedOom::Never => false,
+        InjectedOom::WhenLargerThanCopy => heap_bytes > copy_bytes,
+        InjectedOom::Always => true,
+    };
+    inject.then_some(Halt::Failed {
+        stage: "create_upload_buffer",
+        hresult: HR_E_OUTOFMEMORY,
+    })
+}
+
+/// One heap opened and copied into; on failure everything is already released or leaked as the
+/// failure demands, and the halt is returned.
+struct CopyAttempt<'d, S: HeapSource> {
+    open: OpenHeap<'d, S>,
+    report: CopyReport,
+}
+
+fn try_copy_at<'d, S: HeapSource>(
+    ctx: &ProbeContext,
+    dev: &'d GpuDevice,
+    device3: &ID3D12Device3,
+    heap_bytes: u64,
+    copy_bytes: u64,
+    physical_key: &str,
+    m: &mut Measurements,
+) -> Result<CopyAttempt<'d, S>, Halt> {
+    let backing = create_with_retry::<S>(heap_bytes as usize)
+        .map_err(|e| halt_from_gpu_error("alloc", &e))?;
+    let open = step(dev, "open_heap", OpenHeap::<S>::open(dev, device3, backing))?;
+    if let Some(free) = physical_free() {
+        m.record(physical_key, MeasuredValue::Bytes(free));
+    }
+    if ctx.debug_layer {
+        clear_validation_messages(dev)?;
+    }
+    let result = match injected_oom(ctx, heap_bytes, copy_bytes) {
+        Some(halt) => Err(CopyFailure::from(halt)),
+        None => open.copy_check(copy_bytes, SAFE_COPY_WAIT_MS),
+    };
+    match result {
+        Ok(report) => Ok(CopyAttempt { open, report }),
+        Err(failure) => {
+            record_debug_layer_errors(dev, m);
+            // Closes in order (heap, device check, fence, backing), or leaks if the GPU is busy.
+            Err(open.settle_failure(failure))
+        }
+    }
+}
+
+enum CopyPhase<'d, S: HeapSource> {
+    Copied {
+        open: OpenHeap<'d, S>,
+        report: CopyReport,
+    },
+    /// Out of memory even for the smallest heap.
+    Skipped,
+}
+
+/// Opens a heap of `planned_heap` bytes and copies into it. If that runs out of memory (safe
+/// mode only), the heap is released in order and the copy retried against a `copy_bytes` heap;
+/// `copy_heap_bytes` records the size actually used and `copy_heap_fallback_reason` why it
+/// shrank. `initial_fallback` is the reason when the plan had already picked the smaller heap.
+fn copy_with_fallback<'d, S: HeapSource>(
+    ctx: &ProbeContext,
+    dev: &'d GpuDevice,
+    device3: &ID3D12Device3,
+    planned_heap: u64,
+    copy_bytes: u64,
+    initial_fallback: Option<String>,
+    m: &mut Measurements,
+) -> Result<CopyPhase<'d, S>, Halt> {
+    let mut heap_bytes = planned_heap;
+    let mut fallback = initial_fallback;
+    let mut first = true;
+    loop {
+        let key = if first {
+            "physical_free_after_open"
+        } else {
+            "physical_free_after_fallback_open"
+        };
+        match try_copy_at::<S>(ctx, dev, device3, heap_bytes, copy_bytes, key, m) {
+            Ok(CopyAttempt { open, report }) => {
+                m.record("copy_heap_bytes", MeasuredValue::Bytes(heap_bytes));
+                if let Some(reason) = fallback {
+                    m.record("copy_heap_fallback_reason", MeasuredValue::Text(reason));
+                }
+                return Ok(CopyPhase::Copied { open, report });
+            }
+            Err(halt @ Halt::Failed { stage, hresult }) => {
+                match on_copy_oom(stage, hresult, ctx.stress, heap_bytes, copy_bytes) {
+                    OomAction::Fallback(reason) => {
+                        fallback = Some(reason);
+                        heap_bytes = copy_bytes;
+                        first = false;
+                    }
+                    OomAction::Skip => return Ok(CopyPhase::Skipped),
+                    OomAction::Fail => return Err(halt),
+                }
+            }
+            Err(halt) => return Err(halt),
+        }
     }
 }
 
@@ -764,6 +942,7 @@ pub(super) fn run_heap_probe<S: HeapSource>(
     let copy_bytes = found.max_bytes.min(MAX_SAFE_COPY_BYTES);
     let plan = final_heap_plan(
         commit_headroom(),
+        physical_free(),
         found.max_bytes,
         copy_bytes,
         S::FINAL_HEAP_AT_MAX,
@@ -775,28 +954,29 @@ pub(super) fn run_heap_probe<S: HeapSource>(
             MeasuredValue::Text(reason.to_owned()),
         );
     }
-    let Some(heap_bytes) = plan.heap_bytes else {
+    let Some(planned_heap) = plan.heap_bytes else {
         return Ok(Verdict::Skipped(
             "commit headroom is below the safety margin for the copy-check heap".to_owned(),
         ));
     };
-    let backing = create_with_retry::<S>(heap_bytes as usize)
-        .map_err(|e| halt_from_gpu_error("alloc", &e))?;
-    m.record("copy_heap_bytes", MeasuredValue::Bytes(heap_bytes));
-    let open = step(
-        dev,
-        "open_heap",
-        OpenHeap::<S>::open(dev, &device3, backing),
-    )?;
-
-    if ctx.debug_layer {
-        clear_validation_messages(dev)?;
+    if let Some(free) = physical_free() {
+        m.record("physical_free_before_copy", MeasuredValue::Bytes(free));
     }
-    let report = match open.copy_check(copy_bytes, SAFE_COPY_WAIT_MS) {
-        Ok(report) => report,
-        Err(failure) => {
-            record_debug_layer_errors(dev, m);
-            return Err(open.settle_failure(failure));
+    let planned_fallback = plan.fell_back.map(str::to_owned);
+    let (open, report) = match copy_with_fallback::<S>(
+        ctx,
+        dev,
+        &device3,
+        planned_heap,
+        copy_bytes,
+        planned_fallback,
+        m,
+    )? {
+        CopyPhase::Copied { open, report } => (open, report),
+        CopyPhase::Skipped => {
+            return Ok(Verdict::Skipped(
+                "insufficient memory for the safe copy".to_owned(),
+            ));
         }
     };
     m.record("copy_bytes", MeasuredValue::Bytes(copy_bytes));
@@ -1021,21 +1201,21 @@ mod tests {
 
     #[test]
     fn the_final_heap_follows_max_for_the_address_source_with_room_to_spare() {
-        let plan = final_heap_plan(Some(20 * GIB), 4000 * MIB, 64 * MIB, true, false);
+        let plan = final_heap_plan(Some(20 * GIB), None, 4000 * MIB, 64 * MIB, true, false);
         assert_eq!(plan.heap_bytes, Some(4000 * MIB));
         assert_eq!(plan.stress, StressPlan::Off);
     }
 
     #[test]
     fn the_final_heap_is_sized_to_the_copy_for_file_mapping_sources() {
-        let plan = final_heap_plan(Some(20 * GIB), 256 * MIB, 64 * MIB, false, false);
+        let plan = final_heap_plan(Some(20 * GIB), None, 256 * MIB, 64 * MIB, false, false);
         assert_eq!(plan.heap_bytes, Some(64 * MIB));
     }
 
     #[test]
     fn the_final_heap_falls_back_to_the_copy_size_when_the_margin_is_gone() {
         let headroom = 4000 * MIB + COMMIT_MARGIN - 1;
-        let plan = final_heap_plan(Some(headroom), 4000 * MIB, 64 * MIB, true, false);
+        let plan = final_heap_plan(Some(headroom), None, 4000 * MIB, 64 * MIB, true, false);
         assert_eq!(plan.heap_bytes, Some(64 * MIB));
     }
 
@@ -1043,6 +1223,7 @@ mod tests {
     fn no_final_heap_is_opened_when_even_the_copy_size_breaks_the_margin() {
         let plan = final_heap_plan(
             Some(64 * MIB + COMMIT_MARGIN - 1),
+            None,
             256 * MIB,
             64 * MIB,
             true,
@@ -1055,22 +1236,22 @@ mod tests {
     fn stress_needs_room_for_the_heap_and_one_upload_chunk() {
         let max = 4000 * MIB;
         let enough = max + STRESS_CHUNK_BYTES + COMMIT_MARGIN;
-        let plan = final_heap_plan(Some(enough), max, 64 * MIB, true, true);
+        let plan = final_heap_plan(Some(enough), None, max, 64 * MIB, true, true);
         assert_eq!(plan.stress, StressPlan::Run);
         assert_eq!(plan.heap_bytes, Some(max));
 
-        let plan = final_heap_plan(Some(enough - 1), max, 64 * MIB, true, true);
+        let plan = final_heap_plan(Some(enough - 1), None, max, 64 * MIB, true, true);
         assert_eq!(plan.stress, StressPlan::Skip(STRESS_SKIPPED_FOR_COMMIT));
         assert_eq!(plan.heap_bytes, Some(max), "the default copy still runs");
 
-        let plan = final_heap_plan(Some(enough - 1), max, 64 * MIB, false, true);
+        let plan = final_heap_plan(Some(enough - 1), None, max, 64 * MIB, false, true);
         assert_eq!(plan.stress, StressPlan::Skip(STRESS_SKIPPED_FOR_COMMIT));
         assert_eq!(plan.heap_bytes, Some(64 * MIB));
     }
 
     #[test]
     fn unknown_headroom_never_blocks_the_plan() {
-        let plan = final_heap_plan(None, 4000 * MIB, 64 * MIB, true, true);
+        let plan = final_heap_plan(None, None, 4000 * MIB, 64 * MIB, true, true);
         assert_eq!(plan.heap_bytes, Some(4000 * MIB));
         assert_eq!(plan.stress, StressPlan::Run);
     }
@@ -1110,5 +1291,160 @@ mod tests {
         };
         assert_eq!(stage, "o");
         assert_eq!(hresult, HRESULT::from_win32(WAIT_ABANDONED_0.0).0);
+    }
+
+    #[test]
+    fn out_of_memory_class_hresults_are_recognised() {
+        assert!(is_out_of_memory(HR_E_OUTOFMEMORY));
+        assert!(is_out_of_memory(ERROR_COMMITMENT_LIMIT));
+        assert!(is_out_of_memory(0x8007_0008_u32 as i32));
+        assert!(!is_out_of_memory(0x8007_0057_u32 as i32), "E_INVALIDARG");
+        assert!(!is_out_of_memory(0));
+    }
+
+    #[test]
+    fn an_oom_against_the_big_heap_falls_back_to_the_copy_sized_heap() {
+        let action = on_copy_oom(
+            "create_upload_buffer",
+            HR_E_OUTOFMEMORY,
+            false,
+            4000 * MIB,
+            64 * MIB,
+        );
+        assert_eq!(
+            action,
+            OomAction::Fallback(
+                "out of memory at create_upload_buffer with a max_bytes heap; copied into a copy_bytes heap"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn an_oom_against_the_copy_sized_heap_skips_instead_of_failing() {
+        assert_eq!(
+            on_copy_oom("alloc", ERROR_COMMITMENT_LIMIT, false, 64 * MIB, 64 * MIB),
+            OomAction::Skip
+        );
+    }
+
+    #[test]
+    fn stress_mode_never_falls_back_or_skips() {
+        assert_eq!(
+            on_copy_oom(
+                "create_upload_buffer",
+                HR_E_OUTOFMEMORY,
+                true,
+                4000 * MIB,
+                64 * MIB
+            ),
+            OomAction::Fail
+        );
+    }
+
+    #[test]
+    fn a_failure_that_is_not_out_of_memory_stays_a_failure() {
+        assert_eq!(
+            on_copy_oom(
+                "create_placed_buffer",
+                0x8007_0057_u32 as i32,
+                false,
+                4000 * MIB,
+                64 * MIB
+            ),
+            OomAction::Fail
+        );
+    }
+
+    #[test]
+    fn the_plan_reports_when_the_headroom_forced_a_smaller_heap() {
+        let low = 4000 * MIB + COMMIT_MARGIN - 1;
+        assert_eq!(
+            final_heap_plan(Some(low), None, 4000 * MIB, 64 * MIB, true, false).fell_back,
+            Some(COMMIT_FALLBACK_REASON)
+        );
+        assert_eq!(
+            final_heap_plan(Some(20 * GIB), None, 4000 * MIB, 64 * MIB, true, false).fell_back,
+            None
+        );
+        assert_eq!(
+            final_heap_plan(Some(low), None, 4000 * MIB, 64 * MIB, false, false).fell_back,
+            None,
+            "a source that sizes the heap to the copy was never asking for the big one"
+        );
+        assert_eq!(
+            final_heap_plan(Some(1), None, 4000 * MIB, 64 * MIB, true, false).fell_back,
+            None,
+            "no room even for the copy heap is a skip, not a fallback"
+        );
+    }
+
+    #[test]
+    fn a_pinned_heap_needs_free_physical_memory_as_well_as_commit() {
+        let max = 4000 * MIB;
+        let enough_physical = max + PHYSICAL_MARGIN;
+        let plan = final_heap_plan(
+            Some(20 * GIB),
+            Some(enough_physical),
+            max,
+            64 * MIB,
+            true,
+            false,
+        );
+        assert_eq!(plan.heap_bytes, Some(max));
+        assert_eq!(plan.fell_back, None);
+
+        let plan = final_heap_plan(
+            Some(20 * GIB),
+            Some(enough_physical - 1),
+            max,
+            64 * MIB,
+            true,
+            false,
+        );
+        assert_eq!(plan.heap_bytes, Some(64 * MIB));
+        assert_eq!(plan.fell_back, Some(PHYSICAL_FALLBACK_REASON));
+    }
+
+    #[test]
+    fn the_commit_reason_wins_when_both_commit_and_physical_memory_are_short() {
+        let plan = final_heap_plan(
+            Some(4000 * MIB + COMMIT_MARGIN - 1),
+            Some(GIB),
+            4000 * MIB,
+            64 * MIB,
+            true,
+            false,
+        );
+        assert_eq!(plan.fell_back, Some(COMMIT_FALLBACK_REASON));
+    }
+
+    #[test]
+    fn unknown_physical_memory_never_blocks_the_plan() {
+        let plan = final_heap_plan(Some(20 * GIB), None, 4000 * MIB, 64 * MIB, true, false);
+        assert_eq!(plan.heap_bytes, Some(4000 * MIB));
+    }
+
+    #[test]
+    fn stress_is_skipped_when_physical_memory_cannot_hold_the_heap_and_a_chunk() {
+        let max = 4000 * MIB;
+        let plan = final_heap_plan(
+            Some(40 * GIB),
+            Some(max + STRESS_CHUNK_BYTES + PHYSICAL_MARGIN - 1),
+            max,
+            64 * MIB,
+            true,
+            true,
+        );
+        assert_eq!(plan.stress, StressPlan::Skip(STRESS_SKIPPED_FOR_PHYSICAL));
+        let plan = final_heap_plan(
+            Some(40 * GIB),
+            Some(max + STRESS_CHUNK_BYTES + PHYSICAL_MARGIN),
+            max,
+            64 * MIB,
+            true,
+            true,
+        );
+        assert_eq!(plan.stress, StressPlan::Run);
     }
 }

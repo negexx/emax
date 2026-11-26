@@ -29,6 +29,20 @@ pub struct ProbeContext {
     /// Whether the commit-leak probe maps a CPU view of its file mapping. Off is a control run
     /// that opens the heap from the section handle alone and skips the copy.
     pub map_view: bool,
+    /// Test hook: makes the heap probes' copy check fail with E_OUTOFMEMORY, as a memory-starved
+    /// machine does. Always `Never` outside tests.
+    #[doc(hidden)]
+    pub injected_oom: InjectedOom,
+}
+
+/// When [`ProbeContext::injected_oom`] makes a copy check run out of memory.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InjectedOom {
+    Never,
+    /// Only when the copy is attempted against a heap bigger than the copy itself.
+    WhenLargerThanCopy,
+    Always,
 }
 
 impl ProbeContext {
@@ -40,6 +54,7 @@ impl ProbeContext {
             max_search_bytes: None,
             debug_layer: true,
             map_view: true,
+            injected_oom: InjectedOom::Never,
         }
     }
 
@@ -133,8 +148,7 @@ pub(crate) fn record_commit_snapshot(m: &mut Measurements, label: &str) {
     }
 }
 
-/// Bytes the system could still commit (`ullAvailPageFile`). `None` if the query fails.
-pub(crate) fn commit_headroom() -> Option<u64> {
+fn memory_status() -> Option<MEMORYSTATUSEX> {
     let mut status = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as u32,
         ..Default::default()
@@ -142,7 +156,18 @@ pub(crate) fn commit_headroom() -> Option<u64> {
     // SAFETY: `status` is a valid out slot whose `dwLength` is set as the call requires.
     unsafe { GlobalMemoryStatusEx(&mut status) }
         .ok()
-        .map(|()| status.ullAvailPageFile)
+        .map(|()| status)
+}
+
+/// Bytes the system could still commit (`ullAvailPageFile`). `None` if the query fails.
+pub(crate) fn commit_headroom() -> Option<u64> {
+    memory_status().map(|status| status.ullAvailPageFile)
+}
+
+/// Bytes of physical memory not in use (`ullAvailPhys`). An opened heap pins its pages in
+/// physical memory, which commit headroom does not show. `None` if the query fails.
+pub(crate) fn physical_free() -> Option<u64> {
+    memory_status().map(|status| status.ullAvailPhys)
 }
 
 fn luid_from_u64(luid: u64) -> LUID {

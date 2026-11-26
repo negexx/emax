@@ -3,8 +3,8 @@
 
 use emax_core::switches::TestAdapter;
 use emax_gpu::probe::{
-    MAX_SAFE_COPY_BYTES, MeasuredValue, ProbeContext, ProbeName, ProbeOutcome, ProbeStatus,
-    machine_info, run,
+    InjectedOom, MAX_SAFE_COPY_BYTES, MeasuredValue, ProbeContext, ProbeName, ProbeOutcome,
+    ProbeStatus, machine_info, run,
 };
 
 const MIB: u64 = 1 << 20;
@@ -600,5 +600,94 @@ fn stress_copy_on_a_capped_heap_streams_one_chunk_and_records_the_measurements()
     assert!(
         get("stress_single_upload_buffer_ok").is_none(),
         "the transient single-buffer attempt is gone: {outcome:#?}"
+    );
+}
+
+fn oom_context(injected_oom: InjectedOom, stress: bool) -> ProbeContext {
+    ProbeContext {
+        injected_oom,
+        stress,
+        max_search_bytes: Some(128 * MIB),
+        ..context_for(ProbeName::HeapFromAddress)
+    }
+}
+
+#[test]
+fn an_oom_while_copying_against_the_max_heap_falls_back_to_a_copy_sized_heap() {
+    let outcome = run(
+        ProbeName::HeapFromAddress,
+        &oom_context(InjectedOom::WhenLargerThanCopy, false),
+    )
+    .expect("probe outcome");
+    assert_eq!(outcome.status, ProbeStatus::Supported, "{outcome:#?}");
+    assert_eq!(
+        outcome.measurement("max_bytes"),
+        Some(&MeasuredValue::Bytes(128 * MIB)),
+        "the search still measures the size limit"
+    );
+    assert_eq!(
+        outcome.measurement("copy_heap_bytes"),
+        Some(&MeasuredValue::Bytes(64 * MIB)),
+        "{outcome:#?}"
+    );
+    assert_eq!(
+        outcome.measurement("copy_heap_fallback_reason"),
+        Some(&MeasuredValue::Text(
+            "out of memory at create_upload_buffer with a max_bytes heap; copied into a copy_bytes heap"
+                .to_owned()
+        )),
+        "{outcome:#?}"
+    );
+    assert_eq!(
+        outcome.measurement("copy_verified"),
+        Some(&MeasuredValue::Bool(true))
+    );
+    assert_eq!(
+        outcome.measurement("copy_validation_errors"),
+        Some(&MeasuredValue::U64(0))
+    );
+}
+
+#[test]
+fn when_the_fallback_copy_also_runs_out_of_memory_the_probe_is_skipped() {
+    let outcome = run(
+        ProbeName::HeapFromAddress,
+        &oom_context(InjectedOom::Always, false),
+    )
+    .expect("probe outcome");
+    assert_eq!(
+        outcome.status,
+        ProbeStatus::Skipped {
+            reason: "insufficient memory for the safe copy".to_owned()
+        },
+        "{outcome:#?}"
+    );
+    assert_eq!(
+        outcome.measurement("max_bytes"),
+        Some(&MeasuredValue::Bytes(128 * MIB))
+    );
+}
+
+/// Heap capped at 128 MiB, so the stress copy is two 64 MiB-or-smaller chunks of GPU work at
+/// most; nothing is copied because the injected OOM fails first.
+#[test]
+fn an_oom_in_stress_mode_stays_a_failure_with_its_measurements() {
+    let outcome = run(
+        ProbeName::HeapFromAddress,
+        &oom_context(InjectedOom::WhenLargerThanCopy, true),
+    )
+    .expect("probe outcome");
+    assert_eq!(
+        outcome.status,
+        ProbeStatus::Failed {
+            stage: "create_upload_buffer".to_owned(),
+            hresult: 0x8007_000E_u32 as i32
+        },
+        "{outcome:#?}"
+    );
+    assert!(outcome.measurement("copy_heap_fallback_reason").is_none());
+    assert_eq!(
+        outcome.measurement("max_bytes"),
+        Some(&MeasuredValue::Bytes(128 * MIB))
     );
 }

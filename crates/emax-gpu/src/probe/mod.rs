@@ -33,6 +33,8 @@ use windows::Win32::System::Diagnostics::Debug::{
     SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX, SetErrorMode, THREAD_ERROR_MODE,
 };
 
+#[doc(hidden)]
+pub use context::InjectedOom;
 pub use context::{CommitStatus, ProbeContext, commit_status, machine_info, machine_info_for};
 pub use outcome::{
     MachineInfo, MeasuredValue, ParseProbeNameError, ProbeName, ProbeOutcome, ProbeStatus,
