@@ -35,7 +35,10 @@ use windows::Win32::System::Diagnostics::Debug::{
 
 #[doc(hidden)]
 pub use context::InjectedOom;
-pub use context::{CommitStatus, ProbeContext, commit_status, machine_info, machine_info_for};
+pub use context::{
+    CommitStatus, ProbeContext, STAGED_DLLS_DIR, ToolDirs, commit_status, machine_info,
+    machine_info_for,
+};
 pub use outcome::{
     MachineInfo, MeasuredValue, ParseProbeNameError, ProbeName, ProbeOutcome, ProbeStatus,
     hresult_hex,

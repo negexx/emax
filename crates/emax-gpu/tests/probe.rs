@@ -4,7 +4,7 @@
 use emax_core::switches::TestAdapter;
 use emax_gpu::probe::{
     InjectedOom, MAX_SAFE_COPY_BYTES, MeasuredValue, ProbeContext, ProbeName, ProbeOutcome,
-    ProbeStatus, machine_info, run,
+    ProbeStatus, ToolDirs, machine_info, run,
 };
 
 const MIB: u64 = 1 << 20;
@@ -22,6 +22,25 @@ fn context_for(name: ProbeName) -> ProbeContext {
         },
         ..ProbeContext::new(TestAdapter::from_env().expect("EMAX_TEST_ADAPTER must be valid"))
     }
+}
+
+/// Where the shader tests find the tools: the workspace's `target/sdks` and its `probe-dlls`
+/// staging directory (filled by `cargo xtask probe --stage-tests`). A compile-time path, so it
+/// does not depend on where cargo puts the test exe or on `CARGO_TARGET_DIR`.
+fn workspace_tool_dirs() -> ToolDirs {
+    ToolDirs::under_sdks(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sdks"))
+}
+
+#[test]
+fn the_workspace_tool_dirs_are_absolute_and_name_the_staging_directory() {
+    let dirs = workspace_tool_dirs();
+    let dlls = dirs.dlls.expect("a staging directory");
+    assert!(dlls.is_absolute(), "{dlls:?}");
+    assert!(
+        dlls.ends_with(std::path::Path::new("sdks").join(emax_gpu::probe::STAGED_DLLS_DIR)),
+        "{dlls:?}"
+    );
+    assert!(dirs.sdks.expect("an sdks root").is_absolute());
 }
 
 fn run_probe(name: ProbeName) -> ProbeOutcome {
@@ -145,7 +164,10 @@ fn shader_probes_report_unsupported_when_built_without_probe_shaders() {
 /// feature off the probe is not built, which is also `Unsupported`.
 #[test]
 fn ags_probe_is_unsupported_on_warp() {
-    let ctx = ProbeContext::new(TestAdapter::Warp);
+    let ctx = ProbeContext {
+        tool_dirs: workspace_tool_dirs(),
+        ..ProbeContext::new(TestAdapter::Warp)
+    };
     let outcome = run(ProbeName::AgsLoadDwordAtAddr, &ctx).expect("probe must reach an outcome");
     let ProbeStatus::Unsupported { reason } = &outcome.status else {
         panic!("expected Unsupported: {outcome:#?}");
@@ -156,11 +178,11 @@ fn ags_probe_is_unsupported_on_warp() {
     assert_eq!(reason, "built without probe-shaders");
 }
 
-/// True if the shader tool DLLs sit next to this test exe, where the probes look for them.
+/// True if the shader tool DLLs sit in the workspace staging directory, where the shader tests
+/// point the probes.
 #[cfg(feature = "probe-shaders")]
 fn tool_dlls_are_staged() -> bool {
-    let exe = std::env::current_exe().expect("test exe path");
-    let dir = exe.parent().expect("exe directory");
+    let dir = workspace_tool_dirs().dlls.expect("a staging directory");
     ["dxil.dll", "dxcompiler.dll"]
         .iter()
         .all(|name| dir.join(name).is_file())
@@ -169,7 +191,10 @@ fn tool_dlls_are_staged() -> bool {
 #[cfg(feature = "probe-shaders")]
 #[test]
 fn wave_size_64_is_unsupported_on_warp() {
-    let ctx = ProbeContext::new(TestAdapter::Warp);
+    let ctx = ProbeContext {
+        tool_dirs: workspace_tool_dirs(),
+        ..ProbeContext::new(TestAdapter::Warp)
+    };
     let outcome = run(ProbeName::WaveSize64, &ctx).expect("probe must reach an outcome");
     let ProbeStatus::Unsupported { reason } = &outcome.status else {
         panic!("expected Unsupported: {outcome:#?}");
@@ -185,9 +210,12 @@ fn wave_size_64_is_unsupported_on_warp() {
 
 #[cfg(feature = "probe-shaders")]
 #[test]
-#[ignore = "needs fetch-sdks, DLLs staged next to the test exe in target/<profile>/deps and an AMD RDNA GPU (wave64)"]
+#[ignore = "needs fetch-sdks, cargo xtask probe --stage-tests and an AMD RDNA GPU (wave64)"]
 fn wave_size_64_on_hw_reports_64() {
-    let ctx = ProbeContext::new(TestAdapter::Hardware);
+    let ctx = ProbeContext {
+        tool_dirs: workspace_tool_dirs(),
+        ..ProbeContext::new(TestAdapter::Hardware)
+    };
     let outcome = run(ProbeName::WaveSize64, &ctx).expect("probe must reach an outcome");
     assert_eq!(outcome.status, ProbeStatus::Supported, "{outcome:#?}");
     assert_eq!(
@@ -210,9 +238,12 @@ fn wave_size_64_on_hw_reports_64() {
 
 #[cfg(feature = "probe-shaders")]
 #[test]
-#[ignore = "needs fetch-sdks, DLLs staged next to the test exe in target/<profile>/deps"]
+#[ignore = "needs fetch-sdks and cargo xtask probe --stage-tests"]
 fn wave_size_64_on_warp_records_lane_counts_when_dlls_are_staged() {
-    let ctx = ProbeContext::new(TestAdapter::Warp);
+    let ctx = ProbeContext {
+        tool_dirs: workspace_tool_dirs(),
+        ..ProbeContext::new(TestAdapter::Warp)
+    };
     let outcome = run(ProbeName::WaveSize64, &ctx).expect("probe must reach an outcome");
     let ProbeStatus::Unsupported { reason } = &outcome.status else {
         panic!("expected Unsupported: {outcome:#?}");
@@ -226,10 +257,13 @@ fn wave_size_64_on_warp_records_lane_counts_when_dlls_are_staged() {
 
 #[cfg(feature = "probe-shaders")]
 #[test]
-#[ignore = "needs fetch-sdks, DLLs staged next to the test exe in target/<profile>/deps and an AMD RDNA GPU"]
+#[ignore = "needs fetch-sdks, cargo xtask probe --stage-tests and an AMD RDNA GPU"]
 #[allow(clippy::print_stderr, reason = "the skip line is the point")]
 fn ags_load_dword_on_amd_hw_verifies_the_loaded_value() {
-    let ctx = ProbeContext::new(TestAdapter::Hardware);
+    let ctx = ProbeContext {
+        tool_dirs: workspace_tool_dirs(),
+        ..ProbeContext::new(TestAdapter::Hardware)
+    };
     let outcome = run(ProbeName::AgsLoadDwordAtAddr, &ctx).expect("probe must reach an outcome");
     if outcome.measurement("vendor_id") != Some(&MeasuredValue::U64(0x1002)) {
         eprintln!(
@@ -374,6 +408,28 @@ fn example_candidates_skip_the_env_target_dir_when_it_is_unset() {
     );
 }
 
+#[test]
+fn the_build_hint_names_the_profile_of_this_test_build() {
+    assert_eq!(
+        build_examples_command("debug"),
+        "cargo build -p emax-gpu --examples"
+    );
+    assert_eq!(
+        build_examples_command("release"),
+        "cargo build -p emax-gpu --examples --release"
+    );
+}
+
+/// The command that builds the examples a test of the given profile reads.
+fn build_examples_command(profile: &str) -> String {
+    let release = if profile == "release" {
+        " --release"
+    } else {
+        ""
+    };
+    format!("cargo build -p emax-gpu --examples{release}")
+}
+
 /// Where `built_example` looks for `<name>.exe`, in the order it tries them. The exe-relative path
 /// comes last because test binaries have moved between cargo versions.
 fn example_candidates(
@@ -405,7 +461,8 @@ fn example_candidates(
 /// The example binary `target/<profile>/examples/<name>.exe`, from the first candidate that exists.
 ///
 /// The tests read these exes, so they must exist before the test run: CI builds them in a separate
-/// step. Locally, run `cargo build -p emax-gpu --examples` first (with the same profile).
+/// step. Locally, build them first with the same profile ([`build_examples_command`]). Only this
+/// test build's own profile is looked at, on purpose: the tests inspect what that build produced.
 fn built_example(name: &str) -> std::path::PathBuf {
     let profile = if cfg!(debug_assertions) {
         "debug"
@@ -429,8 +486,9 @@ fn built_example(name: &str) -> std::path::PathBuf {
         .collect::<Vec<_>>()
         .join("\n");
     panic!(
-        "example {name} is not built; tried:\n{tried}\ncurrent_exe: {}\nrun `cargo build -p emax-gpu --examples`",
-        current_exe.display()
+        "example {name} is not built; tried:\n{tried}\ncurrent_exe: {}\nrun `{}`",
+        current_exe.display(),
+        build_examples_command(profile)
     );
 }
 

@@ -506,7 +506,14 @@ mod tests {
 
     use super::*;
     use crate::device::create_device;
+    use crate::probe::context::test_tool_dirs;
     use crate::probe::dxc;
+
+    /// Compiles `source` with the DLLs staged by `cargo xtask probe --stage-tests`.
+    fn compile_staged(source: &str) -> Vec<u8> {
+        let dirs = test_tool_dirs();
+        dxc::compile(source, "main", "cs_6_0", &[], &[], dirs.dlls.as_deref()).expect("compile")
+    }
 
     #[test]
     fn only_a_busy_error_says_the_gpu_may_still_be_running() {
@@ -523,9 +530,9 @@ mod tests {
         [numthreads(1,1,1)] void main() { o.Store(0, 42u); }\n";
 
     #[test]
-    #[ignore = "needs fetch-sdks, DLLs staged next to the test exe in target/<profile>/deps"]
+    #[ignore = "needs fetch-sdks and cargo xtask probe --stage-tests"]
     fn a_trivial_shader_runs_once_and_reads_back_on_warp() {
-        let dxil = dxc::compile(STORE_42, "main", "cs_6_0", &[], &[]).expect("compile");
+        let dxil = compile_staged(STORE_42);
         let dev = create_device(TestAdapter::Warp).expect("warp device");
         let slots = [UavSlot {
             register: 0,
@@ -546,12 +553,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs fetch-sdks, DLLs staged next to the test exe in target/<profile>/deps"]
+    #[ignore = "needs fetch-sdks and cargo xtask probe --stage-tests"]
     fn root_constants_reach_the_shader_on_warp() {
         let source = "RWByteAddressBuffer o : register(u0);\n\
             cbuffer C : register(b0) { uint a; uint b; };\n\
             [numthreads(1,1,1)] void main() { o.Store(0, a + b); }\n";
-        let dxil = dxc::compile(source, "main", "cs_6_0", &[], &[]).expect("compile");
+        let dxil = compile_staged(source);
         let dev = create_device(TestAdapter::Warp).expect("warp device");
         let slots = [UavSlot {
             register: 0,

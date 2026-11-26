@@ -134,7 +134,7 @@ pub(super) fn run(ctx: &ProbeContext) -> Result<ProbeOutcome, GpuError> {
     }
     let default_mode = ProbeContext {
         stress: false,
-        ..*ctx
+        ..ctx.clone()
     };
     let result = run_heap_probe::<CommittedMappingSource>(
         &default_mode,

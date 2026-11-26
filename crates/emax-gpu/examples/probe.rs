@@ -2,7 +2,7 @@
 //! `{ "machine": {...} | null, "outcome": {...} }`.
 //!
 //! Usage: `probe --adapter hw|warp --probe <name> [--stress] [--yes-i-closed-gpu-apps]
-//! [--accept-commit-loss] [--no-debug-layer] [--no-view]`
+//! [--accept-commit-loss] [--no-debug-layer] [--no-view] [--dll-dir <dir>] [--sdk-dir <dir>]`
 //!
 //! `probe --commit` prints `{free_bytes, total_bytes, limit_bytes}` for the system commit
 //! (`GetPerformanceInfo`) and exits; `cargo xtask probe` uses it as its commit meter.
@@ -20,22 +20,28 @@
 //! `EMAX_PROBE_ORCHESTRATED` is set, and warns on stderr before running one unless xtask already
 //! did.
 //!
+//! `--dll-dir` and `--sdk-dir` (absolute directories) tell the shader probes where `dxil.dll`,
+//! `dxcompiler.dll` and `amd_ags_x64.dll` are and where the fetched SDKs root (`target/sdks`) is;
+//! `cargo xtask probe` passes both. Without them the DLLs are expected next to this exe and the
+//! HLSL include directory is found by walking up from it. Nothing else is searched.
+//!
 //! This is the OS-runtime build. `probe_agility` includes this file and adds the exports that make
 //! `d3d12.dll` load the staged Agility runtime; the machine info's `runtime` field says which
 //! one actually loaded.
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use emax_core::switches::{PROBE_ORCHESTRATED, TestAdapter};
 use emax_gpu::probe::{
     CommitStatus, MachineInfo, MeasuredValue, ProbeContext, ProbeName, ProbeOutcome, ProbeStatus,
-    RuntimeKind, commit_status, failed_outcome, hresult_hex, machine_info, run,
+    RuntimeKind, ToolDirs, commit_status, failed_outcome, hresult_hex, machine_info, run,
     suppress_error_dialogs,
 };
 use serde_json::{Value, json};
 
-const USAGE: &str = "usage: probe --adapter hw|warp --probe <name> [--stress] [--yes-i-closed-gpu-apps] [--accept-commit-loss] [--no-debug-layer] [--no-view]";
+const USAGE: &str = "usage: probe --adapter hw|warp --probe <name> [--stress] [--yes-i-closed-gpu-apps] [--accept-commit-loss] [--no-debug-layer] [--no-view] [--dll-dir <dir>] [--sdk-dir <dir>]";
 
 struct Args {
     adapter: TestAdapter,
@@ -45,6 +51,7 @@ struct Args {
     accept_commit_loss: bool,
     debug_layer: bool,
     map_view: bool,
+    tool_dirs: ToolDirs,
 }
 
 /// What the caller asked for and which confirmations it supplied.
@@ -84,6 +91,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut accept_commit_loss = false;
     let mut debug_layer = true;
     let mut map_view = true;
+    let mut tool_dirs = ToolDirs::default();
     let mut args = args;
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -100,6 +108,14 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--accept-commit-loss" => accept_commit_loss = true,
             "--no-debug-layer" => debug_layer = false,
             "--no-view" => map_view = false,
+            "--dll-dir" => {
+                let value = args.next().ok_or("--dll-dir needs a value")?;
+                tool_dirs.dlls = Some(PathBuf::from(value));
+            }
+            "--sdk-dir" => {
+                let value = args.next().ok_or("--sdk-dir needs a value")?;
+                tool_dirs.sdks = Some(PathBuf::from(value));
+            }
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
@@ -111,6 +127,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
         accept_commit_loss,
         debug_layer,
         map_view,
+        tool_dirs,
     })
 }
 
@@ -242,6 +259,7 @@ pub fn run_main(runtime: RuntimeKind) -> ExitCode {
         stress: args.stress,
         debug_layer: args.debug_layer,
         map_view: args.map_view,
+        tool_dirs: args.tool_dirs,
         ..ProbeContext::new(args.adapter)
     };
     let commit_before = commit_status();
@@ -403,6 +421,68 @@ mod tests {
             parse_invocation(words(&["--adapter", "warp", "--probe", "feature_matrix"])),
             Ok(Invocation::Probe(_))
         ));
+    }
+
+    fn parsed_args(list: &[&str]) -> Result<Args, String> {
+        match parse_invocation(words(list)) {
+            Ok(Invocation::Probe(args)) => Ok(args),
+            Ok(Invocation::Commit) => Err("parsed as --commit".to_owned()),
+            Err(message) => Err(message),
+        }
+    }
+
+    #[test]
+    fn tool_dirs_default_to_none() {
+        let args =
+            parsed_args(&["--adapter", "warp", "--probe", "feature_matrix"]).expect("parses");
+        assert_eq!(args.tool_dirs, ToolDirs::default());
+    }
+
+    #[test]
+    fn dll_dir_and_sdk_dir_fill_the_tool_dirs() {
+        let args = parsed_args(&[
+            "--adapter",
+            "warp",
+            "--probe",
+            "wave_size_64",
+            "--dll-dir",
+            r"C:\work\target\release\examples",
+            "--sdk-dir",
+            r"C:\work\target\sdks",
+        ])
+        .expect("parses");
+        assert_eq!(
+            args.tool_dirs,
+            ToolDirs {
+                dlls: Some(PathBuf::from(r"C:\work\target\release\examples")),
+                sdks: Some(PathBuf::from(r"C:\work\target\sdks")),
+            }
+        );
+    }
+
+    #[test]
+    fn the_two_tool_dir_flags_are_independent() {
+        let args = parsed_args(&[
+            "--adapter",
+            "warp",
+            "--probe",
+            "feature_matrix",
+            "--sdk-dir",
+            r"C:\s",
+        ])
+        .expect("parses");
+        assert_eq!(args.tool_dirs.dlls, None);
+        assert_eq!(args.tool_dirs.sdks, Some(PathBuf::from(r"C:\s")));
+    }
+
+    #[test]
+    fn a_tool_dir_flag_without_a_value_is_an_error() {
+        for flag in ["--dll-dir", "--sdk-dir"] {
+            let error = parsed_args(&["--adapter", "warp", "--probe", "feature_matrix", flag])
+                .err()
+                .unwrap_or_default();
+            assert!(error.contains(flag), "{flag}: {error:?}");
+        }
     }
 
     #[test]

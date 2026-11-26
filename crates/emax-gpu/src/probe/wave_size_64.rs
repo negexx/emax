@@ -115,12 +115,14 @@ impl From<Halt> for Stop {
 }
 
 fn compile(
+    ctx: &ProbeContext,
     source: &str,
     profile: &str,
     stage: &'static str,
     m: &mut Measurements,
 ) -> Result<Vec<u8>, Stop> {
-    dxc::compile(source, "main", profile, &[], &[]).map_err(|error| match error {
+    let dll_dir = ctx.tool_dirs.dlls.as_deref();
+    dxc::compile(source, "main", profile, &[], &[], dll_dir).map_err(|error| match error {
         GpuError::Library(..) => Stop::Unsupported(dxc::library_reason(&error)),
         GpuError::ShaderCompile(log) => {
             m.record("compile_log", MeasuredValue::Text(log));
@@ -231,6 +233,7 @@ fn probe(ctx: &ProbeContext, dev: &GpuDevice, m: &mut Measurements) -> Result<Ve
 
     let attribute_dxil = if has_sm_6_6 {
         Some(compile(
+            ctx,
             &kernel_with_attribute(),
             "cs_6_6",
             "compile_wave_size_attr",
@@ -239,7 +242,13 @@ fn probe(ctx: &ProbeContext, dev: &GpuDevice, m: &mut Measurements) -> Result<Ve
     } else {
         None
     };
-    let natural_dxil = compile(&natural_kernel(), natural_profile, "compile_natural", m)?;
+    let natural_dxil = compile(
+        ctx,
+        &natural_kernel(),
+        natural_profile,
+        "compile_natural",
+        m,
+    )?;
 
     let attribute_run = match &attribute_dxil {
         Some(dxil) => Some(lane_count_run(dev, ctx, dxil, m, "wave_size_attr")?),
