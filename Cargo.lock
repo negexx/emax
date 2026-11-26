@@ -74,6 +74,9 @@ dependencies = [
 [[package]]
 name = "emax-hle"
 version = "0.0.0"
+dependencies = [
+ "windows",
+]
 
 [[package]]
 name = "emax-launcher"
