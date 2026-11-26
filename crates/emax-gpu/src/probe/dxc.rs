@@ -2,17 +2,17 @@
 //!
 //! This exists only for the hardware probes (feature `probe-shaders`); DXC is never part of the
 //! shipping path. Both `dxil.dll` (the validator that signs the output) and `dxcompiler.dll` must
-//! be staged next to the exe.
+//! be staged in the one directory [`compile`] is given (the exe directory when it is given none).
 //!
 //! `dxcompiler.dll` finds the validator by loading `dxil.dll` by bare name. To keep that off the
-//! default search path, [`compile`] first loads `dxil.dll` itself from the exe directory (see
+//! default search path, [`compile`] first loads `dxil.dll` itself from that directory (see
 //! `dll`); Windows then hands the already-loaded module to DXC's later by-name request. That is
-//! the guarantee: a missing `dxil.dll` is a [`GpuError::Library`] naming it, and the copy next to
-//! the exe is the one in the process when DXC asks for it. Nothing here proves DXC would not
-//! fall back to a search if the module were not loaded, because it always is.
+//! the guarantee: a missing `dxil.dll` is a [`GpuError::Library`] naming it, and the copy in the
+//! given directory is the one in the process when DXC asks for it. Nothing here proves DXC would
+//! not fall back to a search if the module were not loaded, because it always is.
 
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::E_POINTER;
 use windows::Win32::Graphics::Direct3D::Dxc::{
@@ -81,17 +81,19 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 /// Compiles `source` for `entry` and `profile` (for example `cs_6_6`) and returns the DXIL
-/// container bytes. A compile error carries DXC's own log text.
+/// container bytes. A compile error carries DXC's own log text. `dll_dir` is the absolute
+/// directory holding both DLLs, or `None` for the exe directory.
 pub(crate) fn compile(
     source: &str,
     entry: &str,
     profile: &str,
     defines: &[(&str, &str)],
     include_dirs: &[PathBuf],
+    dll_dir: Option<&Path>,
 ) -> Result<Vec<u8>, GpuError> {
     // Pinned first, and never unloaded; see the module docs.
-    let _validator = Library::load(DXIL_DLL)?;
-    let library = Library::load(DXC_DLL)?;
+    let _validator = Library::load(dll_dir, DXIL_DLL)?;
+    let library = Library::load(dll_dir, DXC_DLL)?;
     let address = library.symbol(b"DxcCreateInstance\0")?;
     // SAFETY: `DxcCreateInstance` has exactly this prototype (dxcapi.h `DxcCreateInstanceProc`),
     // and `extern "system"` is the x64 calling convention of the export.
@@ -226,6 +228,7 @@ pub(crate) fn strip_paths(log: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::context::test_tool_dirs;
     use super::*;
 
     const TRIVIAL: &str = "RWByteAddressBuffer o : register(u0);\n\
@@ -247,26 +250,32 @@ mod tests {
         );
     }
 
+    /// `compile` with the DLL directory the test setup stages into.
+    fn compile_staged(source: &str) -> Result<Vec<u8>, GpuError> {
+        let dirs = test_tool_dirs();
+        compile(source, "main", "cs_6_0", &[], &[], dirs.dlls.as_deref())
+    }
+
     #[test]
-    #[ignore = "needs fetch-sdks, DLLs staged next to the test exe in target/<profile>/deps"]
+    #[ignore = "needs fetch-sdks and cargo xtask probe --stage-tests"]
     fn dxc_compiles_a_trivial_compute_shader() {
-        let dxil = compile(TRIVIAL, "main", "cs_6_0", &[], &[]).expect("compile");
+        let dxil = compile_staged(TRIVIAL).expect("compile");
         assert_eq!(&dxil[..4], b"DXBC", "a DXIL container starts with DXBC");
     }
 
     #[test]
-    #[ignore = "needs fetch-sdks, DLLs staged next to the test exe in target/<profile>/deps"]
+    #[ignore = "needs fetch-sdks and cargo xtask probe --stage-tests"]
     fn dxc_reports_a_syntax_error_with_the_compiler_log() {
-        let Err(GpuError::ShaderCompile(log)) =
-            compile("this is not hlsl", "main", "cs_6_0", &[], &[])
-        else {
+        let Err(GpuError::ShaderCompile(log)) = compile_staged("this is not hlsl") else {
             panic!("invalid HLSL must not compile");
         };
         assert!(log.contains("error"), "{log}");
     }
 
     fn staged(name: &str) -> bool {
-        super::super::dll::sibling_of(&std::env::current_exe().expect("exe path"), name)
+        test_tool_dirs()
+            .dlls
+            .and_then(|dir| super::super::dll::in_dir(&dir, name))
             .is_some_and(|path| path.exists())
     }
 
@@ -277,7 +286,7 @@ mod tests {
             return;
         }
         assert!(matches!(
-            compile(TRIVIAL, "main", "cs_6_0", &[], &[]),
+            compile_staged(TRIVIAL),
             Err(GpuError::Library(DXIL_DLL, _))
         ));
     }
@@ -285,14 +294,29 @@ mod tests {
     #[test]
     fn a_missing_compiler_dll_is_a_library_error() {
         // Needs dxil.dll present and dxcompiler.dll absent, which no normal layout has; skip
-        // unless the test exe's directory happens to look like that.
+        // unless the staging directory happens to look like that.
         if !staged(DXIL_DLL) || staged(DXC_DLL) {
             return;
         }
         assert!(matches!(
-            compile(TRIVIAL, "main", "cs_6_0", &[], &[]),
+            compile_staged(TRIVIAL),
             Err(GpuError::Library(DXC_DLL, _))
         ));
+    }
+
+    #[test]
+    fn a_relative_dll_directory_is_rejected_before_anything_is_loaded() {
+        let Err(GpuError::Library(DXIL_DLL, error)) = compile(
+            TRIVIAL,
+            "main",
+            "cs_6_0",
+            &[],
+            &[],
+            Some(std::path::Path::new("probe-dlls")),
+        ) else {
+            panic!("a relative directory must be an error naming dxil.dll");
+        };
+        assert_eq!(error.code(), windows::Win32::Foundation::E_INVALIDARG);
     }
 
     #[test]

@@ -7,8 +7,9 @@
 //! missing, the driver reporting no intrinsics) is `Unsupported`, with the reason.
 //!
 //! The shader includes AMD's own `ags_shader_intrinsics_dx12.hlsl` from the fetched SDK
-//! (`target/sdks/ags-<pinned version>/hlsl`), found by walking up from the exe to the `target`
-//! directory; it is never copied.
+//! (`ags-<pinned version>/hlsl` under the SDKs root); it is never copied. The root is
+//! `ToolDirs::sdks` when the caller passes one, and exactly that pinned directory is used.
+//! Without one, the root is found by walking up from the exe to the `target` directory.
 
 use std::path::{Path, PathBuf};
 
@@ -19,7 +20,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use super::ags::{AGS_VERSION, Ags, AgsError, INTRINSICS_SPACE_ID};
 use super::compute::{Job, RunError, SlotKind, UavSlot, create_buffer, run_once};
 use super::context::{
-    Halt, ProbeContext, adapter_for, alive, halt_from_gpu_error, machine_info_for, step,
+    Halt, ProbeContext, ToolDirs, adapter_for, alive, halt_from_gpu_error, machine_info_for, step,
 };
 use super::dxc;
 use super::heap_common::{
@@ -78,6 +79,31 @@ pub(crate) fn find_hlsl_dir(exe: &Path) -> Option<PathBuf> {
     None
 }
 
+/// The include directory for the probe: with an explicit SDKs root, exactly
+/// `sdks/ags-<pinned version>/hlsl` if it holds the include file (no other version, no walking
+/// up); without one, [`find_hlsl_dir`] from `exe`.
+fn include_dir(tool_dirs: &ToolDirs, exe: &Path) -> Option<PathBuf> {
+    match &tool_dirs.sdks {
+        // A relative root would resolve against the current directory: refuse it, as `in_dir`
+        // does for the DLL directory.
+        Some(sdks) if !sdks.is_absolute() => None,
+        Some(sdks) => {
+            let dir = sdks.join(pinned_sdk_dir()).join("hlsl");
+            dir.join(INCLUDE_FILE).is_file().then_some(dir)
+        }
+        None => find_hlsl_dir(exe),
+    }
+}
+
+/// `Unsupported` reason for a missing include file. Names the directory by its shape under the
+/// SDKs root only, so no outcome carries an absolute path.
+fn missing_include_reason() -> String {
+    format!(
+        "{INCLUDE_FILE} not found under sdks/{}/hlsl: run cargo xtask fetch-sdks",
+        pinned_sdk_dir()
+    )
+}
+
 fn pattern(
     device: &GpuDevice,
 ) -> Result<windows::Win32::Graphics::Direct3D12::ID3D12Resource, Halt> {
@@ -134,7 +160,7 @@ fn probe(ctx: &ProbeContext, dev: &GpuDevice, m: &mut Measurements) -> Result<Ve
     // initialised: only the adapter is needed to create the AGS device, but this crate builds
     // adapters and devices together. Recorded so the JSON states the order that was measured.
     m.record("ags_init_after_device_creation", MeasuredValue::Bool(true));
-    let ags = match Ags::init() {
+    let ags = match Ags::init(ctx.tool_dirs.dlls.as_deref()) {
         Ok(ags) => ags,
         Err(error) => return Ok(record_ags_failure(m, &error)),
     };
@@ -206,16 +232,12 @@ fn probe(ctx: &ProbeContext, dev: &GpuDevice, m: &mut Measurements) -> Result<Ve
 /// Compiles the load shader, runs it once on the AGS device `gpu` and compares what it loaded.
 fn check_load(ctx: &ProbeContext, gpu: &GpuDevice, m: &mut Measurements) -> Result<Verdict, Halt> {
     alive(gpu)?;
-    let Some(include_dir) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| find_hlsl_dir(&exe))
-    else {
-        return Ok(Verdict::Unsupported(format!(
-            "{INCLUDE_FILE} not found under target/sdks/{}/hlsl: run cargo xtask fetch-sdks",
-            pinned_sdk_dir()
-        )));
+    let exe = std::env::current_exe().unwrap_or_default();
+    let Some(include_dir) = include_dir(&ctx.tool_dirs, &exe) else {
+        return Ok(Verdict::Unsupported(missing_include_reason()));
     };
-    let dxil = match dxc::compile(SHADER, "main", "cs_6_0", &[], &[include_dir]) {
+    let dll_dir = ctx.tool_dirs.dlls.as_deref();
+    let dxil = match dxc::compile(SHADER, "main", "cs_6_0", &[], &[include_dir], dll_dir) {
         Ok(dxil) => dxil,
         Err(error @ GpuError::Library(..)) => {
             return Ok(Verdict::Unsupported(dxc::library_reason(&error)));
@@ -408,6 +430,73 @@ mod tests {
         assert_eq!(
             find_hlsl_dir(&scratch.0.join("target/release/probe.exe")),
             None
+        );
+    }
+
+    #[test]
+    fn an_explicit_sdks_root_gives_exactly_the_pinned_include_dir() {
+        let scratch = Scratch::new("explicit");
+        scratch.stub("sdks/ags-6.3.1/hlsl");
+        scratch.stub("sdks/ags-6.9.9/hlsl");
+        let dirs = ToolDirs::under_sdks(scratch.0.join("sdks"));
+        let exe = scratch.0.join("elsewhere/probe.exe");
+        assert_eq!(
+            include_dir(&dirs, &exe),
+            Some(scratch.0.join("sdks/ags-6.3.1/hlsl"))
+        );
+    }
+
+    #[test]
+    fn an_explicit_sdks_root_never_falls_back_to_another_ags_version() {
+        let scratch = Scratch::new("explicit-other-version");
+        scratch.stub("sdks/ags-6.2.0/hlsl");
+        let dirs = ToolDirs::under_sdks(scratch.0.join("sdks"));
+        assert_eq!(include_dir(&dirs, &scratch.0.join("probe.exe")), None);
+    }
+
+    #[test]
+    fn a_relative_sdks_root_is_never_resolved_against_the_current_directory() {
+        let dirs = ToolDirs::under_sdks(PathBuf::from("target/sdks"));
+        assert_eq!(include_dir(&dirs, Path::new(r"C:\x\probe.exe")), None);
+    }
+
+    #[test]
+    fn an_explicit_sdks_root_without_the_include_file_is_not_an_include_dir() {
+        let scratch = Scratch::new("explicit-empty");
+        std::fs::create_dir_all(scratch.0.join("sdks/ags-6.3.1/hlsl")).expect("create sdk dir");
+        let dirs = ToolDirs::under_sdks(scratch.0.join("sdks"));
+        assert_eq!(include_dir(&dirs, &scratch.0.join("probe.exe")), None);
+    }
+
+    #[test]
+    fn an_explicit_sdks_root_ignores_a_walk_up_hit() {
+        let scratch = Scratch::new("explicit-no-walk");
+        scratch.stub("target/sdks/ags-6.3.1/hlsl");
+        let exe = scratch.0.join("target/release/examples/probe.exe");
+        let dirs = ToolDirs::under_sdks(scratch.0.join("unrelated/sdks"));
+        assert_eq!(include_dir(&dirs, &exe), None);
+    }
+
+    #[test]
+    fn without_an_sdks_root_the_include_dir_is_found_by_walking_up() {
+        let scratch = Scratch::new("walk-up");
+        scratch.stub("target/sdks/ags-6.3.1/hlsl");
+        let exe = scratch.0.join("target/release/examples/probe.exe");
+        assert_eq!(
+            include_dir(&ToolDirs::default(), &exe),
+            Some(scratch.0.join("target/sdks/ags-6.3.1/hlsl"))
+        );
+    }
+
+    #[test]
+    fn the_missing_include_reason_names_the_fix_and_no_absolute_path() {
+        let reason = missing_include_reason();
+        assert!(reason.contains("cargo xtask fetch-sdks"), "{reason}");
+        assert!(reason.contains("ags-6.3.1"), "{reason}");
+        assert!(reason.contains(INCLUDE_FILE), "{reason}");
+        assert!(
+            !reason.contains(":\\") && !reason.contains(":/"),
+            "{reason}"
         );
     }
 }

@@ -12,6 +12,7 @@
 
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::mem::{ManuallyDrop, align_of, offset_of, size_of};
+use std::path::Path;
 
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
@@ -314,9 +315,10 @@ fn text(pointer: *const c_char) -> String {
 }
 
 impl Ags {
-    /// Loads `amd_ags_x64.dll` from the exe directory and calls `agsInitialize`.
-    pub(crate) fn init() -> Result<Self, AgsError> {
-        let library = Library::load(AGS_DLL).map_err(AgsError::Unavailable)?;
+    /// Loads `amd_ags_x64.dll` from `dll_dir` (absolute; `None` is the exe directory) and calls
+    /// `agsInitialize`.
+    pub(crate) fn init(dll_dir: Option<&Path>) -> Result<Self, AgsError> {
+        let library = Library::load(dll_dir, AGS_DLL).map_err(AgsError::Unavailable)?;
         let symbol = |name: &'static [u8]| library.symbol(name).map_err(AgsError::Unavailable);
         // SAFETY: the address is the `agsInitialize` export (header line 429) and `InitializeFn`
         // spells out its prototype; on x64 `extern "C"` is the only calling convention.

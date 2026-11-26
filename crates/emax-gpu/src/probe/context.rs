@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use emax_core::switches::TestAdapter;
 use windows::Win32::Foundation::{LUID, S_OK};
 use windows::Win32::Graphics::Dxgi::{
@@ -14,9 +16,42 @@ use super::outcome::{MachineInfo, MeasuredValue, Measurements, Record, hresult_h
 use crate::device::{GpuDevice, create_device_with_debug};
 use crate::error::GpuError;
 
+/// Name of the directory under the SDKs root that `cargo xtask probe --stage-tests` copies the
+/// shader tool DLLs into. xtask keeps its own copy of this name in step (a test there reads this
+/// file).
+pub const STAGED_DLLS_DIR: &str = "probe-dlls";
+
+/// Where the shader probes find their tools. Both are absolute directories passed in by whoever
+/// knows them; nothing is searched for. `None` keeps the default: DLLs next to the running exe
+/// and the HLSL include directory by a bounded walk up from it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolDirs {
+    /// Directory holding `dxil.dll`, `dxcompiler.dll` and `amd_ags_x64.dll`.
+    pub dlls: Option<PathBuf>,
+    /// The fetched-SDKs root (`target/sdks`) that holds `ags-<version>/hlsl`.
+    pub sdks: Option<PathBuf>,
+}
+
+impl ToolDirs {
+    /// `sdks` as the SDKs root, with the DLLs in its [`STAGED_DLLS_DIR`] subdirectory.
+    pub fn under_sdks(sdks: PathBuf) -> Self {
+        Self {
+            dlls: Some(sdks.join(STAGED_DLLS_DIR)),
+            sdks: Some(sdks),
+        }
+    }
+}
+
+/// The tool directories unit and integration tests use: `target/sdks` of this workspace, from a
+/// compile-time path, so it does not depend on where cargo puts the test exe.
+#[cfg(all(test, feature = "probe-shaders"))]
+pub(crate) fn test_tool_dirs() -> ToolDirs {
+    ToolDirs::under_sdks(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/sdks"))
+}
+
 /// What a probe needs to run. `stress` unlocks full-size GPU copies; only the example sets it,
 /// and only after xtask has checked the user's confirmation flag.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeContext {
     pub adapter: TestAdapter,
     pub stress: bool,
@@ -33,6 +68,8 @@ pub struct ProbeContext {
     /// machine does. Always `Never` outside tests.
     #[doc(hidden)]
     pub injected_oom: InjectedOom,
+    /// Where the shader probes look for their DLLs and HLSL includes.
+    pub tool_dirs: ToolDirs,
 }
 
 /// When [`ProbeContext::injected_oom`] makes a copy check run out of memory.
@@ -46,7 +83,8 @@ pub enum InjectedOom {
 }
 
 impl ProbeContext {
-    /// Safe defaults: no stress, no search ceiling, debug layer on, CPU view mapped.
+    /// Safe defaults: no stress, no search ceiling, debug layer on, CPU view mapped, tools found
+    /// from the exe.
     pub fn new(adapter: TestAdapter) -> Self {
         Self {
             adapter,
@@ -55,6 +93,7 @@ impl ProbeContext {
             debug_layer: true,
             map_view: true,
             injected_oom: InjectedOom::Never,
+            tool_dirs: ToolDirs::default(),
         }
     }
 
@@ -296,5 +335,24 @@ mod tests {
         let luid = luid_from_u64((0xFFFF_FFFEu64 << 32) | 7);
         assert_eq!(luid.LowPart, 7);
         assert_eq!(luid.HighPart, -2);
+    }
+
+    #[test]
+    fn default_tool_dirs_name_no_directory() {
+        let dirs = ToolDirs::default();
+        assert_eq!(dirs.dlls, None);
+        assert_eq!(dirs.sdks, None);
+        assert_eq!(ProbeContext::new(TestAdapter::Warp).tool_dirs, dirs);
+    }
+
+    #[test]
+    fn tool_dirs_under_an_sdks_root_stage_the_dlls_in_a_subdirectory() {
+        let dirs = ToolDirs::under_sdks(PathBuf::from(r"C:\repo\target\sdks"));
+        assert_eq!(dirs.sdks, Some(PathBuf::from(r"C:\repo\target\sdks")));
+        assert_eq!(
+            dirs.dlls,
+            Some(PathBuf::from(r"C:\repo\target\sdks").join(STAGED_DLLS_DIR))
+        );
+        assert_eq!(STAGED_DLLS_DIR, "probe-dlls");
     }
 }

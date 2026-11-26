@@ -18,9 +18,10 @@ use crate::policy;
 use crate::sdks::{self, Pin};
 
 const PINS_FILE: &str = "xtask/sdk-pins.txt";
-const TARGET_DIR: &str = "target";
-const EXAMPLES_DIR: &str = "target/release/examples";
 const PROBES_DIR: &str = "target/probes";
+/// Under `target/sdks`: where `--stage-tests` copies the shader DLLs for the `emax-gpu` tests.
+/// Mirrors `emax_gpu::probe::STAGED_DLLS_DIR`; a test reads that source to keep the two in step.
+const STAGED_DLLS_DIR: &str = "probe-dlls";
 const COMMITTED_DIR: &str = ".claude/docs/decisions/probes";
 const AGILITY_STAGE_DIR: &str = "D3D12";
 const CHILD_TIMEOUT: Duration = Duration::from_secs(120);
@@ -123,7 +124,10 @@ struct ChildRun {
 }
 
 struct Settings<'a> {
+    /// Where cargo built the probe examples; also where their DLLs are staged.
     examples: &'a Path,
+    /// The absolute fetched-SDKs root (`target/sdks`).
+    sdks: &'a Path,
     adapter: &'static str,
     stress: bool,
 }
@@ -459,12 +463,13 @@ fn execute(root: &Path, options: &Options) -> Result<Vec<String>, String> {
     if options.stress {
         eprintln!("probe: stress run: full-size GPU copies, GPU applications should be closed");
     }
-    build_examples(root)?;
-    let examples = root.join(EXAMPLES_DIR);
+    let examples = build_examples(root)?;
+    let sdks_dir = absolute_sdks_dir(root)?;
     stage(root, &examples, &pins, options.stage_tests)?;
     let identity = Identity::from_env(root);
     let settings = Settings {
         examples: &examples,
+        sdks: &sdks_dir,
         adapter: options.adapter,
         stress: options.stress,
     };
@@ -517,9 +522,11 @@ fn execute(root: &Path, options: &Options) -> Result<Vec<String>, String> {
     })
 }
 
-fn build_examples(root: &Path) -> Result<(), String> {
+/// Builds the release probe examples and returns the directory cargo put them in, taken from
+/// cargo's own report of the executables, so `CARGO_TARGET_DIR` and the target layout don't matter.
+fn build_examples(root: &Path) -> Result<PathBuf, String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let status = Command::new(cargo)
+    let output = Command::new(cargo)
         .current_dir(root)
         .args([
             "build",
@@ -529,33 +536,105 @@ fn build_examples(root: &Path) -> Result<(), String> {
             "--release",
             "--features",
             "probe-shaders",
+            "--message-format=json-render-diagnostics",
         ])
-        .status()
+        .stderr(Stdio::inherit())
+        .output()
         .map_err(|error| format!("could not run cargo: {error}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("building the probe examples failed ({status})"))
+    if !output.status.success() {
+        return Err(format!(
+            "building the probe examples failed ({})",
+            output.status
+        ));
+    }
+    examples_dir_from_messages(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// The directory holding the probe examples, from the `compiler-artifact` lines of a
+/// `cargo build --message-format=json*` run: every runtime's example must have a reported
+/// `executable`, and they must all sit in one directory. Lines that are not JSON, other messages
+/// and other artifacts are ignored.
+fn examples_dir_from_messages(output: &str) -> Result<PathBuf, String> {
+    let messages: Vec<Json> = output
+        .lines()
+        .filter_map(|line| json::parse(line).ok())
+        .collect();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for runtime in [Runtime::Os, Runtime::Agility] {
+        let name = runtime.exe_stem();
+        let before = dirs.len();
+        dirs.extend(
+            messages
+                .iter()
+                .filter_map(|message| example_executable(message, name))
+                .filter_map(|executable| executable.parent().map(Path::to_path_buf)),
+        );
+        if dirs.len() == before {
+            return Err(format!(
+                "cargo did not report an executable for the `{name}` example"
+            ));
+        }
+    }
+    let mut dirs = dirs.into_iter();
+    let first = dirs
+        .next()
+        .ok_or_else(|| "cargo reported no probe examples".to_owned())?;
+    match dirs.find(|dir| *dir != first) {
+        Some(other) => Err(format!(
+            "the probe examples were built into different directories: {} and {}",
+            first.display(),
+            other.display()
+        )),
+        None => Ok(first),
     }
 }
 
-/// Copies the pinned DLLs next to the examples. Versions come from `sdk-pins.txt`, never a glob.
+/// The `executable` of a `compiler-artifact` message for the example `name`.
+fn example_executable(message: &Json, name: &str) -> Option<PathBuf> {
+    if message.get("reason")?.as_str()? != "compiler-artifact" {
+        return None;
+    }
+    let target = message.get("target")?;
+    let Json::Array(kinds) = target.get("kind")? else {
+        return None;
+    };
+    let is_example = kinds.iter().any(|kind| kind.as_str() == Some("example"));
+    (is_example && target.get("name")?.as_str()? == name)
+        .then(|| message.get("executable")?.as_str().map(PathBuf::from))
+        .flatten()
+}
+
+/// `<root>/target/sdks` as an absolute path with no `..` and no `\\?\` prefix: the root xtask is
+/// built with contains `..`, and the probes get this directory on their command line.
+fn absolute_sdks_dir(root: &Path) -> Result<PathBuf, String> {
+    let canonical = fs::canonicalize(root)
+        .map_err(|error| format!("repository root {}: {error}", root.display()))?;
+    Ok(without_verbatim_prefix(&canonical.to_string_lossy()).join(sdks::SDKS_DIR))
+}
+
+/// `\\?\C:\x` → `C:\x` and `\\?\UNC\server\share` → `\\server\share`; anything else unchanged.
+fn without_verbatim_prefix(text: &str) -> PathBuf {
+    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{share}"))
+    } else {
+        PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text))
+    }
+}
+
+/// Copies the pinned DLLs next to the examples; with `stage_tests`, the shader DLLs also go to
+/// `target/sdks/probe-dlls`, where the `emax-gpu` tests look for them. Versions come from
+/// `sdk-pins.txt`, never a glob.
 fn stage(root: &Path, examples: &Path, pins: &[Pin], stage_tests: bool) -> Result<(), String> {
     let agility = pin_dir(root, pins, "agility")?;
     for file in AGILITY_FILES {
         copy_into(&agility.join(file), &examples.join(AGILITY_STAGE_DIR))?;
     }
+    let test_dlls = root.join(sdks::SDKS_DIR).join(STAGED_DLLS_DIR);
     for (name, file) in SHADER_FILES {
         let source = pin_dir(root, pins, name)?.join(file);
         copy_into(&source, examples)?;
-        // Assumes test binaries run from `target/<profile>/deps` under the workspace target dir.
-        // Newer cargo releases no longer guarantee that, so these copies may not sit next to the
-        // test exe. The example lookup does not use them (see `example_candidates` in
-        // crates/emax-gpu/tests/probe.rs).
         if stage_tests {
-            for profile in ["debug", "release"] {
-                copy_into(&source, &root.join(TARGET_DIR).join(profile).join("deps"))?;
-            }
+            copy_into(&source, &test_dlls)?;
         }
     }
     Ok(())
@@ -657,6 +736,10 @@ fn run_probes(
 
 fn child_args(settings: &Settings<'_>, probe: &str) -> Vec<String> {
     let mut args = strings(&["--adapter", settings.adapter, "--probe", probe]);
+    args.push("--dll-dir".to_owned());
+    args.push(settings.examples.to_string_lossy().into_owned());
+    args.push("--sdk-dir".to_owned());
+    args.push(settings.sdks.to_string_lossy().into_owned());
     if settings.stress {
         args.push("--stress".to_owned());
     }
@@ -2047,5 +2130,242 @@ mod hardening_tests {
             marked,
             "{ORCHESTRATED_ENV}=1 missing from the child environment"
         );
+    }
+}
+
+#[cfg(test)]
+mod tool_dir_tests {
+    use super::*;
+    use crate::testdir::TempDir;
+
+    const EXAMPLES: &str = r"C:\cargo-out\release\examples";
+
+    fn artifact(kind: &str, name: &str, executable: &str) -> String {
+        let executable = if executable.is_empty() {
+            "null".to_owned()
+        } else {
+            format!("\"{}\"", executable.replace('\\', "\\\\"))
+        };
+        format!(
+            r#"{{"reason":"compiler-artifact","package_id":"emax-gpu 0.0.0","target":{{"kind":["{kind}"],"crate_types":["bin"],"name":"{name}"}},"fresh":true,"executable":{executable}}}"#
+        )
+    }
+
+    fn example_exe(name: &str) -> String {
+        format!(r"{EXAMPLES}\{name}.exe")
+    }
+
+    fn cargo_output(lines: &[String]) -> String {
+        lines.join("\n") + "\n"
+    }
+
+    #[test]
+    fn the_examples_dir_is_the_common_parent_of_the_example_executables() {
+        let output = cargo_output(&[
+            r#"{"reason":"compiler-message","message":{"rendered":"warning"}}"#.to_owned(),
+            artifact("lib", "emax_gpu", ""),
+            artifact("example", "probe", &example_exe("probe")),
+            artifact("example", "probe_agility", &example_exe("probe_agility")),
+            r#"{"reason":"build-finished","success":true}"#.to_owned(),
+        ]);
+        assert_eq!(
+            examples_dir_from_messages(&output),
+            Ok(PathBuf::from(EXAMPLES))
+        );
+    }
+
+    #[test]
+    fn other_artifacts_and_unparsable_lines_are_ignored() {
+        let output = cargo_output(&[
+            "not json at all".to_owned(),
+            String::new(),
+            artifact("bin", "probe", r"C:\elsewhere\probe.exe"),
+            artifact("example", "some_other_example", r"C:\elsewhere\other.exe"),
+            artifact("example", "probe", &example_exe("probe")),
+            artifact("example", "probe_agility", &example_exe("probe_agility")),
+        ]);
+        assert_eq!(
+            examples_dir_from_messages(&output),
+            Ok(PathBuf::from(EXAMPLES))
+        );
+    }
+
+    #[test]
+    fn a_missing_example_is_an_error_that_names_it() {
+        let output = cargo_output(&[artifact("example", "probe", &example_exe("probe"))]);
+        let error = examples_dir_from_messages(&output).expect_err("probe_agility is missing");
+        assert!(error.contains("probe_agility"), "{error}");
+        let error = examples_dir_from_messages("").expect_err("no messages at all");
+        assert!(error.contains("probe"), "{error}");
+    }
+
+    #[test]
+    fn an_example_without_an_executable_counts_as_missing() {
+        let output = cargo_output(&[
+            artifact("example", "probe", &example_exe("probe")),
+            artifact("example", "probe_agility", ""),
+        ]);
+        let error = examples_dir_from_messages(&output).expect_err("no executable reported");
+        assert!(error.contains("probe_agility"), "{error}");
+    }
+
+    #[test]
+    fn examples_built_into_different_directories_are_an_error() {
+        let output = cargo_output(&[
+            artifact("example", "probe", &example_exe("probe")),
+            artifact(
+                "example",
+                "probe_agility",
+                r"C:\cargo-out\debug\examples\probe_agility.exe",
+            ),
+        ]);
+        let error = examples_dir_from_messages(&output).expect_err("two directories");
+        assert!(error.contains("different directories"), "{error}");
+    }
+
+    fn settings<'a>(examples: &'a Path, sdks: &'a Path, stress: bool) -> Settings<'a> {
+        Settings {
+            examples,
+            sdks,
+            adapter: "warp",
+            stress,
+        }
+    }
+
+    #[test]
+    fn child_args_carry_the_dll_and_sdk_directories() {
+        let examples = Path::new(EXAMPLES);
+        let sdks = Path::new(r"C:\repo\target\sdks");
+        assert_eq!(
+            child_args(&settings(examples, sdks, false), "wave_size_64"),
+            [
+                "--adapter",
+                "warp",
+                "--probe",
+                "wave_size_64",
+                "--dll-dir",
+                EXAMPLES,
+                "--sdk-dir",
+                r"C:\repo\target\sdks",
+            ]
+        );
+        let stressed = child_args(&settings(examples, sdks, true), "heap_from_address");
+        assert!(stressed.contains(&"--stress".to_owned()), "{stressed:?}");
+        assert!(stressed.contains(&"--dll-dir".to_owned()), "{stressed:?}");
+        assert!(stressed.contains(&"--sdk-dir".to_owned()), "{stressed:?}");
+    }
+
+    #[test]
+    fn the_sdks_dir_is_absolute_and_has_no_dot_dot_or_verbatim_prefix() {
+        let dir = TempDir::new("probe-sdks-dir");
+        fs::create_dir_all(dir.join("sub")).expect("create sub");
+        let sdks = absolute_sdks_dir(&dir.join("sub").join("..")).expect("the root exists");
+        let text = sdks.to_string_lossy().into_owned();
+        assert!(sdks.is_absolute(), "{text}");
+        assert!(sdks.ends_with(Path::new("target").join("sdks")), "{text}");
+        assert!(!text.contains(".."), "{text}");
+        assert!(!text.starts_with(r"\\?\"), "{text}");
+    }
+
+    #[test]
+    fn verbatim_prefixes_are_dropped_without_making_the_path_relative() {
+        assert_eq!(
+            without_verbatim_prefix(r"\\?\C:\repo"),
+            PathBuf::from(r"C:\repo")
+        );
+        assert_eq!(
+            without_verbatim_prefix(r"\\?\UNC\server\share\repo"),
+            PathBuf::from(r"\\server\share\repo")
+        );
+        assert_eq!(
+            without_verbatim_prefix(r"\\server\share\repo"),
+            PathBuf::from(r"\\server\share\repo")
+        );
+    }
+
+    #[test]
+    fn a_missing_root_is_an_error_not_a_relative_sdks_dir() {
+        let dir = TempDir::new("probe-sdks-dir-missing");
+        assert!(absolute_sdks_dir(&dir.join("no-such-root")).is_err());
+    }
+
+    fn pins() -> Vec<Pin> {
+        ["agility", "dxc", "ags"]
+            .iter()
+            .map(|name| Pin {
+                name: (*name).to_owned(),
+                version: "1.0.0".to_owned(),
+                url: String::new(),
+                sha256: String::new(),
+                extract: Vec::new(),
+            })
+            .collect()
+    }
+
+    /// A repository root whose `target/sdks` holds a stand-in for every file `stage` copies.
+    fn fetched_root(tag: &str) -> TempDir {
+        let root = TempDir::new(tag);
+        let sdks = root.join(sdks::SDKS_DIR);
+        let files = [
+            "agility-1.0.0/bin/x64/D3D12Core.dll",
+            "agility-1.0.0/bin/x64/d3d12SDKLayers.dll",
+            "dxc-1.0.0/bin/x64/dxcompiler.dll",
+            "dxc-1.0.0/bin/x64/dxil.dll",
+            "ags-1.0.0/amd_ags_x64.dll",
+        ];
+        for file in files {
+            let path = sdks.join(file);
+            fs::create_dir_all(path.parent().expect("a parent")).expect("create sdk dir");
+            fs::write(&path, file.as_bytes()).expect("write stand-in");
+        }
+        root
+    }
+
+    #[test]
+    fn stage_tests_copies_the_shader_dlls_into_the_probe_dlls_directory() {
+        let root = fetched_root("probe-stage-tests");
+        let examples = root.join("out").join("examples");
+        stage(&root, &examples, &pins(), true).expect("stage");
+        let staged = root.join(sdks::SDKS_DIR).join(STAGED_DLLS_DIR);
+        for name in ["dxcompiler.dll", "dxil.dll", "amd_ags_x64.dll"] {
+            assert!(staged.join(name).is_file(), "{name} not staged for tests");
+            assert!(
+                examples.join(name).is_file(),
+                "{name} not next to the examples"
+            );
+        }
+        assert!(
+            !root.join("target").join("debug").exists()
+                && !root.join("target").join("release").exists(),
+            "nothing is copied under target/<profile> any more"
+        );
+    }
+
+    #[test]
+    fn stage_without_stage_tests_leaves_the_probe_dlls_directory_alone() {
+        let root = fetched_root("probe-stage-plain");
+        let examples = root.join("out").join("examples");
+        stage(&root, &examples, &pins(), false).expect("stage");
+        assert!(!root.join(sdks::SDKS_DIR).join(STAGED_DLLS_DIR).exists());
+        assert!(examples.join("dxil.dll").is_file());
+    }
+
+    #[test]
+    fn the_staging_directory_name_matches_emax_gpus() {
+        let source = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("crates/emax-gpu/src/probe/context.rs"),
+        )
+        .expect("read the probe context");
+        let declared = source
+            .lines()
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix("pub const STAGED_DLLS_DIR: &str = \"")
+                    .and_then(|rest| rest.strip_suffix("\";"))
+            })
+            .expect("emax-gpu declares STAGED_DLLS_DIR");
+        assert_eq!(declared, STAGED_DLLS_DIR);
     }
 }
