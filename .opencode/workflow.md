@@ -27,12 +27,11 @@ Never put secrets in a query. If ctx7 hits a quota error, tell the user; don't s
 - **`reviewer`** reviews that one task's diff with a fresh context. It never edits.
 - A task is done only when the reviewer's verdict is APPROVE and the full done gate (below) is green. On REQUEST_CHANGES, launch a new `implementer` with the findings, then a new `reviewer`.
 
-## Checkpoints that leave opencode (the user runs these in Claude Code)
+## The one checkpoint that leaves opencode
 
-Stop and tell the user to run an Opus review in Claude Code at these points, and wait for the result before continuing:
-1. After Task 5 of the A1 plan (Tasks 4 and 5: import binding/thunks and the TLS carrier), before Task 6 starts.
-2. After any task that adds `unsafe`, assembly or runtime-written machine code and was approved only after more than one review round.
-3. After the last task: the whole-branch review, before any PR.
+Run all tasks through without stopping for outside review. After the last task is approved and the done gate is green, stop and tell the user to run the whole-branch Opus review in Claude Code before any PR. That review decides whether a further, specialised Opus review is needed.
+
+To make that review effective, every task report you give the user lists: tasks that needed more than one review round, and tasks that added `unsafe`, assembly or runtime-written machine code.
 
 ## Done gate (run all; report the output, never just "passed")
 
