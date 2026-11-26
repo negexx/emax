@@ -40,6 +40,8 @@ pub enum FindingKind {
     Base64Run { len: usize },
     LargeFile { bytes: u64 },
     Symlink,
+    ProbeShadersEnabled,
+    UnfilteredRunIgnored,
 }
 
 /// A hex literal that may sit in a table: `0x`/`0X` with 1-16 digits, `\x` with 2,
@@ -56,7 +58,81 @@ struct Literal {
 pub fn check_file(path: &Path, bytes: &[u8]) -> Vec<Finding> {
     let mut findings = check_name(path);
     findings.extend(check_content(path, bytes));
+    findings.extend(check_probe_gate(path, bytes));
+    findings.extend(check_run_ignored(path, bytes));
     findings
+}
+
+/// A workflow line that runs ignored tests must carry a `-E` filter: ignored tests include ones
+/// that leak commit until reboot and ones that need game data.
+fn check_run_ignored(path: &Path, bytes: &[u8]) -> Vec<Finding> {
+    let display = display_path(path);
+    let is_workflow = display
+        .strip_prefix(".github/workflows/")
+        .is_some_and(|rest| !rest.contains('/') && rest.ends_with(".yml"));
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    if !is_workflow {
+        return Vec::new();
+    }
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            line.contains("--run-ignored") && !line.split_whitespace().any(|word| word == "-E")
+        })
+        .map(|(index, _)| finding(path, Some(index + 1), FindingKind::UnfilteredRunIgnored))
+        .collect()
+}
+
+const PROBE_FEATURE: &str = "probe-shaders";
+const PROBE_OWNER: &str = "crates/emax-gpu/Cargo.toml";
+
+/// The DXC and AGS probes may be enabled only by `cargo xtask probe`'s build
+/// (`--features probe-shaders`), so no other manifest names the feature, and `emax-gpu` never turns it on by default.
+fn check_probe_gate(path: &Path, bytes: &[u8]) -> Vec<Finding> {
+    let is_manifest = path.file_name().is_some_and(|name| name == "Cargo.toml");
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    if !is_manifest {
+        return Vec::new();
+    }
+    let flagged = if display_path(path) == PROBE_OWNER {
+        default_features_enable_probe(text)
+    } else {
+        text.contains(PROBE_FEATURE)
+    };
+    if flagged {
+        vec![finding(path, None, FindingKind::ProbeShadersEnabled)]
+    } else {
+        Vec::new()
+    }
+}
+
+/// True when the `default = [...]` list of a manifest names the probe feature.
+fn default_features_enable_probe(text: &str) -> bool {
+    let mut list = String::new();
+    let mut collecting = false;
+    for line in text.lines() {
+        let body = if collecting {
+            line
+        } else {
+            match line.trim_start().strip_prefix("default") {
+                Some(rest) if rest.trim_start().starts_with('=') => {
+                    collecting = true;
+                    rest
+                }
+                _ => continue,
+            }
+        };
+        list.push_str(body);
+        list.push('\n');
+        if body.contains(']') {
+            break;
+        }
+    }
+    list.contains(&format!("\"{PROBE_FEATURE}\""))
 }
 
 fn check_name(path: &Path) -> Vec<Finding> {
@@ -89,7 +165,7 @@ fn check_name(path: &Path) -> Vec<Finding> {
     findings
 }
 
-fn check_content(path: &Path, bytes: &[u8]) -> Vec<Finding> {
+pub fn check_content(path: &Path, bytes: &[u8]) -> Vec<Finding> {
     let text = match std::str::from_utf8(bytes) {
         Ok(text) if !bytes.contains(&0) => text,
         _ => return vec![finding(path, None, FindingKind::Binary)],
@@ -691,6 +767,14 @@ impl fmt::Display for FindingKind {
             Self::Symlink => write!(
                 f,
                 "symbolic link (git stores the link text; never legitimate here)"
+            ),
+            Self::ProbeShadersEnabled => write!(
+                f,
+                "probe-shaders enabled outside crates/emax-gpu's feature table, or in its default features"
+            ),
+            Self::UnfilteredRunIgnored => write!(
+                f,
+                "--run-ignored without an -E filter (ignored tests leak commit or need game data)"
             ),
         }
     }
@@ -1434,6 +1518,75 @@ mod tests {
         assert_eq!(findings.len(), 15_000);
         assert!(elapsed < Duration::from_secs(2), "scan took {elapsed:?}");
         eprintln!("large table scan: {elapsed:?}");
+    }
+
+    #[test]
+    fn flags_probe_shaders_named_in_another_manifest() {
+        assert_eq!(
+            kinds(
+                "crates/emax-other/Cargo.toml",
+                b"[features]\nprobe-shaders = []\n"
+            ),
+            vec![FindingKind::ProbeShadersEnabled]
+        );
+    }
+
+    #[test]
+    fn flags_probe_shaders_in_emax_gpu_default_features() {
+        assert_eq!(
+            kinds(
+                "crates/emax-gpu/Cargo.toml",
+                b"[features]\ndefault = [\n    \"probe-shaders\",\n]\n"
+            ),
+            vec![FindingKind::ProbeShadersEnabled]
+        );
+    }
+
+    #[test]
+    fn allows_probe_shaders_definition_in_emax_gpu_outside_default() {
+        assert!(kinds(
+            "crates/emax-gpu/Cargo.toml",
+            b"[features]\ndefault = []\nprobe-shaders = [\"windows/Win32_Graphics_Direct3D_Dxc\"]\n"
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn allows_manifests_without_the_probe_feature() {
+        assert!(
+            kinds(
+                "crates/emax-other/Cargo.toml",
+                b"[features]\ndefault = []\n"
+            )
+            .is_empty()
+        );
+        assert!(kinds("docs/notes.md", b"probe-shaders is an example feature\n").is_empty());
+    }
+
+    #[test]
+    fn flags_unfiltered_run_ignored_in_workflow() {
+        let text = "      - run: cargo nextest run --workspace --run-ignored only --no-fail-fast\n";
+        assert_eq!(
+            check_file(Path::new(".github/workflows/gpu-amd.yml"), text.as_bytes()),
+            vec![Finding {
+                path: PathBuf::from(".github/workflows/gpu-amd.yml"),
+                line: Some(1),
+                kind: FindingKind::UnfilteredRunIgnored,
+            }]
+        );
+    }
+
+    #[test]
+    fn allows_filtered_run_ignored_in_workflow() {
+        let text =
+            "          cargo nextest run --workspace --run-ignored only -E 'test(/game_data_/)'\n";
+        assert!(kinds(".github/workflows/gpu-amd.yml", text.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn unfiltered_run_ignored_outside_workflows_is_not_flagged() {
+        let text = "cargo nextest run --run-ignored only\n";
+        assert!(kinds("docs/notes.md", text.as_bytes()).is_empty());
     }
 
     #[test]

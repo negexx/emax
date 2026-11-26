@@ -4,7 +4,11 @@
 mod allow;
 mod files;
 mod gen_test_title;
+mod json;
 mod policy;
+mod probe;
+mod sdks;
+mod sha256;
 #[cfg(test)]
 mod testdir;
 
@@ -21,8 +25,10 @@ fn run(args: &[String], root: &Path) -> u8 {
     match args.first().map(String::as_str) {
         Some("policy") => run_policy(root),
         Some("gen-test-title") => run_gen_test_title(root),
+        Some("fetch-sdks") => run_fetch_sdks(root),
+        Some("probe") => probe::run(root, &args[1..]),
         _ => {
-            eprintln!("usage: cargo xtask <policy|gen-test-title>");
+            eprintln!("usage: cargo xtask <policy|gen-test-title|fetch-sdks|probe>");
             2
         }
     }
@@ -52,6 +58,21 @@ fn run_gen_test_title(root: &Path) -> u8 {
         }
         Err(error) => {
             eprintln!("gen-test-title: {error}");
+            1
+        }
+    }
+}
+
+fn run_fetch_sdks(root: &Path) -> u8 {
+    match sdks::fetch_all(root) {
+        Ok(dirs) => {
+            for dir in dirs {
+                println!("{}", dir.display());
+            }
+            0
+        }
+        Err(error) => {
+            eprintln!("fetch-sdks: {error}");
             1
         }
     }
@@ -92,6 +113,21 @@ mod tests {
         fs::create_dir_all(dir.join("src")).expect("create src");
         fs::write(dir.join("src").join("lib.rs"), "fn main() {}\n").expect("write lib.rs");
         assert_eq!(run(&args(&["policy"]), &dir), 0);
+    }
+
+    #[test]
+    fn fetch_sdks_exits_1_when_pins_file_is_missing() {
+        let dir = TempDir::new("main-no-pins");
+        assert_eq!(run(&args(&["fetch-sdks"]), &dir), 1);
+    }
+
+    #[test]
+    fn fetch_sdks_exits_0_when_there_are_no_pins() {
+        let dir = TempDir::new("main-empty-pins");
+        fs::create_dir_all(dir.join("xtask")).expect("create xtask");
+        fs::write(dir.join("xtask").join("sdk-pins.txt"), "# nothing pinned\n")
+            .expect("write pins");
+        assert_eq!(run(&args(&["fetch-sdks"]), &dir), 0);
     }
 
     #[test]

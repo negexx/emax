@@ -1,0 +1,187 @@
+{
+  "schema_version": 1,
+  "run_at": "2026-11-26T08:36:47Z",
+  "commit_noise_note": "deltas under ~20 MB are measurement noise",
+  "pins": [
+    {
+      "name": "agility",
+      "version": "1.620.2"
+    },
+    {
+      "name": "dxc",
+      "version": "1.9.2609.5"
+    },
+    {
+      "name": "ags",
+      "version": "6.3.1"
+    }
+  ],
+  "machine": {
+    "adapter_name": "AMD Radeon RX 6650 XT",
+    "dedicated_vram": 8541929472,
+    "device_id": 29679,
+    "driver_version": "32.0.21045.29003",
+    "os_build": "10.0.26300.9974",
+    "runtime": "agility 1.620.2 (SDKVersion 620)",
+    "vendor_id": 4098
+  },
+  "outcomes": [
+    {
+      "debug_layer": true,
+      "measurements": [
+        {
+          "name": "commit_headroom_start",
+          "type": "bytes",
+          "value": 22080745472
+        },
+        {
+          "name": "search_ceiling",
+          "type": "bytes",
+          "value": 4294967296
+        },
+        {
+          "name": "commit_headroom_after_search",
+          "type": "bytes",
+          "value": 22088519680
+        },
+        {
+          "name": "max_bytes",
+          "type": "bytes",
+          "value": 4294901760
+        },
+        {
+          "name": "ok_4095_mib",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "ok_4096_mib",
+          "type": "bool",
+          "value": false
+        },
+        {
+          "name": "open_attempts",
+          "type": "u64",
+          "value": 7
+        },
+        {
+          "name": "fail_stage_above_max",
+          "type": "text",
+          "value": "open"
+        },
+        {
+          "name": "fail_hresult_above_max",
+          "type": "hresult",
+          "value": "0x80070057"
+        },
+        {
+          "name": "open_ms",
+          "type": "millis",
+          "value": 560.8384
+        },
+        {
+          "name": "copy_heap_bytes",
+          "type": "bytes",
+          "value": 4294901760
+        },
+        {
+          "name": "copy_bytes",
+          "type": "bytes",
+          "value": 67108864
+        },
+        {
+          "name": "copy_ms",
+          "type": "millis",
+          "value": 5.4914
+        },
+        {
+          "name": "copy_verified",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "copy_validation_errors",
+          "type": "u64",
+          "value": 0
+        },
+        {
+          "name": "stress_planned_bytes",
+          "type": "bytes",
+          "value": 4294901760
+        },
+        {
+          "name": "stress_chunk_bytes",
+          "type": "bytes",
+          "value": 268435456
+        },
+        {
+          "name": "stress_source",
+          "type": "text",
+          "value": "256 MiB upload buffer, re-filled per chunk"
+        },
+        {
+          "name": "stress_chunks",
+          "type": "u64",
+          "value": 16
+        },
+        {
+          "name": "stress_chunks_done",
+          "type": "u64",
+          "value": 16
+        },
+        {
+          "name": "stress_copied_bytes",
+          "type": "bytes",
+          "value": 4294901760
+        },
+        {
+          "name": "stress_copy_ms",
+          "type": "millis",
+          "value": 345.8515
+        },
+        {
+          "name": "stress_max_chunk_ms",
+          "type": "millis",
+          "value": 22.0525
+        },
+        {
+          "name": "stress_verified_chunks",
+          "type": "u64",
+          "value": 16
+        },
+        {
+          "name": "stress_view_verified_chunks",
+          "type": "u64",
+          "value": 16
+        },
+        {
+          "name": "stress_final_view_verified_chunks",
+          "type": "u64",
+          "value": 16
+        },
+        {
+          "name": "stress_device_ok",
+          "type": "bool",
+          "value": true
+        }
+      ],
+      "name": "heap_from_address",
+      "status": {
+        "kind": "supported"
+      },
+      "xtask_commit_before": {
+        "free": 22127947776,
+        "total": 10543632384,
+        "limit": 32671580160,
+        "meter": "probe --commit"
+      },
+      "xtask_commit_after": {
+        "free": 22187061248,
+        "total": 10484518912,
+        "limit": 32671580160,
+        "meter": "probe --commit"
+      },
+      "commit_lost_bytes": -59113472
+    }
+  ]
+}

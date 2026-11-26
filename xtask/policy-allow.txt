@@ -10,3 +10,5 @@
 # An extension, bcpack or large-file entry also skips content scanning for that file,
 # because the file is never read. GUID-shaped values (8-4-4-4-12 hex groups) are
 # exempt without an entry. Symlinks cannot be allowlisted.
+xtask/sdk-pins.txt	hex-run	reviewed: SHA-256 pins for the downloaded SDK archives (digests of public release files, not key material)
+xtask/tests-data/sha256-vectors.txt	hex-run	reviewed: published SHA-256 test vectors (NIST FIPS 180-4 examples and padding-boundary digests)

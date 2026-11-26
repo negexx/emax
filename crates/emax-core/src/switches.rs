@@ -6,6 +6,7 @@ use std::fmt;
 
 pub const TEST_ADAPTER: &str = "EMAX_TEST_ADAPTER";
 pub const GAME_DIR: &str = "EMAX_GAME_DIR";
+pub const PROBE_ORCHESTRATED: &str = "EMAX_PROBE_ORCHESTRATED";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Switch {
@@ -27,6 +28,12 @@ pub const SWITCHES: &[Switch] = &[
         owner: "tests",
         expires: "phase 1 gate review",
         purpose: "game folder for tests that need title files; unset skips them",
+    },
+    Switch {
+        name: PROBE_ORCHESTRATED,
+        owner: "xtask probe",
+        expires: "phase 1 gate review",
+        purpose: "set by `cargo xtask probe` on probe children: suppresses the duplicate destructive warning and lets xtask's own gates stand in for the example's confirmation flags",
     },
 ];
 

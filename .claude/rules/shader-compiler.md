@@ -11,6 +11,7 @@ paths:
 - Snapshot the IR and DXIL disassembly of small hand-written programs with `insta` (`assert_snapshot!`); never snapshot programs extracted from a game.
 - Keep every wave-size assumption in one pass that recognises whole-wave regions (DPP/permlane reductions, prefix sums) and emits native wave ops. Wave32 support must be a later pass, not a rewrite.
 - Emit every barrier the shader semantics require, even where RDNA lockstep would tolerate its absence — NVIDIA won't.
+- The whole-wave pass owns the `[WaveSize(64)]` classification (ADR 0004); the DXIL writer only reads its flag. Unprovable group-shared exchanges without a barrier count as width-dependent.
 - In D3D12 only compute shaders can request `[WaveSize(64)]`; translate mesh/NGG geometry work as compute + mesh to stay in wave64.
 - Group-shared memory above 32 KB (console allows 64 KB): split the program or fail loudly with a diagnostic — never truncate silently.
 - Keep emitted DXIL lean; track instruction count per program in a test so regressions show up in review.

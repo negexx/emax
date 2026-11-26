@@ -52,7 +52,7 @@ Crate boundaries are fixed early (the audit's lesson from XCL's single 8.6 MB cr
 ## Data flow
 
 1. **Boot:** launcher → child process → loader maps PE, generates/loads the TLS carrier, binds imports, installs file hooks → title entry point.
-2. **Memory:** title allocates through kernelx HLE → system-memory ranges opened as D3D12 heaps in <4 GiB windows; GPU-only allocations get VRAM 64 KiB pages with tiled resources; ownership is recorded per resource.
+2. **Memory:** title allocates through kernelx HLE → system-memory ranges opened as D3D12 heaps (`OpenExistingHeapFromAddress` only; file-mapping heaps leak commit on the probed Windows build) in windows of at most 4,294,901,760 bytes (measured on RDNA2, ADR 0003) on a 4 GiB stride (design choice, not yet probed); GPU-only allocations get VRAM 64 KiB pages with tiled resources; ownership is recorded per resource.
 3. **Frame:** title records D3D12.X command lists → GPU layer translates on the record thread → submit thread executes; shared resources move only at fences; `PresentX` paces to 30 fps.
 4. **Shaders:** first use → decode → SSA → structure → DXIL → background pipeline build → stand-in until ready → disk cache.
 5. **Diagnostics:** `tracing` spans per frame/submit → Tracy live; ring buffer keeps the last N seconds and is written into the crash report on panic, fault or device removal.
@@ -66,7 +66,7 @@ Crate boundaries are fixed early (the audit's lesson from XCL's single 8.6 MB cr
 | WARP | vendor-neutral CI GPU | lacks a feature → test marked hardware-only |
 | PC XGameRuntime, XAudio2.9, `MSOpusDecoder.dll` | pass-through services | absent on the PC → loader reports it in `report.json` |
 | Title's own DLLs (Bink 2, BVH builder, FSR 4) | reused instead of reimplemented | DLL missing in the dump → stub + report |
-| AMD AGS | raw-address loads, 64-bit atomics | non-AMD → generic path |
+| AMD AGS | raw-address loads (64-bit atomics are native SM 6.6 on the probed card and WARP, ADR 0004) | non-AMD → generic path |
 | Tracy | frame analysis | not connected → layer is a no-op |
 
 ## Cross-cutting concerns

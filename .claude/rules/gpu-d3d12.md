@@ -7,10 +7,10 @@ paths:
 # GPU backend — D3D12
 
 - Title memory ownership is per resource, never per page: CPU-written and streamed data in place (`OpenExistingHeapFromAddress` heaps), GPU-only and GPU-hot data in VRAM as 64 KiB pages, shared resources moved only at fence boundaries.
-- Opened heaps are split into windows under 4 GiB (probe the limit per adapter in phase 0; 4,095 MiB on RDNA4 per XCL). Shaders select the window from the address's high 32 bits.
+- Opened heaps are split into windows under 4 GiB (measured: 4,294,901,760 bytes, i.e. 4,096 MiB − 64 KiB, on RDNA2 — ADR 0003; re-probe per adapter with `cargo xtask probe`). Shaders select the window from the address's high 32 bits.
 - An opened heap pins its pages: the title can no longer decommit or reprotect them. Track that state; don't open ranges the title will later reprotect.
 - Never map tiles into a heap opened from an address — it removes the device.
-- Evaluate `OpenExistingHeapFromFileMapping` (needs `SEC_COMMIT` sections) before adding new in-place paths; record the result in an ADR.
+- Do not use `OpenExistingHeapFromFileMapping` for title memory: on the probed Windows build it leaks the section's commit until reboot (ADR 0003). The `file_mapping_commit_leak` probe is the re-check gate.
 - GPU upload heaps are for descriptor records, constants and upload arenas only — never for memory the CPU reads back.
 - Indirect execution: native `ExecuteIndirect`, plus a cheap batched bound on arguments in release builds. A full argument validator exists only behind a debug profile.
 - Recording and submission run on their own threads; the title's render thread never blocks inside submit.

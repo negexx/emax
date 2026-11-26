@@ -14,8 +14,8 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_REMOTE, DXGI_ADAPTER_FLAG_SOFTWARE,
-    DXGI_CREATE_FACTORY_DEBUG, DXGI_ERROR_NOT_FOUND, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-    IDXGIAdapter1, IDXGIFactory6,
+    DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS, DXGI_ERROR_NOT_FOUND,
+    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory6,
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{HRESULT, Interface, PCWSTR};
@@ -38,10 +38,10 @@ pub struct GpuDevice {
     pub adapter_desc: AdapterInfo,
 }
 
-struct OwnedEvent(HANDLE);
+pub(crate) struct OwnedEvent(pub(crate) HANDLE);
 
 impl OwnedEvent {
-    fn new() -> windows::core::Result<Self> {
+    pub(crate) fn new() -> windows::core::Result<Self> {
         // SAFETY: no security attributes and no name are passed; the returned handle is
         // owned exclusively by the new `OwnedEvent`, which closes it exactly once in `Drop`.
         let handle = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }?;
@@ -143,11 +143,25 @@ fn first_hardware_device(factory: &IDXGIFactory6) -> Result<(ID3D12Device, Adapt
 /// The debug layer is enabled before the DXGI factory or the device exist, because it only
 /// covers objects created afterwards. It is process-wide.
 pub fn create_device(kind: TestAdapter) -> Result<GpuDevice, GpuError> {
-    enable_debug_layer()?;
+    create_device_with_debug(kind, true)
+}
+
+/// [`create_device`] with the debug layer optional. Only probes that must test whether the
+/// debug layer itself changes a result pass `false`; everything else keeps it on.
+pub fn create_device_with_debug(
+    kind: TestAdapter,
+    debug_layer: bool,
+) -> Result<GpuDevice, GpuError> {
+    let factory_flags = if debug_layer {
+        enable_debug_layer()?;
+        DXGI_CREATE_FACTORY_DEBUG
+    } else {
+        DXGI_CREATE_FACTORY_FLAGS(0)
+    };
 
     // SAFETY: plain factory creation with a flags value; no pointers are passed.
     let factory: IDXGIFactory6 =
-        unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_DEBUG) }.map_err(GpuError::Dxgi)?;
+        unsafe { CreateDXGIFactory2(factory_flags) }.map_err(GpuError::Dxgi)?;
 
     let (device, adapter_desc) = match kind {
         TestAdapter::Warp => {
@@ -263,6 +277,18 @@ impl GpuDevice {
                 &mut resource,
             )
         };
+    }
+
+    /// Drops every stored debug-layer message, so a later [`GpuDevice::validation_errors`]
+    /// counts only what happened since.
+    pub fn clear_validation_messages(&self) -> Result<(), GpuError> {
+        let queue: ID3D12InfoQueue = self
+            .device
+            .cast()
+            .map_err(GpuError::DebugLayerUnavailable)?;
+        // SAFETY: `queue` is a live ID3D12InfoQueue; the call only clears queue state.
+        unsafe { queue.ClearStoredMessages() };
+        Ok(())
     }
 
     /// Text of every stored debug-layer message with severity ERROR or CORRUPTION.

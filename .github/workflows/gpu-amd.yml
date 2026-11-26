@@ -56,7 +56,7 @@ jobs:
           $junit = Join-Path $env:GITHUB_WORKSPACE 'target\nextest\ci\junit.xml'
           Remove-Item -LiteralPath $junit -ErrorAction SilentlyContinue
 
-          cargo nextest run --workspace --profile ci --run-ignored only --failure-output never --success-output never
+          cargo nextest run --workspace --profile ci --run-ignored only -E 'test(/^game_data_/)' --failure-output never --success-output never
           $code = $LASTEXITCODE
 
           if ($code -eq 4) {

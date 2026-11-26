@@ -54,6 +54,10 @@ jobs:
         shell: pwsh
         run: cargo xtask gen-test-title
 
+      - name: Build probe examples (tests inspect them)
+        shell: pwsh
+        run: cargo build -p emax-gpu --examples
+
       - name: Test (nextest on WARP)
         shell: pwsh
         run: cargo nextest run --workspace --profile ci
@@ -89,3 +93,16 @@ jobs:
       - name: Test-title clippy
         shell: pwsh
         run: cargo clippy --manifest-path test-titles/basic/Cargo.toml --target-dir target/test-titles-build -- -D warnings
+
+      # Only the pinned archives are cached. The extracted SDK directories are deliberately not:
+      # a restored directory is trusted on its marker and file-exists checks alone, so only the
+      # archive's pinned SHA-256 is the trust anchor. Every run re-hashes the archive and re-extracts.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: target/sdks/.downloads
+          key: sdks-${{ hashFiles('xtask/sdk-pins.txt') }}
+
+      - name: Probes (WARP, CI gate)
+        shell: pwsh
+        timeout-minutes: 20
+        run: cargo xtask probe --adapter warp --runtime both --ci
