@@ -1,0 +1,172 @@
+{
+  "schema_version": 1,
+  "run_at": "2026-11-26T08:17:01Z",
+  "commit_noise_note": "deltas under ~20 MB are measurement noise",
+  "pins": [
+    {
+      "name": "agility",
+      "version": "1.620.2"
+    },
+    {
+      "name": "dxc",
+      "version": "1.9.2609.5"
+    },
+    {
+      "name": "ags",
+      "version": "6.3.1"
+    }
+  ],
+  "machine": {
+    "adapter_name": "Microsoft Basic Render Driver",
+    "dedicated_vram": 0,
+    "device_id": 140,
+    "driver_version": "10.0.26100.9818",
+    "os_build": "10.0.26300.9974",
+    "runtime": "os",
+    "vendor_id": 5140
+  },
+  "outcomes": [
+    {
+      "debug_layer": true,
+      "measurements": [
+        {
+          "name": "adapter_name",
+          "type": "text",
+          "value": "Microsoft Basic Render Driver"
+        },
+        {
+          "name": "vendor_id",
+          "type": "u64",
+          "value": 5140
+        },
+        {
+          "name": "device_id",
+          "type": "u64",
+          "value": 140
+        },
+        {
+          "name": "driver_version",
+          "type": "text",
+          "value": "10.0.26100.9818"
+        },
+        {
+          "name": "dedicated_vram",
+          "type": "bytes",
+          "value": 0
+        },
+        {
+          "name": "os_build",
+          "type": "text",
+          "value": "10.0.26300.9974"
+        },
+        {
+          "name": "runtime",
+          "type": "text",
+          "value": "os"
+        },
+        {
+          "name": "shader_model",
+          "type": "text",
+          "value": "6.8"
+        },
+        {
+          "name": "shader_model_raw",
+          "type": "u64",
+          "value": 104
+        },
+        {
+          "name": "root_signature_highest",
+          "type": "text",
+          "value": "1.2"
+        },
+        {
+          "name": "root_signature_1_1_or_higher",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "resource_binding_tier",
+          "type": "text",
+          "value": "3"
+        },
+        {
+          "name": "max_gpu_va_bits_per_resource",
+          "type": "u64",
+          "value": 32
+        },
+        {
+          "name": "wave_ops",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "wave_lane_count_min",
+          "type": "u64",
+          "value": 4
+        },
+        {
+          "name": "wave_lane_count_max",
+          "type": "u64",
+          "value": 4
+        },
+        {
+          "name": "int64_shader_ops",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "raytracing_tier",
+          "type": "text",
+          "value": "1.1"
+        },
+        {
+          "name": "mesh_shader_tier",
+          "type": "text",
+          "value": "1.0"
+        },
+        {
+          "name": "atomic_int64_typed_resource",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "atomic_int64_group_shared",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "atomic_int64_descriptor_heap",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "options16_dynamic_depth_bias",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "options16_gpu_upload_heap",
+          "type": "bool",
+          "value": true
+        }
+      ],
+      "name": "feature_matrix",
+      "status": {
+        "kind": "supported"
+      },
+      "xtask_commit_before": {
+        "free": 22562791424,
+        "total": 10108788736,
+        "limit": 32671580160,
+        "meter": "probe --commit"
+      },
+      "xtask_commit_after": {
+        "free": 22564413440,
+        "total": 10107166720,
+        "limit": 32671580160,
+        "meter": "probe --commit"
+      },
+      "commit_lost_bytes": -1622016
+    }
+  ]
+}

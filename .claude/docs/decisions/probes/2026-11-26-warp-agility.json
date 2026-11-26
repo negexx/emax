@@ -1,0 +1,507 @@
+{
+  "schema_version": 1,
+  "run_at": "2026-11-26T08:17:01Z",
+  "commit_noise_note": "deltas under ~20 MB are measurement noise",
+  "pins": [
+    {
+      "name": "agility",
+      "version": "1.620.2"
+    },
+    {
+      "name": "dxc",
+      "version": "1.9.2609.5"
+    },
+    {
+      "name": "ags",
+      "version": "6.3.1"
+    }
+  ],
+  "machine": {
+    "adapter_name": "Microsoft Basic Render Driver",
+    "dedicated_vram": 0,
+    "device_id": 140,
+    "driver_version": "10.0.26100.9818",
+    "os_build": "10.0.26300.9974",
+    "runtime": "agility 1.620.2 (SDKVersion 620)",
+    "vendor_id": 5140
+  },
+  "outcomes": [
+    {
+      "debug_layer": true,
+      "measurements": [
+        {
+          "name": "commit_headroom_start",
+          "type": "bytes",
+          "value": 22529814528
+        },
+        {
+          "name": "search_ceiling",
+          "type": "bytes",
+          "value": 4294967296
+        },
+        {
+          "name": "commit_headroom_after_search",
+          "type": "bytes",
+          "value": 22522200064
+        },
+        {
+          "name": "max_bytes",
+          "type": "bytes",
+          "value": 4294901760
+        },
+        {
+          "name": "ok_4095_mib",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "ok_4096_mib",
+          "type": "bool",
+          "value": false
+        },
+        {
+          "name": "open_attempts",
+          "type": "u64",
+          "value": 7
+        },
+        {
+          "name": "fail_stage_above_max",
+          "type": "text",
+          "value": "open"
+        },
+        {
+          "name": "fail_hresult_above_max",
+          "type": "hresult",
+          "value": "0x80070057"
+        },
+        {
+          "name": "open_ms",
+          "type": "millis",
+          "value": 348.80699999999996
+        },
+        {
+          "name": "copy_heap_bytes",
+          "type": "bytes",
+          "value": 4294901760
+        },
+        {
+          "name": "copy_bytes",
+          "type": "bytes",
+          "value": 67108864
+        },
+        {
+          "name": "copy_ms",
+          "type": "millis",
+          "value": 16.3765
+        },
+        {
+          "name": "copy_verified",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "copy_validation_errors",
+          "type": "u64",
+          "value": 0
+        }
+      ],
+      "name": "heap_from_address",
+      "status": {
+        "kind": "supported"
+      },
+      "xtask_commit_before": {
+        "free": 22565265408,
+        "total": 10106314752,
+        "limit": 32671580160,
+        "meter": "probe --commit"
+      },
+      "xtask_commit_after": {
+        "free": 22553296896,
+        "total": 10118283264,
+        "limit": 32671580160,
+        "meter": "probe --commit"
+      },
+      "commit_lost_bytes": 11968512
+    },
+    {
+      "debug_layer": true,
+      "measurements": [
+        {
+          "name": "commit_free_before",
+          "type": "bytes",
+          "value": 22518476800
+        },
+        {
+          "name": "commit_total_before",
+          "type": "bytes",
+          "value": 10153103360
+        },
+        {
+          "name": "commit_limit_before",
+          "type": "bytes",
+          "value": 32671580160
+        },
+        {
+          "name": "dedicated_vram",
+          "type": "bytes",
+          "value": 0
+        },
+        {
+          "name": "runtime",
+          "type": "text",
+          "value": "agility 1.620.2 (SDKVersion 620)"
+        },
+        {
+          "name": "gpu_upload_heap_supported",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "copy_bytes",
+          "type": "bytes",
+          "value": 1048576
+        },
+        {
+          "name": "copy_ms",
+          "type": "millis",
+          "value": 0.6736
+        },
+        {
+          "name": "copy_verified",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "copy_validation_errors",
+          "type": "u64",
+          "value": 0
+        },
+        {
+          "name": "large_buffer_bytes",
+          "type": "bytes",
+          "value": 536870912
+        },
+        {
+          "name": "large_buffer_ok",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "large_buffer_create_ms",
+          "type": "millis",
+          "value": 0.5186000000000001
+        },
+        {
+          "name": "commit_free_after",
+          "type": "bytes",
+          "value": 22521987072
+        },
+        {
+          "name": "commit_total_after",
+          "type": "bytes",
+          "value": 10149593088
+        },
+        {
+          "name": "commit_limit_after",
+          "type": "bytes",
+          "value": 32671580160
+        }
+      ],
+      "name": "gpu_upload_heap",
+      "status": {
+        "kind": "supported"
+      },
+      "xtask_commit_before": {
+        "free": 22552567808,
+        "total": 10119012352,
+        "limit": 32671580160,
+        "meter": "probe --commit"
+      },
+      "xtask_commit_after": {
+        "free": 22554099712,
+        "total": 10117480448,
+        "limit": 32671580160,
+        "meter": "probe --commit"
+      },
+      "commit_lost_bytes": -1531904
+    },
+    {
+      "debug_layer": true,
+      "measurements": [
+        {
+          "name": "adapter_name",
+          "type": "text",
+          "value": "Microsoft Basic Render Driver"
+        },
+        {
+          "name": "vendor_id",
+          "type": "u64",
+          "value": 5140
+        },
+        {
+          "name": "device_id",
+          "type": "u64",
+          "value": 140
+        },
+        {
+          "name": "driver_version",
+          "type": "text",
+          "value": "10.0.26100.9818"
+        },
+        {
+          "name": "runtime",
+          "type": "text",
+          "value": "agility 1.620.2 (SDKVersion 620)"
+        }
+      ],
+      "name": "ags_load_dword_at_addr",
+      "status": {
+        "kind": "unsupported",
+        "reason": "adapter is not AMD (vendor id 0x1414)"
+      },
+      "xtask_commit_before": {
+        "free": 22555406336,
+        "total": 10116173824,
+        "limit": 32671580160,
+        "meter": "probe --commit"
+      },
+      "xtask_commit_after": {
+        "free": 22554693632,
+        "total": 10116886528,
+        "limit": 32671580160,
+        "meter": "probe --commit"
+      },
+      "commit_lost_bytes": 712704
+    },
+    {
+      "debug_layer": true,
+      "measurements": [
+        {
+          "name": "adapter_name",
+          "type": "text",
+          "value": "Microsoft Basic Render Driver"
+        },
+        {
+          "name": "runtime",
+          "type": "text",
+          "value": "agility 1.620.2 (SDKVersion 620)"
+        },
+        {
+          "name": "wave_lane_count_min",
+          "type": "u64",
+          "value": 4
+        },
+        {
+          "name": "wave_lane_count_max",
+          "type": "u64",
+          "value": 4
+        },
+        {
+          "name": "shader_model_6_6",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "wave_size_attr_validation_errors",
+          "type": "u64",
+          "value": 1
+        },
+        {
+          "name": "wave_size_attr_pso_hresult",
+          "type": "hresult",
+          "value": "0x80070057"
+        },
+        {
+          "name": "debug_layer_errors",
+          "type": "text",
+          "value": "ID3D12Device::CreateComputeShader: Shader wants wave lane count of 64 but maximum wave lane count for device is 4. To check for support, check device caps via the CheckFeatureSupport() API"
+        },
+        {
+          "name": "natural_validation_errors",
+          "type": "u64",
+          "value": 0
+        },
+        {
+          "name": "natural_lane_index_max",
+          "type": "u64",
+          "value": 3
+        },
+        {
+          "name": "natural_first_lanes",
+          "type": "u64",
+          "value": 16
+        },
+        {
+          "name": "natural_active_bits",
+          "type": "u64",
+          "value": 4
+        },
+        {
+          "name": "natural_lanes",
+          "type": "u64",
+          "value": 4
+        }
+      ],
+      "name": "wave_size_64",
+      "status": {
+        "kind": "unsupported",
+        "reason": "[WaveSize(64)] was rejected: pipeline creation failed with 0x80070057 (natural lanes 4)"
+      },
+      "xtask_commit_before": {
+        "free": 22554284032,
+        "total": 10117296128,
+        "limit": 32671580160,
+        "meter": "probe --commit"
+      },
+      "xtask_commit_after": {
+        "free": 22556024832,
+        "total": 10115555328,
+        "limit": 32671580160,
+        "meter": "probe --commit"
+      },
+      "commit_lost_bytes": -1740800
+    },
+    {
+      "debug_layer": true,
+      "measurements": [
+        {
+          "name": "adapter_name",
+          "type": "text",
+          "value": "Microsoft Basic Render Driver"
+        },
+        {
+          "name": "vendor_id",
+          "type": "u64",
+          "value": 5140
+        },
+        {
+          "name": "device_id",
+          "type": "u64",
+          "value": 140
+        },
+        {
+          "name": "driver_version",
+          "type": "text",
+          "value": "10.0.26100.9818"
+        },
+        {
+          "name": "dedicated_vram",
+          "type": "bytes",
+          "value": 0
+        },
+        {
+          "name": "os_build",
+          "type": "text",
+          "value": "10.0.26300.9974"
+        },
+        {
+          "name": "runtime",
+          "type": "text",
+          "value": "agility 1.620.2 (SDKVersion 620)"
+        },
+        {
+          "name": "shader_model",
+          "type": "text",
+          "value": "6.8"
+        },
+        {
+          "name": "shader_model_raw",
+          "type": "u64",
+          "value": 104
+        },
+        {
+          "name": "root_signature_highest",
+          "type": "text",
+          "value": "1.2"
+        },
+        {
+          "name": "root_signature_1_1_or_higher",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "resource_binding_tier",
+          "type": "text",
+          "value": "3"
+        },
+        {
+          "name": "max_gpu_va_bits_per_resource",
+          "type": "u64",
+          "value": 32
+        },
+        {
+          "name": "wave_ops",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "wave_lane_count_min",
+          "type": "u64",
+          "value": 4
+        },
+        {
+          "name": "wave_lane_count_max",
+          "type": "u64",
+          "value": 4
+        },
+        {
+          "name": "int64_shader_ops",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "raytracing_tier",
+          "type": "text",
+          "value": "1.1"
+        },
+        {
+          "name": "mesh_shader_tier",
+          "type": "text",
+          "value": "1.0"
+        },
+        {
+          "name": "atomic_int64_typed_resource",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "atomic_int64_group_shared",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "atomic_int64_descriptor_heap",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "options16_dynamic_depth_bias",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "options16_gpu_upload_heap",
+          "type": "bool",
+          "value": true
+        }
+      ],
+      "name": "feature_matrix",
+      "status": {
+        "kind": "supported"
+      },
+      "xtask_commit_before": {
+        "free": 22559539200,
+        "total": 10112040960,
+        "limit": 32671580160,
+        "meter": "probe --commit"
+      },
+      "xtask_commit_after": {
+        "free": 22561660928,
+        "total": 10109919232,
+        "limit": 32671580160,
+        "meter": "probe --commit"
+      },
+      "commit_lost_bytes": -2121728
+    }
+  ]
+}

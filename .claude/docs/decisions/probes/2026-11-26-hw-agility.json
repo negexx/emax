@@ -1,0 +1,585 @@
+{
+  "schema_version": 1,
+  "run_at": "2026-11-26T08:16:48Z",
+  "commit_noise_note": "deltas under ~20 MB are measurement noise",
+  "pins": [
+    {
+      "name": "agility",
+      "version": "1.620.2"
+    },
+    {
+      "name": "dxc",
+      "version": "1.9.2609.5"
+    },
+    {
+      "name": "ags",
+      "version": "6.3.1"
+    }
+  ],
+  "machine": {
+    "adapter_name": "AMD Radeon RX 6650 XT",
+    "dedicated_vram": 8541929472,
+    "device_id": 29679,
+    "driver_version": "32.0.21045.29003",
+    "os_build": "10.0.26300.9974",
+    "runtime": "agility 1.620.2 (SDKVersion 620)",
+    "vendor_id": 4098
+  },
+  "outcomes": [
+    {
+      "debug_layer": true,
+      "measurements": [
+        {
+          "name": "commit_headroom_start",
+          "type": "bytes",
+          "value": 22472929280
+        },
+        {
+          "name": "search_ceiling",
+          "type": "bytes",
+          "value": 4294967296
+        },
+        {
+          "name": "commit_headroom_after_search",
+          "type": "bytes",
+          "value": 22460133376
+        },
+        {
+          "name": "max_bytes",
+          "type": "bytes",
+          "value": 4294901760
+        },
+        {
+          "name": "ok_4095_mib",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "ok_4096_mib",
+          "type": "bool",
+          "value": false
+        },
+        {
+          "name": "open_attempts",
+          "type": "u64",
+          "value": 7
+        },
+        {
+          "name": "fail_stage_above_max",
+          "type": "text",
+          "value": "open"
+        },
+        {
+          "name": "fail_hresult_above_max",
+          "type": "hresult",
+          "value": "0x80070057"
+        },
+        {
+          "name": "open_ms",
+          "type": "millis",
+          "value": 625.6914
+        },
+        {
+          "name": "copy_heap_bytes",
+          "type": "bytes",
+          "value": 4294901760
+        },
+        {
+          "name": "copy_bytes",
+          "type": "bytes",
+          "value": 67108864
+        },
+        {
+          "name": "copy_ms",
+          "type": "millis",
+          "value": 5.9081
+        },
+        {
+          "name": "copy_verified",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "copy_validation_errors",
+          "type": "u64",
+          "value": 0
+        }
+      ],
+      "name": "heap_from_address",
+      "status": {
+        "kind": "supported"
+      },
+      "xtask_commit_before": {
+        "free": 22580989952,
+        "total": 10090590208,
+        "limit": 32671580160,
+        "meter": "probe --commit"
+      },
+      "xtask_commit_after": {
+        "free": 22528356352,
+        "total": 10143223808,
+        "limit": 32671580160,
+        "meter": "probe --commit"
+      },
+      "commit_lost_bytes": 52633600
+    },
+    {
+      "debug_layer": true,
+      "measurements": [
+        {
+          "name": "commit_free_before",
+          "type": "bytes",
+          "value": 22491582464
+        },
+        {
+          "name": "commit_total_before",
+          "type": "bytes",
+          "value": 10179997696
+        },
+        {
+          "name": "commit_limit_before",
+          "type": "bytes",
+          "value": 32671580160
+        },
+        {
+          "name": "dedicated_vram",
+          "type": "bytes",
+          "value": 8541929472
+        },
+        {
+          "name": "runtime",
+          "type": "text",
+          "value": "agility 1.620.2 (SDKVersion 620)"
+        },
+        {
+          "name": "gpu_upload_heap_supported",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "copy_bytes",
+          "type": "bytes",
+          "value": 1048576
+        },
+        {
+          "name": "copy_ms",
+          "type": "millis",
+          "value": 0.3821
+        },
+        {
+          "name": "copy_verified",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "copy_validation_errors",
+          "type": "u64",
+          "value": 0
+        },
+        {
+          "name": "large_buffer_bytes",
+          "type": "bytes",
+          "value": 536870912
+        },
+        {
+          "name": "large_buffer_ok",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "large_buffer_create_ms",
+          "type": "millis",
+          "value": 23.7869
+        },
+        {
+          "name": "commit_free_after",
+          "type": "bytes",
+          "value": 22500929536
+        },
+        {
+          "name": "commit_total_after",
+          "type": "bytes",
+          "value": 10170650624
+        },
+        {
+          "name": "commit_limit_after",
+          "type": "bytes",
+          "value": 32671580160
+        }
+      ],
+      "name": "gpu_upload_heap",
+      "status": {
+        "kind": "supported"
+      },
+      "xtask_commit_before": {
+        "free": 22528729088,
+        "total": 10142851072,
+        "limit": 32671580160,
+        "meter": "probe --commit"
+      },
+      "xtask_commit_after": {
+        "free": 22560862208,
+        "total": 10110717952,
+        "limit": 32671580160,
+        "meter": "probe --commit"
+      },
+      "commit_lost_bytes": -32133120
+    },
+    {
+      "debug_layer": true,
+      "measurements": [
+        {
+          "name": "adapter_name",
+          "type": "text",
+          "value": "AMD Radeon RX 6650 XT"
+        },
+        {
+          "name": "vendor_id",
+          "type": "u64",
+          "value": 4098
+        },
+        {
+          "name": "device_id",
+          "type": "u64",
+          "value": 29679
+        },
+        {
+          "name": "driver_version",
+          "type": "text",
+          "value": "32.0.21045.29003"
+        },
+        {
+          "name": "runtime",
+          "type": "text",
+          "value": "agility 1.620.2 (SDKVersion 620)"
+        },
+        {
+          "name": "ags_init_after_device_creation",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "ags_version",
+          "type": "text",
+          "value": "6.3.1"
+        },
+        {
+          "name": "ags_driver_version",
+          "type": "text",
+          "value": "25.10.45.29-261112a-206089C-AMD-Software-Adrenalin-Edition"
+        },
+        {
+          "name": "ags_radeon_software_version",
+          "type": "text",
+          "value": "26.11.2"
+        },
+        {
+          "name": "ags_device_count",
+          "type": "u64",
+          "value": 1
+        },
+        {
+          "name": "ags_asic_family",
+          "type": "text",
+          "value": "RDNA2"
+        },
+        {
+          "name": "extensions_supported_bits",
+          "type": "u64",
+          "value": 6135
+        },
+        {
+          "name": "extensions_supported",
+          "type": "text",
+          "value": "intrinsics16,intrinsics17,userMarkers,UAVBindSlot,intrinsics19,baseVertex,baseInstance,getWaveSize,floatConversion,readLaneAt,shaderClock"
+        },
+        {
+          "name": "source_gpu_va_high",
+          "type": "u64",
+          "value": 3
+        },
+        {
+          "name": "dispatch_validation_errors",
+          "type": "u64",
+          "value": 0
+        },
+        {
+          "name": "load_verified",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "load_value",
+          "type": "u64",
+          "value": 604680548
+        },
+        {
+          "name": "load_expected",
+          "type": "u64",
+          "value": 604680548
+        },
+        {
+          "name": "ags_device_refs_after_destroy",
+          "type": "u64",
+          "value": 2
+        }
+      ],
+      "name": "ags_load_dword_at_addr",
+      "status": {
+        "kind": "supported"
+      },
+      "xtask_commit_before": {
+        "free": 22563999744,
+        "total": 10107580416,
+        "limit": 32671580160,
+        "meter": "probe --commit"
+      },
+      "xtask_commit_after": {
+        "free": 22516170752,
+        "total": 10151747584,
+        "limit": 32671580160,
+        "meter": "probe --commit"
+      },
+      "commit_lost_bytes": 47828992
+    },
+    {
+      "debug_layer": true,
+      "measurements": [
+        {
+          "name": "adapter_name",
+          "type": "text",
+          "value": "AMD Radeon RX 6650 XT"
+        },
+        {
+          "name": "runtime",
+          "type": "text",
+          "value": "agility 1.620.2 (SDKVersion 620)"
+        },
+        {
+          "name": "wave_lane_count_min",
+          "type": "u64",
+          "value": 32
+        },
+        {
+          "name": "wave_lane_count_max",
+          "type": "u64",
+          "value": 64
+        },
+        {
+          "name": "shader_model_6_6",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "wave_size_attr_validation_errors",
+          "type": "u64",
+          "value": 0
+        },
+        {
+          "name": "wave_size_attr_lane_index_max",
+          "type": "u64",
+          "value": 63
+        },
+        {
+          "name": "wave_size_attr_first_lanes",
+          "type": "u64",
+          "value": 1
+        },
+        {
+          "name": "wave_size_attr_active_bits",
+          "type": "u64",
+          "value": 64
+        },
+        {
+          "name": "natural_validation_errors",
+          "type": "u64",
+          "value": 0
+        },
+        {
+          "name": "natural_lane_index_max",
+          "type": "u64",
+          "value": 31
+        },
+        {
+          "name": "natural_first_lanes",
+          "type": "u64",
+          "value": 2
+        },
+        {
+          "name": "natural_active_bits",
+          "type": "u64",
+          "value": 32
+        },
+        {
+          "name": "natural_lanes",
+          "type": "u64",
+          "value": 32
+        },
+        {
+          "name": "wave_size_attr_lanes",
+          "type": "u64",
+          "value": 64
+        }
+      ],
+      "name": "wave_size_64",
+      "status": {
+        "kind": "supported"
+      },
+      "xtask_commit_before": {
+        "free": 22544244736,
+        "total": 10127335424,
+        "limit": 32671580160,
+        "meter": "probe --commit"
+      },
+      "xtask_commit_after": {
+        "free": 22566965248,
+        "total": 10104614912,
+        "limit": 32671580160,
+        "meter": "probe --commit"
+      },
+      "commit_lost_bytes": -22720512
+    },
+    {
+      "debug_layer": true,
+      "measurements": [
+        {
+          "name": "adapter_name",
+          "type": "text",
+          "value": "AMD Radeon RX 6650 XT"
+        },
+        {
+          "name": "vendor_id",
+          "type": "u64",
+          "value": 4098
+        },
+        {
+          "name": "device_id",
+          "type": "u64",
+          "value": 29679
+        },
+        {
+          "name": "driver_version",
+          "type": "text",
+          "value": "32.0.21045.29003"
+        },
+        {
+          "name": "dedicated_vram",
+          "type": "bytes",
+          "value": 8541929472
+        },
+        {
+          "name": "os_build",
+          "type": "text",
+          "value": "10.0.26300.9974"
+        },
+        {
+          "name": "runtime",
+          "type": "text",
+          "value": "agility 1.620.2 (SDKVersion 620)"
+        },
+        {
+          "name": "shader_model",
+          "type": "text",
+          "value": "6.8"
+        },
+        {
+          "name": "shader_model_raw",
+          "type": "u64",
+          "value": 104
+        },
+        {
+          "name": "root_signature_highest",
+          "type": "text",
+          "value": "1.2"
+        },
+        {
+          "name": "root_signature_1_1_or_higher",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "resource_binding_tier",
+          "type": "text",
+          "value": "3"
+        },
+        {
+          "name": "max_gpu_va_bits_per_resource",
+          "type": "u64",
+          "value": 47
+        },
+        {
+          "name": "wave_ops",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "wave_lane_count_min",
+          "type": "u64",
+          "value": 32
+        },
+        {
+          "name": "wave_lane_count_max",
+          "type": "u64",
+          "value": 64
+        },
+        {
+          "name": "int64_shader_ops",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "raytracing_tier",
+          "type": "text",
+          "value": "1.1"
+        },
+        {
+          "name": "mesh_shader_tier",
+          "type": "text",
+          "value": "1.0"
+        },
+        {
+          "name": "atomic_int64_typed_resource",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "atomic_int64_group_shared",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "atomic_int64_descriptor_heap",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "options16_dynamic_depth_bias",
+          "type": "bool",
+          "value": true
+        },
+        {
+          "name": "options16_gpu_upload_heap",
+          "type": "bool",
+          "value": true
+        }
+      ],
+      "name": "feature_matrix",
+      "status": {
+        "kind": "supported"
+      },
+      "xtask_commit_before": {
+        "free": 22566662144,
+        "total": 10104918016,
+        "limit": 32671580160,
+        "meter": "probe --commit"
+      },
+      "xtask_commit_after": {
+        "free": 22552371200,
+        "total": 10119208960,
+        "limit": 32671580160,
+        "meter": "probe --commit"
+      },
+      "commit_lost_bytes": 14290944
+    }
+  ]
+}
