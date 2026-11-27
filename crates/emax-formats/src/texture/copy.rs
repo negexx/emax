@@ -376,10 +376,12 @@ fn copy_chunk<const N: usize, const DETILE: bool>(
         (linear, tiled)
     };
     // The run lengths were checked against both buffers, so both chunks
-    // exist; copy what they hold instead of panicking on an internal bug.
+    // exist: a debug build asserts it, and a release build copies what the
+    // buffers hold instead of panicking on an internal bug.
     let available = N
         .min(src.len().saturating_sub(from))
         .min(dst.len().saturating_sub(to));
+    debug_assert!(available == N, "copy_chunk: run length exceeded a buffer");
     if available < N {
         // An out-of-range offset has nothing to copy.
         if from <= src.len() && to <= dst.len() {

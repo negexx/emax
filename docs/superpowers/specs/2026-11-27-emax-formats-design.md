@@ -167,7 +167,7 @@ The names here are fixed.
   - It must name a row the tables have, otherwise `UnknownPipeConfig`.
 - `pub struct Desc { dimension, width, height, depth, mips, element_bytes, block, samples, swizzle, pipe: PipeConfig, pipe_bank_xor: u32 }`.
   - These are VIctory's fields plus the two XOR inputs, which non-XOR modes ignore.
-  - `pipe_bank_xor` must be below the block size and a multiple of the element size, otherwise `BadPipeBankXor`.
+  - `pipe_bank_xor` must be a multiple of 256 below the block size, otherwise `BadPipeBankXor`.
 - `pub struct Layout` with VIctory's public fields: `desc`, `block`, `thick`, `slices`, `slice_size`, `size`, `alignment`, `first_tail_mip` and `mips: Vec<Mip>`. `pub struct Mip` and `pub struct Tail` are as in VIctory.
 - `Layout::new(&Desc) -> Result<Layout, TextureError>`.
 - `Layout::addressable(&self) -> bool`, which is false only for MSAA.
@@ -256,7 +256,7 @@ Each claim gets a test in the plan.
 - **WARP oracle** (`SW_64KB_S`, layout inside each subresource).
   - Why it works: WARP reports `StandardSwizzle64KBSupported = TRUE` (probe, 27/11/2026; the RX 6650 XT reports `FALSE`), and D3D12's 64 KB standard swizzle is AMD's `S` layout.
   - An integration test creates a `D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE` texture in a CPU-readable custom heap on WARP. It copies known texels in with `CopyTextureRegion`, waits on a fence and maps each standard (non-packed) subresource. Each texel must sit at `offset(mip, x, y, z) − offset(mip, 0, 0, z₀)`.
-  - Cases: element sizes 1, 2, 4, 8 and 16 bytes with integer formats, plus BC1 and BC7; 2D with arrays, and 3D.
+  - Cases: element sizes 1, 2, 4, 8 and 16 bytes with integer formats, plus BC1 and BC7; 2D with arrays. 3D is covered by Belobug's Navi 21 goldens and the thick XOR goldens.
   - Not checked: D3D12's packed mips, and where it places mips and slices relative to each other. D3D12 leaves both undefined.
   - Under `EMAX_TEST_ADAPTER=hw`, on a card that reports the cap false, the test prints why and passes without checking.
 - **Fuzz.** A fixed-seed generator, like F1's, builds at least 20,000 random descriptors biased to edges: 0, 1, powers of two, 16384, 16385, `u32::MAX`, every pipe configuration, and out-of-range pipe-bank XORs. It also draws random mips, slices, pitches and buffer lengths. Nothing may panic, and every `Ok` copy must match a per-element reference built from `offset`.

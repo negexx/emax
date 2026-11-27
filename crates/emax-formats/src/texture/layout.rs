@@ -135,7 +135,10 @@ pub struct Desc {
     pub swizzle: Swizzle,
     /// The GPU's pipe and packer counts; read only by XOR modes.
     pub pipe: PipeConfig,
-    /// XORed into the in-block offset; 0 outside XOR modes.
+    /// XORed into the in-block offset: the descriptor's value, already
+    /// shifted by 8, so a multiple of 256 below the block size. It is not
+    /// masked to addrlib's `(pipeMask | bankMask) << 8`, because the
+    /// hardware XORs whatever the descriptor carries. 0 outside XOR modes.
     pub pipe_bank_xor: u32,
 }
 
@@ -162,17 +165,30 @@ pub struct Mip {
     /// Padded size in elements: whole blocks, or the tail's share of one.
     pub pitch: u32,
     pub rows: u32,
+    /// In elements: the depth distance each layout path stores (nothing in
+    /// this crate reads it). Linear stores a 3D texture's depth. A single-mip
+    /// tiled 3D layout stores the depth rounded up to the block's depth. A
+    /// thick mip outside the tail stores the mip's padded depth rounded up to
+    /// the block's depth; a thick tail mip stores it rounded up to the tail
+    /// micro-tile's depth. Every 1D and 2D layout, and a thin 3D layout with
+    /// more than one mip, stores 1: a thin 3D `SW_64KB_Z_X` 64x64x32 texture
+    /// gets 32 with `mips == 1`, but 1 with `mips == 2`.
+    // TODO(A5): should become addrlib's `numSlices` for every 3D mip.
     pub depth_pitch: u32,
     /// Byte offset of its first block in the slice (0 in the tail).
     pub offset: u64,
-    /// In the mip tail: byte offset inside the tail block and the element
-    /// position the mip starts at.
+    /// In the mip tail: its placement value (see [`Tail::offset`]) and the
+    /// element position the mip starts at.
     pub tail: Option<Tail>,
 }
 
 /// A mip's placement inside the shared tail block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tail {
+    /// addrlib's `mipTailOffset` placement value. It is the byte offset into
+    /// the tail block only for thin layouts; for thick layouts the byte
+    /// offset is this value times the tail's depth. Addressing does not read
+    /// it: `x` and `y` place the mip.
     pub offset: u32,
     pub x: u32,
     pub y: u32,
