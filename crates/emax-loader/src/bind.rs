@@ -12,7 +12,7 @@
 use emax_hle::imports::{E_FAIL, ImportKey, Rule, lookup};
 use emax_pe::{ImportEntry, ImportModule, PeImage};
 
-use windows::Win32::Foundation::{ERROR_INVALID_NAME, GetLastError};
+use windows::Win32::Foundation::GetLastError;
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
@@ -83,9 +83,9 @@ fn bind_imports_with(
                 address
             }
         };
-        // SAFETY: `plan` checked that this slot lies inside the mapping (below `SizeOfImage` and past the headers),
-        // which `map` committed read-write for the whole image; the write is unaligned because a slot is not required
-        // to be 8-byte aligned, only to be inside the image.
+        // SAFETY: `plan` accepted this slot only because it is non-zero and its 8 bytes end inside the mapping, which
+        // `map` committed read-write for the whole image; the write is unaligned because a slot is not required to be
+        // 8-byte aligned, only to be inside the image.
         unsafe { write_slot(image, import.slot_rva, address) };
     }
 
@@ -160,14 +160,21 @@ fn plan(
     Ok(planned)
 }
 
-/// Rejects an address table that binding could not write: one at RVA 0 (a delay descriptor with `rvaIAT == 0` reports
-/// the table at the DOS header, which no range check can catch) or one whose entries leave the mapped image.
-fn check_slots(module: &ImportModule, headers: u64, size: u64) -> Result<(), BindError> {
+/// Rejects an address table binding could not write soundly: one whose first slot is RVA 0, or one whose entries leave
+/// the mapped image.
+///
+/// RVA 0 is rejected on its own, not through the header bound. A delay descriptor with `rvaIAT == 0` reports its table
+/// at the DOS header, and no range check can catch that — 0 is inside the image. Deriving the bound from
+/// `SizeOfHeaders` cannot catch it either: `emax-pe` leaves that field unvalidated, so a hostile zero makes "below the
+/// headers" vacuous. The header bound is therefore only applied when the field names a non-empty span inside the
+/// image; the RVA-0 rejection is what does not depend on it.
+fn check_slots(module: &ImportModule, size_of_headers: u64, size: u64) -> Result<(), BindError> {
     let start = u64::from(module.iat_rva.0);
+    // A module holds at most `MAX_ENTRIES` (65,536) entries, so `8 * len` and `start + 8 * len` cannot leave `u64`.
     let end = start + 8 * module.entries.len() as u64;
-    // The modelled invariant is "the table is writable section data": the headers are never an address table, so a
-    // table that starts inside them is rejected even when the range itself is inside the image.
-    if start < headers || end > size {
+    let headers = size_of_headers.min(size);
+    let inside_headers = headers != 0 && start < headers;
+    if start == 0 || inside_headers || end > size {
         return Err(BindError::IatOutOfRange {
             rva: module.iat_rva.0,
         });
@@ -186,7 +193,8 @@ fn key_of(entry: &ImportEntry) -> (String, ImportKey<'_>) {
 /// Writes `address` into the address table slot at `rva` of the mapped image.
 ///
 /// # Safety
-/// `rva` must lie inside `image`, past its headers, and `image`'s pages must still be writable.
+/// `check_slots` accepts `rva` only when it is non-zero and the 8 bytes at `rva` end inside `image`, whose whole span
+/// `map` committed read-write; `image`'s pages must still be writable when this runs.
 unsafe fn write_slot(image: &MappedImage, rva: u64, address: u64) {
     let slot = (image.base + rva) as *mut u64;
     // SAFETY: the caller guarantees the slot is inside the committed mapping; `write_unaligned` accepts a slot the
@@ -218,33 +226,33 @@ fn system_export(dll: &str, symbol: &str) -> Result<Option<u64>, BindError> {
 }
 
 /// `C:\Windows\System32\<dll>`, from `GetSystemDirectoryW`.
+///
+/// The only error is a call that returned zero, reported with that call's own code. A buffer the call reports as too
+/// small is not a failure — the call returns the required size including its NUL — so the loop grows to exactly that
+/// size and calls again; a second too-small return means the path grew to match, which only a directory being renamed
+/// underneath could cause, and the next iteration simply grows again. Nothing is ever fabricated: there is no branch
+/// that reports a code from a call that did not fail.
 fn system32_path(dll: &str) -> Result<String, BindError> {
-    let failed = || BindError::SystemDll {
-        dll: dll.to_owned(),
-        code: ERROR_INVALID_NAME.0 as i32,
-    };
     let mut buffer = vec![0u16; MAX_PATH];
-    let mut length = {
+    loop {
         // SAFETY: `buffer` is writable for its whole length, which is what the slice conveys. A zero return is the
-        // failure case and is reported below.
-        unsafe { GetSystemDirectoryW(Some(&mut buffer[..])) }
-    };
-    if length == 0 {
-        return Err(BindError::SystemDll {
-            dll: dll.to_owned(),
-            code: last_error(),
-        });
-    }
-    if length as usize >= buffer.len() {
-        buffer.resize(length as usize + 1, 0);
-        // SAFETY: as above, with the buffer grown to the length the first call asked for.
-        length = unsafe { GetSystemDirectoryW(Some(&mut buffer[..])) };
-        if length == 0 || length as usize >= buffer.len() {
-            return Err(failed());
+        // failure case, reported with this call's code.
+        let length = unsafe { GetSystemDirectoryW(Some(&mut buffer[..])) };
+        if length == 0 {
+            return Err(BindError::SystemDll {
+                dll: dll.to_owned(),
+                code: last_error(),
+            });
         }
+        let length = length as usize;
+        if length < buffer.len() {
+            let directory = String::from_utf16_lossy(&buffer[..length]);
+            return Ok(format!("{directory}\\{dll}"));
+        }
+        // `length` is the required size including the NUL, so this buffer fits the next call; the loop repeats only if
+        // the directory changed between the two calls.
+        buffer.resize(length + 1, 0);
     }
-    let directory = String::from_utf16_lossy(&buffer[..length as usize]);
-    Ok(format!("{directory}\\{dll}"))
 }
 
 /// A file name with no directory part, so it can only name a file directly inside System32.
@@ -303,6 +311,50 @@ mod tests {
         // SAFETY: `image.base` is the start of the mapped image, never released; the first two bytes are the DOS magic.
         let magic = unsafe { std::slice::from_raw_parts(image.base as usize as *const u8, 2) };
         assert_eq!(magic, b"MZ");
+    }
+
+    #[test]
+    fn an_iat_at_rva_zero_is_rejected_even_when_size_of_headers_is_zero() {
+        let sink = sink();
+        let mut bytes = delay_import_image(0);
+        // `emax-pe` leaves `SizeOfHeaders` unvalidated on purpose, so a zero must not be able to put RVA 0 "past the
+        // headers": the guard has to hold with the field at its most hostile value.
+        put(&mut bytes, OPTIONAL + 60, &0u32.to_le_bytes());
+        let pe = PeImage::parse(&bytes).expect("the hostile fixture parses");
+        assert_eq!(
+            pe.headers().size_of_headers,
+            0,
+            "the fixture is the shape of the defect"
+        );
+        assert_eq!(
+            pe.delay_imports().expect("delay imports parse")[0]
+                .iat_rva
+                .0,
+            0,
+            "the descriptor reports its address table at RVA 0"
+        );
+        let image = map(&pe, true).expect("the fixture maps elsewhere");
+        // With `SizeOfHeaders` zero `map` copies no header bytes, so the mapping starts with the zero fill rather than
+        // `MZ`; what has to hold is that binding writes nothing there. Snapshot the first eight bytes after `map`.
+        // SAFETY: `image.base` is the start of a mapping that is never released, and eight bytes of it are committed.
+        let before = unsafe { std::ptr::read_unaligned(image.base as *const [u8; 8]) };
+
+        let error = bind_imports(&pe, &image, sink)
+            .expect_err("an address table at RVA 0 cannot be written");
+
+        assert!(
+            matches!(error, BindError::IatOutOfRange { rva: 0 }),
+            "{error:?}"
+        );
+        assert!(sink.events().is_empty(), "nothing was bound");
+        // SAFETY: as above; the failed bind must have left the mapping exactly as `map` did.
+        let after = unsafe { std::ptr::read_unaligned(image.base as *const [u8; 8]) };
+        assert_eq!(after, before, "the DOS header region is untouched");
+        assert_ne!(
+            u64::from_le_bytes(after),
+            emax_hle::kernelx::VirtualAlloc as *const () as usize as u64,
+            "the address that would have been written is not there"
+        );
     }
 
     #[test]
@@ -417,14 +469,49 @@ mod tests {
     }
 
     #[test]
+    fn a_name_that_could_leave_system32_is_not_a_bare_file_name() {
+        // The guard's own predicate, one case per escape class. Testing `system_export` cannot prove this: every bad
+        // name also fails to load, so that test would pass with the guard deleted (`if false` instead of
+        // `if !is_bare_file_name(dll)`).
+        for escape in [
+            "..",                    // parent directory
+            ".",                     // current directory
+            "",                      // no name at all
+            r"..\emax-no-such.dll",  // relative escape
+            r"C:\x.dll",             // absolute / drive-qualified
+            r"\\server\share\x.dll", // UNC
+            "a/b.dll",               // forward-slash relative
+            "C:x.dll",               // drive-relative: no separator, but a colon
+            "x.dll:stream",          // alternate data stream
+        ] {
+            assert!(
+                !is_bare_file_name(escape),
+                "{escape:?} must not be accepted as a bare file name"
+            );
+        }
+        // A plain name, with and without the suffix, is accepted, and so is a name whose dots are not a whole parent or
+        // current component.
+        for accepted in ["xaudio2_9.dll", "kernel32.dll", "x.y.dll", "...", "a..b"] {
+            assert!(
+                is_bare_file_name(accepted),
+                "{accepted:?} is a bare file name"
+            );
+        }
+    }
+
+    #[test]
     fn a_name_that_could_leave_system32_is_never_loaded() {
+        // The guard at the entry point: every escape class yields "unavailable" without attempting a load.
         for name in [
             "..",
             ".",
             "",
             r"..\emax-no-such.dll",
-            "C:\\x.dll",
+            r"C:\x.dll",
+            r"\\server\share\x.dll",
             "a/b.dll",
+            "C:x.dll",
+            "x.dll:stream",
         ] {
             assert_eq!(
                 system_export(name, "XAudio2Create").expect("a bad name is not an error"),
@@ -432,6 +519,57 @@ mod tests {
                 "{name:?}"
             );
         }
+    }
+
+    #[test]
+    fn system32_path_names_a_directory_that_exists() {
+        // The successful path of the loop, and the only assertion that the result is usable: `GetSystemDirectoryW`
+        // reported it, so it must exist and be absolute.
+        let path = system32_path("kernel32.dll").expect("naming System32 succeeds");
+
+        assert!(path.ends_with(r"\kernel32.dll"), "{path}");
+        let directory = std::path::Path::new(&path)
+            .parent()
+            .expect("the path has a parent");
+        assert!(directory.is_absolute(), "{path}");
+        assert!(directory.is_dir(), "{path}");
+    }
+
+    #[test]
+    fn a_traversal_that_would_reach_a_real_dll_is_still_rejected() {
+        // The entry-point guard's teeth. `..\..\Windows\System32\kernel32.dll` is a relative name that, joined to
+        // System32, reaches the real kernel32 on a default layout: bypassing `is_bare_file_name` would load it and
+        // return an address, so this assertion is what the deletion of the guard breaks. On an install with a
+        // non-default layout the raw load below fails and there is nothing to prove; the predicate test still covers
+        // the class.
+        let traversal = r"..\..\Windows\System32\kernel32.dll";
+        if load_without_the_guard(traversal, "GetCurrentProcessId").is_none() {
+            return;
+        }
+
+        assert_eq!(
+            system_export(traversal, "GetCurrentProcessId")
+                .expect("a rejected name is not an error"),
+            None,
+            "the guard rejects a name that would otherwise load"
+        );
+    }
+
+    /// What `system_export` would do with `dll` if `is_bare_file_name` did not stand in its way: the same System32
+    /// path, the same load, the same symbol lookup, with no guard. Test-only, so a test can prove the guard is what
+    /// rejects a name rather than a failed load.
+    fn load_without_the_guard(dll: &str, symbol: &str) -> Option<u64> {
+        let path = system32_path(dll).ok()?;
+        let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: `wide` is NUL-terminated and outlives the call; the flag keeps the search to System32.
+        let module =
+            unsafe { LoadLibraryExW(PCWSTR(wide.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+                .ok()?;
+        let mut name = symbol.as_bytes().to_vec();
+        name.push(0);
+        // SAFETY: `module` is a live handle and `name` is NUL-terminated and outlives the call.
+        let address = unsafe { GetProcAddress(module, PCSTR(name.as_ptr())) };
+        address.map(|address| address as usize as u64)
     }
 
     #[test]

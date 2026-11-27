@@ -27,8 +27,9 @@ pub enum LoaderError {
 pub enum BindError {
     /// The import or delay-import table does not parse.
     ImportTable(PeError),
-    /// Loading the system DLL named `dll` failed (`code` is the Win32 error). A missing DLL or symbol is a reported
-    /// stub, so this is a load failure no stub can paper over — naming System32 itself failed.
+    /// Naming the PC's System32 directory failed while resolving a system DLL, so `dll` could not even be looked for
+    /// there (`code` is that call's Win32 error). A missing DLL or symbol is not this: it binds a reported stub, so
+    /// this is the one passthrough failure no stub can paper over.
     SystemDll { dll: String, code: i32 },
     /// Reserving or protecting the thunk page failed (`code` is the Win32 error). Never a size limit: the page is
     /// sized from the thunks it must hold.
@@ -77,9 +78,10 @@ impl fmt::Display for BindError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ImportTable(error) => write!(f, "cannot list the import table: {error}"),
-            Self::SystemDll { dll, code } => {
-                write!(f, "cannot load {dll} (Win32 error {code})")
-            }
+            Self::SystemDll { dll, code } => write!(
+                f,
+                "cannot name the System32 directory to look for {dll} (Win32 error {code})"
+            ),
             Self::ThunkPage(code) => {
                 write!(f, "cannot build the thunk page (Win32 error {code})")
             }
@@ -232,6 +234,14 @@ mod tests {
         };
         assert!(dll.to_string().contains("xaudio2_9.dll"), "{dll}");
         assert!(dll.to_string().contains("126"), "{dll}");
+        assert!(
+            dll.to_string().contains("System32"),
+            "the message says what failed (naming System32), not that the DLL is missing: {dll}"
+        );
+        assert!(
+            !dll.to_string().starts_with("cannot load"),
+            "a missing DLL is a reported stub, so this message must not read as a load failure: {dll}"
+        );
         let page = BindError::ThunkPage(8);
         assert!(page.to_string().contains('8'), "{page}");
         assert!(
