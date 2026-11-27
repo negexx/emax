@@ -1,6 +1,6 @@
 # Track C — shader compiler v1 — design
 
-**Status:** draft, awaiting approval · **Date:** 27/11/2026
+**Status:** approved by the user 27/11/2026 · **Date:** 27/11/2026
 **Roadmap:** phase 1, track C (`docs/superpowers/specs/2026-11-26-phase1-scope-and-slice-a1-design.md`); rules `.claude/rules/shader-compiler.md`; ADR 0002, ADR 0004.
 
 ## Intent
@@ -102,4 +102,4 @@ Source: `github.com/fxceless/victory-fork` (GPL-3.0-or-later), crate `crates/vic
 3. **Binding in C3 — *my call*.** Buffers use ADR 0003's real scheme from the start (window = high 32 bits of the address, offset = low 32 bits, `ByteAddressBuffer` from the descriptor heap), so C5 extends rather than replaces it. User SGPRs arrive as root constants in C3; that part is explicitly temporary until track B defines the console root-signature mapping.
 4. **Zlib for the container parser.** The container parser moves out of C2 into **C2b**, which follows the formats track's inflate slice. C2 is the IR built from encoder-written programs. (How inflate is provided is decided in the `emax-formats` design.)
 5. **Oracle independence — *my call*.** The oracle's instruction semantics are a separate module written from AMD's ISA text; the lowering may not share code or tables with it. A core set of instructions also gets hand-computed expected values, and VIctory's VALU test cases with explicit expected values are reused as ground truth.
-6. **AMD ISA XML licence — open, the user's decision.** None of AMD's pages states a licence for the XML spec files. The MIT licence found covers only the `isa_spec_manager` tool. No checksum is published, and the download URL is unversioned ("latest").
+6. **AMD ISA XML licence — decided by the user (27/11/2026): commit the generated decoder.** None of AMD's pages states a licence for the XML spec files (the MIT licence found covers only the `isa_spec_manager` tool), no checksum is published, and the download URL is unversioned ("latest"). The user accepted that gray area: `crates/emax-shader/src/generated/isa.rs` is committed; the XML itself is not. The zip is pinned by our own SHA-256 in `xtask/sdk-pins.txt`; when AMD replaces it, the pin fails and is re-pinned deliberately. CI checks the committed file matches the generator's output for the pinned XML.
