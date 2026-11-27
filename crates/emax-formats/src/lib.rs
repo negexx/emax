@@ -1,4 +1,4 @@
-//! Console hardware data formats: zlib/BCPack decompression, texture tiling, XMA2.
+//! Console hardware data formats: zlib/BCPack decompression, texture detiling, XMA2.
 #![deny(unsafe_op_in_unsafe_fn)]
 #![forbid(unsafe_code)]
 

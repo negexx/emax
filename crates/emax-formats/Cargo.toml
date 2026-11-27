@@ -1,6 +1,6 @@
 [package]
 name = "emax-formats"
-description = "Console hardware data formats: zlib/BCPack decompression, texture tiling, XMA2."
+description = "Console hardware data formats: zlib/BCPack decompression, texture detiling, XMA2."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

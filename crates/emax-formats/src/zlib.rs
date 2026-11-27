@@ -57,9 +57,10 @@ impl Inflater {
     /// Decompress as much of `input` into `out` as both allow.
     ///
     /// An `Err` means the stream is corrupt, and bytes this call already wrote into `out` are not
-    /// reported to the caller. With an empty `out`, or `feed(&[], out)` on an unfinished stream, the
-    /// call makes no progress and reports `{0, 0, false}`; once the stream has ended every call
-    /// reports `{0, 0, true}`.
+    /// reported to the caller. With an empty `out` the call makes no progress and reports
+    /// `{0, 0, false}`; once the stream has ended every call reports `{0, 0, true}`. An empty
+    /// `input` with room in `out` still drains output `zlib-rs` has already buffered, which the
+    /// over-length probe relies on.
     pub fn feed(&mut self, input: &[u8], out: &mut [u8]) -> Result<Progress, InflateError> {
         if self.finished {
             return Ok(Progress {
@@ -83,6 +84,8 @@ impl Inflater {
         let status = self
             .inflate
             .decompress(input, out, InflateFlush::NoFlush)
+            // Every `InflateError` variant is a data error here: the window is already allocated
+            // by `Inflate::new`, and `NeedDict`/`StreamError` are unreachable at `decompress`.
             .map_err(|_| InflateError::Corrupt {
                 at: self.inflate.total_in(),
             })?;
@@ -182,8 +185,9 @@ fn probe_for_extra_output(
     if progress.finished {
         Ok(output)
     } else {
-        // Input remains but the inflater still needs more to make progress: `zlib-rs` only
-        // reports this for a stream that has not ended, so the input was exhausted.
+        // The buffer is exactly `expected_len` and the stream has not reported `StreamEnd`; one
+        // probe byte distinguishes `StreamEnd` (exact length), a produced byte (`TooLong`), and a
+        // stall (`Truncated`).
         Err(InflateError::Truncated)
     }
 }
@@ -495,6 +499,37 @@ mod tests {
                 produced: 0,
                 finished: true,
             })
+        );
+    }
+
+    #[test]
+    fn an_empty_input_buffer_drains_buffered_output() {
+        let data = repeated_motif(64 * 1024);
+        let stream = zlib_stream(&data, 6);
+        let one_shot = inflate_exact(&stream, data.len()).expect("the stream is valid");
+
+        let mut inflater = Inflater::new(Wrapping::Zlib);
+        let mut first = [0u8; 64];
+        let first_progress = inflater
+            .feed(&stream, &mut first)
+            .expect("the stream is valid");
+        assert!(first_progress.consumed > 0, "the first feed consumes input");
+        assert!(!first_progress.finished);
+        assert_eq!(first_progress.produced, first.len());
+
+        let mut drained = vec![0u8; data.len()];
+        let progress = inflater
+            .feed(&[], &mut drained)
+            .expect("the stream is valid");
+        assert_eq!(progress.consumed, 0, "there is no input to consume");
+        assert!(!progress.finished);
+        assert!(
+            progress.produced > 0,
+            "zlib-rs keeps decoded output buffered between calls"
+        );
+        assert_eq!(
+            &drained[..progress.produced],
+            &one_shot[first.len()..first.len() + progress.produced]
         );
     }
 
