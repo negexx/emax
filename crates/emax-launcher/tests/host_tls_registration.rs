@@ -2,17 +2,23 @@
 //! `forward_tls_callback`, so a build that drops the `.CRT$XLB` registration silently stops forwarding thread attach
 //! and detach to the title.
 //!
-//! Rust std contributes a `.CRT$XLB` entry of its own (the thread-local destructor guard), so "the image has some TLS
-//! callback" stays true with the registration deleted (confirmed by deleting it: the directory still listed one, std's).
-//! The host therefore exports `emax_host_tls_callback`, and this test requires that *that* address is in the callback
-//! list *and* that std's entry still follows it before the null terminator: an array that ends with our own `None`
-//! would stop the list here and std's callback would never run.
+//! Whether Rust std contributes a `.CRT$XLB` entry of its own (the thread-local destructor guard) depends on the
+//! toolchain: rustc 1.96 links one into every binary, rustc 1.100 links none. Where std does, "the image has some TLS
+//! callback" stays true with the registration deleted (confirmed on 1.96 by deleting it: the directory still listed
+//! std's). The host therefore exports `emax_host_tls_callback`, and this test requires that *that* address is in the
+//! callback list *and* that the list holds every callback this toolchain's std contributes: an array that ended with
+//! our own `None` would stop the list early and std's callback would never run. What std contributes is read from
+//! `emax-launcher`, which the same toolchain links against the same std without any registration of ours, rather
+//! than assumed.
 #![allow(clippy::expect_used)]
 
 use emax_pe::{DirectoryIndex, PeImage, Rva};
 
 /// The host binary this package builds.
 const HOST: &str = env!("CARGO_BIN_EXE_emax-host");
+/// The launcher binary: same package, same toolchain and std, and no `.CRT$XLB` registration of its own, so its TLS
+/// callbacks are exactly what std contributes.
+const LAUNCHER: &str = env!("CARGO_BIN_EXE_emax-launcher");
 
 /// `IMAGE_SCN_MEM_EXECUTE` (`winnt.h`).
 const MEM_EXECUTE: u32 = 0x2000_0000;
@@ -32,9 +38,12 @@ fn the_host_registers_a_tls_callback_in_executable_code() {
     let base = pe.headers().image_base;
     let callback = base + u64::from(callback_rva);
 
-    assert!(
-        tls.callbacks.len() >= 2,
-        "the list ends before std's own TLS callback, so std's thread-local destructor guard would never run: {:x?}",
+    let std_callbacks = std_tls_callback_count();
+    assert_eq!(
+        tls.callbacks.len(),
+        std_callbacks + 1,
+        "the host's list must hold its own callback plus the {std_callbacks} std contributes with this toolchain; \
+         a shorter list ends before std's, so std's thread-local destructor guard would never run: {:x?}",
         tls.callbacks
     );
     assert!(
@@ -46,6 +55,16 @@ fn the_host_registers_a_tls_callback_in_executable_code() {
         let rva = u32::try_from(entry - base).expect("a callback at or above the image base");
         assert_executable(&pe, rva);
     }
+}
+
+/// How many TLS callbacks std contributes to a binary this toolchain links: the launcher's whole list, since the
+/// launcher registers none of its own.
+fn std_tls_callback_count() -> usize {
+    let bytes = std::fs::read(LAUNCHER).expect("read the built launcher image");
+    let pe = PeImage::parse(&bytes).expect("the launcher is a PE image");
+    pe.tls()
+        .expect("the launcher's TLS directory parses")
+        .map_or(0, |tls| tls.callbacks.len())
 }
 
 /// The RVA of a named export, read from the export directory's name, ordinal and function tables.
