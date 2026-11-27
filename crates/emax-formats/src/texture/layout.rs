@@ -1,0 +1,860 @@
+// Ported from VIctory (github.com/fxceless/victory-fork, GPL-3.0-or-later), crates/victory-formats/src/texture.rs @ 4c60466140f4, with changes and tests from github.com/Belobug/VIctory-Belobug-AMD @ 4eb6cfdf9e61 (379f4e733d, f4a7ae21ad, 8f08131364). Changes: typed errors, checked size arithmetic, and the pipe configuration and pipe-bank XOR inputs; addressing and copies move to later modules.
+
+//! Texture layouts of the console GPU (RDNA2, GFX10.3): a texture's size and
+//! alignment, where each mip and array slice starts, and the mip tail.
+//!
+//! Units: an element is a texel, or a 4x4 block of a block-compressed
+//! format. Mips of one array slice (or one depth slab of a thick 3D texture)
+//! are stored together, smallest first: the mip tail (the small mips sharing
+//! one block) at offset 0, mip 0 last.
+//!
+//! The algorithm follows AMD's address library (addrlib), as shipped in Mesa
+//! under `src/amd/addrlib`: block dimensions, mip placement and mip tails
+//! from `gfx10addrlib.cpp` and `addrlib2.cpp`
+//! (`ComputeSurfaceInfoMacroTiled`, `ComputeThinBlockDimension`,
+//! `GetMipTailDim`, `GetMaxNumMipsInTail`, `HwlComputeSurfaceInfoLinear`).
+//! addrlib carries this notice:
+//!
+//! Copyright (C) 2007-2026 Advanced Micro Devices, Inc. All rights reserved.
+//! SPDX-License-Identifier: MIT
+//!
+//! Permission is hereby granted, free of charge, to any person obtaining a
+//! copy of this software and associated documentation files (the
+//! "Software"), to deal in the Software without restriction, including
+//! without limitation the rights to use, copy, modify, merge, publish,
+//! distribute, sublicense, and/or sell copies of the Software, and to permit
+//! persons to whom the Software is furnished to do so, subject to the
+//! following conditions: the above copyright notice and this permission
+//! notice shall be included in all copies or substantial portions of the
+//! Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+//! EXPRESS OR IMPLIED.
+
+use crate::error::TextureError;
+use crate::texture::patterns::CONFIGS;
+
+/// A swizzle mode, by its hardware number (addrlib's `ADDR_SW_*` order).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Swizzle(pub u32);
+
+impl Swizzle {
+    pub const LINEAR: Swizzle = Swizzle(0);
+    pub const SW_256B_S: Swizzle = Swizzle(1);
+    pub const SW_256B_D: Swizzle = Swizzle(2);
+    pub const SW_4KB_S: Swizzle = Swizzle(5);
+    pub const SW_4KB_D: Swizzle = Swizzle(6);
+    pub const SW_64KB_S: Swizzle = Swizzle(9);
+    pub const SW_64KB_D: Swizzle = Swizzle(10);
+    pub const SW_64KB_S_T: Swizzle = Swizzle(17);
+    pub const SW_64KB_D_T: Swizzle = Swizzle(18);
+    pub const SW_4KB_S_X: Swizzle = Swizzle(21);
+    pub const SW_4KB_D_X: Swizzle = Swizzle(22);
+    pub const SW_4KB_R_X: Swizzle = Swizzle(23);
+    pub const SW_64KB_Z_X: Swizzle = Swizzle(24);
+    pub const SW_64KB_S_X: Swizzle = Swizzle(25);
+    pub const SW_64KB_D_X: Swizzle = Swizzle(26);
+    pub const SW_64KB_R_X: Swizzle = Swizzle(27);
+
+    /// log2 of the block size in bytes (0 for linear); `None` for modes
+    /// GFX10 does not have.
+    pub fn block_log2(self) -> Option<u32> {
+        Some(match self.0 {
+            0 => 0,
+            1 | 2 => 8,
+            5 | 6 | 21..=23 => 12,
+            9 | 10 | 17 | 18 | 24..=27 => 16,
+            _ => return None,
+        })
+    }
+
+    fn standard(self) -> bool {
+        matches!(self.0, 1 | 5 | 9 | 17 | 21 | 25)
+    }
+
+    fn display(self) -> bool {
+        matches!(self.0, 2 | 6 | 10 | 18 | 22 | 26)
+    }
+
+    fn z_order(self) -> bool {
+        self.0 == 24
+    }
+
+    /// Pipe and bank XOR modes (`_T`, `_X`): their addresses depend on the
+    /// GPU's pipe configuration.
+    pub fn is_xor(self) -> bool {
+        matches!(self.0, 17 | 18 | 21..=27)
+    }
+}
+
+/// The dimension of a texture's coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dimension {
+    Tex1d,
+    Tex2d,
+    Tex3d,
+}
+
+/// The GPU's pipe and packer counts, by log2, as the XOR modes' swizzle rows
+/// need them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PipeConfig {
+    pub pipes_log2: u8,
+    pub packers_log2: u8,
+}
+
+impl PipeConfig {
+    /// 32 pipes and 8 packers, reported by XCL, unverified in emax until A5.
+    pub const SERIES_X: PipeConfig = PipeConfig {
+        pipes_log2: 5,
+        packers_log2: 3,
+    };
+
+    /// 8 pipes and 4 packers, reported by XCL, unverified in emax until A5.
+    pub const SERIES_S: PipeConfig = PipeConfig {
+        pipes_log2: 3,
+        packers_log2: 2,
+    };
+}
+
+/// One plane of a texture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Desc {
+    pub dimension: Dimension,
+    /// In texels.
+    pub width: u32,
+    pub height: u32,
+    /// Depth of a 3D texture, else the array size.
+    pub depth: u32,
+    pub mips: u32,
+    /// 1, 2, 4, 8 or 16.
+    pub element_bytes: u32,
+    /// Texels per element side: 1, or 4 for block compression.
+    pub block: u32,
+    pub samples: u32,
+    pub swizzle: Swizzle,
+    /// The GPU's pipe and packer counts; read only by XOR modes.
+    pub pipe: PipeConfig,
+    /// XORed into the in-block offset; 0 outside XOR modes.
+    pub pipe_bank_xor: u32,
+}
+
+/// Elements along one side of mip `mip`, as data and copies see it: texels
+/// halve rounding down (to at least 1), then round up to whole elements.
+fn dim(texels: u32, mip: u32, block: u32) -> u32 {
+    (texels >> mip).max(1).div_ceil(block)
+}
+
+/// Elements along one side of mip `mip` for placement (padding, tail,
+/// offsets): addrlib halves mip 0's elements rounding up, which can be one
+/// more than [`dim`] for odd sizes.
+fn padded_dim(texels: u32, mip: u32, block: u32) -> u32 {
+    texels.max(1).div_ceil(block).div_ceil(1 << mip)
+}
+
+/// Where one mip lives inside a slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mip {
+    /// Size in elements (depth 1 unless the texture is 3D).
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    /// Padded size in elements: whole blocks, or the tail's share of one.
+    pub pitch: u32,
+    pub rows: u32,
+    pub depth_pitch: u32,
+    /// Byte offset of its first block in the slice (0 in the tail).
+    pub offset: u64,
+    /// In the mip tail: byte offset inside the tail block and the element
+    /// position the mip starts at.
+    pub tail: Option<Tail>,
+}
+
+/// A mip's placement inside the shared tail block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tail {
+    pub offset: u32,
+    pub x: u32,
+    pub y: u32,
+}
+
+/// A texture's size, alignment, slices and per-mip placement.
+#[allow(clippy::manual_non_exhaustive)] // `tables` is a placeholder until the address core names its type
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Layout {
+    pub desc: Desc,
+    /// Block dimensions in elements (linear: the pitch alignment, 1, 1).
+    pub block: [u32; 3],
+    /// 3D blocks span `block[2]` depth slices (GFX10 3D `S` and `D` modes).
+    pub thick: bool,
+    /// Array slices, depth slabs of `block[2]` slices (thick), or depth
+    /// slices (thin and linear 3D).
+    pub slices: u32,
+    /// Bytes of one slice: its whole mip chain.
+    pub slice_size: u64,
+    pub size: u64,
+    pub alignment: u64,
+    /// The first mip in the tail; `mips.len()` without one.
+    pub first_tail_mip: u32,
+    pub mips: Vec<Mip>,
+    /// The address tables of the swizzle mode; a placeholder the address
+    /// core replaces with its own type.
+    #[allow(clippy::manual_non_exhaustive)]
+    pub(crate) tables: (),
+}
+
+const MAX_MIPS: u32 = 16;
+
+/// The largest width, height and depth (or array size) accepted, in texels.
+/// GFX10's image descriptors hold at most 16384 texels per side, so no
+/// texture the GPU can use is refused. The bound also keeps every size
+/// computed below within `u64` (and its `u32` steps), which unchecked
+/// values from a title would otherwise overflow.
+const MAX_EXTENT: u32 = 1 << 14;
+
+/// 256-byte micro tile dimensions by log2 element size, 2D and 3D.
+const BLOCK_256_2D: [[u32; 2]; 5] = [[16, 16], [16, 8], [8, 8], [8, 4], [4, 4]];
+const BLOCK_256_3D: [[u32; 3]; 5] = [[8, 4, 8], [4, 4, 8], [4, 4, 4], [4, 2, 4], [2, 2, 4]];
+const BLOCK_1K_3D: [[u32; 3]; 5] = [[16, 8, 8], [8, 8, 8], [8, 8, 4], [8, 4, 4], [4, 4, 4]];
+
+impl Layout {
+    /// Validate `desc` and lay it out, or say why it is not a texture.
+    pub fn new(desc: &Desc) -> Result<Layout, TextureError> {
+        let d = *desc;
+        let block_log2 = d
+            .swizzle
+            .block_log2()
+            .ok_or(TextureError::UnknownSwizzle { mode: d.swizzle.0 })?;
+        if !(1..=MAX_EXTENT).contains(&d.width)
+            || !(1..=MAX_EXTENT).contains(&d.height)
+            || !(1..=MAX_EXTENT).contains(&d.depth)
+        {
+            return Err(TextureError::ExtentOutOfRange {
+                width: d.width,
+                height: d.height,
+                depth: d.depth,
+            });
+        }
+        if !(1..=MAX_MIPS).contains(&d.mips) {
+            return Err(TextureError::BadMipCount { mips: d.mips });
+        }
+        if !d.element_bytes.is_power_of_two() || d.element_bytes > 16 || !matches!(d.block, 1 | 4) {
+            return Err(TextureError::BadElement {
+                element_bytes: d.element_bytes,
+                block: d.block,
+            });
+        }
+        let sampled = d.samples == 1
+            || (d.dimension == Dimension::Tex2d && d.mips == 1 && d.swizzle != Swizzle::LINEAR);
+        if !d.samples.is_power_of_two() || d.samples > 8 || !sampled {
+            return Err(TextureError::BadSamples { samples: d.samples });
+        }
+        let mode_not_for_dimension = match d.dimension {
+            Dimension::Tex1d => d.swizzle != Swizzle::LINEAR || d.height != 1,
+            Dimension::Tex2d => false,
+            Dimension::Tex3d => !matches!(d.swizzle.0, 0 | 5 | 9 | 17 | 21 | 24..=27),
+        };
+        if mode_not_for_dimension {
+            return Err(TextureError::ModeNotForDimension {
+                mode: d.swizzle.0,
+                dimension: d.dimension,
+            });
+        }
+        if d.swizzle.is_xor() {
+            if !CONFIGS.contains(&(d.pipe.pipes_log2, d.pipe.packers_log2)) {
+                return Err(TextureError::UnknownPipeConfig {
+                    pipes_log2: d.pipe.pipes_log2,
+                    packers_log2: d.pipe.packers_log2,
+                });
+            }
+            // `pipe_bank_xor` bytes are XORed into the in-block offset, which
+            // addrlib shifts by the 256-byte pipe interleave: a multiple of
+            // 256 below the block.
+            let bank = u64::from(d.pipe_bank_xor);
+            if bank >= 1u64 << block_log2 || bank % 256 != 0 {
+                return Err(TextureError::BadPipeBankXor {
+                    value: d.pipe_bank_xor,
+                });
+            }
+        } else if d.pipe_bank_xor != 0 {
+            return Err(TextureError::BadPipeBankXor {
+                value: d.pipe_bank_xor,
+            });
+        }
+        if block_log2 == 0 {
+            Self::linear(d)
+        } else {
+            Self::tiled(d, block_log2)
+        }
+    }
+
+    /// `HwlComputeSurfaceInfoLinear`: rows aligned to 256 bytes, mips packed
+    /// smallest first, a 3D texture's depth slices each hold the chain.
+    fn linear(d: Desc) -> Result<Layout, TextureError> {
+        let bpe = u64::from(d.element_bytes);
+        let align = 256 / d.element_bytes;
+        let three_d = d.dimension == Dimension::Tex3d;
+        // `d.mips <= MAX_MIPS` by validation, so the allocation is bounded.
+        let mut mips = Vec::with_capacity(d.mips as usize);
+        let mut offset = 0u64;
+        for i in (0..d.mips).rev() {
+            // `i < mips <= 16`, width and height are at most 16384 and the
+            // alignment at most 256, so these steps stay within `u32`.
+            let h = padded_dim(d.height, i, d.block);
+            let pitch = padded_dim(d.width, i, d.block).next_multiple_of(align);
+            mips.push(Mip {
+                width: dim(d.width, i, d.block),
+                height: dim(d.height, i, d.block),
+                depth: if three_d { dim(d.depth, i, 1) } else { 1 },
+                pitch,
+                rows: h,
+                depth_pitch: if three_d { d.depth } else { 1 },
+                offset,
+                tail: None,
+            });
+            // A chain is at most 16 mips of 16384 x 16384 16-byte elements,
+            // so it fits `u64` many times over; checked anyway.
+            let mip_bytes = u64::from(pitch)
+                .checked_mul(u64::from(h))
+                .and_then(|bytes| bytes.checked_mul(bpe))
+                .ok_or(TextureError::PitchOverflow)?;
+            offset = offset
+                .checked_add(mip_bytes)
+                .ok_or(TextureError::PitchOverflow)?;
+        }
+        mips.reverse();
+        let size = offset
+            .checked_mul(u64::from(d.depth))
+            .ok_or(TextureError::PitchOverflow)?;
+        Ok(Layout {
+            desc: d,
+            block: [align, 1, 1],
+            thick: false,
+            slices: d.depth,
+            slice_size: offset,
+            size,
+            alignment: 256,
+            first_tail_mip: d.mips,
+            mips,
+            tables: (),
+        })
+    }
+
+    fn tiled(d: Desc, block_log2: u32) -> Result<Layout, TextureError> {
+        let element_log2 = d.element_bytes.trailing_zeros();
+        let bpe = u64::from(d.element_bytes);
+        let block_bytes = 1u64 << block_log2;
+        let three_d = d.dimension == Dimension::Tex3d;
+        let thick = three_d && (d.swizzle.standard() || d.swizzle.display());
+        let block = if thick {
+            // ComputeThickBlockDimension. A thick mode has a 4 KiB or 64 KiB
+            // block, so `block_log2 - 10` cannot underflow.
+            let amp = (block_log2 - 10) / 3;
+            let rest = (block_log2 - 10) % 3;
+            // `element_log2 <= 4` by validation, so the row exists.
+            let b = BLOCK_1K_3D[element_log2 as usize];
+            [
+                b[0] << amp,
+                b[1] << (amp + rest / 2),
+                b[2] << (amp + u32::from(rest != 0)),
+            ]
+        } else {
+            // ComputeThinBlockDimension. `element_log2 <= 4`,
+            // `samples_log2 <= 3` and `block_log2 >= 8`, so the shift below
+            // is at least 1 and both shifted widths stay within `u32`.
+            let samples_log2 = d.samples.trailing_zeros();
+            let elements_log2 = block_log2 - element_log2 - samples_log2;
+            let wide = samples_log2 & 1 == 0 || block_log2 & 1 != 0;
+            let w = (elements_log2 + u32::from(wide)) / 2;
+            [1 << w, 1 << (elements_log2 - w), 1]
+        };
+        // The padded depth stays within `u32`: 16384 plus at most 31.
+        let slices = d.depth.next_multiple_of(block[2]);
+        // Mip depths placed by a thick layout (thin ones store depth as
+        // slices).
+        let mip_depth = |i: u32| if thick { padded_dim(d.depth, i, 1) } else { 1 };
+        let depth_of = |i: u32| if three_d { dim(d.depth, i, 1) } else { 1 };
+        let width = |i| dim(d.width, i, d.block);
+        let height = |i| dim(d.height, i, d.block);
+        let padded = |i| {
+            (
+                padded_dim(d.width, i, d.block),
+                padded_dim(d.height, i, d.block),
+            )
+        };
+        // `d.mips <= MAX_MIPS` by validation, so the allocation is bounded.
+        let mut mips = Vec::with_capacity(d.mips as usize);
+        let mut first_tail_mip = d.mips;
+        let mut slice_size = 0u64;
+        if d.mips == 1 {
+            let mip_width = width(0);
+            let mip_height = height(0);
+            let pitch = mip_width.next_multiple_of(block[0]);
+            let rows = mip_height.next_multiple_of(block[1]);
+            // At most 16384 x 16384 16-byte elements with 8 samples, checked.
+            slice_size = u64::from(pitch)
+                .checked_mul(u64::from(rows))
+                .and_then(|bytes| bytes.checked_mul(bpe))
+                .and_then(|bytes| bytes.checked_mul(u64::from(d.samples)))
+                .ok_or(TextureError::PitchOverflow)?;
+            mips.push(Mip {
+                width: mip_width,
+                height: mip_height,
+                depth: depth_of(0),
+                pitch,
+                rows,
+                depth_pitch: if three_d { slices } else { 1 },
+                offset: 0,
+                tail: None,
+            });
+        } else {
+            // GetMipTailDim: the largest mip the tail takes.
+            let mut tail_max = block;
+            if thick {
+                match block_log2 % 3 {
+                    0 => tail_max[1] >>= 1,
+                    1 => tail_max[0] >>= 1,
+                    _ => tail_max[2] >>= 1,
+                }
+            } else {
+                tail_max[0] >>= 1;
+            }
+            // GetMaxNumMipsInTail; 256-byte blocks have no tail
+            // (`ComputeSurfaceInfoMicroTiled`).
+            let effective = if thick {
+                block_log2 - (block_log2 - 8) / 3
+            } else {
+                block_log2
+            };
+            let max_in_tail = match effective {
+                8 => 0,
+                9..=11 => 1 + (1 << (effective - 9)),
+                _ => effective - 4,
+            };
+            // dsMipmapHtileFix: 8- and 16-bit depth enter the tail as 32-bit.
+            let mut fixed = tail_max;
+            if d.swizzle.z_order() && element_log2 <= 1 {
+                // `element_log2 <= 1`, so this indexes the first two rows.
+                let b = BLOCK_256_2D[element_log2 as usize];
+                fixed[0] /= b[0] / BLOCK_256_2D[2][0];
+                fixed[1] /= b[1] / BLOCK_256_2D[2][1];
+            }
+            let mut sizes = Vec::with_capacity(d.mips as usize);
+            for i in 0..d.mips {
+                let (w, h) = padded(i);
+                if w <= fixed[0] && h <= fixed[1] && d.mips - i <= max_in_tail {
+                    first_tail_mip = i;
+                    slice_size = slice_size
+                        .checked_add(block_bytes / u64::from(block[2]))
+                        .ok_or(TextureError::PitchOverflow)?;
+                    break;
+                }
+                // Padded sides are at most 16384 + 31, so the next multiple
+                // of a block side stays within `u32`.
+                let pitch = w.next_multiple_of(block[0]);
+                let rows = h.next_multiple_of(block[1]);
+                let depth = mip_depth(i).next_multiple_of(block[2]);
+                let one = u64::from(pitch)
+                    .checked_mul(u64::from(rows))
+                    .and_then(|bytes| bytes.checked_mul(bpe))
+                    .ok_or(TextureError::PitchOverflow)?;
+                slice_size = slice_size
+                    .checked_add(one)
+                    .ok_or(TextureError::PitchOverflow)?;
+                sizes.push(
+                    one.checked_mul(u64::from(block[2]))
+                        .ok_or(TextureError::PitchOverflow)?,
+                );
+                mips.push(Mip {
+                    width: width(i),
+                    height: height(i),
+                    depth: depth_of(i),
+                    pitch,
+                    rows,
+                    depth_pitch: if three_d { depth } else { 1 },
+                    offset: 0,
+                    tail: None,
+                });
+            }
+            // Standard mips from the smallest up, after the tail block.
+            // `sizes` and `mips` gained one entry per non-tail mip together,
+            // so the reverse zip pairs each with its bytes.
+            let mut offset = if first_tail_mip < d.mips {
+                block_bytes
+            } else {
+                0
+            };
+            for (&size, mip) in sizes.iter().zip(mips.iter_mut()).rev() {
+                mip.offset = offset;
+                offset = offset
+                    .checked_add(size)
+                    .ok_or(TextureError::PitchOverflow)?;
+            }
+            let micro = if thick {
+                // `element_log2 <= 4` by validation, so the row exists.
+                let b = BLOCK_256_3D[element_log2 as usize];
+                [b[0], b[1]]
+            } else {
+                BLOCK_256_2D[element_log2 as usize]
+            };
+            let (mut pitch, mut rows) = (tail_max[0], tail_max[1]);
+            for i in first_tail_mip..d.mips {
+                // The tail condition caps `d.mips - first_tail_mip` at
+                // `max_in_tail`, so this subtraction cannot underflow.
+                let m = max_in_tail - 1 - (i - first_tail_mip);
+                let offset = if m > 6 { 16 << m } else { m << 8 };
+                // Address bits 8.. of the offset, odd ones x, even ones y.
+                let bits = |from: u32| (0..6).map(|b| ((offset >> (from + 2 * b)) & 1) << b).sum();
+                let (mut x, mut y): (u32, u32) = (bits(9), bits(8));
+                if block_log2 & 1 != 0 {
+                    std::mem::swap(&mut x, &mut y);
+                    if element_log2 & 1 != 0 {
+                        y = (y << 1) | (x & 1);
+                        x >>= 1;
+                    }
+                }
+                // `x` and `y` are below 64 and a micro side is at most 256.
+                mips.push(Mip {
+                    width: width(i),
+                    height: height(i),
+                    depth: depth_of(i),
+                    pitch,
+                    rows,
+                    depth_pitch: if thick {
+                        // `element_log2 <= 4` by validation, so the row exists.
+                        mip_depth(i).next_multiple_of(BLOCK_256_3D[element_log2 as usize][2])
+                    } else {
+                        1
+                    },
+                    offset: 0,
+                    tail: Some(Tail {
+                        offset,
+                        x: x * micro[0],
+                        y: y * micro[1],
+                    }),
+                });
+                pitch = (pitch >> 1).max(micro[0]);
+                rows = (rows >> 1).max(micro[1]);
+            }
+        }
+        // Thick layouts store each depth slab's chain together.
+        let slab = if thick { u64::from(block[2]) } else { 1 };
+        let slice_size = slice_size
+            .checked_mul(slab)
+            .ok_or(TextureError::PitchOverflow)?;
+        let slices = slices / block[2];
+        let size = slice_size
+            .checked_mul(u64::from(slices))
+            .ok_or(TextureError::PitchOverflow)?;
+        Ok(Layout {
+            desc: d,
+            block,
+            thick,
+            slices,
+            slice_size,
+            size,
+            alignment: block_bytes,
+            first_tail_mip,
+            mips,
+            tables: (),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn desc(w: u32, h: u32, mips: u32, bpe: u32, swizzle: Swizzle) -> Desc {
+        Desc {
+            dimension: Dimension::Tex2d,
+            width: w,
+            height: h,
+            depth: 1,
+            mips,
+            element_bytes: bpe,
+            block: 1,
+            samples: 1,
+            swizzle,
+            pipe: PipeConfig::SERIES_X,
+            pipe_bank_xor: 0,
+        }
+    }
+
+    /// Sizes past the hardware's 16384 texels per side are refused instead
+    /// of overflowing the size arithmetic (found by random-input testing).
+    #[test]
+    fn extents_past_the_hardware_limit_are_refused() {
+        for swizzle in [Swizzle::LINEAR, Swizzle::SW_64KB_D_X] {
+            let largest = Layout::new(&desc(MAX_EXTENT, MAX_EXTENT, 15, 16, swizzle)).unwrap();
+            assert!(largest.size >= u64::from(MAX_EXTENT) * u64::from(MAX_EXTENT) * 16);
+            for (w, h) in [
+                (MAX_EXTENT + 1, 1),
+                (1, MAX_EXTENT + 1),
+                (u32::MAX, u32::MAX),
+            ] {
+                assert_eq!(
+                    Layout::new(&desc(w, h, 1, 16, swizzle)),
+                    Err(TextureError::ExtentOutOfRange {
+                        width: w,
+                        height: h,
+                        depth: 1
+                    }),
+                    "{w}x{h}"
+                );
+            }
+            let mut deep = desc(1, 1, 1, 16, swizzle);
+            deep.depth = u32::MAX;
+            assert_eq!(
+                Layout::new(&deep),
+                Err(TextureError::ExtentOutOfRange {
+                    width: 1,
+                    height: 1,
+                    depth: u32::MAX
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn blocks_hold_their_size_in_elements() {
+        for log2 in [8u32, 12, 16] {
+            let swizzle = match log2 {
+                8 => Swizzle::SW_256B_S,
+                12 => Swizzle::SW_4KB_S,
+                _ => Swizzle::SW_64KB_D,
+            };
+            for e in 0..5 {
+                let l = Layout::new(&desc(1, 1, 1, 1 << e, swizzle)).unwrap();
+                let [w, h, d] = l.block;
+                assert_eq!(u64::from(w * h * d) << e, 1 << log2, "{log2} {e}");
+            }
+        }
+        // 64 KiB, 16-byte elements: 64x64 (a 256x256 BC7 texture).
+        let l = Layout::new(&desc(64, 64, 1, 16, Swizzle::SW_64KB_D)).unwrap();
+        assert_eq!(l.block, [64, 64, 1]);
+        assert_eq!((l.size, l.alignment), (65536, 65536));
+    }
+
+    /// A 256x256 BC7 chain in 64 KiB `D`: one tail block holding mips 1-8,
+    /// then mip 0; mip 1 sits at x = 32 elements, 32 KiB into the tail.
+    #[test]
+    fn mip_tail_comes_first() {
+        let l = Layout::new(&desc(64, 64, 9, 16, Swizzle::SW_64KB_D)).unwrap();
+        assert_eq!(l.first_tail_mip, 1);
+        assert_eq!(l.size, 2 * 65536);
+        assert_eq!(l.mips[0].offset, 65536);
+        assert_eq!(
+            l.mips[1].tail,
+            Some(Tail {
+                offset: 32768,
+                x: 32,
+                y: 0
+            })
+        );
+        // 4 KiB blocks hold fewer tail mips: 16x16 BC7 mips stay outside.
+        let l = Layout::new(&desc(64, 64, 9, 16, Swizzle::SW_4KB_S)).unwrap();
+        assert_eq!(l.first_tail_mip, 3);
+        assert_eq!(l.mips[2].offset, 4096);
+        assert_eq!(l.mips[1].offset, 8192);
+        assert_eq!(l.mips[0].offset, 8192 + 16384);
+    }
+
+    /// Belobug `379f4e733d`: a linear layout is one sample wide, while a
+    /// tiled multisampled one is sized (addressed only by the GPU).
+    #[test]
+    fn linear_layouts_require_one_sample() {
+        let linear = desc(256, 256, 1, 4, Swizzle::LINEAR);
+        let single = Layout::new(&linear).unwrap();
+        assert_eq!(single.size, 256 * 256 * 4);
+
+        for samples in [2, 4, 8] {
+            let multisampled = Desc { samples, ..linear };
+            assert_eq!(
+                Layout::new(&multisampled),
+                Err(TextureError::BadSamples { samples })
+            );
+
+            let tiled = Layout::new(&Desc {
+                swizzle: Swizzle::SW_64KB_R_X,
+                ..multisampled
+            })
+            .unwrap();
+            assert_eq!(tiled.size, single.size * u64::from(samples));
+        }
+    }
+
+    /// Every malformed description gives its own error, never a panic.
+    #[test]
+    fn bad_descriptions_are_refused_with_their_reason() {
+        assert_eq!(
+            Layout::new(&desc(0, 4, 1, 4, Swizzle::SW_4KB_S)),
+            Err(TextureError::ExtentOutOfRange {
+                width: 0,
+                height: 4,
+                depth: 1
+            })
+        );
+        assert_eq!(
+            Layout::new(&desc(4, 4, 1, 12, Swizzle::SW_4KB_S)),
+            Err(TextureError::BadElement {
+                element_bytes: 12,
+                block: 1
+            })
+        );
+        for mode in [3, 99] {
+            assert_eq!(
+                Layout::new(&desc(4, 4, 1, 4, Swizzle(mode))),
+                Err(TextureError::UnknownSwizzle { mode })
+            );
+        }
+        for mips in [0, 17] {
+            assert_eq!(
+                Layout::new(&desc(4, 4, mips, 4, Swizzle::SW_4KB_S)),
+                Err(TextureError::BadMipCount { mips })
+            );
+        }
+        assert_eq!(
+            Layout::new(&Desc {
+                dimension: Dimension::Tex3d,
+                depth: 4,
+                ..desc(4, 4, 1, 4, Swizzle::SW_64KB_D)
+            }),
+            Err(TextureError::ModeNotForDimension {
+                mode: 10,
+                dimension: Dimension::Tex3d
+            })
+        );
+        assert_eq!(
+            Layout::new(&Desc {
+                pipe: PipeConfig {
+                    pipes_log2: 7,
+                    packers_log2: 7
+                },
+                ..desc(64, 64, 1, 4, Swizzle::SW_64KB_R_X)
+            }),
+            Err(TextureError::UnknownPipeConfig {
+                pipes_log2: 7,
+                packers_log2: 7
+            })
+        );
+        for value in [0x1_0000, 0x80, u32::MAX] {
+            assert_eq!(
+                Layout::new(&Desc {
+                    pipe_bank_xor: value,
+                    ..desc(64, 64, 1, 4, Swizzle::SW_64KB_R_X)
+                }),
+                Err(TextureError::BadPipeBankXor { value })
+            );
+        }
+        assert_eq!(
+            Layout::new(&Desc {
+                pipe_bank_xor: 256,
+                ..desc(64, 64, 1, 4, Swizzle::SW_64KB_S)
+            }),
+            Err(TextureError::BadPipeBankXor { value: 256 })
+        );
+    }
+
+    /// An XOR mode lays a texture out exactly like its plain twin: only the
+    /// addresses inside each block differ.
+    #[test]
+    fn xor_layouts_size_like_their_twins() {
+        let plain = Layout::new(&desc(250, 175, 8, 8, Swizzle::SW_64KB_S)).unwrap();
+        let xor = Layout::new(&desc(250, 175, 8, 8, Swizzle::SW_64KB_S_X)).unwrap();
+        assert_eq!(xor.size, plain.size);
+        assert_eq!(xor.block, plain.block);
+        assert_eq!(xor.mips, plain.mips);
+    }
+
+    /// Every swizzle mode, element size and dimension keeps a layout to at
+    /// most 16 mips, so nothing sizes a layout by its input (claim 2).
+    #[test]
+    fn layout_tables_are_bounded() {
+        const ALL_MODES: [Swizzle; 16] = [
+            Swizzle::LINEAR,
+            Swizzle::SW_256B_S,
+            Swizzle::SW_256B_D,
+            Swizzle::SW_4KB_S,
+            Swizzle::SW_4KB_D,
+            Swizzle::SW_64KB_S,
+            Swizzle::SW_64KB_D,
+            Swizzle::SW_64KB_S_T,
+            Swizzle::SW_64KB_D_T,
+            Swizzle::SW_4KB_S_X,
+            Swizzle::SW_4KB_D_X,
+            Swizzle::SW_4KB_R_X,
+            Swizzle::SW_64KB_Z_X,
+            Swizzle::SW_64KB_S_X,
+            Swizzle::SW_64KB_D_X,
+            Swizzle::SW_64KB_R_X,
+        ];
+        const THICK_MODES: [Swizzle; 9] = [
+            Swizzle::LINEAR,
+            Swizzle::SW_4KB_S,
+            Swizzle::SW_64KB_S,
+            Swizzle::SW_64KB_S_T,
+            Swizzle::SW_4KB_S_X,
+            Swizzle::SW_64KB_Z_X,
+            Swizzle::SW_64KB_S_X,
+            Swizzle::SW_64KB_D_X,
+            Swizzle::SW_64KB_R_X,
+        ];
+
+        for swizzle in ALL_MODES {
+            for element_bytes in [1, 2, 4, 8, 16] {
+                let flat = Layout::new(&desc(
+                    MAX_EXTENT,
+                    MAX_EXTENT,
+                    MAX_MIPS,
+                    element_bytes,
+                    swizzle,
+                ))
+                .unwrap();
+                assert!(
+                    flat.mips.len() <= MAX_MIPS as usize,
+                    "{swizzle:?} {element_bytes}: {} mips",
+                    flat.mips.len()
+                );
+
+                let volume = Layout::new(&Desc {
+                    dimension: Dimension::Tex3d,
+                    depth: MAX_EXTENT,
+                    ..desc(MAX_EXTENT, MAX_EXTENT, MAX_MIPS, element_bytes, swizzle)
+                });
+                if THICK_MODES.contains(&swizzle) {
+                    assert!(
+                        volume.unwrap().mips.len() <= MAX_MIPS as usize,
+                        "{swizzle:?} {element_bytes}: a volume has too many mips"
+                    );
+                } else {
+                    assert_eq!(
+                        volume,
+                        Err(TextureError::ModeNotForDimension {
+                            mode: swizzle.0,
+                            dimension: Dimension::Tex3d
+                        })
+                    );
+                }
+
+                let line = Layout::new(&Desc {
+                    dimension: Dimension::Tex1d,
+                    height: 1,
+                    ..desc(MAX_EXTENT, 1, MAX_MIPS, element_bytes, swizzle)
+                });
+                if swizzle == Swizzle::LINEAR {
+                    assert!(
+                        line.unwrap().mips.len() <= MAX_MIPS as usize,
+                        "{element_bytes}: a line has too many mips"
+                    );
+                } else {
+                    assert_eq!(
+                        line,
+                        Err(TextureError::ModeNotForDimension {
+                            mode: swizzle.0,
+                            dimension: Dimension::Tex1d
+                        })
+                    );
+                }
+            }
+        }
+    }
+}
