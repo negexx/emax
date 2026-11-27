@@ -61,6 +61,8 @@ dependencies = [
 name = "emax-formats"
 version = "0.0.0"
 dependencies = [
+ "emax-core",
+ "windows",
  "zlib-rs",
 ]
 

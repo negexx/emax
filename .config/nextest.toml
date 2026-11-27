@@ -14,6 +14,11 @@ test-group = "gpu"
 slow-timeout = { period = "60s", terminate-after = 2 }
 
 [[profile.default.overrides]]
+filter = 'package(emax-formats) & binary(warp_standard_swizzle)'
+test-group = "gpu"
+slow-timeout = { period = "60s", terminate-after = 2 }
+
+[[profile.default.overrides]]
 filter = 'test(/test_title/)'
 test-group = "test_title"
 
