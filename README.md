@@ -14,6 +14,8 @@ GPL-3.0-or-later. See [LICENSE](LICENSE).
 
 Parts of the shader compiler are ported or adapted from [VIctory](https://github.com/fxceless/victory-fork) (GPL-3.0-or-later), pinned at commit `4c60466140f4`. Each ported file carries a header naming the upstream path and what changed.
 
+The RDNA2 decoder tables are generated from [AMD's machine-readable ISA XML](https://gpuopen.com/download/machine-readable-isa/latest/) (`2026-08`), with the source archive's SHA-256 in `xtask/sdk-pins.txt`. The decoder's encoding tests compare against [LLVM's AMDGPU MC tests](https://github.com/llvm/llvm-project/tree/main/llvm/test/MC/AMDGPU) at `llvmorg-23.1.6`, pinned the same way.
+
 ## Commands
 
 | Task | Command |
