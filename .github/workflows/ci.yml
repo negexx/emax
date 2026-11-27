@@ -102,6 +102,19 @@ jobs:
           path: target/sdks/.downloads
           key: sdks-${{ hashFiles('xtask/sdk-pins.txt') }}
 
+      # The decoder in crates/emax-shader/src/generated/ is generated from the pinned AMD ISA XML
+      # and committed, so this gate fails when the two drift. It follows the cache because it needs
+      # the extracted XML, and this is the first point in the job where a cache hit makes
+      # `fetch-sdks` a re-extract rather than a download. The probe step below would fetch the same
+      # archives later anyway, so a cold cache downloads nothing extra.
+      - name: Fetch SDKs
+        shell: pwsh
+        run: cargo xtask fetch-sdks
+
+      - name: Generated decoder is current
+        shell: pwsh
+        run: cargo xtask gen-isa --check
+
       - name: Probes (WARP, CI gate)
         shell: pwsh
         timeout-minutes: 20

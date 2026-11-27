@@ -12,3 +12,6 @@
 # exempt without an entry. Symlinks cannot be allowlisted.
 xtask/sdk-pins.txt	hex-run	reviewed: SHA-256 pins for the downloaded SDK archives (digests of public release files, not key material)
 xtask/tests-data/sha256-vectors.txt	hex-run	reviewed: published SHA-256 test vectors (NIST FIPS 180-4 examples and padding-boundary digests)
+crates/emax-shader/src/generated/isa.rs	hex-run	reviewed: generated header records the pinned AMD ISA zip's SHA-256 (a public download's digest, per spec decision 6)
+crates/emax-shader/src/generated/isa.rs	hex-bytes	reviewed: generated AMD ISA identifier patterns and opcode values are hex-dword tables, not key material
+xtask/tests-data/isa-mini.xml	hex-run	reviewed: encoding identifier masks are binary bit patterns, which read as hex digits

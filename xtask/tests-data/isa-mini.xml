@@ -1,0 +1,240 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+    A cut-down ISA spec file for the `gen-isa` tests: three encodings and four
+    instructions, in the shape of AMD's machine-readable RDNA2 XML. The identifier
+    masks and patterns are eight bits so the file holds no long hex runs.
+
+    It is our own test data, not AMD's file and not VIctory's.
+-->
+<Spec>
+    <Document>
+        <Copyright>Test fixture written for emax's generator tests.</Copyright>
+        <Sensitivity>AMD Public Use.</Sensitivity>
+        <SchemaVersion>1.1.1</SchemaVersion>
+    </Document>
+    <ISA>
+        <Architecture>
+            <ArchitectureName>Mini RDNA &amp; friends</ArchitectureName>
+            <ArchitectureId>6</ArchitectureId>
+        </Architecture>
+        <Encodings>
+            <Encoding Order="-1">
+                <EncodingName>ENC_MOV</EncodingName>
+                <BitCount>32</BitCount>
+                <EncodingIdentifierMask Radix="2">11111110011111110000000000000000</EncodingIdentifierMask>
+                <EncodingIdentifiers>
+                    <EncodingIdentifier Radix="2">10100000000000000000000000000000</EncodingIdentifier>
+                    <EncodingIdentifier Radix="2">10100000000000010000000000000000</EncodingIdentifier>
+                    <EncodingIdentifier Radix="2">10100000000000100000000000000000</EncodingIdentifier>
+                </EncodingIdentifiers>
+                <Description>Move with a two-range opcode and a "quoted" &lt;description&gt;.</Description>
+                <MicrocodeFormat>
+                    <BitMap>
+                        <Field IsConditional="false">
+                            <FieldName>ENCODING</FieldName>
+                            <Description>Encoding.</Description>
+                            <BitLayout RangeCount="1">
+                                <Range Order="0">
+                                    <BitCount>6</BitCount>
+                                    <BitOffset>26</BitOffset>
+                                </Range>
+                            </BitLayout>
+                        </Field>
+                        <Field IsConditional="false">
+                            <FieldName>OP</FieldName>
+                            <Description>Opcode, split over two ranges.</Description>
+                            <BitLayout RangeCount="2">
+                                <Range Order="0">
+                                    <BitCount>7</BitCount>
+                                    <BitOffset>16</BitOffset>
+                                </Range>
+                                <Range Order="1">
+                                    <BitCount>1</BitCount>
+                                    <BitOffset>25</BitOffset>
+                                </Range>
+                            </BitLayout>
+                        </Field>
+                        <Field IsConditional="false">
+                            <FieldName>SDST</FieldName>
+                            <Description>Destination scalar register.</Description>
+                            <BitLayout RangeCount="1">
+                                <Range Order="0">
+                                    <BitCount>7</BitCount>
+                                    <BitOffset>0</BitOffset>
+                                </Range>
+                            </BitLayout>
+                        </Field>
+                        <Padding>
+                            <BitCount>1</BitCount>
+                            <Value Radix="2">0</Value>
+                        </Padding>
+                    </BitMap>
+                </MicrocodeFormat>
+            </Encoding>
+            <Encoding Order="0">
+                <EncodingName>ENC_MOV_LITERAL</EncodingName>
+                <BitCount>64</BitCount>
+                <EncodingIdentifierMask Radix="2">0000000000000000000000000000000011111110011111110000000000000000</EncodingIdentifierMask>
+                <EncodingIdentifiers>
+                    <EncodingIdentifier Radix="2">0000000000000000000000000000000010100100000000000000000000000000</EncodingIdentifier>
+                </EncodingIdentifiers>
+                <EncodingConditions>
+                    <EncodingCondition>
+                        <ConditionName>has_lit</ConditionName>
+                        <CondtionExpression>
+                            <op type="==">
+                                <op type=".fieldderef">
+                                    <op type=".fieldderef">
+                                        <id val="INST"/>
+                                        <id val="MOV"/>
+                                    </op>
+                                    <id val="OP"/>
+                                </op>
+                                <lit val="0"/>
+                            </op>
+                        </CondtionExpression>
+                    </EncodingCondition>
+                </EncodingConditions>
+                <MicrocodeFormat>
+                    <BitMap>
+                        <Field IsConditional="false">
+                            <FieldName>LITERAL</FieldName>
+                            <Description>Inline literal dword.</Description>
+                            <BitLayout RangeCount="1">
+                                <Range Order="0">
+                                    <BitCount>32</BitCount>
+                                    <BitOffset>32</BitOffset>
+                                </Range>
+                            </BitLayout>
+                        </Field>
+                        <Field IsConditional="false">
+                            <FieldName>OP</FieldName>
+                            <Description>Opcode.</Description>
+                            <BitLayout RangeCount="1">
+                                <Range Order="0">
+                                    <BitCount>8</BitCount>
+                                    <BitOffset>16</BitOffset>
+                                </Range>
+                            </BitLayout>
+                        </Field>
+                    </BitMap>
+                </MicrocodeFormat>
+            </Encoding>
+            <Encoding Order="1">
+                <EncodingName>ENC_PLAIN</EncodingName>
+                <BitCount>32</BitCount>
+                <EncodingIdentifierMask Radix="2">11111111000000000000000000000000</EncodingIdentifierMask>
+                <EncodingIdentifiers>
+                    <EncodingIdentifier Radix="2">10110000000000000000000000000000</EncodingIdentifier>
+                </EncodingIdentifiers>
+                <MicrocodeFormat>
+                    <BitMap>
+                        <Field IsConditional="false">
+                            <FieldName>SIMM16</FieldName>
+                            <Description>Signed immediate.</Description>
+                            <BitLayout RangeCount="1">
+                                <Range Order="0">
+                                    <BitCount>16</BitCount>
+                                    <BitOffset>0</BitOffset>
+                                </Range>
+                            </BitLayout>
+                        </Field>
+                    </BitMap>
+                </MicrocodeFormat>
+            </Encoding>
+        </Encodings>
+        <Instructions>
+            <Instruction>
+                <InstructionFlags>
+                    <IsBranch>FALSE</IsBranch>
+                    <IsConditionalBranch>FALSE</IsConditionalBranch>
+                    <IsIndirectBranch>FALSE</IsIndirectBranch>
+                    <IsProgramTerminator>FALSE</IsProgramTerminator>
+                    <IsImmediatelyExecuted>FALSE</IsImmediatelyExecuted>
+                </InstructionFlags>
+                <InstructionName>MOV</InstructionName>
+                <Description>Move &amp; copy a register.</Description>
+                <InstructionEncodings>
+                    <InstructionEncoding>
+                        <EncodingName>ENC_MOV</EncodingName>
+                        <EncodingCondition>default</EncodingCondition>
+                        <Opcode Radix="10">0</Opcode>
+                        <Operands>
+                            <Operand Input="true" Output="false" IsImplicit="false" IsBinaryMicrocodeRequired="true" Order="1">
+                                <FieldName>SDST</FieldName>
+                                <DataFormatName>FMT_NUM_B32</DataFormatName>
+                                <OperandType>OPR_SGPR</OperandType>
+                                <OperandSize>32</OperandSize>
+                            </Operand>
+                        </Operands>
+                    </InstructionEncoding>
+                    <InstructionEncoding>
+                        <EncodingName>ENC_MOV_LITERAL</EncodingName>
+                        <EncodingCondition>has_lit</EncodingCondition>
+                        <Opcode Radix="10">0</Opcode>
+                    </InstructionEncoding>
+                </InstructionEncodings>
+                <FunctionalGroup>
+                    <Name>SALU</Name>
+                    <FunctionalSubgroups>
+                        <Subgroup>MOVE</Subgroup>
+                    </FunctionalSubgroups>
+                </FunctionalGroup>
+            </Instruction>
+            <Instruction>
+                <InstructionFlags>
+                    <IsBranch>FALSE</IsBranch>
+                    <IsConditionalBranch>FALSE</IsConditionalBranch>
+                    <IsIndirectBranch>FALSE</IsIndirectBranch>
+                    <IsProgramTerminator>FALSE</IsProgramTerminator>
+                    <IsImmediatelyExecuted>FALSE</IsImmediatelyExecuted>
+                </InstructionFlags>
+                <InstructionName>MOV_NOP</InstructionName>
+                <Description>Nop-like move.</Description>
+                <InstructionEncodings>
+                    <InstructionEncoding>
+                        <EncodingName>ENC_MOV</EncodingName>
+                        <EncodingCondition>default</EncodingCondition>
+                        <Opcode Radix="10">1</Opcode>
+                    </InstructionEncoding>
+                </InstructionEncodings>
+            </Instruction>
+            <Instruction>
+                <InstructionFlags>
+                    <IsBranch>TRUE</IsBranch>
+                    <IsConditionalBranch>FALSE</IsConditionalBranch>
+                    <IsIndirectBranch>FALSE</IsIndirectBranch>
+                    <IsProgramTerminator>FALSE</IsProgramTerminator>
+                    <IsImmediatelyExecuted>FALSE</IsImmediatelyExecuted>
+                </InstructionFlags>
+                <InstructionName>JUMP</InstructionName>
+                <Description>Branch to an absolute target.</Description>
+                <InstructionEncodings>
+                    <InstructionEncoding>
+                        <EncodingName>ENC_MOV</EncodingName>
+                        <EncodingCondition>default</EncodingCondition>
+                        <Opcode Radix="10">2</Opcode>
+                    </InstructionEncoding>
+                </InstructionEncodings>
+            </Instruction>
+            <Instruction>
+                <InstructionFlags>
+                    <IsBranch>FALSE</IsBranch>
+                    <IsConditionalBranch>FALSE</IsConditionalBranch>
+                    <IsIndirectBranch>FALSE</IsIndirectBranch>
+                    <IsProgramTerminator>TRUE</IsProgramTerminator>
+                    <IsImmediatelyExecuted>TRUE</IsImmediatelyExecuted>
+                </InstructionFlags>
+                <InstructionName>PLAIN</InstructionName>
+                <Description>A complete instruction &lt;without&gt; an opcode field.</Description>
+                <InstructionEncodings>
+                    <InstructionEncoding>
+                        <EncodingName>ENC_PLAIN</EncodingName>
+                        <EncodingCondition>default</EncodingCondition>
+                        <Opcode Radix="10">0</Opcode>
+                    </InstructionEncoding>
+                </InstructionEncodings>
+            </Instruction>
+        </Instructions>
+    </ISA>
+</Spec>
