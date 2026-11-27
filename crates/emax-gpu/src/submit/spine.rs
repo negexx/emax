@@ -1,0 +1,889 @@
+//! The submission spine: the `emax-gpu-submit` thread executes submissions in the title's
+//! order, and the `emax-gpu-complete` thread runs their completion callbacks, collects
+//! retirement, watches for stalls and handles device removal.
+//!
+//! [`Spine::submit`] assigns the submission's fence value and enqueues it; it never waits for a
+//! recording, the driver or the GPU. Nothing is dropped while a queue may still use it: every
+//! object the spine retires is held until every queue has passed the fence value it names.
+
+use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use tracing::error;
+use windows::Win32::Foundation::{HANDLE, WAIT_FAILED, WAIT_OBJECT_0};
+use windows::Win32::Graphics::Direct3D12::{ID3D12CommandList, ID3D12Device};
+use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
+use windows::Win32::System::Threading::{WaitForMultipleObjects, WaitForSingleObject};
+use windows::core::Interface;
+
+use super::frames::Progress;
+use super::queues::{Queues, TitleFence};
+use super::record::{Allocator, Recorded, Recorder};
+use crate::device::{GpuDevice, OwnedEvent};
+use crate::error::GpuError;
+use crate::ownership::{Ledger, QUEUES, QueueKind, ResourceId, Retire, Retirement, Values};
+
+/// How long a queue fence may stand still with work in flight before the watchdog logs it. The
+/// watchdog never removes the device: it logs once per stall and keeps waiting.
+pub const WATCHDOG: Duration = Duration::from_secs(5);
+
+/// The completion thread's wait slice; it also bounds how often retirement is collected while
+/// the GPU is quiet.
+const SLICE_MS: u32 = 100;
+
+/// The shutdown drain's cap per queue, in milliseconds.
+const DRAIN_TIMEOUT_MS: u32 = 5_000;
+
+/// How long the submit thread parks on its channel before it re-checks the spine's error flag,
+/// so device removal stops it without waiting for `Spine::drop`.
+const SUBMIT_PARK: Duration = Duration::from_millis(SLICE_MS as u64);
+
+/// The submit thread's name, as it appears in a `GpuError::SpineThread`.
+const SUBMIT_THREAD: &str = "emax-gpu-submit";
+/// The completion thread's name, as it appears in a `GpuError::SpineThread`.
+const COMPLETE_THREAD: &str = "emax-gpu-complete";
+
+const KINDS: [QueueKind; QUEUES] = [QueueKind::Direct, QueueKind::Compute, QueueKind::Copy];
+
+/// One thing a submission asks its queue to do, in the order the title listed it.
+pub enum Item {
+    /// Closed command lists executed by one `ExecuteCommandLists` when the submission runs.
+    Lists(Vec<Recorded>),
+    /// Signal the title's fence from the GPU once the submission's earlier work has run.
+    Signal(TitleFence, u64),
+    /// Wait on the GPU until the title's fence reaches this value.
+    Wait(TitleFence, u64),
+    /// Record that the submission uses this resource at its value.
+    Touch(ResourceId),
+    /// Declare that the submission may write `[va, va + len)`.
+    Claim { va: u64, len: u64 },
+    /// Run this on the completion thread once the queue has passed the submission's value.
+    OnComplete(Box<dyn FnOnce() + Send>),
+}
+
+/// What [`Spine::submit`] assigned and enqueued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubmissionId {
+    pub queue: QueueKind,
+    pub value: u64,
+}
+
+/// One submission waiting for the submit thread.
+struct Submission {
+    queue: QueueKind,
+    value: u64,
+    items: Vec<Item>,
+}
+
+/// What the submit thread tells the completion thread about a submission once it has executed.
+struct Notice {
+    queue: QueueKind,
+    value: u64,
+    callbacks: Vec<Box<dyn FnOnce() + Send>>,
+    waits: Vec<u64>,
+    error: Option<GpuError>,
+}
+
+/// One step of a submission with its recordings resolved.
+enum Step {
+    Execute(Vec<ID3D12CommandList>),
+    Signal(TitleFence, u64),
+    Wait(TitleFence, u64),
+    Touch(ResourceId),
+    Claim { va: u64, len: u64 },
+    OnComplete(Box<dyn FnOnce() + Send>),
+}
+
+/// The flags both threads share.
+struct Shared {
+    stopping: AtomicBool,
+    injected_removal: AtomicBool,
+    watchdog_events: AtomicU64,
+    /// How long the completion thread waits per wait, in milliseconds: [`SLICE_MS`] except in
+    /// the wake-up tests ([`Spine::with_completion_slice`]).
+    slice_ms: u32,
+}
+
+impl Shared {
+    fn new(slice_ms: u32) -> Self {
+        Self {
+            stopping: AtomicBool::new(false),
+            injected_removal: AtomicBool::new(false),
+            watchdog_events: AtomicU64::new(0),
+            slice_ms,
+        }
+    }
+
+    fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
+    fn stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+    }
+
+    fn injected_removal(&self) -> bool {
+        self.injected_removal.load(Ordering::SeqCst)
+    }
+
+    fn count_watchdog(&self) {
+        self.watchdog_events.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn watchdog_events(&self) -> u64 {
+        self.watchdog_events.load(Ordering::SeqCst)
+    }
+}
+
+/// The title's handle on the submission spine. Dropping it drains the queues, collects the
+/// retirement and joins the threads.
+///
+/// [`Spine::completed`] reports the completion thread's last fence read, refreshed every 100 ms
+/// or sooner when a fence event fires, so it can be up to one slice stale; it is a sync point
+/// for callers, not a per-query fence read.
+pub struct Spine {
+    device: ID3D12Device,
+    recorder: Recorder,
+    ledger: Arc<Ledger>,
+    queues: Arc<Queues>,
+    retirement: Arc<Retirement>,
+    progress: Arc<Progress>,
+    shared: Arc<Shared>,
+    next_value: Arc<[AtomicU64; QUEUES]>,
+    jobs: Mutex<Option<Sender<Submission>>>,
+    submit_thread: Option<JoinHandle<()>>,
+    complete_thread: Option<JoinHandle<()>>,
+}
+
+impl Spine {
+    /// Creates the queues, the record workers and both threads.
+    pub fn new(dev: &GpuDevice, cfg: super::SpineConfig) -> Result<Self, GpuError> {
+        Self::start(dev, cfg, SLICE_MS)
+    }
+
+    /// Test hook: a spine whose completion thread waits `slice` per wait instead of 100 ms.
+    ///
+    /// The wake-up tests use a long slice so a missed wake shows as about `slice` of lag, far
+    /// above any scheduler noise on a shared CI runner, while a prompt wake stays well under it.
+    /// `Spine::drop` may take up to one `slice` to join the completion thread.
+    #[cfg(feature = "test-memory")]
+    #[doc(hidden)]
+    pub fn with_completion_slice(
+        dev: &GpuDevice,
+        cfg: super::SpineConfig,
+        slice: Duration,
+    ) -> Result<Self, GpuError> {
+        let slice_ms = u32::try_from(slice.as_millis()).unwrap_or(u32::MAX).max(1);
+        Self::start(dev, cfg, slice_ms)
+    }
+
+    fn start(dev: &GpuDevice, cfg: super::SpineConfig, slice_ms: u32) -> Result<Self, GpuError> {
+        let recorder = Recorder::new(dev, cfg.record_workers)?;
+        let queues = Arc::new(Queues::new(dev)?);
+        let ledger = Arc::new(Ledger::new());
+        let retirement = Arc::new(Retirement::new());
+        let progress = Arc::new(Progress::new());
+        let shared = Arc::new(Shared::new(slice_ms));
+        let next_value: Arc<[AtomicU64; QUEUES]> =
+            Arc::new(std::array::from_fn(|_| AtomicU64::new(0)));
+        let events = [
+            OwnedEvent::new().map_err(GpuError::Fence)?,
+            OwnedEvent::new().map_err(GpuError::Fence)?,
+            OwnedEvent::new().map_err(GpuError::Fence)?,
+        ];
+
+        let (jobs, job_rx) = mpsc::channel();
+        let (notice_tx, notice_rx) = mpsc::channel();
+
+        let submit_thread = {
+            let shared = Arc::clone(&shared);
+            let progress = Arc::clone(&progress);
+            let queues = Arc::clone(&queues);
+            let ledger = Arc::clone(&ledger);
+            let retirement = Arc::clone(&retirement);
+            match thread::Builder::new()
+                .name(SUBMIT_THREAD.to_owned())
+                .spawn(move || {
+                    run_submit(
+                        job_rx, shared, progress, queues, ledger, retirement, notice_tx,
+                    );
+                }) {
+                Ok(thread) => thread,
+                Err(_) => return Err(GpuError::SpineThread(SUBMIT_THREAD)),
+            }
+        };
+
+        let complete_thread = {
+            let shared = Arc::clone(&shared);
+            let progress = Arc::clone(&progress);
+            let queues = Arc::clone(&queues);
+            let retirement = Arc::clone(&retirement);
+            let device = dev.device.clone();
+            match thread::Builder::new()
+                .name(COMPLETE_THREAD.to_owned())
+                .spawn(move || {
+                    run_complete(
+                        shared, progress, queues, retirement, device, events, notice_rx,
+                    );
+                }) {
+                Ok(thread) => thread,
+                Err(_) => {
+                    // Closing the job channel is what lets the already-running submit thread
+                    // exit; it is joined before the error is reported.
+                    drop(jobs);
+                    let _ = submit_thread.join();
+                    return Err(GpuError::SpineThread(COMPLETE_THREAD));
+                }
+            }
+        };
+
+        Ok(Self {
+            device: dev.device.clone(),
+            recorder,
+            ledger,
+            queues,
+            retirement,
+            progress,
+            shared,
+            next_value,
+            jobs: Mutex::new(Some(jobs)),
+            submit_thread: Some(submit_thread),
+            complete_thread: Some(complete_thread),
+        })
+    }
+
+    /// The record workers every `Item::Lists` comes from.
+    pub fn recorder(&self) -> &Recorder {
+        &self.recorder
+    }
+
+    /// A COM clone of the device the spine's queues run on. The G1 latency workload creates the
+    /// buffers it copies through this; nothing on the title's path needs it.
+    pub(crate) fn device(&self) -> &ID3D12Device {
+        &self.device
+    }
+
+    /// The ledger the submit thread fills as submissions run.
+    pub fn ledger(&self) -> &Ledger {
+        &self.ledger
+    }
+
+    /// Assigns the submission's fence value and enqueues it. The value is fixed here, in call
+    /// order per queue, so the queue runs submissions in the order the title called. This never
+    /// waits for a recording, the driver or the GPU.
+    pub fn submit(&self, queue: QueueKind, items: Vec<Item>) -> Result<SubmissionId, GpuError> {
+        if let Some(error) = self.progress.error() {
+            return Err(error);
+        }
+        // The value and the enqueue are one step under the jobs lock. Taking a value without
+        // reaching the channel in the same order would let the queue signal 6 before 5, and
+        // retirement would then free what 5 still uses. The send is non-blocking (unbounded
+        // channel), so the lock is held only for the value assignment and the enqueue.
+        let jobs = self.lock_jobs();
+        let Some(sender) = jobs.as_ref() else {
+            return Err(GpuError::SpineThread(SUBMIT_THREAD));
+        };
+        let value = self.next_value[queue as usize].fetch_add(1, Ordering::SeqCst) + 1;
+        sender
+            .send(Submission {
+                queue,
+                value,
+                items,
+            })
+            .map_err(|_| GpuError::SpineThread(SUBMIT_THREAD))?;
+        Ok(SubmissionId { queue, value })
+    }
+
+    /// Holds `object` until every queue has passed `last_use`. After removal the GPU's state is
+    /// unknown, so the object is leaked instead of dropped.
+    pub fn retire(&self, object: Box<dyn Retire>, last_use: Values) {
+        if self.progress.error().is_some() {
+            std::mem::forget(object);
+            return;
+        }
+        self.retirement.retire(object, last_use);
+    }
+
+    /// What every queue's fence has completed, as last observed by the completion thread.
+    pub fn completed(&self) -> Values {
+        self.progress.completed()
+    }
+
+    /// Records every queue's last submitted value as the end of a frame and returns its number.
+    pub fn end_frame(&self) -> u64 {
+        self.progress.end_frame(self.last_submitted())
+    }
+
+    /// Blocks until at most `max` frames are unfinished. This is the only blocking call meant
+    /// for the title's thread; a spine failure is reported rather than passed silently.
+    pub fn wait_frames_ahead(&self, max: u64) -> Result<(), GpuError> {
+        self.progress.wait_ahead(max)
+    }
+
+    /// Test hook: makes the completion thread act as if a queue fence read `u64::MAX`.
+    #[doc(hidden)]
+    pub fn inject_device_removed(&self) {
+        self.shared.injected_removal.store(true, Ordering::SeqCst);
+    }
+
+    /// Test hook: how many stalls the watchdog has logged.
+    #[doc(hidden)]
+    pub fn watchdog_events(&self) -> u64 {
+        self.shared.watchdog_events()
+    }
+
+    /// Every queue's last submitted value, the fence value a window retired now must wait for.
+    pub(crate) fn last_submitted(&self) -> Values {
+        std::array::from_fn(|index| self.next_value[index].load(Ordering::SeqCst))
+    }
+
+    fn lock_jobs(&self) -> MutexGuard<'_, Option<Sender<Submission>>> {
+        match self.jobs.lock() {
+            Ok(jobs) => jobs,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+}
+
+impl Drop for Spine {
+    fn drop(&mut self) {
+        // Close the job channel first: the submit thread finishes what it holds, then exits.
+        let jobs = self.lock_jobs().take();
+        drop(jobs);
+        if let Some(thread) = self.submit_thread.take() {
+            if thread.join().is_err() {
+                error!(thread = SUBMIT_THREAD, "the submit thread panicked");
+            }
+        }
+
+        // Drain every queue to its last submitted value, with a cap per queue. A queue that did
+        // not drain leaves the GPU's state unknown, so its retired objects are leaked with a
+        // removed device's.
+        let mut drained = true;
+        if self.progress.error().is_none() {
+            for kind in KINDS {
+                let last = self.next_value[kind as usize].load(Ordering::SeqCst);
+                if !drain(self.queues.fence(kind), last) {
+                    error!(
+                        queue = ?kind,
+                        value = last,
+                        timeout_ms = DRAIN_TIMEOUT_MS,
+                        "a queue did not drain; leaking what it may still use"
+                    );
+                    drained = false;
+                }
+            }
+        } else {
+            drained = false;
+        }
+
+        self.shared.stop();
+        if let Some(thread) = self.complete_thread.take() {
+            if thread.join().is_err() {
+                error!(thread = COMPLETE_THREAD, "the completion thread panicked");
+            }
+        }
+
+        if drained {
+            let completed = self.queues.completed();
+            self.retirement.collect(&completed);
+        } else {
+            self.retirement.leak_all();
+            // After removal the GPU's state is unknown. Releasing a queue whose work can never
+            // finish waits for that work, so the queues are leaked with the retired objects.
+            std::mem::forget(Arc::clone(&self.queues));
+        }
+    }
+}
+
+/// Blocks until `fence` reaches `value`, up to the drain cap; returns whether it did.
+fn drain(fence: &windows::Win32::Graphics::Direct3D12::ID3D12Fence, value: u64) -> bool {
+    if value == 0 {
+        return true;
+    }
+    let Ok(event) = OwnedEvent::new() else {
+        return false;
+    };
+    // SAFETY: the fence is live and `event` is a valid auto-reset event handle owned by `event`.
+    if unsafe { fence.SetEventOnCompletion(value, event.0) }.is_err() {
+        return false;
+    }
+    // SAFETY: `event` is a live auto-reset event owned by `event`.
+    let wait = unsafe { WaitForSingleObject(event.0, DRAIN_TIMEOUT_MS) };
+    if wait == WAIT_OBJECT_0 {
+        true
+    } else {
+        // The fence may still signal the event later, so its handle must stay valid.
+        std::mem::forget(event);
+        false
+    }
+}
+
+/// Reports a thread that is unwinding: the spine fails, the other thread stops, and anything
+/// retired is leaked rather than dropped before a fence that will never be signalled.
+struct FatalGuard {
+    shared: Arc<Shared>,
+    progress: Arc<Progress>,
+    retirement: Arc<Retirement>,
+    name: &'static str,
+    disarmed: bool,
+}
+
+impl FatalGuard {
+    fn new(
+        shared: &Arc<Shared>,
+        progress: &Arc<Progress>,
+        retirement: &Arc<Retirement>,
+        name: &'static str,
+    ) -> Self {
+        Self {
+            shared: Arc::clone(shared),
+            progress: Arc::clone(progress),
+            retirement: Arc::clone(retirement),
+            name,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for FatalGuard {
+    fn drop(&mut self) {
+        if self.disarmed || self.shared.stopping() {
+            return;
+        }
+        self.progress.fail(GpuError::SpineThread(self.name));
+        self.retirement.leak_all();
+        self.shared.stop();
+    }
+}
+
+fn run_submit(
+    jobs: Receiver<Submission>,
+    shared: Arc<Shared>,
+    progress: Arc<Progress>,
+    queues: Arc<Queues>,
+    ledger: Arc<Ledger>,
+    retirement: Arc<Retirement>,
+    notices: Sender<Notice>,
+) {
+    let mut guard = FatalGuard::new(&shared, &progress, &retirement, SUBMIT_THREAD);
+    loop {
+        if shared.stopping() || progress.error().is_some() {
+            break;
+        }
+        let submission = match jobs.recv_timeout(SUBMIT_PARK) {
+            Ok(submission) => submission,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        if shared.stopping() || progress.error().is_some() {
+            break;
+        }
+        if let Err(cause) = execute(submission, &queues, &ledger, &retirement, &notices) {
+            error!(%cause, "the submit thread stopped on a queue failure");
+            progress.fail(cause);
+            break;
+        }
+    }
+    guard.disarm();
+}
+
+/// Executes one submission on its queue, in the order the title listed its items.
+fn execute(
+    submission: Submission,
+    queues: &Queues,
+    ledger: &Ledger,
+    retirement: &Retirement,
+    notices: &Sender<Notice>,
+) -> Result<(), GpuError> {
+    let Submission {
+        queue,
+        value,
+        items,
+    } = submission;
+    let mut steps = Vec::with_capacity(items.len());
+    let mut allocators: Vec<Allocator> = Vec::new();
+    let mut waits = Vec::new();
+    let mut failed = None;
+
+    // Step 1: wait every recording. A failed recording's lists are skipped, but the submission
+    // still reaches the queue so later submissions keep their order.
+    for item in items {
+        match item {
+            Item::Lists(recorded) => {
+                let mut lists = Vec::with_capacity(recorded.len());
+                for recording in recorded {
+                    match recording.wait() {
+                        Ok((list, allocator)) => match list.cast::<ID3D12CommandList>() {
+                            Ok(list) => {
+                                lists.push(list);
+                                allocators.push(allocator);
+                            }
+                            Err(cause) => {
+                                failed.get_or_insert(GpuError::Record(format!(
+                                    "a closed list was not a command list: {cause}"
+                                )));
+                            }
+                        },
+                        Err(cause) => {
+                            failed.get_or_insert(cause);
+                        }
+                    }
+                }
+                steps.push(Step::Execute(lists));
+            }
+            Item::Signal(fence, at) => steps.push(Step::Signal(fence, at)),
+            Item::Wait(fence, at) => {
+                waits.push(at);
+                steps.push(Step::Wait(fence, at));
+            }
+            Item::Touch(id) => steps.push(Step::Touch(id)),
+            Item::Claim { va, len } => steps.push(Step::Claim { va, len }),
+            Item::OnComplete(callback) => steps.push(Step::OnComplete(callback)),
+        }
+    }
+
+    // Step 2 to 4: ledger work and one queue operation per item, in order, so a `Wait` listed
+    // before a copy keeps the copy behind the GPU-side wait.
+    let mut callbacks = Vec::new();
+    let mut outcome = Ok(());
+    for step in steps {
+        match step {
+            Step::Execute(lists) => {
+                if lists.is_empty() {
+                    continue;
+                }
+                // One `ExecuteCommandLists` per `Lists` item, not per submission: a submission
+                // with `[Wait, Lists]` must keep its wait GPU-side ahead of the lists, which
+                // executing every submission's lists together would break.
+                let execute: Vec<Option<ID3D12CommandList>> = lists.into_iter().map(Some).collect();
+                // SAFETY: every list is closed by its record worker, and every allocator that
+                // owns one stays in `allocators` until the queue has passed `value`; the call
+                // only enqueues the lists and never waits on the GPU.
+                unsafe { queues.queue(queue).ExecuteCommandLists(&execute) };
+            }
+            Step::Signal(fence, at) => {
+                // SAFETY: the title fence and the queue are live; this enqueues a GPU-side
+                // signal and never waits on the CPU.
+                if let Err(cause) = unsafe { queues.queue(queue).Signal(fence.raw(), at) } {
+                    outcome = Err(GpuError::Fence(cause));
+                    break;
+                }
+            }
+            Step::Wait(fence, at) => {
+                // SAFETY: the title fence and the queue are live; this enqueues a GPU-side wait
+                // and never waits on the CPU.
+                if let Err(cause) = unsafe { queues.queue(queue).Wait(fence.raw(), at) } {
+                    outcome = Err(GpuError::Fence(cause));
+                    break;
+                }
+            }
+            Step::Touch(id) => ledger.touch(id, queue, value),
+            Step::Claim { va, len } => ledger.claim(value, queue, value, va, len),
+            Step::OnComplete(callback) => callbacks.push(callback),
+        }
+    }
+
+    // Step 5: publish the notice before the queue's fence is signalled. The completion thread
+    // may read the fence as passed the moment the signal executes; a notice sent after the
+    // signal can miss the wake that observation costs, and the callback then waits out the
+    // completion thread's slice. Sent first, the notice is in the channel whenever the fence
+    // can show the value.
+    let _ = notices.send(Notice {
+        queue,
+        value,
+        callbacks,
+        waits,
+        error: failed,
+    });
+
+    // Step 6: signal the queue's own fence with the submission's value, after the notice.
+    if outcome.is_ok() {
+        // SAFETY: the queue and its own fence are live; this enqueues the signal after every
+        // operation above and never waits.
+        if let Err(cause) = unsafe { queues.queue(queue).Signal(queues.fence(queue), value) } {
+            outcome = Err(GpuError::Fence(cause));
+        }
+    }
+
+    // Step 7: the command lists may stay alive only until their queue passes this value.
+    let mut last_use = [0; QUEUES];
+    last_use[queue as usize] = value;
+    for allocator in allocators {
+        retirement.retire(Box::new(allocator), last_use);
+    }
+
+    outcome
+}
+
+fn run_complete(
+    shared: Arc<Shared>,
+    progress: Arc<Progress>,
+    queues: Arc<Queues>,
+    retirement: Arc<Retirement>,
+    device: ID3D12Device,
+    events: [OwnedEvent; QUEUES],
+    notices: Receiver<Notice>,
+) {
+    let mut guard = FatalGuard::new(&shared, &progress, &retirement, COMPLETE_THREAD);
+    let mut armed: Values = [0; QUEUES];
+    let mut issued: Values = [0; QUEUES];
+    let mut previous: Values = [0; QUEUES];
+    let mut pending: [VecDeque<Notice>; QUEUES] = std::array::from_fn(|_| VecDeque::new());
+    let mut stall_since: [Option<Instant>; QUEUES] = [None; QUEUES];
+    let mut stall_logged = [false; QUEUES];
+
+    loop {
+        if shared.stopping() {
+            break;
+        }
+        if let Some(cause) = progress.error() {
+            fail_spine(&shared, &progress, &retirement, &device, cause);
+            break;
+        }
+        if shared.injected_removal() {
+            let reason = device_reason(&device);
+            error!(
+                reason = ?reason,
+                "device removal injected; failing pending work and leaking retired objects"
+            );
+            fail_spine(
+                &shared,
+                &progress,
+                &retirement,
+                &device,
+                GpuError::DeviceRemoved(reason),
+            );
+            break;
+        }
+
+        // Take every notice the submit thread has published. Notices for one queue arrive in
+        // submission order because one thread sends them in that order. A notice is always sent
+        // before its fence value is signalled, so a wake caused by a value passing happens after
+        // that value's notice is in the channel: the drain that follows the wake runs it, and
+        // the arming below never leaves it for a slice with no later wake.
+        loop {
+            match notices.try_recv() {
+                Ok(notice) => {
+                    let index = notice.queue as usize;
+                    issued[index] = issued[index].max(notice.value);
+                    pending[index].push_back(notice);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+
+        let completed = queues.completed();
+        if completed.contains(&u64::MAX) {
+            let reason = device_reason(&device);
+            error!(
+                reason = ?reason,
+                "a queue fence reports a removed device; failing pending work"
+            );
+            fail_spine(
+                &shared,
+                &progress,
+                &retirement,
+                &device,
+                GpuError::DeviceRemoved(reason),
+            );
+            break;
+        }
+
+        for index in 0..QUEUES {
+            loop {
+                let due = pending[index]
+                    .front()
+                    .is_some_and(|notice| notice.value <= completed[index]);
+                if !due {
+                    break;
+                }
+                if let Some(notice) = pending[index].pop_front() {
+                    run_notice(notice);
+                }
+            }
+        }
+
+        progress.update(completed);
+        retirement.collect(&completed);
+        watchdog(
+            &shared,
+            &pending,
+            &issued,
+            &completed,
+            &mut previous,
+            &mut stall_since,
+            &mut stall_logged,
+        );
+
+        // Arm each queue's event for the next value its fence will pass, so every completion of
+        // a burst noticed before the queue moved wakes this thread. While submissions are
+        // outstanding that is the next unfinished value; once the queue is caught up it is the
+        // next submission's value, so the first submission after a quiet period still wakes the
+        // thread instead of waiting out the slice. An event armed for a value that is already
+        // passed fires at once and costs one extra slice.
+        let mut arm_failed = None;
+        for index in 0..QUEUES {
+            let target = if completed[index] < issued[index] {
+                completed[index] + 1
+            } else {
+                issued[index].saturating_add(1)
+            };
+            if target == armed[index] {
+                continue;
+            }
+            // SAFETY: the fence is live and `events[index]` is a valid auto-reset event handle
+            // owned by this thread; the registration is one-shot and the handle outlives it.
+            if let Err(cause) = unsafe {
+                queues
+                    .fence(KINDS[index])
+                    .SetEventOnCompletion(target, events[index].0)
+            } {
+                arm_failed = Some((index, cause));
+                break;
+            }
+            armed[index] = target;
+        }
+        if let Some((index, cause)) = arm_failed {
+            error!(queue = ?KINDS[index], %cause, "arming a completion event failed");
+            fail_spine(
+                &shared,
+                &progress,
+                &retirement,
+                &device,
+                queue_error(cause, &device),
+            );
+            break;
+        }
+
+        let handles: [HANDLE; QUEUES] = std::array::from_fn(|index| events[index].0);
+        // SAFETY: every handle is a live auto-reset event owned by this thread.
+        let wait = unsafe { WaitForMultipleObjects(&handles, false, shared.slice_ms) };
+        if wait == WAIT_FAILED {
+            let reason = device_reason(&device);
+            error!(reason = ?reason, "waiting for the queue fences failed");
+            fail_spine(
+                &shared,
+                &progress,
+                &retirement,
+                &device,
+                GpuError::DeviceRemoved(reason),
+            );
+            break;
+        }
+    }
+
+    // Fence registrations may still be outstanding for values the queue never reaches; the
+    // event handles must stay valid for them, so they are leaked with the spine.
+    std::mem::forget(events);
+    guard.disarm();
+}
+
+fn run_notice(notice: Notice) {
+    if let Some(cause) = notice.error {
+        error!(
+            queue = ?notice.queue,
+            value = notice.value,
+            %cause,
+            "a submission failed; its lists were not executed"
+        );
+        return;
+    }
+    for callback in notice.callbacks {
+        if catch_unwind(AssertUnwindSafe(callback)).is_err() {
+            error!(
+                queue = ?notice.queue,
+                value = notice.value,
+                "an OnComplete callback panicked"
+            );
+        }
+    }
+}
+
+fn watchdog(
+    shared: &Shared,
+    pending: &[VecDeque<Notice>; QUEUES],
+    issued: &Values,
+    completed: &Values,
+    previous: &mut Values,
+    stall_since: &mut [Option<Instant>; QUEUES],
+    stall_logged: &mut [bool; QUEUES],
+) {
+    let now = Instant::now();
+    for index in 0..QUEUES {
+        if completed[index] != previous[index] {
+            previous[index] = completed[index];
+            stall_since[index] = None;
+            stall_logged[index] = false;
+        }
+        if issued[index] <= completed[index] {
+            stall_since[index] = None;
+            stall_logged[index] = false;
+            continue;
+        }
+        let since = *stall_since[index].get_or_insert(now);
+        if stall_logged[index] {
+            continue;
+        }
+        let stalled = now.duration_since(since);
+        if stalled >= WATCHDOG {
+            stall_logged[index] = true;
+            shared.count_watchdog();
+            let waiting: Vec<u64> = pending[index]
+                .front()
+                .map(|notice| notice.waits.clone())
+                .unwrap_or_default();
+            error!(
+                queue = ?KINDS[index],
+                submission = issued[index],
+                waits = ?waiting,
+                stalled = ?stalled,
+                "the GPU has not moved a queue fence; a wait may never be signalled"
+            );
+        }
+    }
+}
+
+fn fail_spine(
+    shared: &Shared,
+    progress: &Progress,
+    retirement: &Retirement,
+    device: &ID3D12Device,
+    cause: GpuError,
+) {
+    if matches!(cause, GpuError::DeviceRemoved(_)) {
+        error!(
+            reason = ?device_reason(device),
+            "the device was removed; failing pending work and leaking retired objects"
+        );
+    }
+    progress.fail(cause);
+    retirement.leak_all();
+    shared.stop();
+}
+
+fn device_reason(device: &ID3D12Device) -> i32 {
+    // SAFETY: the device is live; the call only reads its removal reason.
+    match unsafe { device.GetDeviceRemovedReason() } {
+        Ok(()) => DXGI_ERROR_DEVICE_REMOVED.0,
+        Err(cause) => cause.code().0,
+    }
+}
+
+fn queue_error(cause: windows::core::Error, device: &ID3D12Device) -> GpuError {
+    if cause.code() == DXGI_ERROR_DEVICE_REMOVED {
+        GpuError::DeviceRemoved(device_reason(device))
+    } else {
+        GpuError::Fence(cause)
+    }
+}

@@ -44,7 +44,7 @@ const NEAR_LARGEST_HEAP: u64 = 4095 * MIB;
 /// search) and right before each allocation. A failed `OpenExistingHeapFromAddress` near the
 /// commit limit (E_OUTOFMEMORY) was also seen to keep its commit charge for the rest of the
 /// process, which this keeps the search away from.
-pub(super) const COMMIT_MARGIN: u64 = 2048 * MIB;
+pub(crate) const COMMIT_MARGIN: u64 = 2048 * MIB;
 const ERROR_COMMITMENT_LIMIT: i32 = 0x8007_05AF_u32 as i32;
 const SAFE_COPY_WAIT_MS: u32 = 10_000;
 const SETTLE_POLLS: u32 = 10;

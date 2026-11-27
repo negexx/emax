@@ -10,7 +10,7 @@ mod ags_load_dword;
 mod bisect;
 #[cfg(feature = "probe-shaders")]
 mod compute;
-mod context;
+pub(crate) mod context;
 #[cfg(feature = "probe-shaders")]
 mod dll;
 #[cfg(feature = "probe-shaders")]
@@ -18,7 +18,7 @@ mod dxc;
 mod feature_matrix;
 mod file_mapping_commit_leak;
 mod gpu_upload_heap;
-mod heap_common;
+pub(crate) mod heap_common;
 mod heap_from_address;
 mod heap_from_file_mapping;
 mod memory;

@@ -40,6 +40,11 @@ pub struct GpuDevice {
 
 pub(crate) struct OwnedEvent(pub(crate) HANDLE);
 
+// SAFETY: a Win32 event handle is process-wide and may be waited on, set and closed from any
+// thread. This guard owns its handle exclusively, so moving it to another thread transfers the
+// only owner and cannot race a close.
+unsafe impl Send for OwnedEvent {}
+
 impl OwnedEvent {
     pub(crate) fn new() -> windows::core::Result<Self> {
         // SAFETY: no security attributes and no name are passed; the returned handle is
