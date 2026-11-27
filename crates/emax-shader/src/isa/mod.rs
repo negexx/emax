@@ -128,6 +128,34 @@ impl Fields {
         self.get("LITERAL")
     }
 
+    /// Sets the inline literal and the source-field marker the literal form requires.
+    ///
+    /// The `*_INST_LITERAL` forms of SOP1/SOP2/SOPC/VOP1/VOPC/VOP3/VOP3P use a source field
+    /// set to `0xff` to mark where the literal is consumed. This sets that marker when the
+    /// layout declares a positive `== 0xff` condition, unless the caller has already marked a
+    /// source. Forms whose literal is a separate operand (`v_fmamk`/`v_fmaak`,
+    /// `s_setreg_imm32_b32`) declare `default` and are left untouched.
+    pub fn set_literal(&mut self, value: u32) -> bool {
+        if !self.set("LITERAL", value) {
+            return false;
+        }
+        let spec = self.encoding.spec();
+        let Some(condition) = literal_marker_condition(spec) else {
+            return true;
+        };
+        if literal_marker_present(spec, self) {
+            return true;
+        }
+        for selector in condition.selectors {
+            if !selector.exclude {
+                if let Some(&first) = selector.values.first() {
+                    self.set(selector.field, first);
+                }
+            }
+        }
+        true
+    }
+
     /// Every operand field, in the generated layout's order.
     pub fn iter(&self) -> impl Iterator<Item = (&'static str, u32)> + '_ {
         operand_fields(self.encoding)
@@ -198,6 +226,42 @@ fn overlaps_identifier(field: &FieldSpec, mask: &[u32]) -> bool {
                 .is_some_and(|word| (word >> (absolute % 32)) & 1 == 1)
         })
     })
+}
+
+/// The condition that marks a literal in a source field, if this encoding has one. Encodings
+/// with a `default` condition carry the literal as a separate operand or always, so their
+/// source fields are authoritative and must not be overwritten.
+pub(crate) fn literal_marker_condition(
+    spec: &crate::generated::EncodingSpec,
+) -> Option<&'static crate::generated::Condition> {
+    if spec
+        .conditions
+        .iter()
+        .any(|condition| condition.name == "default")
+    {
+        return None;
+    }
+    spec.conditions.iter().find(|condition| {
+        condition.selectors.iter().any(|selector| {
+            !selector.exclude && selector.values.len() == 1 && selector.values[0] == 0xff
+        })
+    })
+}
+
+/// Whether a source field of `fields` already holds a marker value from any declared condition.
+pub(crate) fn literal_marker_present(
+    spec: &crate::generated::EncodingSpec,
+    fields: &Fields,
+) -> bool {
+    spec.conditions
+        .iter()
+        .flat_map(|condition| condition.selectors)
+        .any(|selector| {
+            !selector.exclude
+                && fields
+                    .get(selector.field)
+                    .is_some_and(|value| selector.values.contains(&value))
+        })
 }
 
 fn field_width(field: &FieldSpec) -> u32 {

@@ -17,9 +17,22 @@ use crate::error::DecodeError;
 use crate::generated::{Encoding, EncodingSpec, Opcode, OpcodeEntry};
 
 /// Every instruction reachable from dword 0, keyed by its dword program counter.
+///
+/// A path that ends at an indirect branch whose target is not statically known is **omitted**
+/// from `instrs` past that branch; `omitted` lists the dword PCs of those branches, sorted. A
+/// pass that needs the whole program (Task 9's lowering) must refuse a program whose `omitted`
+/// list is non-empty rather than compile a partial one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Program {
     pub instrs: BTreeMap<usize, Instr>,
+    pub omitted: Vec<usize>,
+}
+
+impl Program {
+    /// The dword PCs of indirect branches whose targets could not be resolved.
+    pub fn indirect_branches(&self) -> impl Iterator<Item = usize> + '_ {
+        self.omitted.iter().copied()
+    }
 }
 
 /// Decodes the one instruction at `code[pc..]`.
@@ -87,9 +100,11 @@ pub fn decode_one(code: &[u32], pc: usize) -> Result<Instr, DecodeError> {
 /// Every instruction reachable from dword 0 through branches and calls.
 ///
 /// A path that runs off the end of the code without `s_endpgm` is [`DecodeError::Truncated`];
-/// an indirect branch without a statically known target ends its path.
+/// an indirect branch without a statically known target ends its path and its PC is recorded in
+/// [`Program::omitted`].
 pub fn decode_program(code: &[u32]) -> Result<Program, DecodeError> {
     let mut instrs = BTreeMap::new();
+    let mut omitted = Vec::new();
     let mut pending = vec![0usize];
     while let Some(mut pc) = pending.pop() {
         loop {
@@ -97,7 +112,7 @@ pub fn decode_program(code: &[u32]) -> Result<Program, DecodeError> {
                 break;
             }
             if pc >= code.len() {
-                return Err(DecodeError::Truncated { pc: code.len() });
+                return Err(DecodeError::Truncated { pc });
             }
             let instr = decode_one(code, pc)?;
             let next = pc + usize::from(instr.len);
@@ -105,6 +120,10 @@ pub fn decode_program(code: &[u32]) -> Result<Program, DecodeError> {
             instrs.insert(pc, instr);
             match flow {
                 Flow::Stop => break,
+                Flow::Omit => {
+                    omitted.push(pc);
+                    break;
+                }
                 Flow::Next => {
                     if next >= code.len() {
                         return Err(DecodeError::Truncated { pc });
@@ -122,14 +141,18 @@ pub fn decode_program(code: &[u32]) -> Result<Program, DecodeError> {
             }
         }
     }
-    Ok(Program { instrs })
+    omitted.sort_unstable();
+    Ok(Program { instrs, omitted })
 }
 
 /// Where execution goes after an instruction.
 enum Flow {
     Next,
-    /// The end of the program, or an indirect jump with no statically known target.
+    /// The end of the program.
     Stop,
+    /// An indirect branch whose target is not statically known; the path ends and its PC is
+    /// recorded in [`Program::omitted`].
+    Omit,
     Jump(usize),
     /// Conditional, or a call that returns: both the target and the fall-through are code.
     Branch(usize),
@@ -148,12 +171,17 @@ fn flow_of(
     }
     if info.is_indirect_branch() {
         if instr.opcode == Opcode::SSetpcB64 {
-            return far_jump(instrs, pc, instr, len).map(|target| match target {
-                Some(target) => Flow::Jump(target),
-                None => Flow::Stop,
-            });
+            if let Some(target) = far_jump(instrs, pc, instr, len)? {
+                return Ok(Flow::Jump(target));
+            }
         }
-        return Ok(Flow::Stop);
+        return Ok(match instr.opcode {
+            // These end the program or halt it; they need no target.
+            Opcode::SCodeEnd | Opcode::STrap => Flow::Stop,
+            // `s_swappc_b64`, `s_rfe_b64` and an unresolved `s_setpc_b64` jump through a
+            // register: the rest of the program is not statically known.
+            _ => Flow::Omit,
+        });
     }
     if info.is_branch() {
         let Some(target) = branch_target(instr, pc, next, len)? else {
@@ -190,6 +218,10 @@ fn branch_target(
 /// `s_getpc_b64 s[n:n+1]`, `s_add_u32|s_sub_u32 s[n], s[n], literal`, carry,
 /// `s_setpc_b64 s[n:n+1]`, looking back over the straight-line run just decoded. Any other
 /// `s_setpc_b64` gives `None` (a handover through registers, for example).
+///
+/// `s_getpc_b64` yields the **byte** address of the instruction after it, and the compiler's
+/// `s_add_u32` literal is a **byte** delta, so the delta is divided by four before it is added
+/// to this decoder's dword PC. A non-multiple is not a dword target and is left unresolved.
 fn far_jump(
     instrs: &BTreeMap<usize, Instr>,
     setpc_pc: usize,
@@ -229,8 +261,12 @@ fn far_jump(
                 let Some(delta) = delta else {
                     break;
                 };
-                // `s_getpc_b64` yields the address of the instruction after it.
-                let target = prev_pc as i64 + i64::from(prev.len) + delta;
+                if delta % 4 != 0 {
+                    return Ok(None);
+                }
+                // `s_getpc_b64` yields the byte address of the instruction after it; in dwords
+                // that is `prev_pc + prev.len`.
+                let target = prev_pc as i64 + i64::from(prev.len) + delta / 4;
                 if target < 0 || target >= len as i64 {
                     return Err(DecodeError::BranchOutOfRange {
                         pc: setpc_pc,
@@ -273,10 +309,19 @@ fn conditions_hold(spec: &EncodingSpec, words: &[u32]) -> bool {
 }
 
 fn entry_conditions_hold(spec: &EncodingSpec, entry: &OpcodeEntry, words: &[u32]) -> bool {
-    entry
-        .conditions
-        .iter()
-        .any(|name| condition_named_holds(spec, name, words))
+    // The generator rejects a row with no condition, so this is a table invariant; failing
+    // loudly in debug builds beats silently making the opcode undecodable.
+    debug_assert!(
+        !entry.conditions.is_empty(),
+        "{} entry {:#x} names no condition",
+        spec.xml_name,
+        entry.opcode_bits
+    );
+    entry.conditions.is_empty()
+        || entry
+            .conditions
+            .iter()
+            .any(|name| condition_named_holds(spec, name, words))
 }
 
 /// A condition the encoding does not declare imposes no constraint (see [`decode_one`]).

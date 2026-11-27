@@ -38,8 +38,8 @@ fn unknown_opcodes_are_a_typed_error_with_their_pc() {
 #[test]
 fn a_truncated_literal_is_an_error_not_an_overread() {
     let mut fields = emax_shader::isa::Fields::new(Encoding::Sop1InstLiteral);
-    assert!(fields.set("SSRC0", 0xff));
-    assert!(fields.set("LITERAL", 0x1234_5678));
+    assert!(fields.set_literal(0x1234_5678));
+    assert_eq!(fields.get("SSRC0"), Some(0xff));
     let instr = Instr {
         opcode: Opcode::SMovB32,
         encoding: Encoding::Sop1InstLiteral,
@@ -82,12 +82,19 @@ fn decode_program_follows_a_far_jump() {
     assert!(add.fields.set("SDST", 8));
     assert!(add.fields.set("SSRC0", 8));
     assert!(add.fields.set("SSRC1", 0xff));
-    assert!(add.fields.set("LITERAL", 4));
+    // `s_getpc_b64` yields a byte address and the literal is a byte delta: 20 bytes is five
+    // dwords, so the target is dword 0 + 1 + 5 = 6.
+    assert!(add.fields.set("LITERAL", 20));
+    let mut addc = Instr::new(Opcode::SAddcU32, Encoding::Sop2);
+    assert!(addc.fields.set("SDST", 9));
+    assert!(addc.fields.set("SSRC0", 9));
+    assert!(addc.fields.set("SSRC1", 128));
     let mut setpc = Instr::new(Opcode::SSetpcB64, Encoding::Sop1);
     assert!(setpc.fields.set("SSRC0", 8));
 
     let mut code = encode(&getpc);
     code.extend(encode(&add));
+    code.extend(encode(&addc));
     code.extend(encode(&setpc));
     code.push(0xffff_ffff);
     code.extend(encode(&Instr::canonical(Opcode::SEndpgm)));
@@ -95,8 +102,59 @@ fn decode_program_follows_a_far_jump() {
     let program = decode_program(&code).unwrap();
     let pcs: Vec<usize> = program.instrs.keys().copied().collect();
 
-    assert_eq!(pcs, [0, 1, 3, 5]);
-    assert_eq!(program.instrs[&5].opcode, Opcode::SEndpgm);
+    assert_eq!(pcs, [0, 1, 3, 4, 6]);
+    assert_eq!(program.instrs[&6].opcode, Opcode::SEndpgm);
+    assert!(program.omitted.is_empty());
+}
+
+#[test]
+fn decode_program_off_the_end_is_truncated() {
+    // Straight-line code with no `s_endpgm`.
+    let straight = encode(&Instr::canonical(Opcode::SMovB32));
+    assert_eq!(
+        decode_program(&straight),
+        Err(DecodeError::Truncated { pc: 0 })
+    );
+
+    // A taken branch to an instruction that then runs off the end.
+    let mut branch = Instr::canonical(Opcode::SCbranchScc0);
+    assert!(branch.fields.set("SIMM16", 1));
+    let mut code = encode(&branch);
+    code.extend(encode(&Instr::canonical(Opcode::SEndpgm)));
+    code.extend(encode(&Instr::canonical(Opcode::SMovB32)));
+    assert_eq!(decode_program(&code), Err(DecodeError::Truncated { pc: 2 }));
+}
+
+#[test]
+fn branch_out_of_range_is_a_typed_error() {
+    let mut forward = Instr::canonical(Opcode::SBranch);
+    assert!(forward.fields.set("SIMM16", 10));
+    let mut code = encode(&forward);
+    code.extend(encode(&Instr::canonical(Opcode::SEndpgm)));
+    assert_eq!(
+        decode_program(&code),
+        Err(DecodeError::BranchOutOfRange { pc: 0, target: 11 })
+    );
+
+    let mut backward = Instr::canonical(Opcode::SBranch);
+    assert!(backward.fields.set("SIMM16", 0xfffe)); // -2
+    let code = encode(&backward);
+    assert_eq!(
+        decode_program(&code),
+        Err(DecodeError::BranchOutOfRange { pc: 0, target: -1 })
+    );
+}
+
+#[test]
+fn decode_program_records_an_unresolved_indirect_branch() {
+    let mut swap = Instr::new(Opcode::SSwappcB64, Encoding::Sop1);
+    assert!(swap.fields.set("SSRC0", 0));
+    let code = encode(&swap);
+
+    let program = decode_program(&code).unwrap();
+
+    assert_eq!(program.instrs.keys().copied().collect::<Vec<_>>(), [0]);
+    assert_eq!(program.indirect_branches().collect::<Vec<_>>(), [0]);
 }
 
 #[test]
@@ -163,13 +221,26 @@ fn llvm_mc_encodings_decode_to_their_mnemonics() {
             }
             parsed += 1;
             match decode_one(&words, 0) {
-                Ok(instr) if instr.opcode.mnemonic() == expected => matched += 1,
-                Ok(instr) => failures.push(format!(
-                    "{name}:{}: expected `{expected}`, decoded `{}` from {:08x?}",
-                    index + 1,
-                    instr.opcode.mnemonic(),
-                    words
-                )),
+                Ok(instr) => {
+                    assert_eq!(
+                        usize::from(instr.len),
+                        words.len(),
+                        "{name}:{}: `{expected}` decoded to {} dwords but the check line has {}",
+                        index + 1,
+                        instr.len,
+                        words.len()
+                    );
+                    if instr.opcode.mnemonic() == expected {
+                        matched += 1;
+                    } else {
+                        failures.push(format!(
+                            "{name}:{}: expected `{expected}`, decoded `{}` from {:08x?}",
+                            index + 1,
+                            instr.opcode.mnemonic(),
+                            words
+                        ));
+                    }
+                }
                 Err(error) => failures.push(format!(
                     "{name}:{}: expected `{expected}`, decode failed: {error} from {:08x?}",
                     index + 1,
@@ -179,11 +250,11 @@ fn llvm_mc_encodings_decode_to_their_mnemonics() {
         }
     }
 
+    let absent_total = absent.values().sum::<usize>();
     println!(
-        "LLVM MC: parsed {parsed}, matched {matched}, failed {}; {} lines name {} instructions \
-         the RDNA2 XML does not define",
+        "LLVM MC: parsed {parsed}, matched {matched}, failed {}; {absent_total} lines name {} \
+         instructions the RDNA2 XML does not define",
         parsed - matched,
-        absent.values().sum::<usize>(),
         absent.len()
     );
     for (mnemonic, count) in &absent {
@@ -195,14 +266,22 @@ fn llvm_mc_encodings_decode_to_their_mnemonics() {
     for failure in &failures {
         println!("LLVM MC FAIL {failure}");
     }
+    // A parser regression that clips the corpus must fail even if every line it kept matches.
     assert!(
-        parsed > 0,
-        "the pinned MC files contain no GFX10 encoding lines"
+        parsed >= 25_000,
+        "only {parsed} GFX10 lines with an RDNA2 mnemonic were parsed; the pin has 25,541"
     );
+    // Gate: ≥ 99% of the check lines that name an instruction the pinned RDNA2 XML defines.
+    // Raw coverage over all GFX10 lines is lower because `absent_total` lines name gfx10-only
+    // instructions (SMRD stores/atomics, DS `*_src2_*`, removed VALU) that the RDNA2 XML does
+    // not define; no decoder generated from that XML can match them. The test prints each one.
     assert!(
         matched * 100 >= parsed * 99,
-        "only {matched} of {parsed} pinned MC lines decode to their mnemonic ({:.2}%, need 99%)",
-        matched as f64 * 100.0 / parsed as f64
+        "only {matched} of {parsed} lines that name an RDNA2 instruction decode to their \
+         mnemonic ({:.2}%, need 99%); raw coverage including {absent_total} gfx10-only lines is \
+         {:.2}%",
+        matched as f64 * 100.0 / parsed as f64,
+        matched as f64 * 100.0 / (parsed + absent_total) as f64
     );
 }
 

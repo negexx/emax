@@ -10,7 +10,24 @@ use crate::generated::{Encoding, EncodingSpec, Opcode};
 /// `(opcode, encoding)` pair the tables do not list falls back to the encoding's first
 /// identifier: both are representation errors by the caller, not encoding failures.
 pub fn encode(instr: &Instr) -> Vec<u32> {
+    // `Fields` stores values by position in its layout; a `Fields` built for another encoding
+    // of the same length would silently write the wrong bits. The brief's infallible signature
+    // rules out a typed error, so this invariant is asserted in debug builds only.
+    debug_assert!(
+        instr.fields.encoding() == instr.encoding,
+        "Fields were built for {} but the instruction's encoding is {}",
+        instr.fields.encoding().xml_name(),
+        instr.encoding.xml_name()
+    );
     let spec = instr.encoding.spec();
+    debug_assert!(
+        instr.fields.literal().is_none()
+            || super::literal_marker_condition(spec).is_none()
+            || super::literal_marker_present(spec, &instr.fields),
+        "{} instruction {} carries a literal without the source marker its encoding requires",
+        spec.xml_name,
+        instr.opcode.mnemonic()
+    );
     let mut words = vec![0u32; usize::from(spec.words)];
     let bits = opcode_bits(instr.encoding, instr.opcode);
     if let Some(identifier) = choose_identifier(spec, bits) {
