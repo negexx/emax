@@ -18,7 +18,7 @@
             <ArchitectureId>6</ArchitectureId>
         </Architecture>
         <Encodings>
-            <Encoding Order="-1">
+            <Encoding Order="2">
                 <EncodingName>ENC_MOV</EncodingName>
                 <BitCount>32</BitCount>
                 <EncodingIdentifierMask Radix="2">11111110011111110000000000000000</EncodingIdentifierMask>
@@ -71,7 +71,7 @@
                     </BitMap>
                 </MicrocodeFormat>
             </Encoding>
-            <Encoding Order="0">
+            <Encoding Order="1">
                 <EncodingName>ENC_MOV_LITERAL</EncodingName>
                 <BitCount>64</BitCount>
                 <EncodingIdentifierMask Radix="2">0000000000000000000000000000000011111110011111110000000000000000</EncodingIdentifierMask>
@@ -89,6 +89,21 @@
                                         <id val="MOV"/>
                                     </op>
                                     <id val="OP"/>
+                                </op>
+                                <lit val="0"/>
+                            </op>
+                        </CondtionExpression>
+                    </EncodingCondition>
+                    <EncodingCondition>
+                        <ConditionName>has_literal</ConditionName>
+                        <CondtionExpression>
+                            <op type="!=">
+                                <op type=".fieldderef">
+                                    <op type=".fieldderef">
+                                        <id val="INST"/>
+                                        <id val="MOV"/>
+                                    </op>
+                                    <id val="LITERAL"/>
                                 </op>
                                 <lit val="0"/>
                             </op>
@@ -120,7 +135,7 @@
                     </BitMap>
                 </MicrocodeFormat>
             </Encoding>
-            <Encoding Order="1">
+            <Encoding Order="0">
                 <EncodingName>ENC_PLAIN</EncodingName>
                 <BitCount>32</BitCount>
                 <EncodingIdentifierMask Radix="2">11111111000000000000000000000000</EncodingIdentifierMask>
@@ -171,6 +186,11 @@
                     <InstructionEncoding>
                         <EncodingName>ENC_MOV_LITERAL</EncodingName>
                         <EncodingCondition>has_lit</EncodingCondition>
+                        <Opcode Radix="10">0</Opcode>
+                    </InstructionEncoding>
+                    <InstructionEncoding>
+                        <EncodingName>ENC_MOV_LITERAL</EncodingName>
+                        <EncodingCondition>has_literal</EncodingCondition>
                         <Opcode Radix="10">0</Opcode>
                     </InstructionEncoding>
                 </InstructionEncodings>

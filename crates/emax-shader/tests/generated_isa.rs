@@ -38,15 +38,23 @@ fn every_encoding_has_a_layout_and_an_opcode_table() {
         );
         let opcodes = encoding.opcodes();
         assert!(
-            opcodes.windows(2).all(|pair| pair[0].0 < pair[1].0),
+            opcodes
+                .windows(2)
+                .all(|pair| pair[0].opcode_bits < pair[1].opcode_bits),
             "{}'s table is not sorted by its OP value",
             spec.xml_name
         );
-        for &(_, opcode) in opcodes {
+        for entry in opcodes {
             assert!(
-                !opcode.mnemonic().is_empty(),
+                !entry.opcode.mnemonic().is_empty(),
                 "{}: an opcode with no mnemonic",
                 spec.xml_name
+            );
+            assert!(
+                !entry.conditions.is_empty(),
+                "{}: opcode {} names no condition",
+                spec.xml_name,
+                entry.opcode_bits
             );
         }
     }
@@ -84,7 +92,7 @@ fn each_opcodes_first_encoding_carries_its_opcode_bits() {
         assert!(
             info.encoding
                 .opcodes()
-                .binary_search_by_key(&info.opcode_bits, |&(bits, _)| bits)
+                .binary_search_by_key(&info.opcode_bits, |entry| entry.opcode_bits)
                 .is_ok(),
             "{} is not in {}'s table at {}",
             info.mnemonic,
@@ -92,6 +100,60 @@ fn each_opcodes_first_encoding_carries_its_opcode_bits() {
             info.opcode_bits
         );
     }
+}
+
+#[test]
+fn the_opcode_field_is_never_wider_than_the_row_keys() {
+    // An OP field wider than the values the XML lists would still decode, but a value wider
+    // than the field would have been rejected by the generator; check the keys fit the field.
+    for &encoding in Encoding::ALL {
+        let spec = encoding.spec();
+        let Some(op) = spec.field("OP") else {
+            continue;
+        };
+        let width: u32 = op.ranges.iter().map(|range| u32::from(range.width)).sum();
+        for entry in encoding.opcodes() {
+            assert!(
+                u64::from(entry.opcode_bits) < 1u64 << width,
+                "{}: opcode {} does not fit its {width}-bit OP field",
+                spec.xml_name,
+                entry.opcode_bits
+            );
+        }
+    }
+}
+
+#[test]
+fn the_encodings_declare_the_layout_a_decoder_reads() {
+    // The multi-range OP field that a reader must not re-sort: ENC_MIMG's is [18,7] then [0,1].
+    let mimg = Encoding::Mimg.spec();
+    let op = mimg.field("OP").expect("ENC_MIMG defines OP");
+    assert_eq!(op.ranges.len(), 2, "ENC_MIMG's OP has two ranges");
+    assert_eq!((op.ranges[0].offset, op.ranges[0].width), (18, 7));
+    assert_eq!((op.ranges[1].offset, op.ranges[1].width), (0, 1));
+    assert!(
+        op.ranges[0].offset > op.ranges[1].offset,
+        "the list is Range Order, not bit-offset order"
+    );
+
+    // SOPP's `default` condition has no selectors and is still a condition.
+    let sopp = Encoding::Sopp.spec();
+    assert!(!sopp.conditions.is_empty(), "ENC_SOPP declares a condition");
+    assert_eq!(sopp.conditions[0].name, "default");
+    assert!(sopp.conditions[0].selectors.is_empty());
+
+    // An encoding that declares none must not be read as "unconditional".
+    assert!(Encoding::FlatGlbl.spec().conditions.is_empty());
+}
+
+#[test]
+fn exp_has_no_opcode_field_and_looks_up_its_one_instruction() {
+    let exp = Encoding::Exp;
+    assert!(exp.spec().field("OP").is_none(), "ENC_EXP has no OP field");
+    assert_eq!(exp.opcodes().len(), 1);
+    assert_eq!(exp.opcodes()[0].opcode, Opcode::Exp);
+    assert_eq!(exp.opcodes()[0].opcode_bits, 0);
+    assert_eq!(exp.opcodes()[0].conditions, ["default"]);
 }
 
 #[test]

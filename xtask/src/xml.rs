@@ -302,12 +302,23 @@ mod tests {
             ("<a>\n<b>\n</a>", "mismatched end tag"),
             ("<a>\n<b></b>", "unclosed element"),
             ("<a>&bogus;</a>", "unknown entity"),
-            ("<!DOCTYPE a><a/>", "DOCTYPE"),
-            ("<a x=1/>", "unquoted attribute"),
-            ("<a/><b/>", "two roots"),
+            (
+                "<!DOCTYPE a><a/>",
+                "declarations (DOCTYPE, CDATA) are not supported",
+            ),
+            ("<a x=1/>", "quoted attribute"),
+            ("<a/><b/>", "after the root"),
         ] {
             let error = parse(document).expect_err(reason);
             assert!(error.contains("line "), "{reason}: {error}");
+            // The reason must be the reader's own diagnostic, not incidental text that
+            // happens to contain the phrase.
+            assert!(
+                error
+                    .to_ascii_lowercase()
+                    .contains(&reason.to_ascii_lowercase()),
+                "{reason}: {error}"
+            );
         }
     }
 }

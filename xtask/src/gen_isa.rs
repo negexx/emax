@@ -85,7 +85,8 @@ struct BitRange {
     width: u8,
 }
 
-/// One `<Field>` of an encoding, its ranges in the XML's `Order` (low to high).
+/// One `<Field>` of an encoding, its ranges in the XML's `Range Order` (least-significant
+/// chunk first), which is not bit-offset order.
 #[derive(Debug, Clone)]
 struct Field {
     name: String,
@@ -157,12 +158,15 @@ const FLAG_INDIRECT_BRANCH: u8 = 4;
 const FLAG_TERMINATOR: u8 = 8;
 const FLAG_IMMEDIATELY_EXECUTED: u8 = 16;
 
-/// One instruction and one place its opcode is encoded: `(encoding, opcode bits)`.
+/// One instruction and one place its opcode is encoded: `(encoding, condition, opcode bits)`.
 #[derive(Debug, Clone)]
 struct Row {
     variant: String,
     instruction: String,
     encoding: String,
+    /// The `<EncodingCondition>` the XML places this row under; the list may be one the
+    /// encoding's own `<EncodingConditions>` does not declare (`ENC_VOP3`, `ENC_FLAT_GLBL`).
+    condition: String,
     bits: u32,
 }
 
@@ -217,9 +221,16 @@ fn parse_encodings(isa: &xml::Element) -> Result<Vec<Encoding>, String> {
     let container = isa
         .child("Encodings")
         .ok_or_else(|| "<ISA> has no <Encodings> element".to_owned())?;
-    let mut encodings: Vec<Encoding> = Vec::new();
+    let mut ordered: Vec<(i64, Encoding)> = Vec::new();
     for element in container.children_named("Encoding") {
         let xml_name = child_text(element, "EncodingName")?;
+        // The XML's `Order` is a decoding priority, not document order: SOP2_INST_LITERAL
+        // sorts before the one-dword SOP2 it overlaps.
+        let order = element
+            .attribute("Order")
+            .ok_or_else(|| format!("{xml_name}: <Encoding> has no Order attribute"))?
+            .parse::<i64>()
+            .map_err(|error| format!("{xml_name}: Encoding Order: {error}"))?;
         let bit_count = child_text(element, "BitCount")?
             .parse::<u32>()
             .map_err(|error| format!("{xml_name}: BitCount: {error}"))?;
@@ -256,21 +267,34 @@ fn parse_encodings(isa: &xml::Element) -> Result<Vec<Encoding>, String> {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let fields = parse_fields(&xml_name, element)?;
-        let conditions = parse_conditions(&xml_name, element, &fields)?;
-        encodings.push(Encoding {
-            variant: encoding_variant(&xml_name)?,
-            words: (bit_count / 32) as usize,
-            xml_name,
-            mask,
-            identifiers,
-            fields,
-            conditions,
-        });
+        let conditions = parse_conditions(&xml_name, &field_base(&xml_name), element, &fields)?;
+        ordered.push((
+            order,
+            Encoding {
+                variant: encoding_variant(&xml_name)?,
+                words: (bit_count / 32) as usize,
+                xml_name,
+                mask,
+                identifiers,
+                fields,
+                conditions,
+            },
+        ));
     }
-    if encodings.is_empty() {
+    if ordered.is_empty() {
         return Err("<Encodings> is empty".to_owned());
     }
-    Ok(encodings)
+    ordered.sort_by_key(|&(order, _)| order);
+    for pair in ordered.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            let (left, right) = (&pair[0].1.xml_name, &pair[1].1.xml_name);
+            return Err(format!(
+                "{left} and {right} share Encoding Order {}",
+                pair[0].0
+            ));
+        }
+    }
+    Ok(ordered.into_iter().map(|(_, encoding)| encoding).collect())
 }
 
 fn parse_fields(xml_name: &str, encoding: &xml::Element) -> Result<Vec<Field>, String> {
@@ -327,6 +351,7 @@ fn parse_fields(xml_name: &str, encoding: &xml::Element) -> Result<Vec<Field>, S
 
 fn parse_conditions(
     xml_name: &str,
+    base: &str,
     encoding: &xml::Element,
     fields: &[Field],
 ) -> Result<Vec<Condition>, String> {
@@ -342,7 +367,7 @@ fn parse_conditions(
             .ok_or_else(|| format!("{xml_name}: condition {name} has no expression"))?;
         let mut selectors = Vec::new();
         for operand in expression.children_named("op") {
-            flatten_expression(xml_name, operand, &mut selectors)?;
+            flatten_expression(xml_name, base, operand, &mut selectors)?;
         }
         for selector in &selectors {
             if !own.contains(&selector.field.as_str()) {
@@ -361,6 +386,7 @@ fn parse_conditions(
 /// only `&&`, `==`, `!=`, `.within`, `.notwithin` and a bare `1` literal.
 fn flatten_expression(
     xml_name: &str,
+    base: &str,
     expression: &xml::Element,
     selectors: &mut Vec<Selector>,
 ) -> Result<(), String> {
@@ -375,7 +401,7 @@ fn flatten_expression(
         .ok_or_else(|| format!("{xml_name}: an <op> without a type"))?;
     if operator == "&&" {
         for child in expression.children_named("op") {
-            flatten_expression(xml_name, child, selectors)?;
+            flatten_expression(xml_name, base, child, selectors)?;
         }
         return Ok(());
     }
@@ -392,7 +418,7 @@ fn flatten_expression(
     let field = operands
         .next()
         .ok_or_else(|| format!("{xml_name}: {operator} without a field"))?;
-    let field = field_operand(xml_name, field)?;
+    let field = field_operand(xml_name, base, field)?;
     let values: Vec<u32> = expression
         .children
         .iter()
@@ -424,7 +450,9 @@ fn flatten_expression(
 }
 
 /// The field named by `<op type=".fieldderef"><op type=".fieldderef">INST BASE</op> FIELD</op>`.
-fn field_operand(xml_name: &str, operand: &xml::Element) -> Result<String, String> {
+/// `base` is the encoding's own name without `ENC_`: a condition that dereferences another
+/// encoding's fields is reading a layout this encoding does not have.
+fn field_operand(xml_name: &str, base: &str, operand: &xml::Element) -> Result<String, String> {
     if operand.attribute("type") != Some(".fieldderef") {
         return Err(format!(
             "{xml_name}: condition operand is not a field reference"
@@ -441,6 +469,12 @@ fn field_operand(xml_name: &str, operand: &xml::Element) -> Result<String, Strin
     if ids.len() != 2 || ids[0] != "INST" {
         return Err(format!(
             "{xml_name}: a field reference must dereference INST, found {ids:?}"
+        ));
+    }
+    if ids[1] != base {
+        return Err(format!(
+            "{xml_name}: a condition dereferences {}, but this encoding's fields are {}",
+            ids[1], base
         ));
     }
     operand
@@ -491,6 +525,12 @@ fn parse_instructions(
         }
         for encoding in encodings {
             let encoding_name = child_text(encoding, "EncodingName")?;
+            // Every row in AMD's XML names the condition it belongs to; without it the row
+            // cannot say when its opcode is valid, and the generated table would claim the
+            // instruction is reachable whenever the encoding's patterns match.
+            let condition = child_text(encoding, "EncodingCondition").map_err(|error| {
+                format!("{name} / {encoding_name}: {error}, so its opcode has no condition")
+            })?;
             let opcode = encoding
                 .child("Opcode")
                 .ok_or_else(|| format!("{name} / {encoding_name}: no <Opcode>"))?;
@@ -527,6 +567,7 @@ fn parse_instructions(
                 variant: variant.clone(),
                 instruction: name.clone(),
                 encoding: encoding_name,
+                condition,
                 bits,
             });
         }
@@ -587,7 +628,12 @@ fn check_tables(
             ));
         }
     }
+    // Two instructions on one (encoding, OP value) would make the union table pick whichever
+    // instruction sorted first, so it is rejected however the rows are conditioned.
     let mut occupied: BTreeMap<(&str, u32), &Row> = BTreeMap::new();
+    // Within one condition list, an OP value may not name two instructions either; that is
+    // the case a per-condition consumer would have to break a tie for.
+    let mut conditioned: BTreeMap<(&str, &str, u32), &Row> = BTreeMap::new();
     for row in rows {
         let Some(encoding) = known.get(row.encoding.as_str()) else {
             return Err(format!(
@@ -595,26 +641,30 @@ fn check_tables(
                 row.instruction, row.encoding
             ));
         };
-        let key = match opcode_width(encoding) {
-            Some(width) => {
-                if u64::from(row.bits) >= 1u64 << width {
-                    return Err(format!(
-                        "{}: opcode {} does not fit the {width}-bit OP field of {}",
-                        row.instruction, row.bits, row.encoding
-                    ));
-                }
-                (row.encoding.as_str(), row.bits)
-            }
-            // Without an OP field the identifier pattern alone names the instruction.
-            None => (row.encoding.as_str(), u32::MAX),
-        };
-        if let Some(seen) = occupied.insert(key, row) {
-            if seen.variant != row.variant {
-                return Err(format!(
-                    "{} and {} both claim {} opcode {}",
-                    seen.instruction, row.instruction, row.encoding, row.bits
-                ));
-            }
+        if let Some(width) = opcode_width(encoding)
+            && u64::from(row.bits) >= 1u64 << width
+        {
+            return Err(format!(
+                "{}: opcode {} does not fit the {width}-bit OP field of {}",
+                row.instruction, row.bits, row.encoding
+            ));
+        }
+        if let Some(seen) = occupied.insert((row.encoding.as_str(), row.bits), row)
+            && seen.variant != row.variant
+        {
+            return Err(format!(
+                "{} and {} both claim {} opcode {}",
+                seen.instruction, row.instruction, row.encoding, row.bits
+            ));
+        }
+        let key = (row.encoding.as_str(), row.condition.as_str(), row.bits);
+        if let Some(seen) = conditioned.insert(key, row)
+            && seen.variant != row.variant
+        {
+            return Err(format!(
+                "{} and {} both claim {} opcode {} under condition {}",
+                seen.instruction, row.instruction, row.encoding, row.bits, row.condition
+            ));
         }
     }
     Ok(())
@@ -689,6 +739,19 @@ fn encoding_variant(xml_name: &str) -> Result<String, String> {
     variant_name(xml_name.strip_prefix(ENCODING_PREFIX).unwrap_or(xml_name))
 }
 
+/// The name a condition dereferences fields through: `ENC_SOP2_INST_LITERAL` → `SOP2`,
+/// `MIMG_NSA1` → `MIMG`. It is the bare ISA form the `.fieldderef` base names, not the
+/// encoding's own XML name.
+fn field_base(xml_name: &str) -> String {
+    xml_name
+        .strip_prefix(ENCODING_PREFIX)
+        .unwrap_or(xml_name)
+        .split('_')
+        .next()
+        .unwrap_or(xml_name)
+        .to_owned()
+}
+
 fn child_text(element: &xml::Element, name: &str) -> Result<String, String> {
     element_text(&element.name, element, name)
 }
@@ -754,10 +817,12 @@ fn render_enums(encodings: &[Encoding], instructions: &BTreeMap<String, Instruct
         "\
 /// One RDNA2 instruction encoding, named for the XML's `<Encoding>`.
 ///
-/// The declaration order is the XML's `<Encoding Order>`. It is *not* a decoding order: a
-/// two-dword form such as `Sop2InstLiteral` has the same leading-dword identifier as the
-/// one-dword `Sop2`, and only its `conditions` and `words` distinguish it, so a decoder has to
-/// test `words` dwords and evaluate the conditions rather than take the first pattern match.
+/// The declaration order is the XML's `<Encoding Order>` attribute, not the document order
+/// and not a decoding order: `Sop2InstLiteral` sorts *before* the one-dword `Sop2` it overlaps,
+/// so the first pattern match is not automatically the right encoding. A two-dword form such
+/// as `Sop2InstLiteral` also has the same leading-dword identifier as `Sop2`, and only its
+/// `conditions` and `words` distinguish it, so a decoder has to test `words` dwords and
+/// evaluate the conditions rather than take the first pattern match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Encoding {
 ",
@@ -772,7 +837,9 @@ pub enum Encoding {
 /// One RDNA2 instruction, AMD's mnemonic in `UpperCamel` (`V_CMPX_EQ_F64` is
 /// `VCmpxEqF64`); `mnemonic` gives AMD's own lower-case spelling back.
 ///
-/// The declaration order is alphabetical by mnemonic, the order of `OPCODES`, and the
+/// The declaration order is alphabetical by AMD's `InstructionName`, which is *not* quite
+/// mnemonic order: `IMAGE_GATHER4_C_O` (`ImageGather4CO`) sorts before `IMAGE_GATHER4_CL`
+/// (`ImageGather4Cl`) but its mnemonic sorts after. It is the order of `OPCODES`, and the
 /// discriminant of every variant indexes that table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Opcode {
@@ -790,7 +857,13 @@ fn render_encoding_specs(encodings: &[Encoding]) -> String {
     out.push_str(
         "\
 /// One range of a field: `width` bits starting at `offset`, counted from bit 0 of the first
-/// dword. A field's ranges are listed low to high, and its value is their concatenation.
+/// dword.
+///
+/// A field with several ranges lists them in the XML's `Range Order`,
+/// least-significant chunk first; this is *not* bit-offset order. `ENC_MIMG`'s `OP` is
+/// `[offset 18, width 7]` then `[offset 0, width 1]`. Concatenate in list order: each later
+/// range is shifted left by the width accumulated so far, so no range is swapped by sorting
+/// the list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BitRange {
     pub offset: u8,
@@ -804,7 +877,14 @@ pub struct FieldSpec {
     pub ranges: &'static [BitRange],
 }
 
-/// One `<EncodingCondition>`: every selector must hold for the encoding to apply.
+/// One `<EncodingCondition>`: every selector must hold for it to be true.
+///
+/// **How the conditions combine.** The conditions of one encoding are a disjunction: the
+/// encoding applies when any one of them holds, and the selectors inside one condition are
+/// conjoined. `SOP2_INST_LITERAL` lists `has_lit_0`, `has_lit_1` and `has_lit_0_has_lit_1`,
+/// which are mutually exclusive, so requiring all of them would reject every literal.
+/// An empty `selectors` list is vacuously true, not \"unconditional\": `SOPP`'s `default` has
+/// no selectors and always holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Condition {
     pub name: &'static str,
@@ -822,9 +902,19 @@ pub struct Selector {
 
 /// Everything the XML says about one encoding.
 ///
-/// `mask` and `identifiers` are little-endian dwords; an instruction belongs to the encoding
-/// when `word[i] & mask[i] == identifier[i]` for every `i` and one of the identifiers.
+/// `mask` and `identifiers` are little-endian dwords. An instruction's dwords belong to the
+/// encoding when one of `identifiers` matches (`word[i] & mask[i] == identifier[i]` for every
+/// `i`). The identifiers are AMD's per-row patterns, not the encoding's identifier alone: 84 of
+/// them, in `ENC_MUBUF`, `ENC_MIMG` and `MIMG_NSA1..3`, carry a bit outside `mask` because a
+/// `D16` form has a different opcode. Those bits are inside the `OP` field, so a decoder must
+/// read `OP` from `fields` and leave the extra bits out of the match.
+///
 /// `words` is the instruction's length in dwords including an inline literal.
+///
+/// An empty `conditions` slice means the XML declares no `<EncodingConditions>` for this
+/// encoding; it does **not** mean the encoding applies unconditionally. `ENC_FLAT_GLBL` and
+/// `ENC_FLAT_SCRATCH` declare none, and `ENC_VOP3` declares only `default` while three of its
+/// rows name a condition it never declares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncodingSpec {
     pub encoding: Encoding,
@@ -833,7 +923,6 @@ pub struct EncodingSpec {
     pub mask: &'static [u32],
     pub identifiers: &'static [&'static [u32]],
     pub fields: &'static [FieldSpec],
-    /// Empty when the encoding is unconditional.
     pub conditions: &'static [Condition],
 }
 
@@ -916,15 +1005,28 @@ fn render_opcode_info(instructions: &BTreeMap<String, Instruction>) -> Result<St
     let mut out = String::new();
     out.push_str(
         "\
+/// One row of an encoding's opcode table: the `OP` value, the instruction and the
+/// `<EncodingCondition>` names the XML lists that instruction under for this encoding.
+///
+/// The names are a union across rows that agree on the `OP` value, sorted. They are the XML's
+/// own labels and may name a condition the encoding's `conditions` never declares
+/// (`ENC_VOP3`, `ENC_FLAT_GLBL`). Every emitted entry names at least one condition: the
+/// generator rejects a row with no `<EncodingCondition>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpcodeEntry {
+    pub opcode_bits: u32,
+    pub opcode: Opcode,
+    pub conditions: &'static [&'static str],
+}
+
 /// What the tables say about one instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OpcodeInfo {
-    pub opcode: Opcode,
+pub struct OpcodeInfo {    pub opcode: Opcode,
     /// AMD's lower-case spelling.
     pub mnemonic: &'static str,
-    /// The first encoding in document order whose opcode field selects this instruction,
-    /// and the value of that field. A test that needs one canonical instruction uses this;
-    /// `Encoding::opcodes` lists the others.
+    /// The first encoding in the instruction's own `<InstructionEncoding>` list whose opcode
+    /// field selects it, and the value of that field. A test that needs one canonical
+    /// instruction uses this; `Encoding::opcodes` lists the others.
     pub encoding: Encoding,
     pub opcode_bits: u32,
     /// The XML's arm of `FLAG_*` bits.
@@ -971,19 +1073,49 @@ pub static OPCODES: &[OpcodeInfo] = &[
     Ok(out)
 }
 
+/// One `(encoding, OP value)` entry of the union table.
+struct Entry<'a> {
+    /// The row that named the instruction: the first in XML order, so the instruction is
+    /// deterministic where two conditions agree on it. Its `bits` is the table key.
+    row: &'a Row,
+    /// Every `<EncodingCondition>` the XML lists this instruction under for this encoding,
+    /// sorted. A row's condition may be one its encoding never declares.
+    conditions: Vec<&'a str>,
+}
+
+/// Group `rows` into one entry per `(encoding, OP value)`, unioning the conditions.
+fn entries<'a>(encoding: &Encoding, rows: &'a [Row]) -> Vec<Entry<'a>> {
+    let mut union: BTreeMap<u32, Entry<'a>> = BTreeMap::new();
+    for row in rows.iter().filter(|row| row.encoding == encoding.xml_name) {
+        let entry = union.entry(row.bits).or_insert_with(|| Entry {
+            row,
+            conditions: Vec::new(),
+        });
+        if !entry.conditions.contains(&row.condition.as_str()) {
+            entry.conditions.push(row.condition.as_str());
+        }
+    }
+    for entry in union.values_mut() {
+        entry.conditions.sort_unstable();
+    }
+    union.into_values().collect()
+}
+
 fn render_opcode_tables(encodings: &[Encoding], rows: &[Row]) -> String {
     let mut out = String::new();
     for encoding in encodings {
-        let mut table: BTreeMap<u32, &Row> = BTreeMap::new();
-        for row in rows.iter().filter(|row| row.encoding == encoding.xml_name) {
-            table.entry(row.bits).or_insert(row);
-        }
+        let entries = entries(encoding, rows);
         out.push_str(&format!(
-            "static {}_OPCODES: &[(u32, Opcode)] = &[\n",
+            "static {}_OPCODES: &[OpcodeEntry] = &[\n",
             upper(&encoding.variant)
         ));
-        for (bits, row) in table {
-            out.push_str(&format!("    ({}, Opcode::{}),\n", hex(bits), row.variant));
+        for entry in &entries {
+            out.push_str(&format!(
+                "    OpcodeEntry {{ opcode_bits: {}, opcode: Opcode::{}, conditions: &{} }},\n",
+                hex(entry.row.bits),
+                entry.row.variant,
+                string_list(&entry.conditions)
+            ));
         }
         out.push_str("];\n\n");
         out.push_str(&format!(
@@ -994,11 +1126,16 @@ fn render_opcode_tables(encodings: &[Encoding], rows: &[Row]) -> String {
     out
 }
 
+fn string_list(names: &[&str]) -> String {
+    let quoted: Vec<String> = names.iter().map(|name| format!("{name:?}")).collect();
+    format!("[{}]", quoted.join(", "))
+}
+
 fn render_impls(encodings: &[Encoding], instructions: &BTreeMap<String, Instruction>) -> String {
     let mut out = String::new();
     add_allow(&mut out, "non_snake_case");
     out.push_str("impl Encoding {\n");
-    out.push_str("    /// Every encoding, in the XML's `<Encoding Order>`.\n");
+    out.push_str("    /// Every encoding, in the XML's `<Encoding Order>` attribute.\n");
     out.push_str("    pub const ALL: &'static [Encoding] = &[\n");
     for encoding in encodings {
         out.push_str(&format!("        Encoding::{},\n", encoding.variant));
@@ -1021,7 +1158,13 @@ fn render_impls(encodings: &[Encoding], instructions: &BTreeMap<String, Instruct
     out.push_str("    /// The instruction length in dwords, including an inline literal.\n");
     out.push_str("    pub fn words(self) -> u8 {\n        self.spec().words\n    }\n\n");
     out.push_str("    /// Every opcode the encoding selects, sorted by its `OP` field value.\n");
-    out.push_str("    pub fn opcodes(self) -> &'static [(u32, Opcode)] {\n        match self {\n");
+    out.push_str("    ///\n");
+    out.push_str(
+        "    /// This is the union over all conditions, so it says an instruction is reachable",
+    );
+    out.push_str(" from the encoding, not that it is reachable *now*: check the entry's\n");
+    out.push_str("    /// `conditions` against the decode's own condition tests.\n");
+    out.push_str("    pub fn opcodes(self) -> &'static [OpcodeEntry] {\n        match self {\n");
     for encoding in encodings {
         out.push_str(&format!(
             "            Encoding::{0} => {1}_OPCODES,\n",
@@ -1029,7 +1172,18 @@ fn render_impls(encodings: &[Encoding], instructions: &BTreeMap<String, Instruct
             upper(&encoding.variant)
         ));
     }
-    out.push_str("        }\n    }\n}\n\n");
+    out.push_str("        }\n    }\n\n");
+    out.push_str("    /// The opcodes the XML lists under `condition`, in `OP` order.\n");
+    out.push_str("    ///\n");
+    out.push_str(
+        "    /// An empty slice means the XML lists none under that name, which is not the\n",
+    );
+    out.push_str(
+        "    /// same as the value being unknown: an undeclared condition may still name rows.\n",
+    );
+    out.push_str("    pub fn opcodes_with_conditions(\n        self,\n        condition: &str,\n    ) -> impl Iterator<Item = &'static OpcodeEntry> {\n");
+    out.push_str("        self.opcodes().iter().filter(move |entry| {\n");
+    out.push_str("            entry.conditions.contains(&condition)\n        })\n    }\n}\n\n");
 
     out.push_str("impl Opcode {\n");
     out.push_str("    /// Every instruction, in declaration order.\n");
@@ -1049,14 +1203,22 @@ fn render_impls(encodings: &[Encoding], instructions: &BTreeMap<String, Instruct
         "\
 /// The instruction `encoding` selects with `opcode_bits` in its `OP` field, if any.
 ///
+/// This is a lookup in the union table: it answers \"is this `OP` value one this encoding
+/// uses?\", regardless of conditions. A decoder must still evaluate the entry's `conditions`
+/// before accepting the instruction, or it will accept opcodes the XML only lists under a
+/// condition the instruction words do not satisfy.
+///
+/// An encoding without an `OP` field (`Exp`) has one entry keyed on its `<Opcode>` value,
+/// so `lookup(Encoding::Exp, 0)` is `Some(Opcode::Exp)`.
+///
 /// No caller outside the decoder needs it yet; `Opcode::ALL` iterates the instructions.
 #[allow(dead_code)]
 pub(crate) fn lookup(encoding: Encoding, opcode_bits: u32) -> Option<Opcode> {
     let table = encoding.opcodes();
     table
-        .binary_search_by_key(&opcode_bits, |&(bits, _)| bits)
+        .binary_search_by_key(&opcode_bits, |entry| entry.opcode_bits)
         .ok()
-        .map(|index| table[index].1)
+        .map(|index| table[index].opcode)
 }
 
 /// One row per `Opcode`, in `Opcode` declaration order: a user that reads
@@ -1076,11 +1238,11 @@ const fn assert_indexed() {
 const _: () = assert_indexed();
 
 /// `lookup` binary-searches these tables, so an unsorted one must not compile.
-const fn assert_sorted(table: &[(u32, Opcode)]) {
+const fn assert_sorted(table: &[OpcodeEntry]) {
     let mut index = 1;
     while index < table.len() {
         assert!(
-            table[index - 1].0 < table[index].0,
+            table[index - 1].opcode_bits < table[index].opcode_bits,
             \"an opcode table is not sorted by its OP value\"
         );
         index += 1;
@@ -1176,9 +1338,6 @@ mod tests {
             "MovNop,",
             "Jump,",
             "Plain,",
-            "MovNop,",
-            "Jump,",
-            "Plain,",
             "\"mov\"",
             "\"jump\"",
             "pub(crate) fn lookup",
@@ -1214,9 +1373,18 @@ mod tests {
         assert!(text.contains("offset: 16"), "the low opcode range");
         assert!(text.contains("offset: 25"), "the high opcode range");
         // The opcode tables carry each instruction's number.
-        assert!(text.contains("(0x2, Opcode::Jump)"), "{text}");
-        assert!(text.contains("(0x0, Opcode::Mov)"), "{text}");
-        assert!(text.contains("(0x1, Opcode::MovNop)"), "{text}");
+        assert!(
+            text.contains("opcode_bits: 0x2, opcode: Opcode::Jump"),
+            "{text}"
+        );
+        assert!(
+            text.contains("opcode_bits: 0x0, opcode: Opcode::Mov"),
+            "{text}"
+        );
+        assert!(
+            text.contains("opcode_bits: 0x1, opcode: Opcode::MovNop"),
+            "{text}"
+        );
         // Branch and terminator flags reach `OPCODES`.
         assert!(
             text.contains("flags: FLAG_BRANCH }"),
@@ -1228,6 +1396,149 @@ mod tests {
         );
         // The XML's conditions become selectors.
         assert!(text.contains("name: \"has_lit\""), "{text}");
+    }
+
+    #[test]
+    fn encodings_follow_the_xml_order_attribute_not_document_order() {
+        // The fixture declares Plain (Order 0) last; the enum must still start with it.
+        let text = mini();
+        let position = |needle: &str| {
+            text.find(needle)
+                .unwrap_or_else(|| panic!("the generated file must contain {needle:?}"))
+        };
+        let plain = position("        Encoding::Plain,");
+        let literal = position("        Encoding::MovLiteral,");
+        let mov = position("        Encoding::Mov,");
+        assert!(
+            plain < literal && literal < mov,
+            "Encoding::ALL is not in <Encoding Order>: {text}"
+        );
+    }
+
+    #[test]
+    fn a_duplicate_encoding_order_is_an_error() {
+        let duplicated = mini_xml().replacen("<Encoding Order=\"2\">", "<Encoding Order=\"1\">", 1);
+        assert_ne!(duplicated, mini_xml(), "the fixture has an Order 2");
+        let error = generate(&duplicated, "2026-08", "abc123")
+            .expect_err("two encodings cannot share one order");
+        assert!(error.contains("Order 1"), "{error}");
+    }
+
+    #[test]
+    fn each_opcode_row_names_the_conditions_the_xml_lists_it_under() {
+        let text = mini();
+        // MOV is listed in MOV_LITERAL under both conditions: one row, both names, sorted.
+        assert!(
+            text.contains("opcode: Opcode::Mov, conditions: &[\"has_lit\", \"has_literal\"] }"),
+            "the row's condition names: {text}"
+        );
+        // A row the XML lists under `default` names only that.
+        assert!(
+            text.contains("opcode_bits: 0x2, opcode: Opcode::Jump, conditions: &[\"default\"] }"),
+            "the unconditional row's name: {text}"
+        );
+        // A row must not borrow a name from a sibling in another encoding with the same value.
+        assert!(
+            !text.contains("Opcode::Mov, conditions: &[\"default\", \"has_lit\"]"),
+            "MOV is not listed under `default` in MOV_LITERAL: {text}"
+        );
+    }
+
+    #[test]
+    fn the_generated_contract_documents_the_condition_and_range_rules() {
+        let text = mini();
+        for rule in [
+            // Conditions are ORed; the selectors inside one condition are ANDed.
+            "encoding applies when any one of them holds",
+            // An empty selector list is vacuously true, not "unconditional".
+            "vacuously true",
+            // An empty conditions slice is "the XML declares none", not "unconditional".
+            "does **not** mean the encoding applies unconditionally",
+            // Ranges are in Range Order, least-significant chunk first.
+            "least-significant chunk first",
+            // Identifiers are AMD's patterns and may carry bits outside the mask.
+            "carry a bit outside `mask`",
+            // `lookup` is a union lookup; a decoder must still test the conditions.
+            "must still evaluate the entry's `conditions`",
+        ] {
+            assert!(
+                text.contains(rule),
+                "the generated contract must state {rule:?}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_undeclared_condition_name_on_a_row_is_preserved() {
+        // ENC_VOP3 has rows under a condition its <EncodingConditions> never declares; the
+        // fixture gets one the same way, by renaming only the MOV_LITERAL row's condition.
+        let undeclared = mini_xml().replacen(
+            "<EncodingName>ENC_MOV_LITERAL</EncodingName>\n                        <EncodingCondition>has_lit</EncodingCondition>",
+            "<EncodingName>ENC_MOV_LITERAL</EncodingName>\n                        <EncodingCondition>not_declared</EncodingCondition>",
+            1,
+        );
+        assert_ne!(undeclared, mini_xml());
+        let text = generate(&undeclared, "2026-08", "abc123").expect("the fixture generates");
+        assert!(
+            text.contains("opcode: Opcode::Mov, conditions: &[\"has_literal\", \"not_declared\"]"),
+            "an undeclared row condition must not be dropped: {text}"
+        );
+    }
+
+    #[test]
+    fn a_row_without_a_condition_is_an_error() {
+        let unconditioned = mini_xml().replacen(
+            "<EncodingCondition>default</EncodingCondition>\n                        <Opcode Radix=\"10\">2</Opcode>",
+            "<Opcode Radix=\"10\">2</Opcode>",
+            1,
+        );
+        assert_ne!(unconditioned, mini_xml());
+        let error = generate(&unconditioned, "2026-08", "abc123")
+            .expect_err("a row the XML does not place under a condition names no condition");
+        assert!(error.contains("JUMP"), "{error}");
+        assert!(error.contains("<EncodingCondition>"), "{error}");
+    }
+
+    #[test]
+    fn a_condition_dereferencing_another_encoding_is_an_error() {
+        let wrong_base = mini_xml().replacen("<id val=\"MOV\"/>", "<id val=\"OTHER\"/>", 1);
+        assert_ne!(wrong_base, mini_xml());
+        let error = generate(&wrong_base, "2026-08", "abc123")
+            .expect_err("a condition must dereference its own encoding");
+        assert!(error.contains("OTHER"), "{error}");
+        assert!(error.contains("MOV"), "{error}");
+    }
+
+    #[test]
+    fn an_encoding_without_an_opcode_field_keys_its_rows_on_the_xml_opcode() {
+        let text = mini();
+        // PLAIN has no OP field; its row is keyed on the XML's <Opcode> value, not u32::MAX.
+        assert!(
+            text.contains("opcode_bits: 0x0, opcode: Opcode::Plain, conditions: &[\"default\"] }"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("4294967295") && !text.contains("u32::MAX"),
+            "the emitted table must not carry the duplicate-check sentinel: {text}"
+        );
+    }
+
+    #[test]
+    fn two_instructions_on_different_conditions_and_one_opcode_are_an_error() {
+        // One table entry per (encoding, OP value): two instructions sharing a value would make
+        // `lookup` return whichever sorted first, so the generator refuses it.
+        let duplicated = mini_xml().replacen(
+            "<EncodingCondition>default</EncodingCondition>\n                        <Opcode Radix=\"10\">2</Opcode>",
+            "<EncodingCondition>has_lit</EncodingCondition>\n                        <Opcode Radix=\"10\">1</Opcode>",
+            1,
+        );
+        assert_ne!(duplicated, mini_xml());
+        let error = generate(&duplicated, "2026-08", "abc123")
+            .expect_err("two instructions on one opcode must not silently pick one");
+        assert!(
+            error.contains("JUMP") && error.contains("MOV_NOP"),
+            "{error}"
+        );
     }
 
     #[test]
