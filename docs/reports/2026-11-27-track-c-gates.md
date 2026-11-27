@@ -60,7 +60,7 @@ Differential tests on WARP, run under `--profile ci` (20 run: 19 pass; the one f
   all pass the pinned `dxil.dll`. The hash test now also hands the validator a copy with our
   digest zeroed and asserts the recomputed digest still equals ours (a permanent negative
   control, so the comparison cannot pass vacuously). The two `harness_debug_layer` tests pass too,
-  as do the crate self-test, the `IDXC` blob-GUID test, the five disassembly-redaction unit
+  as do the crate self-test, the `IDXC` blob-GUID test, the four disassembly-redaction unit
   tests and `a_zero_length_blob_is_an_empty_copy` (now built from a real pinned `CreateBlob`).
 
 The oracle's root-constant cbuffer is declared as `uint4` rows, not `uint dwords[]`: DXC lays a
