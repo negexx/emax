@@ -30,11 +30,12 @@ pub enum BindError {
     /// Loading the system DLL named `dll` failed (`code` is the Win32 error). A missing DLL or symbol is a reported
     /// stub, so this is a load failure no stub can paper over — naming System32 itself failed.
     SystemDll { dll: String, code: i32 },
-    /// Reserving or protecting the thunk page failed.
+    /// Reserving or protecting the thunk page failed (`code` is the Win32 error). Never a size limit: the page is
+    /// sized from the thunks it must hold.
     ThunkPage(i32),
-    /// The process's fixed dispatch table has no free slot for another page's thunks. A1's handful of imports never
-    /// approaches the table's size, so this is a programming error rather than a limit a title can hit.
-    ThunkTableFull,
+    /// The thunk set is so large that its byte span (or that span rounded up to the allocation granularity) is not a
+    /// representable size. A sizing failure, never an allocation that failed: the allocation is never attempted.
+    ThunkSetTooLarge { thunks: usize },
     /// An import address table slot at `rva` is outside the mapped image — including RVA 0, which a delay descriptor
     /// with `rvaIAT == 0` reports and which a range check alone would accept.
     IatOutOfRange { rva: u32 },
@@ -82,10 +83,9 @@ impl fmt::Display for BindError {
             Self::ThunkPage(code) => {
                 write!(f, "cannot build the thunk page (Win32 error {code})")
             }
-            Self::ThunkTableFull => write!(
+            Self::ThunkSetTooLarge { thunks } => write!(
                 f,
-                "the thunk dispatch table has no free slot; one page per import and at most {} thunks",
-                crate::thunks::MAX_THUNKS
+                "{thunks} thunks cannot be sized: their span is not a representable length"
             ),
             Self::IatOutOfRange { rva } => {
                 write!(
@@ -116,7 +116,7 @@ impl Error for BindError {
             Self::ImportTable(error) => Some(error),
             Self::SystemDll { .. }
             | Self::ThunkPage(_)
-            | Self::ThunkTableFull
+            | Self::ThunkSetTooLarge { .. }
             | Self::IatOutOfRange { .. } => None,
         }
     }
@@ -149,8 +149,12 @@ mod tests {
             BindError::ThunkPage(8).source().is_none(),
             "a Win32 code is not an inner error"
         );
-        assert!(BindError::ThunkTableFull.source().is_none());
         assert!(BindError::IatOutOfRange { rva: 0 }.source().is_none());
+        assert!(
+            BindError::ThunkSetTooLarge { thunks: 1 << 60 }
+                .source()
+                .is_none()
+        );
         assert!(
             BindError::SystemDll {
                 dll: "xaudio2_9.dll".to_owned(),
@@ -230,8 +234,16 @@ mod tests {
         assert!(dll.to_string().contains("126"), "{dll}");
         let page = BindError::ThunkPage(8);
         assert!(page.to_string().contains('8'), "{page}");
-        let full = BindError::ThunkTableFull;
-        assert!(full.to_string().contains("no free slot"), "{full}");
+        assert!(
+            !page.to_string().contains("thunks cannot be sized"),
+            "{page}"
+        );
+        let oversized = BindError::ThunkSetTooLarge { thunks: 1 << 60 };
+        assert!(
+            oversized.to_string().contains("too large")
+                || oversized.to_string().contains("cannot be sized"),
+            "{oversized}"
+        );
         let slot = BindError::IatOutOfRange { rva: 0 };
         assert!(slot.to_string().contains("0x0"), "{slot}");
         let wrapped = LoaderError::Bind(slot);

@@ -1,44 +1,49 @@
 //! The executable page of per-import thunks, and the one routine every thunk jumps to.
 //!
 //! A stub or trap import cannot be bound to a plain address: each import needs its own entry point so the common
-//! handler can say *which* import was called. Each thunk is 18 bytes of machine code:
+//! handler can say *which* import was called. Each thunk is 22 bytes of machine code that carries its own entry:
 //!
 //! ```text
-//! 41 BA <index: u32>   mov  r10d, index
+//! 49 BA <entry: u64>   mov  r10, &'static DispatchEntry
 //! 48 B8 <common: u64>  mov  rax, emax_thunk_common
 //! FF E0                jmp  rax
 //! ```
 //!
-//! `emax_thunk_common` (below, in assembly) copies the index into `ecx` and calls `emax_thunk_dispatch` with the
-//! Windows x64 stack shape: the thunk was entered by the title's `call`, so `rsp ≡ 8 (mod 16)`; `sub rsp, 40` leaves
-//! 32 bytes of shadow space plus the 8 bytes that restore 16-byte alignment before the nested `call`, and the title's
-//! stack arguments sit above the return address, untouched.
+//! `49 BA` is `MOV r64, imm64`: `0x49` is REX.WB (64-bit operand size, and the `B` bit extends `B8+rd`'s register
+//! field by 8) and `0xBA` is the `rdx` slot of `B8+rd`, which with `B` set names `r10`. Ten bytes per move, two for the
+//! jump.
+//!
+//! `emax_thunk_common` (below, in assembly) moves the entry pointer into `rcx` — the first integer argument register of
+//! the Windows x64 ABI — and calls `emax_thunk_dispatch` with the stack shape that ABI requires: the thunk was entered
+//! by the title's `call`, so `rsp ≡ 8 (mod 16)`; `sub rsp, 40` leaves 32 bytes of shadow space plus the 8 bytes that
+//! restore 16-byte alignment before the nested `call`, and the title's stack arguments sit above the return address,
+//! untouched. `mov rcx, r10` is a 64-bit move on purpose: `mov ecx, r10d` would truncate the pointer to its low 32 bits
+//! and zero-extend it, corrupting every address in this process.
 //!
 //! Registers: the thunks and `emax_thunk_common` read and write only volatile registers (`rax`, `rcx`, `r10`), which
 //! the ABI lets any callee clobber, and never touch a nonvolatile register (`rbx`, `rbp`, `rdi`, `rsi`, `r12`–`r15`)
-//! or `rsp` beyond the balanced `sub`/`add`. `r10` survives the `mov ecx, r10d` because the only instructions between
-//! `mov r10d, index` and that move are `mov rax, imm64` and `jmp rax`, neither of which writes `r10`, and the copy
-//! happens before `emax_thunk_dispatch` (Rust code) is free to reuse it.
+//! or `rsp` beyond the balanced `sub`/`add`. None of the three is an argument register (`rcx`, `rdx`, `r8`, `r9` are),
+//! so the title's arguments reach the stub unchanged, and the entry pointer is copied out of `r10` before
+//! `emax_thunk_dispatch` (Rust code) is free to reuse it.
 //!
-//! The page is one `VirtualAlloc` reservation, filled read-write and then flipped to `PAGE_EXECUTE_READ`. A1 never
-//! frees it: the host's process ends with the title.
+//! The page is one `VirtualAlloc` reservation sized from the number of thunks and rounded up to the allocation
+//! granularity. There is no cap: whatever the plan holds is sized for it, and the only errors are a byte span too large
+//! to represent and a failing `VirtualAlloc`/`VirtualProtect` call. Filled read-write, then flipped to
+//! `PAGE_EXECUTE_READ`. A1 never frees it: the host's process ends with the title.
 //!
-//! Dispatch reads one process-global table, which [`build_page`] fills before the page's protection is flipped to
-//! executable: a thunk carries only its index, so the index has to name something global, and nothing can call a
-//! thunk before that flip (the slots that point into the page are written only after `build_page` returns).
-//!
-//! The table is a fixed array of `OnceLock` slots: claiming a run of slots takes a lock, but only while a page is
-//! being built, and `emax_thunk_dispatch`'s read path is one atomic load per slot and takes no lock at all. A page
-//! built later simply claims slots after the earlier ones, so a second page in one process still dispatches to its own
-//! entries; only running out of slots is an error ([`BindError::ThunkTableFull`]), which A1's handful of imports never
-//! approaches.
+//! Each entry is `Box::leak`'d, so it is `'static` with exactly the page's lifetime — a leak per import, which A1
+//! accepts. `build_page` writes each thunk, entry pointer included, while the page is still read-write and only then
+//! flips it to read-execute; the address table slots that point into the page are written after `build_page` returns.
+//! So no call can reach a thunk before its entry pointer is in place. Nothing can mutate the entry afterwards: the
+//! `&'static mut` that `Box::leak` returns is immediately reborrowed as a shared `&'static` and the only handle the
+//! crate keeps is a `*const`, so no mutable reference to it exists once `build_page` returns, and the page that
+//! carries the pointer is RX. `DispatchEntry` is `Sync` (`String` is; `&'static dyn EventSink` points at a sink that is
+//! `Send + Sync`; `Action` is `Copy`), so the shared entry is safe to read from any title thread — dispatch itself
+//! takes no lock and touches no global mutable state.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Mutex, OnceLock, PoisonError};
 
-use windows::Win32::Foundation::{
-    ERROR_ARITHMETIC_OVERFLOW, ERROR_NOT_ENOUGH_MEMORY, GetLastError,
-};
+use windows::Win32::Foundation::GetLastError;
 use windows::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows::Win32::System::Memory::{
     MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_PROTECTION_FLAGS, PAGE_READWRITE,
@@ -50,23 +55,21 @@ use crate::ExitCode;
 use crate::error::BindError;
 use crate::events::{Event, EventSink, StdoutSink, TRAP_PANIC, TRAP_UNRESOLVED, flush_stdout};
 
-/// Bytes one thunk occupies: `mov r10d, imm32` (6) + `mov rax, imm64` (10) + `jmp rax` (2).
-const THUNK_LEN: usize = 18;
-/// `VirtualAlloc` rounds a reservation up to this, so a page always holds at least a few hundred thunks.
-const PAGE_LEN: usize = 0x1000;
-/// Dispatch slots the process can ever have. A1 binds a handful of imports; this is the size that makes the table a
-/// fixed static (so its read path is lock-free) while leaving room for a later page or a much larger title.
-pub(crate) const MAX_THUNKS: usize = 4096;
+/// Bytes one thunk occupies: `mov r10, imm64` (10) + `mov rax, imm64` (10) + `jmp rax` (2).
+const THUNK_LEN: usize = 22;
+/// The boundary `VirtualAlloc` reserves on: a request is rounded up to this and the reservation starts there. Not a
+/// capacity — the page is sized from the thunks it must hold.
+const ALLOCATION_GRANULARITY: usize = 0x1_0000;
 
-// The common routine, entered by every thunk with the index in r10d. It runs on the title's stack, so it must leave
-// no trace: 32 bytes of shadow space for the nested call plus 8 to realign rsp, and only volatile registers.
+// The common routine, entered by every thunk with its entry pointer in r10. It runs on the title's stack, so it must
+// leave no trace: 32 bytes of shadow space for the nested call plus 8 to realign rsp, and only volatile registers.
 core::arch::global_asm!(
     r#"
     .globl emax_thunk_common
     .p2align 4
 emax_thunk_common:
     sub rsp, 40
-    mov ecx, r10d
+    mov rcx, r10
     call emax_thunk_dispatch
     add rsp, 40
     ret
@@ -74,7 +77,7 @@ emax_thunk_common:
 );
 
 unsafe extern "C" {
-    /// Defined by the `global_asm!` above; every thunk jumps here with its index in `r10d`.
+    /// Defined by the `global_asm!` above; every thunk jumps here with its entry pointer in `r10`.
     fn emax_thunk_common();
 }
 
@@ -95,20 +98,17 @@ pub(crate) struct ThunkInput {
     pub(crate) sink: &'static dyn EventSink,
 }
 
-/// One entry of the frozen dispatch table.
+/// What a thunk carries: the import it stands for, what it does, and where its call is reported.
+///
+/// Leaked by [`build_page`] and then only ever read through a shared reference, so every field can be a plain value;
+/// `Sync` holds because `String`, `Action` and a `&'static dyn EventSink` (whose trait is `Send + Sync`) are all
+/// `Sync`.
 struct DispatchEntry {
     dll: String,
     import: String,
     action: Action,
     sink: &'static dyn EventSink,
 }
-
-/// Every thunk of the process, by index: each slot is written once, before the thunk that names it can execute.
-/// `OnceLock::get` after `set` is a single atomic load, so `emax_thunk_dispatch` takes no lock.
-static DISPATCH: [OnceLock<DispatchEntry>; MAX_THUNKS] = [const { OnceLock::new() }; MAX_THUNKS];
-
-/// The first slot no page has claimed. Taken while a page is built (setup only), never on the call path.
-static NEXT_SLOT: Mutex<usize> = Mutex::new(0);
 
 /// A committed, executable page of thunks, one per stub or trap import. A1 never frees it.
 #[derive(Debug)]
@@ -119,18 +119,19 @@ pub struct ThunkPage {
 }
 
 impl ThunkPage {
-    /// The address of this page's thunk `index`, which the binder writes into that import's address table slot.
+    /// The address of the `position`-th thunk of this page, which the binder writes into that import's address table
+    /// slot.
     ///
     /// # Panics
-    /// When `index` names a thunk the page does not hold; the binder derives the index from the page's own entries.
-    pub(crate) fn thunk_address(&self, index: usize) -> *const u8 {
+    /// When `position` names a thunk the page does not hold; the binder derives it from the page's own entries.
+    pub(crate) fn thunk_address(&self, position: usize) -> *const u8 {
         assert!(
-            index * THUNK_LEN < self.len,
-            "thunk index {index} is inside the page"
+            position * THUNK_LEN < self.len,
+            "thunk {position} is inside the page"
         );
-        // SAFETY: the assertion holds `index * THUNK_LEN` below `len`, which counts bytes written to a committed
+        // SAFETY: the assertion holds `position * THUNK_LEN` below `len`, which counts bytes written to a committed
         // allocation at least that long, so the addition cannot leave it.
-        unsafe { self.base.add(index * THUNK_LEN) }
+        unsafe { self.base.add(position * THUNK_LEN) }
     }
 
     /// How many thunks the page holds.
@@ -139,10 +140,37 @@ impl ThunkPage {
     }
 }
 
-/// Builds a page holding one thunk per entry, in order, and claims their dispatch slots.
+/// Sizes a thunk page for `count` thunks: the bytes written (`len`) and the span to reserve (`page_len`, rounded up to
+/// the allocation granularity, at least one page).
 ///
-/// The slots are written before the page becomes executable, and each is written once; a later page claims slots after
-/// them, so a page always dispatches to its own entries.
+/// Every step is checked. A `count` whose byte span or rounded span cannot be represented is
+/// [`BindError::ThunkSetTooLarge`] — a size that cannot be expressed, which must never be reported as an allocation
+/// failure.
+fn page_size(count: usize) -> Result<(usize, usize), BindError> {
+    let len = count
+        .checked_mul(THUNK_LEN)
+        .ok_or(BindError::ThunkSetTooLarge { thunks: count })?;
+    // Round the byte span up to the granularity: `(len + g - 1) & !(g - 1)`, with the addition checked.
+    let page_len = len
+        .checked_add(ALLOCATION_GRANULARITY - 1)
+        .map(|rounded| rounded & !(ALLOCATION_GRANULARITY - 1))
+        .ok_or(BindError::ThunkSetTooLarge { thunks: count })?;
+    Ok((len, page_len))
+}
+
+/// Builds a page holding one thunk per entry, in order, each carrying a leaked pointer to its own entry.
+///
+/// The order matters and is fixed: size the span, `VirtualAlloc` it, and only then leak the entries and write the
+/// thunks; last, switch the page to RX. A failure before the leaks has leaked nothing. A `VirtualProtect` failure
+/// after the writes leaves the entries leaked and the page committed but non-executable, which A1 accepts: `bind_imports`
+/// surfaces it as an error and the host exits, so the process ends before anything could use either, and freeing them
+/// under an error path would mean tracking ownership the design deliberately does not have.
+///
+/// The page is sized from `entries.len() * THUNK_LEN` rounded up to the allocation granularity, so no number of thunks
+/// is ever refused: the only errors are an unsizable set ([`BindError::ThunkSetTooLarge`], checked arithmetic) and a
+/// failing allocation or protection call. An empty plan allocates nothing and returns an empty page: there is no thunk
+/// to write, so a reservation would only hold address space for the life of the process (the page is never freed), and
+/// `thunk_count()` correctly reports zero.
 pub(crate) fn build_page(entries: Vec<ThunkInput>) -> Result<ThunkPage, BindError> {
     if entries.is_empty() {
         return Ok(ThunkPage {
@@ -150,64 +178,51 @@ pub(crate) fn build_page(entries: Vec<ThunkInput>) -> Result<ThunkPage, BindErro
             len: 0,
         });
     }
-    let len = entries.len() * THUNK_LEN;
-    if len > PAGE_LEN {
-        // A1 binds a handful of imports; a page smaller than the plan is a self-check, not a limit worth a variant.
-        return Err(BindError::ThunkPage(ERROR_NOT_ENOUGH_MEMORY.0 as i32));
-    }
+    let (len, page_len) = page_size(entries.len())?;
 
-    // Claiming the run takes the slot lock, which is setup work; the call path never takes it.
-    let mut next = NEXT_SLOT.lock().unwrap_or_else(PoisonError::into_inner);
-    let first = *next;
-    let Some(end) = first.checked_add(entries.len()) else {
-        return Err(BindError::ThunkPage(ERROR_ARITHMETIC_OVERFLOW.0 as i32));
-    };
-    if end > MAX_THUNKS {
-        return Err(BindError::ThunkTableFull);
-    }
-    *next = end;
-
-    // SAFETY: a null address lets Windows choose; the whole page is reserved and committed read-write, and the
+    // SAFETY: a null address lets Windows choose; the whole span is reserved and committed read-write, and the
     // protection is one of the documented flag combinations. A null return is the failure case.
-    let base = unsafe { VirtualAlloc(None, PAGE_LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    let base = unsafe { VirtualAlloc(None, page_len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
     if base.is_null() {
         return Err(BindError::ThunkPage(last_error()));
     }
     let base = base.cast::<u8>();
 
+    // Only now, with the page in hand, are the entries leaked: a failed allocation above leaked nothing.
     let common = emax_thunk_common as unsafe extern "C" fn() as *const () as u64;
-    for (offset, entry) in entries.into_iter().enumerate() {
-        let index = first + offset;
-        let mut code = [0u8; THUNK_LEN];
-        code[0..2].copy_from_slice(&[0x41, 0xBA]);
-        code[2..6].copy_from_slice(&(index as u32).to_le_bytes());
-        code[6..8].copy_from_slice(&[0x48, 0xB8]);
-        code[8..16].copy_from_slice(&common.to_le_bytes());
-        code[16..18].copy_from_slice(&[0xFF, 0xE0]);
-        // SAFETY: `offset` thunks plus `THUNK_LEN` bytes lie inside the page committed above, and the page is
-        // read-write and owned by this call, so nothing can execute or observe a half-written thunk.
-        unsafe {
-            std::ptr::copy_nonoverlapping(code.as_ptr(), base.add(offset * THUNK_LEN), THUNK_LEN)
-        };
-        // The slot was claimed above and has never been set; a page's entries are its own run.
-        let _ = DISPATCH[index].set(DispatchEntry {
+    for (position, entry) in entries.into_iter().enumerate() {
+        // `Box::leak` hands back a `&'static mut`; binding it as `&'static` reborrows it shared at once, so no
+        // mutable reference to the entry survives this iteration and nothing can write it after the page is RX.
+        let entry: &'static DispatchEntry = Box::leak(Box::new(DispatchEntry {
             dll: entry.dll,
             import: entry.import,
             action: entry.action,
             sink: entry.sink,
-        });
+        }));
+        let pointer = entry as *const DispatchEntry as u64;
+
+        let mut code = [0u8; THUNK_LEN];
+        code[0..2].copy_from_slice(&[0x49, 0xBA]);
+        code[2..10].copy_from_slice(&pointer.to_le_bytes());
+        code[10..12].copy_from_slice(&[0x48, 0xB8]);
+        code[12..20].copy_from_slice(&common.to_le_bytes());
+        code[20..22].copy_from_slice(&[0xFF, 0xE0]);
+        // SAFETY: `position` thunks plus `THUNK_LEN` bytes lie inside the span committed above, and the span is
+        // read-write and owned by this call, so nothing can execute or observe a half-written thunk.
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), base.add(position * THUNK_LEN), THUNK_LEN)
+        };
     }
-    drop(next);
 
     let mut previous = PAGE_PROTECTION_FLAGS(0);
-    // SAFETY: `base` is the page just committed and owned by this call; `PAGE_EXECUTE_READ` is valid for it and
+    // SAFETY: `base` is the span just committed and owned by this call; `PAGE_EXECUTE_READ` is valid for it and
     // `previous` is a valid out slot.
     let protected =
-        unsafe { VirtualProtect(base.cast(), PAGE_LEN, PAGE_EXECUTE_READ, &mut previous) };
+        unsafe { VirtualProtect(base.cast(), page_len, PAGE_EXECUTE_READ, &mut previous) };
     if protected.is_err() {
         return Err(BindError::ThunkPage(last_error()));
     }
-    // SAFETY: the range is inside the page just written; `GetCurrentProcess`'s pseudo-handle is always valid.
+    // SAFETY: the range is inside the span just written; `GetCurrentProcess`'s pseudo-handle is always valid.
     let flushed = unsafe { FlushInstructionCache(GetCurrentProcess(), Some(base.cast()), len) };
     if flushed.is_err() {
         return Err(BindError::ThunkPage(last_error()));
@@ -216,44 +231,57 @@ pub(crate) fn build_page(entries: Vec<ThunkInput>) -> Result<ThunkPage, BindErro
     Ok(ThunkPage { base, len })
 }
 
-/// What a thunk calls: looks up its frozen entry and either reports-and-returns, reports-and-exits, or reports a panic
-/// and exits with [`ExitCode::LoaderFailed`].
+/// What a thunk calls: reads the entry it was given and either reports-and-returns, reports-and-exits, or reports a
+/// panic and exits with [`ExitCode::LoaderFailed`].
 ///
-/// Called only from `emax_thunk_common`, on a title thread, with an index this crate wrote into the thunk. The read
-/// path is one `OnceLock::get` (an atomic load) plus a slice index: no lock is taken.
+/// Called only from `emax_thunk_common`, on a title thread, with the entry pointer this crate wrote into the thunk;
+/// takes no lock and touches no global mutable state.
+///
+/// # Safety
+/// `entry` must be a pointer to a `DispatchEntry` this crate leaked while building a page: alive for the process
+/// lifetime, written in full before the page became executable, and never mutated afterwards.
 ///
 /// The body is wrapped in `catch_unwind`. A panic cannot cross an `extern "system"` frame anyway — since Rust 1.81
 /// that aborts the process — so the catch is not what prevents undefined behaviour; it exists to keep the diagnostic,
 /// turning an abort with no event stream into a `trap` line with `reason: panic` and the reserved loader exit code.
-/// `AssertUnwindSafe` is sound here because dispatch only reads: the table is frozen before any thunk can run and a
-/// call mutates nothing in it, so a panic that unwinds through the read leaves no invariant broken. A sink whose own
+/// `AssertUnwindSafe` is sound here because dispatch only reads: the entry is immobilized before any thunk can run and
+/// a call mutates nothing in it, so a panic that unwinds through the read leaves no invariant broken. A sink whose own
 /// state a panic left inconsistent is not this crate's to repair, and the process is about to end.
 #[unsafe(no_mangle)]
-extern "system" fn emax_thunk_dispatch(index: u32) -> u64 {
-    match catch_unwind(AssertUnwindSafe(|| dispatch(index))) {
+unsafe extern "system" fn emax_thunk_dispatch(entry: *const DispatchEntry) -> u64 {
+    match catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: the caller (a thunk this crate built) passes a leaked, immutable, process-lifetime entry; see this
+        // function's `# Safety`.
+        unsafe { dispatch(entry) }
+    })) {
         Ok(value) => value,
         Err(_payload) => {
             // The payload's message is not repeated here: the default panic hook has already written it to stderr, and
             // this crate does not print. What the launcher needs is the import, the reason and the exit code.
-            report_panic(index);
+            // SAFETY: as above: the thunk passed a valid, leaked entry pointer.
+            unsafe { report_panic(entry) };
             exit_failed()
         }
     }
 }
 
 /// The dispatch proper, separated so `catch_unwind` wraps all of it.
-fn dispatch(index: u32) -> u64 {
-    let Some(entry) = DISPATCH.get(index as usize).and_then(OnceLock::get) else {
-        // Unreachable by construction: the index came from a thunk whose slot was set before the page became
-        // executable. End the process loudly rather than return a value the title would mistake for a result.
+///
+/// # Safety
+/// As [`emax_thunk_dispatch`]: `entry` points at one of this crate's leaked entries.
+unsafe fn dispatch(entry: *const DispatchEntry) -> u64 {
+    if entry.is_null() {
+        // Unreachable by construction: `build_page` writes a leaked address into every thunk. End the process loudly
+        // rather than return a value the title would mistake for a result.
         flush_stdout();
         exit_unresolved()
-    };
+    }
+    // SAFETY: the caller guarantees the pointer is a leaked, immutable, process-lifetime entry.
+    let entry = unsafe { &*entry };
     match entry.action {
         Action::Stub { ret } => {
-            // `clone` is `Event`'s shape: its `dll`/`import` fields own their `String`s. The table is reached from a
-            // `&'static` `OnceLock`, so this copies two short names; it is not a borrow workaround and no lock is
-            // held either side of it.
+            // `clone` is `Event`'s shape: its `dll`/`import` fields own their `String`s, so this copies two short
+            // names into an owning event; the entry itself is only read.
             entry.sink.emit(&Event::StubCalled {
                 dll: entry.dll.clone(),
                 import: entry.import.clone(),
@@ -278,11 +306,16 @@ fn dispatch(index: u32) -> u64 {
 ///
 /// The entry's own sink may be what panicked, so its emit is guarded too; when it panics again the line is written
 /// through [`StdoutSink`] directly, which is what the launcher reads.
-fn report_panic(index: u32) {
-    let Some(entry) = DISPATCH.get(index as usize).and_then(OnceLock::get) else {
+///
+/// # Safety
+/// As [`emax_thunk_dispatch`]: `entry` points at one of this crate's leaked entries.
+unsafe fn report_panic(entry: *const DispatchEntry) {
+    if entry.is_null() {
         flush_stdout();
         return;
-    };
+    }
+    // SAFETY: the caller guarantees the pointer is a leaked, immutable, process-lifetime entry.
+    let entry = unsafe { &*entry };
     let event = Event::Trap {
         dll: entry.dll.clone(),
         import: entry.import.clone(),
@@ -337,6 +370,15 @@ mod tests {
         }
     }
 
+    /// Calls `position`'s thunk as the title would: no arguments, `u64` back in `rax`.
+    fn call(page: &ThunkPage, position: usize) -> u64 {
+        // SAFETY: `position` names a thunk of the page, which is executable once `build_page` returns, and a thunk is
+        // an `extern "system"` entry point taking the title's argument registers (none here) and returning in `rax`.
+        let thunk: extern "system" fn() -> u64 =
+            unsafe { std::mem::transmute(page.thunk_address(position)) };
+        thunk()
+    }
+
     /// The two children's full libtest names. `--exact` matches the module path, not the bare function, so the name is
     /// spelled once here and used by both the parent and the selection.
     const TRAP_CHILD: &str = "thunks::tests::trap_child_process";
@@ -377,11 +419,7 @@ mod tests {
             &StdoutSink,
         )])
         .expect("the child's page is built");
-        // SAFETY: the page is executable once `build_page` returns, and a thunk is an `extern "system"` entry point
-        // with the title's argument registers (none here) returning in `rax`.
-        let thunk: extern "system" fn() -> u64 =
-            unsafe { std::mem::transmute(page.thunk_address(0)) };
-        thunk();
+        call(&page, 0);
         // Reached only if the trap returned instead of exiting: fail loudly rather than report a fake success.
         eprintln!("the trap thunk returned instead of exiting");
         std::process::exit(1);
@@ -398,12 +436,51 @@ mod tests {
             &PanickingSink,
         )])
         .expect("the child's page is built");
-        // SAFETY: as `trap_child_process`.
-        let thunk: extern "system" fn() -> u64 =
-            unsafe { std::mem::transmute(page.thunk_address(0)) };
-        thunk();
+        call(&page, 0);
         eprintln!("the dispatch returned after a panicking stub");
         std::process::exit(1);
+    }
+
+    #[test]
+    fn an_entry_is_shareable_across_threads() {
+        // The asm hands a raw pointer to Rust code on any title thread, so the entry behind it must be `Sync` (and the
+        // pointer's provenance `Send`-legitimate); this fails to compile if a field ever stops being shareable.
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<DispatchEntry>();
+    }
+
+    #[test]
+    fn a_thunk_encodes_its_entry_and_the_common_routine() {
+        let page = build_page(vec![
+            input("a.dll", "First", Action::Stub { ret: 1 }, sink()),
+            input("b.dll", "Second", Action::Stub { ret: 2 }, sink()),
+        ])
+        .expect("a two-entry page is built");
+
+        let common = emax_thunk_common as unsafe extern "C" fn() as *const () as u64;
+        let mut pointers = Vec::new();
+        for position in 0..2 {
+            // SAFETY: `position` is inside the two thunks the page holds, and the page is readable once built (RX).
+            let thunk =
+                unsafe { std::slice::from_raw_parts(page.thunk_address(position), THUNK_LEN) };
+            assert_eq!(thunk.len(), 22, "one thunk is 22 bytes");
+            assert_eq!(&thunk[0..2], &[0x49, 0xBA], "mov r10, imm64");
+            assert_eq!(&thunk[10..12], &[0x48, 0xB8], "mov rax, imm64");
+            assert_eq!(
+                u64::from_le_bytes(thunk[12..20].try_into().expect("8 bytes")),
+                common,
+                "the jump target is the common routine"
+            );
+            assert_eq!(&thunk[20..22], &[0xFF, 0xE0], "jmp rax");
+            let pointer = u64::from_le_bytes(thunk[2..10].try_into().expect("8 bytes"));
+            assert_ne!(pointer, 0, "the entry pointer is set");
+            assert_eq!(pointer % 8, 0, "the entry pointer is an aligned address");
+            pointers.push(pointer);
+        }
+        assert_ne!(
+            pointers[0], pointers[1],
+            "each thunk carries its own entry, not a shared one"
+        );
     }
 
     #[test]
@@ -417,12 +494,7 @@ mod tests {
         )])
         .expect("a one-entry page is built");
 
-        // SAFETY: the page is executable once `build_page` returns; a thunk is an `extern "system"` entry point that
-        // takes the title's argument registers (none here) and returns its stub's value in `rax`, a `u64`.
-        let thunk: extern "system" fn() -> u64 =
-            unsafe { std::mem::transmute(page.thunk_address(0)) };
-
-        assert_eq!(thunk(), E_NOTIMPL);
+        assert_eq!(call(&page, 0), E_NOTIMPL);
         assert_eq!(
             sink.events(),
             [Event::StubCalled {
@@ -443,9 +515,8 @@ mod tests {
         )])
         .expect("a one-entry page is built");
 
-        // SAFETY: as `a_stub_thunk_returns_its_value_and_reports_the_call`. Six integer arguments put four in
-        // registers and two on the caller's stack: the common routine's frame goes below them, so the return must
-        // leave both the caller's frame bookkeeping and the stack arguments intact.
+        // SAFETY: as `call`. Six integer arguments put four in registers and two on the caller's stack: the common
+        // routine's frame goes below them, so the return must leave the caller's frame and stack arguments intact.
         let thunk: extern "system" fn(u64, u64, u64, u64, u64, u64) -> u64 =
             unsafe { std::mem::transmute(page.thunk_address(0)) };
 
@@ -455,6 +526,92 @@ mod tests {
         assert_eq!(result, 0x1234_5678);
         assert_eq!(sentinel, 0xAAAA_BBBB_CCCC_DDDD);
         assert_eq!(sink.events().len(), 1);
+    }
+
+    #[test]
+    fn sizing_uses_checked_arithmetic_and_names_an_unsizable_set() {
+        // A count whose byte span overflows `usize` is a sizing failure of its own, not an allocation failure: no
+        // reservation is ever attempted for it.
+        assert!(matches!(
+            page_size(usize::MAX),
+            Err(BindError::ThunkSetTooLarge { thunks }) if thunks == usize::MAX
+        ));
+        assert!(matches!(
+            page_size(usize::MAX / THUNK_LEN + 1),
+            Err(BindError::ThunkSetTooLarge { .. })
+        ));
+        // A span that fits but whose rounding up to the granularity would overflow is also unsizable, not a huge page.
+        let near_top = (usize::MAX - (ALLOCATION_GRANULARITY - 1)) / THUNK_LEN;
+        if near_top
+            .checked_mul(THUNK_LEN)
+            .is_some_and(|len| len > usize::MAX - (ALLOCATION_GRANULARITY - 1))
+        {
+            assert!(
+                matches!(page_size(near_top), Err(BindError::ThunkSetTooLarge { .. })),
+                "the round-up is checked too"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plan_sizes_to_its_thunks_rounded_to_the_allocation_granularity() {
+        // One 22-byte thunk still reserves a whole 64 KiB granularity, not 22 bytes or 4 KiB.
+        assert_eq!(
+            page_size(1).expect("one thunk sizes"),
+            (22, ALLOCATION_GRANULARITY)
+        );
+        // 200 thunks are 4,400 bytes and still one granularity; 3,000 thunks cross into a second.
+        assert_eq!(
+            page_size(200).expect("200 thunks size"),
+            (4_400, ALLOCATION_GRANULARITY)
+        );
+        let (len, page_len) = page_size(3_000).expect("3,000 thunks size");
+        assert_eq!(len, 66_000);
+        assert_eq!(page_len, 2 * ALLOCATION_GRANULARITY);
+        // 186 thunks (the old single-page cap) is well inside one granularity.
+        assert_eq!(
+            page_size(186).expect("186 thunks size"),
+            (186 * 22, ALLOCATION_GRANULARITY)
+        );
+    }
+
+    #[test]
+    fn a_page_sized_from_its_thunks_holds_far_more_than_one_system_page() {
+        // 200 thunks are 4,400 bytes: more than a 4 KiB page, and more than the 186 a single 4 KiB page held at 22
+        // bytes each. The page is sized from the plan, so none of them are refused; the first, the one just past the
+        // old cap, and the last each dispatch to their own entry and return their own value.
+        const COUNT: usize = 200;
+        let sink = sink();
+        let entries = (0..COUNT)
+            .map(|index| {
+                input(
+                    "many.dll",
+                    &format!("Import{index}"),
+                    Action::Stub { ret: index as u64 },
+                    sink,
+                )
+            })
+            .collect();
+
+        let page = build_page(entries).expect("a 200-thunk page is built");
+
+        assert_eq!(page.thunk_count(), COUNT);
+        assert_eq!(call(&page, 0), 0);
+        assert_eq!(
+            call(&page, 186),
+            186,
+            "the first thunk past a single 4 KiB page"
+        );
+        assert_eq!(call(&page, COUNT - 1), (COUNT - 1) as u64);
+        let reported = sink.events();
+        assert_eq!(reported.len(), 3, "only the three calls above were made");
+        assert_eq!(
+            reported[1],
+            Event::StubCalled {
+                dll: "many.dll".to_owned(),
+                import: "Import186".to_owned(),
+            }
+        );
     }
 
     #[test]
@@ -506,8 +663,9 @@ mod tests {
 
     #[test]
     fn a_second_page_dispatches_to_its_own_entries() {
-        // Slots are claimed per page, so a later page in the same process keeps its own entries rather than
-        // overwriting (or being overwritten by) the first page's.
+        // Each thunk carries its own entry pointer, so two pages need no coordination at all: the first page's thunk
+        // reaches the first page's entry and sink, the second page's thunk the second page's. Building and calling them
+        // out of order is what would expose a thunk that had picked up another page's entry.
         let first_sink = sink();
         let second_sink = sink();
         let first = build_page(vec![input(
@@ -525,28 +683,34 @@ mod tests {
         )])
         .expect("the second page is built");
 
-        // SAFETY: both pages are executable and hold one thunk each; the stub's return value crosses in `rax`.
-        let first_thunk: extern "system" fn() -> u64 =
-            unsafe { std::mem::transmute(first.thunk_address(0)) };
-        // SAFETY: as above, for the second page's thunk.
-        let second_thunk: extern "system" fn() -> u64 =
-            unsafe { std::mem::transmute(second.thunk_address(0)) };
-
-        assert_eq!(first_thunk(), 1);
-        assert_eq!(second_thunk(), 2);
+        assert_eq!(call(&second, 0), 2, "the later page is called first");
+        assert_eq!(call(&first, 0), 1);
         assert_eq!(
             first_sink.events(),
             [Event::StubCalled {
                 dll: "a.dll".to_owned(),
                 import: "First".to_owned(),
-            }]
+            }],
+            "the first page's thunk reports through the first page's sink and entry"
         );
         assert_eq!(
             second_sink.events(),
             [Event::StubCalled {
                 dll: "b.dll".to_owned(),
                 import: "Second".to_owned(),
-            }]
+            }],
+            "the second page's thunk reports through the second page's sink and entry"
         );
+    }
+
+    #[test]
+    fn an_empty_plan_allocates_nothing_and_holds_no_thunks() {
+        // A title with no stub or trap imports gets no page at all: there is nothing to write, and the page is never
+        // freed, so a reservation would only hold address space for the process's life.
+        let page = build_page(Vec::new()).expect("an empty plan needs no page");
+
+        assert_eq!(page.thunk_count(), 0);
+        assert_eq!(page.len, 0);
+        assert!(page.base.is_null(), "nothing was reserved");
     }
 }
