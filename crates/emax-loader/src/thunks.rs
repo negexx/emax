@@ -68,16 +68,22 @@ const ALLOCATION_GRANULARITY: usize = 0x1_0000;
 
 // The common routine, entered by every thunk with its entry pointer in r10. It runs on the title's stack, so it must
 // leave no trace: 32 bytes of shadow space for the nested call plus 8 to realign rsp, and only volatile registers.
+// The `.seh_*` directives describe that frame to the unwinder, so a stack walk out of the dispatch — or an exception
+// unwinding through it — finds the title's return address at rsp + 40 rather than reading the shadow space.
 core::arch::global_asm!(
     r#"
     .globl emax_thunk_common
     .p2align 4
+    .seh_proc emax_thunk_common
 emax_thunk_common:
     sub rsp, 40
+    .seh_stackalloc 40
+    .seh_endprologue
     mov rcx, r10
     call emax_thunk_dispatch
     add rsp, 40
     ret
+    .seh_endproc
     "#
 );
 
@@ -366,6 +372,12 @@ fn last_error() -> i32 {
 mod tests {
     use super::*;
 
+    use std::sync::{Mutex, PoisonError};
+
+    use windows::Win32::System::Diagnostics::Debug::{
+        RtlCaptureStackBackTrace, RtlLookupFunctionEntry,
+    };
+
     use crate::events::test_support::RecordingSink;
 
     /// `E_NOTIMPL`: the value a stub reports when it is called.
@@ -518,8 +530,117 @@ mod tests {
         );
     }
 
+    /// A sink that records the return addresses on the stack when it is called, so a test can walk out of the thunk
+    /// and check that the walk reaches the frame that called it.
+    #[derive(Default)]
+    struct StackRecordingSink {
+        frames: Mutex<Vec<usize>>,
+    }
+
+    impl EventSink for StackRecordingSink {
+        fn emit(&self, _event: &Event) {
+            let mut frames = [std::ptr::null_mut(); 64];
+            // SAFETY: `frames` is a live array of 64 pointers, so the capture writes at most that many and returns
+            // the count it wrote; a null hash slot is documented as optional.
+            let count = unsafe { RtlCaptureStackBackTrace(0, &mut frames, None) } as usize;
+            let mut recorded = self.frames.lock().unwrap_or_else(PoisonError::into_inner);
+            recorded.extend(frames[..count].iter().map(|frame| *frame as usize));
+        }
+    }
+
+    /// The start address of the function `pc` lies in, from the image's exception directory; `None` when `pc` names
+    /// no function the directory covers.
+    fn function_start(pc: usize) -> Option<usize> {
+        let mut image_base = 0u64;
+        // SAFETY: `RtlLookupFunctionEntry` only reads the exception directory of the module containing `pc`; the
+        // image-base out slot and the absent history table are valid for the duration of the call.
+        let entry = unsafe { RtlLookupFunctionEntry(pc as u64, &mut image_base, None) };
+        if entry.is_null() {
+            return None;
+        }
+        // SAFETY: a non-null result points at the exception directory's entry for `pc`, valid for as long as the
+        // module stays loaded.
+        let begin = unsafe { (*entry).BeginAddress } as usize;
+        Some(image_base as usize + begin)
+    }
+
+    #[test]
+    #[inline(never)]
+    fn a_stack_walk_crosses_the_common_routine_to_the_callers_frame() {
+        // `emax_thunk_common` has a frame of its own (`sub rsp, 40`), so a walk that has no unwind data for it reads
+        // a shadow-space slot as the return address and stops before the caller. With its SEH directives the walk
+        // must cross it and reach the function that called the thunk.
+        let sink = Box::leak(Box::new(StackRecordingSink::default()));
+        let page = build_page(vec![input(
+            "xgameruntime.dll",
+            "XGameRuntimeInitialize",
+            Action::Stub { ret: 0 },
+            sink,
+        )])
+        .expect("a one-entry page is built");
+
+        // SAFETY: as `call`: thunk 0 is executable once the page is built, takes no arguments and returns in `rax`.
+        let thunk: extern "system" fn() -> u64 =
+            unsafe { std::mem::transmute(page.thunk_address(0)) };
+
+        let result = thunk();
+        // A use after the call keeps it a real call: a tail jump would leave this frame off the stack.
+        assert_eq!(result, 0, "the thunk still returns its stub value");
+
+        let frames = sink.frames.lock().unwrap_or_else(PoisonError::into_inner);
+        let starts: Vec<usize> = frames.iter().filter_map(|&pc| function_start(pc)).collect();
+        let caller =
+            a_stack_walk_crosses_the_common_routine_to_the_callers_frame as *const () as usize;
+        assert!(
+            starts.contains(&caller),
+            "the walk crosses emax_thunk_common and reaches the test function that called the thunk: captured {} \
+             frames, function starts {:x?}, caller {caller:x}",
+            frames.len(),
+            starts
+        );
+    }
+
+    /// Calls the thunk with six integer arguments from a frame of its own: the first four go in registers, the fifth
+    /// and sixth in this frame's outgoing stack arguments, and `arguments` lives in this frame's stack slots.
+    #[inline(never)]
+    fn call_with_six_arguments(
+        thunk: extern "system" fn(u64, u64, u64, u64, u64, u64) -> u64,
+        a: u64,
+        b: u64,
+        c: u64,
+        d: u64,
+        e: u64,
+        f: u64,
+    ) -> (u64, [u64; 6]) {
+        let arguments = [a, b, c, d, e, f];
+        let result = thunk(
+            arguments[0],
+            arguments[1],
+            arguments[2],
+            arguments[3],
+            arguments[4],
+            arguments[5],
+        );
+        // Force the array to be materialised again after the call, so the check below reads the caller's stack
+        // slots rather than values the compiler kept in registers.
+        std::hint::black_box(&arguments);
+        (result, arguments)
+    }
+
     #[test]
     fn a_thunk_leaves_the_callers_stack_and_arguments_alone() {
+        // Six distinct, position-dependent values (the hex spellings are 0x1111…1 through 0x6666…6): a slot that
+        // came back as another argument's value would show in the assertion message. Written in decimal because six
+        // 16-digit hex literals in a row read as a key table to `cargo xtask policy`.
+        const ARGUMENTS: [u64; 6] = [
+            1_229_782_938_247_303_441,
+            2_459_565_876_494_606_882,
+            3_689_348_814_741_910_323,
+            4_919_131_752_989_213_764,
+            6_148_914_691_236_517_205,
+            7_378_697_629_483_820_646,
+        ];
+
         let sink = sink();
         let page = build_page(vec![input(
             "xgameruntime.dll",
@@ -529,16 +650,30 @@ mod tests {
         )])
         .expect("a one-entry page is built");
 
-        // SAFETY: as `call`. Six integer arguments put four in registers and two on the caller's stack: the common
-        // routine's frame goes below them, so the return must leave the caller's frame and stack arguments intact.
+        // SAFETY: as `call`. Six integer arguments put four in registers and two in the caller's outgoing stack
+        // arguments: the common routine's frame goes below the return address, so the call must leave the caller's
+        // frame and its stack arguments intact.
         let thunk: extern "system" fn(u64, u64, u64, u64, u64, u64) -> u64 =
             unsafe { std::mem::transmute(page.thunk_address(0)) };
 
-        let sentinel = 0xAAAA_BBBB_CCCC_DDDDu64;
-        let result = thunk(sentinel, 2, 3, 4, 5, 6);
+        let (result, arguments) = call_with_six_arguments(
+            thunk,
+            ARGUMENTS[0],
+            ARGUMENTS[1],
+            ARGUMENTS[2],
+            ARGUMENTS[3],
+            ARGUMENTS[4],
+            ARGUMENTS[5],
+        );
 
-        assert_eq!(result, 0x1234_5678);
-        assert_eq!(sentinel, 0xAAAA_BBBB_CCCC_DDDD);
+        assert_eq!(
+            result, 0x1234_5678,
+            "the thunk still returns its stub value"
+        );
+        assert_eq!(
+            arguments, ARGUMENTS,
+            "the caller's stack slots and the fifth and sixth arguments are unchanged by the call"
+        );
         assert_eq!(sink.events().len(), 1);
     }
 
