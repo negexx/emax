@@ -32,6 +32,9 @@ pub enum BindError {
     SystemDll { dll: String, code: i32 },
     /// Reserving or protecting the thunk page failed.
     ThunkPage(i32),
+    /// The process's fixed dispatch table has no free slot for another page's thunks. A1's handful of imports never
+    /// approaches the table's size, so this is a programming error rather than a limit a title can hit.
+    ThunkTableFull,
     /// An import address table slot at `rva` is outside the mapped image — including RVA 0, which a delay descriptor
     /// with `rvaIAT == 0` reports and which a range check alone would accept.
     IatOutOfRange { rva: u32 },
@@ -79,6 +82,11 @@ impl fmt::Display for BindError {
             Self::ThunkPage(code) => {
                 write!(f, "cannot build the thunk page (Win32 error {code})")
             }
+            Self::ThunkTableFull => write!(
+                f,
+                "the thunk dispatch table has no free slot; one page per import and at most {} thunks",
+                crate::thunks::MAX_THUNKS
+            ),
             Self::IatOutOfRange { rva } => {
                 write!(
                     f,
@@ -106,7 +114,10 @@ impl Error for BindError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::ImportTable(error) => Some(error),
-            Self::SystemDll { .. } | Self::ThunkPage(_) | Self::IatOutOfRange { .. } => None,
+            Self::SystemDll { .. }
+            | Self::ThunkPage(_)
+            | Self::ThunkTableFull
+            | Self::IatOutOfRange { .. } => None,
         }
     }
 }
@@ -138,6 +149,7 @@ mod tests {
             BindError::ThunkPage(8).source().is_none(),
             "a Win32 code is not an inner error"
         );
+        assert!(BindError::ThunkTableFull.source().is_none());
         assert!(BindError::IatOutOfRange { rva: 0 }.source().is_none());
         assert!(
             BindError::SystemDll {
@@ -218,6 +230,8 @@ mod tests {
         assert!(dll.to_string().contains("126"), "{dll}");
         let page = BindError::ThunkPage(8);
         assert!(page.to_string().contains('8'), "{page}");
+        let full = BindError::ThunkTableFull;
+        assert!(full.to_string().contains("no free slot"), "{full}");
         let slot = BindError::IatOutOfRange { rva: 0 };
         assert!(slot.to_string().contains("0x0"), "{slot}");
         let wrapped = LoaderError::Bind(slot);

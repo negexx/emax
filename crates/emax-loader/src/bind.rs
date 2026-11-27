@@ -59,16 +59,18 @@ fn bind_imports_with(
                 dll: import.dll.clone(),
                 import: import.import.clone(),
                 action: Action::Stub { ret },
+                sink,
             }),
             Resolution::Trap => Some(ThunkInput {
                 dll: import.dll.clone(),
                 import: import.import.clone(),
                 action: Action::Trap,
+                sink,
             }),
             Resolution::Address(_) => None,
         })
         .collect();
-    let page = build_page(thunks, sink)?;
+    let page = build_page(thunks)?;
 
     let mut next_thunk = 0;
     for import in &planned {

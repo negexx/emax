@@ -6,6 +6,13 @@
 
 use std::io::Write;
 
+/// `reason` of a [`Event::Trap`]: the import had no rule, so the host exits with
+/// [`crate::ExitCode::UnresolvedImport`].
+pub const TRAP_UNRESOLVED: &str = "unresolved_import";
+/// `reason` of a [`Event::Trap`]: a stub call panicked, so the host exits with
+/// [`crate::ExitCode::LoaderFailed`] after writing the diagnostic itself.
+pub const TRAP_PANIC: &str = "panic";
+
 /// One decision the host made about the title.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
@@ -23,8 +30,14 @@ pub enum Event {
     },
     /// A stub thunk was called.
     StubCalled { dll: String, import: String },
-    /// An import with no rule was called; the host exits with [`crate::ExitCode::UnresolvedImport`].
-    Trap { dll: String, import: String },
+    /// The title reached an import the host cannot continue past. `reason` is [`TRAP_UNRESOLVED`] (no rule; exit
+    /// [`crate::ExitCode::UnresolvedImport`]) or [`TRAP_PANIC`] (a stub call panicked; exit
+    /// [`crate::ExitCode::LoaderFailed`]), so the report keeps one shape and the exit code tells the two apart.
+    Trap {
+        dll: String,
+        import: String,
+        reason: &'static str,
+    },
     /// The title returned `code`.
     Exited { code: u32 },
 }
@@ -60,11 +73,17 @@ impl Event {
                 line.push_str(",\"import\":");
                 push_string(&mut line, import);
             }
-            Self::Trap { dll, import } => {
+            Self::Trap {
+                dll,
+                import,
+                reason,
+            } => {
                 line.push_str("trap\",\"dll\":");
                 push_string(&mut line, dll);
                 line.push_str(",\"import\":");
                 push_string(&mut line, import);
+                line.push_str(",\"reason\":");
+                push_string(&mut line, reason);
             }
             Self::Exited { code } => {
                 line.push_str("exited\",\"code\":");
@@ -93,6 +112,16 @@ impl EventSink for StdoutSink {
         let _ = writeln!(stdout, "{}", event.to_json_line());
         let _ = stdout.flush();
     }
+}
+
+/// Flushes stdout.
+///
+/// `StdoutSink` flushes every line it writes, so this is not what normally gets a trap line out. It exists because
+/// the trap path ends the process with `ExitProcess` immediately after emitting, and that call does not drain a sink
+/// whose write is still buffered: calling this first makes the ordering explicit and holds even for a sink that writes
+/// through `std::io::stdout()` without flushing.
+pub(crate) fn flush_stdout() {
+    let _ = std::io::stdout().flush();
 }
 
 /// Appends `value` as a JSON string. Control characters become `\u00xx`, never raw bytes, so an event is always one
@@ -182,10 +211,21 @@ mod tests {
         let trap = Event::Trap {
             dll: "kernelx.dll".to_owned(),
             import: "ExitProcess".to_owned(),
+            reason: TRAP_UNRESOLVED,
         };
         assert_eq!(
             trap.to_json_line(),
-            "{\"event\":\"trap\",\"dll\":\"kernelx.dll\",\"import\":\"ExitProcess\"}"
+            "{\"event\":\"trap\",\"dll\":\"kernelx.dll\",\"import\":\"ExitProcess\",\"reason\":\"unresolved_import\"}"
+        );
+
+        let panicked = Event::Trap {
+            dll: "xgameruntime.dll".to_owned(),
+            import: "XTaskQueueCreate".to_owned(),
+            reason: TRAP_PANIC,
+        };
+        assert_eq!(
+            panicked.to_json_line(),
+            "{\"event\":\"trap\",\"dll\":\"xgameruntime.dll\",\"import\":\"XTaskQueueCreate\",\"reason\":\"panic\"}"
         );
 
         assert_eq!(

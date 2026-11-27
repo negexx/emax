@@ -19,12 +19,5 @@ windows = { workspace = true, features = [
     "Win32_System_Threading",
 ] }
 
-# A trap ends the process with `ExitProcess`, which a libtest harness cannot survive; this binary runs its own child
-# before any harness would (`tests/trap_exit.rs` implements nextest's three harness commands itself).
-[[test]]
-name = "trap_exit"
-path = "tests/trap_exit.rs"
-harness = false
-
 [lints]
 workspace = true
