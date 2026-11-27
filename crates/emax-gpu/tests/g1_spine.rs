@@ -983,6 +983,75 @@ fn a_caught_up_queue_wakes_on_the_next_submission() {
 }
 
 #[test]
+fn an_idle_submission_never_waits_for_the_slice() {
+    const SUBMISSIONS: usize = 300;
+    const LIMIT: Duration = Duration::from_millis(20);
+
+    let dev = device();
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+    let spine = spine(&dev);
+    let ran = Arc::new(Mutex::new(None::<Instant>));
+    let mut latencies = Vec::with_capacity(SUBMISSIONS);
+
+    // Every submission is alone on a caught-up queue, so the completion thread is parked with
+    // its event armed for the next value that queue will pass. The queue passing that value
+    // must wake it in time to run the submission's callback, whichever side of the signal the
+    // notice lands on the CPU.
+    for _ in 0..SUBMISSIONS {
+        std::thread::sleep(Duration::from_millis(5));
+        let callback = Arc::clone(&ran);
+        let submitted = Instant::now();
+        spine
+            .submit(
+                QueueKind::Direct,
+                vec![Item::OnComplete(Box::new(move || {
+                    *lock(&callback) = Some(Instant::now());
+                }))],
+            )
+            .expect("an idle submission must be accepted");
+        wait_until("the idle submission's callback", || lock(&ran).is_some());
+        let at = lock(&ran)
+            .take()
+            .expect("the callback recorded its instant");
+        assert!(
+            at >= submitted,
+            "the callback ran before its submission at {submitted:?}"
+        );
+        latencies.push(at.duration_since(submitted));
+    }
+
+    let mut sorted = latencies.clone();
+    sorted.sort_unstable();
+    let p50 = sorted[sorted.len() / 2];
+    let p99 = sorted[sorted.len() * 99 / 100];
+    let max = *sorted.last().expect("the loop recorded a latency");
+    eprintln!("idle submission latencies: p50 {p50:?}, p99 {p99:?}, max {max:?}");
+    let late: Vec<(usize, Duration)> = latencies
+        .iter()
+        .enumerate()
+        .filter(|(_, latency)| **latency >= LIMIT)
+        .map(|(index, latency)| (index + 1, *latency))
+        .collect();
+    eprintln!("over {LIMIT:?}: {late:?}");
+
+    for (index, latency) in latencies.iter().enumerate() {
+        assert!(
+            *latency < LIMIT,
+            "submission {} ran {latency:?} after it was submitted, more than {LIMIT:?}; \
+             p50 {p50:?}, p99 {p99:?}, max {max:?}",
+            index + 1
+        );
+    }
+
+    drop(spine);
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    assert!(errors.is_empty(), "validation errors: {errors:#?}");
+}
+
+#[test]
 fn frames_ahead_blocks_only_at_the_bound() {
     let dev = device();
     dev.clear_validation_messages()

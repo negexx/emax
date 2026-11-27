@@ -569,7 +569,20 @@ fn execute(
         }
     }
 
-    // Step 5: signal the queue's own fence with the submission's value.
+    // Step 5: publish the notice before the queue's fence is signalled. The completion thread
+    // may read the fence as passed the moment the signal executes; a notice sent after the
+    // signal can miss the wake that observation costs, and the callback then waits out the
+    // completion thread's slice. Sent first, the notice is in the channel whenever the fence
+    // can show the value.
+    let _ = notices.send(Notice {
+        queue,
+        value,
+        callbacks,
+        waits,
+        error: failed,
+    });
+
+    // Step 6: signal the queue's own fence with the submission's value, after the notice.
     if outcome.is_ok() {
         // SAFETY: the queue and its own fence are live; this enqueues the signal after every
         // operation above and never waits.
@@ -578,20 +591,13 @@ fn execute(
         }
     }
 
-    // Step 6: the command lists may stay alive only until their queue passes this value.
+    // Step 7: the command lists may stay alive only until their queue passes this value.
     let mut last_use = [0; QUEUES];
     last_use[queue as usize] = value;
     for allocator in allocators {
         retirement.retire(Box::new(allocator), last_use);
     }
 
-    let _ = notices.send(Notice {
-        queue,
-        value,
-        callbacks,
-        waits,
-        error: failed,
-    });
     outcome
 }
 
@@ -637,7 +643,10 @@ fn run_complete(
         }
 
         // Take every notice the submit thread has published. Notices for one queue arrive in
-        // submission order because one thread sends them in that order.
+        // submission order because one thread sends them in that order. A notice is always sent
+        // before its fence value is signalled, so a wake caused by a value passing happens after
+        // that value's notice is in the channel: the drain that follows the wake runs it, and
+        // the arming below never leaves it for a slice with no later wake.
         loop {
             match notices.try_recv() {
                 Ok(notice) => {
