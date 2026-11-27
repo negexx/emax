@@ -44,6 +44,7 @@ pub enum FindingKind {
     ShaderOracleOutsideItsCrate,
     ShaderOracleInDefaultFeatures,
     DependsOnShaderTests,
+    ShaderTestsPublishEnabled,
     UnfilteredRunIgnored,
 }
 
@@ -119,8 +120,8 @@ const SHADER_TESTS_CRATE: &str = "emax-shader-tests";
 const SHADER_TESTS_OWNER: &str = "crates/emax-shader-tests/Cargo.toml";
 
 /// ADR 0005: the pinned DXC and `dxil.dll` live only in the test-only crate behind
-/// `shader-oracle`. So no other manifest names the feature or the crate, and the feature is
-/// never a default.
+/// `shader-oracle`. So no other manifest names the feature or the crate, the feature is never a
+/// default, and the crate itself never publishes.
 fn check_shader_oracle(path: &Path, bytes: &[u8]) -> Vec<Finding> {
     let is_manifest = path.file_name().is_some_and(|name| name == "Cargo.toml");
     let Ok(text) = std::str::from_utf8(bytes) else {
@@ -130,15 +131,18 @@ fn check_shader_oracle(path: &Path, bytes: &[u8]) -> Vec<Finding> {
         return Vec::new();
     }
     if display_path(path) == SHADER_TESTS_OWNER {
-        return if default_features_enable(text, SHADER_ORACLE_FEATURE) {
-            vec![finding(
+        let mut findings = Vec::new();
+        if default_features_enable(text, SHADER_ORACLE_FEATURE) {
+            findings.push(finding(
                 path,
                 None,
                 FindingKind::ShaderOracleInDefaultFeatures,
-            )]
-        } else {
-            Vec::new()
-        };
+            ));
+        }
+        if !manifest_is_unpublished(text) {
+            findings.push(finding(path, None, FindingKind::ShaderTestsPublishEnabled));
+        }
+        return findings;
     }
     let mut findings = Vec::new();
     if text.contains(SHADER_ORACLE_FEATURE) {
@@ -152,6 +156,25 @@ fn check_shader_oracle(path: &Path, bytes: &[u8]) -> Vec<Finding> {
         findings.push(finding(path, None, FindingKind::DependsOnShaderTests));
     }
     findings
+}
+
+/// True when the manifest sets `publish = false` (not `publish.workspace`, which only inherits
+/// today's value).
+fn manifest_is_unpublished(text: &str) -> bool {
+    text.lines().any(|line| {
+        let Some(rest) = line.trim().strip_prefix("publish") else {
+            return false;
+        };
+        let Some(value) = rest.trim_start().strip_prefix('=') else {
+            return false;
+        };
+        value
+            .split('#')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .eq_ignore_ascii_case("false")
+    })
 }
 
 /// True when the `default = [...]` list of a manifest names the given feature.
@@ -827,6 +850,10 @@ impl fmt::Display for FindingKind {
             Self::DependsOnShaderTests => write!(
                 f,
                 "depends on emax-shader-tests (test-only: no workspace crate may, ADR 0005)"
+            ),
+            Self::ShaderTestsPublishEnabled => write!(
+                f,
+                "emax-shader-tests must carry `publish = false` (test-only crate, ADR 0005)"
             ),
             Self::UnfilteredRunIgnored => write!(
                 f,
@@ -1661,7 +1688,7 @@ mod tests {
         assert_eq!(
             kinds(
                 "crates/emax-shader-tests/Cargo.toml",
-                b"[features]\ndefault = [\n    \"shader-oracle\",\n]\n"
+                b"[package]\npublish = false\n[features]\ndefault = [\n    \"shader-oracle\",\n]\n"
             ),
             vec![FindingKind::ShaderOracleInDefaultFeatures]
         );
@@ -1671,9 +1698,31 @@ mod tests {
     fn allows_shader_oracle_definition_in_emax_shader_tests_outside_default() {
         assert!(kinds(
             "crates/emax-shader-tests/Cargo.toml",
-            b"[features]\ndefault = []\nshader-oracle = [\"windows/Win32_Graphics_Direct3D_Dxc\"]\n"
+            b"[package]\npublish = false\n[features]\ndefault = []\nshader-oracle = [\"windows/Win32_Graphics_Direct3D_Dxc\"]\n"
         )
         .is_empty());
+    }
+
+    #[test]
+    fn a_publishable_emax_shader_tests_manifest_is_a_finding() {
+        assert_eq!(
+            kinds(
+                "crates/emax-shader-tests/Cargo.toml",
+                b"[package]\nname = \"emax-shader-tests\"\nversion = \"0.0.0\"\n"
+            ),
+            vec![FindingKind::ShaderTestsPublishEnabled]
+        );
+    }
+
+    #[test]
+    fn allows_emax_shader_tests_manifest_with_publish_false() {
+        assert!(
+            kinds(
+                "crates/emax-shader-tests/Cargo.toml",
+                b"[package]\nname = \"emax-shader-tests\"\npublish = false\n"
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -1692,7 +1741,7 @@ mod tests {
         assert!(
             kinds(
                 "crates/emax-shader-tests/Cargo.toml",
-                b"[package]\nname = \"emax-shader-tests\"\n"
+                b"[package]\nname = \"emax-shader-tests\"\npublish = false\n"
             )
             .is_empty()
         );

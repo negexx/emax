@@ -29,13 +29,12 @@ that enforce it, so the user can accept or reject it before Tasks 7–10 merge.
 
 1. **One test-only crate, `crates/emax-shader-tests`.**
    - `publish = false`; nothing in the workspace may depend on it (enforced by policy below).
-   - It depends on `emax-shader` (the compiler under test) and `emax-gpu` (the WARP device and
-     the pinned-DLL loading rules), which also resolves the cycle: `emax-gpu` already depends on
-     `emax-shader`.
+   - It depends on `emax-shader` (the compiler under test) and `emax-gpu` (device creation for
+     the WARP harness). Neither crate depends on the other today, so depending on both is acyclic.
 2. **One feature, `shader-oracle`, off by default.**
    - It enables the `windows` crate's `Win32_Graphics_Direct3D_Dxc` namespace. Without the
      feature the crate contains no DXC call and no validator call.
-   - The feature is the only way DXC enters the workspace's test graph. No manifest other than
+   - The feature is the only switch for the oracle: no manifest other than
      `crates/emax-shader-tests/Cargo.toml` may name it, and it is never in that manifest's
      default features.
 3. **The oracle is independent by construction.**
@@ -53,14 +52,16 @@ that enforce it, so the user can accept or reject it before Tasks 7–10 merge.
      machine cannot silently stand in.
 5. **Hosted CI runs the oracle.** After the cached `cargo xtask fetch-sdks` (which restores and
    re-hashes the pinned archives), the hosted job runs
-   `cargo nextest run -p emax-shader-tests --features shader-oracle`. The oracle tests are not
-   part of a plain `cargo nextest run --workspace`, which runs without the feature.
-6. **Policy enforces the boundary.** `cargo xtask policy` adds three findings:
+   `cargo nextest run -p emax-shader-tests --features shader-oracle --profile ci`. The oracle
+   tests are not part of a plain `cargo nextest run --workspace`, which runs without the feature.
+6. **Policy enforces the boundary.** `cargo xtask policy` adds four findings:
    - `ShaderOracleOutsideItsCrate`: `shader-oracle` named by any manifest other than
      `crates/emax-shader-tests/Cargo.toml`.
    - `ShaderOracleInDefaultFeatures`: `shader-oracle` in that manifest's `default = [...]` list.
    - `DependsOnShaderTests`: any other `Cargo.toml` naming `emax-shader-tests` (a dependency on
      a manifest that names the crate, not on the string in prose or `Cargo.lock`).
+   - `ShaderTestsPublishEnabled`: `crates/emax-shader-tests/Cargo.toml` does not carry
+     `publish = false`.
 
 ### Why this does not put DXC on the shipping path
 
@@ -95,10 +96,10 @@ that enforce it, so the user can accept or reject it before Tasks 7–10 merge.
 - Positive:
   - The compiler gets an independent second implementation and the DXIL validator from C3's
     first landing, not after a title misbehaves.
-  - The shipping crates stay provably free of DXC: the boundary is a feature plus a policy
-    check, not a convention.
-  - The pinned DLL load path is shared with the existing probes, so the trusted-binary rules
-    are in one place.
+  - The shipping crates stay free of the oracle crate and of any dependency on it: the boundary
+    is a feature plus a policy check, not a convention.
+  - The oracle follows the same pinned-load rules as `emax-gpu`'s probe DLL loader, so the
+    trusted-binary rules apply the same way in both places.
 - Negative:
   - Hosted CI depends on the pinned DXC download for the oracle job; a missing or re-pinned
     archive fails the job loudly, by design.
@@ -116,7 +117,7 @@ that enforce it, so the user can accept or reject it before Tasks 7–10 merge.
 - `crates/emax-shader-tests` stays `publish = false`, test-only, and the only manifest that
   names `shader-oracle`; `cargo xtask policy` enforces all three.
 - Hosted CI keeps `cargo xtask fetch-sdks` followed by
-  `cargo nextest run -p emax-shader-tests --features shader-oracle`.
+  `cargo nextest run -p emax-shader-tests --features shader-oracle --profile ci`.
 - Any future need for DXC outside a test (a shader cache, a tool) is a new ADR, not an edit to
   this one.
 

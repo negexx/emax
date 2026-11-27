@@ -121,6 +121,7 @@ fn rule_name(kind: &FindingKind) -> &'static str {
             "shader-oracle"
         }
         FindingKind::DependsOnShaderTests => "shader-tests-dependency",
+        FindingKind::ShaderTestsPublishEnabled => "shader-tests-publish",
         FindingKind::UnfilteredRunIgnored => "run-ignored",
     }
 }

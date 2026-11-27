@@ -122,7 +122,7 @@ jobs:
       - name: Shader oracle tests (WARP)
         shell: pwsh
         timeout-minutes: 20
-        run: cargo nextest run -p emax-shader-tests --features shader-oracle
+        run: cargo nextest run -p emax-shader-tests --features shader-oracle --profile ci
 
       - name: Probes (WARP, CI gate)
         shell: pwsh
