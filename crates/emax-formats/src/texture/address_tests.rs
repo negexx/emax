@@ -899,6 +899,90 @@ fn dexnom_render_xor_vectors_match() {
     }
 }
 
+/// One thick XOR golden: the swizzle mode, the pipe configuration and the
+/// `offset` of each of [`THICK_XOR_COORDS`], in that order.
+type ThickXorCase = (Swizzle, PipeConfig, [u64; 6]);
+
+/// `(mip, x, y, z)` of the golden addresses, in column order.
+const THICK_XOR_COORDS: [(u32, u32, u32, u32); 6] = [
+    (0, 33, 17, 37),
+    (0, 99, 59, 39),
+    (1, 5, 3, 19),
+    (2, 20, 10, 9),
+    (3, 2, 1, 4),
+    (5, 0, 0, 0),
+];
+
+/// The golden addresses of [`THICK_XOR_COORDS`], in that order, for a
+/// 100x60x40 six-mip volume of 4-byte elements with pipe-bank XOR `0x300`.
+const THICK_XOR_CASES: [ThickXorCase; 6] = [
+    (
+        Swizzle::SW_64KB_S_X,
+        PipeConfig::SERIES_X,
+        [0x1d511c, 0x235cfc, 0xe09bc, 0x1b130, 0x8f48, 0x1300],
+    ),
+    (
+        Swizzle::SW_64KB_D_X,
+        PipeConfig::SERIES_X,
+        [0x1d182c, 0x2310fc, 0xe23ec, 0x16960, 0x1118, 0x8300],
+    ),
+    (
+        Swizzle::SW_64KB_S_T,
+        PipeConfig::SERIES_X,
+        [0x1d571c, 0x235ffc, 0xe01bc, 0x1b130, 0x8f48, 0x1300],
+    ),
+    (
+        Swizzle::SW_64KB_S_X,
+        PipeConfig::SERIES_S,
+        [0x1d451c, 0x2349fc, 0xe00bc, 0x1ae30, 0x8648, 0x1700],
+    ),
+    (
+        Swizzle::SW_64KB_D_X,
+        PipeConfig::SERIES_S,
+        [0x1d0c2c, 0x2319fc, 0xe23ec, 0x17160, 0x918, 0x8300],
+    ),
+    (
+        Swizzle::SW_64KB_S_T,
+        PipeConfig::SERIES_S,
+        [0x1d451c, 0x2349fc, 0xe01bc, 0x1ae30, 0x8648, 0x1700],
+    ),
+];
+
+/// Thick XOR volume addresses from a Python port of addrlib's
+/// `ComputeSurfaceInfoMacroTiled` and `ComputeSurfaceAddrFromCoordMacroTiled`,
+/// run on the pinned `mesa-25.2.0` headers during the Opus review of
+/// 27/11/2026. The port is independent of emax's code but is not addrlib
+/// itself, and the pipe configurations are unverified until A5.
+#[test]
+fn thick_xor_volumes_match_addrlib_algorithm() {
+    for &(swizzle, pipe, expected) in &THICK_XOR_CASES {
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex3d,
+            width: 100,
+            height: 60,
+            depth: 40,
+            mips: 6,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle,
+            pipe,
+            pipe_bank_xor: 0x300,
+        })
+        .unwrap();
+        assert!(layout.thick, "{swizzle:?} {pipe:?}");
+        assert_eq!(layout.first_tail_mip, 3, "{swizzle:?} {pipe:?}");
+        assert_eq!(layout.slice_size, 786432, "{swizzle:?} {pipe:?}");
+        for (&(mip, x, y, z), &expected) in THICK_XOR_COORDS.iter().zip(&expected) {
+            assert_eq!(
+                layout.offset(mip, x, y, z),
+                Ok(expected),
+                "{swizzle:?} {pipe:?} at mip {mip} ({x}, {y}, {z})"
+            );
+        }
+    }
+}
+
 /// `subresource_range` holds every element of the subresource, and starts
 /// and ends at element addresses: for Belobug's addrlib cases and an XOR
 /// mode across mips.
