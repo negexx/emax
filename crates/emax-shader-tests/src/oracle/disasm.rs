@@ -46,12 +46,20 @@ pub fn disassemble(container: &[u8]) -> Result<String, OracleError> {
     let bytes = unsafe {
         std::slice::from_raw_parts(text.GetBufferPointer().cast::<u8>(), text.GetBufferSize())
     };
-    Ok(String::from_utf8_lossy(bytes).into_owned())
+    // DXC terminates its text blob with a NUL. A snapshot keeps the text verbatim, and a NUL
+    // would make it binary, which `cargo xtask policy` refuses to have in the tree.
+    Ok(String::from_utf8_lossy(bytes)
+        .trim_end_matches('\0')
+        .to_owned())
 }
 
-/// Replaces host-dependent text in a disassembly so a snapshot does not pin a checkout path or a
-/// DXC version: an absolute `C:\...` path becomes `<path>` and a dotted version such as
-/// `1.9.2609.5` or `1.9.2609` becomes `<version>`.
+/// The shortest hex run the policy scanner calls a possible key or hash (32 digits).
+const HASH_RUN_MIN: usize = 32;
+
+/// Replaces host-dependent text in a disassembly so a snapshot does not pin a checkout path, a
+/// DXC version or a shader hash: an absolute `C:\...` path becomes `<path>`, a dotted version
+/// such as `1.9.2609.5` or `1.9.2609` becomes `<version>`, and a run of 32 or more hex digits
+/// (DXC's `; shader hash:` value) becomes `<masked>`.
 pub fn redact(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -60,7 +68,8 @@ pub fn redact(text: &str) -> String {
     while index < bytes.len() {
         let found = path_end(bytes, index)
             .map(|end| ("<path>", end))
-            .or_else(|| version_end(bytes, index).map(|end| ("<version>", end)));
+            .or_else(|| version_end(bytes, index).map(|end| ("<version>", end)))
+            .or_else(|| hash_end(bytes, index).map(|end| ("<masked>", end)));
         if let Some((replacement, end)) = found {
             out.push_str(&text[copied..index]);
             out.push_str(replacement);
@@ -116,6 +125,32 @@ fn version_end(bytes: &[u8], index: usize) -> Option<usize> {
     (dots >= 2 && bytes[end - 1].is_ascii_digit()).then_some(end)
 }
 
+/// Where the hex run starting at `index` ends, if it carries at least `HASH_RUN_MIN` digits. A
+/// single `_` between two digits stays inside the run, matching the policy scanner; a run that
+/// starts inside another run is left to the position that starts it, so a long run is masked
+/// once.
+fn hash_end(bytes: &[u8], index: usize) -> Option<usize> {
+    if !bytes.get(index)?.is_ascii_hexdigit() {
+        return None;
+    }
+    if index > 0 && bytes[index - 1].is_ascii_hexdigit() {
+        return None;
+    }
+    let mut end = index;
+    let mut digits = 0;
+    while end < bytes.len() {
+        if bytes[end].is_ascii_hexdigit() {
+            digits += 1;
+            end += 1;
+        } else if bytes[end] == b'_' && bytes.get(end + 1).is_some_and(u8::is_ascii_hexdigit) {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    (digits >= HASH_RUN_MIN).then_some(end)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,5 +187,40 @@ mod tests {
     #[should_panic(expected = "left an absolute path")]
     fn redaction_refuses_a_path_it_cannot_mask() {
         let _ = redact("odd :\\ fragment that is not a drive path\n");
+    }
+
+    /// Any run of 32 or more hex digits, allowing a single `_` between digits, as the policy
+    /// scanner counts them.
+    fn has_long_hex_run(text: &str) -> bool {
+        text.split(|character: char| !character.is_ascii_hexdigit() && character != '_')
+            .any(|run| run.chars().filter(char::is_ascii_hexdigit).count() >= 32)
+    }
+
+    #[test]
+    fn redaction_masks_the_shader_hash_and_keeps_the_line_shape() {
+        // Built at run time: a 32-hex literal in this file is exactly what the policy refuses.
+        let hash = "0123456789abcdef".repeat(2);
+        let zeros = "0".repeat(32);
+        let underscored = ["deadbeef"; 4].join("_");
+        let text = format!(
+            "; shader hash: {hash}\n; shader hash: {zeros}\n; key: {underscored}\n\
+             ; Input signature:\n"
+        );
+        let redacted = redact(&text);
+
+        assert!(redacted.contains("; shader hash: <masked>"), "{redacted}");
+        assert!(redacted.contains("; key: <masked>"), "{redacted}");
+        assert!(
+            !has_long_hex_run(&redacted),
+            "no 32-hex run may reach a snapshot: {redacted}"
+        );
+        assert!(!redacted.contains("0123456789abcdef"), "{redacted}");
+        assert!(!redacted.contains(&underscored), "{redacted}");
+        assert_eq!(
+            redacted.lines().next(),
+            Some("; shader hash: <masked>"),
+            "the label and comment marker survive"
+        );
+        assert!(redacted.contains("; Input signature:"), "{redacted}");
     }
 }
