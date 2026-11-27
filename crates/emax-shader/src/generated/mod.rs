@@ -8,6 +8,8 @@ pub use isa::*;
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     #[test]
@@ -30,22 +32,25 @@ mod tests {
     fn lookup_rejects_a_value_no_instruction_uses() {
         for &encoding in Encoding::ALL {
             let table = encoding.opcodes();
-            // Probe the interior of the table, not just `u32::MAX`: a binary search that is
-            // wrong between entries still finds the last element.
             let Some(&last) = table.last() else {
                 continue;
             };
-            let interior =
-                (0..last.opcode_bits).find(|candidate| lookup(encoding, *candidate).is_none());
+            // Choose the probe from the table's own keys, never from `lookup`: an
+            // over-permissive `lookup` would make a `lookup`-based search find nothing and skip.
+            let keys: BTreeSet<u32> = table.iter().map(|entry| entry.opcode_bits).collect();
+            let interior = (0..last.opcode_bits).find(|candidate| !keys.contains(candidate));
             if let Some(interior) = interior {
                 assert_eq!(
                     lookup(encoding, interior),
                     None,
-                    "{}: {interior} is not one of its opcodes",
+                    "{} does not key {interior}",
                     encoding.xml_name()
                 );
             }
-            // An OP field is at most 8 bits in this ISA, so the maximum is always unused.
+            // One past the highest key is absent from every table, so `lookup` must not map it.
+            if let Some(past) = last.opcode_bits.checked_add(1) {
+                assert_eq!(lookup(encoding, past), None, "{}", encoding.xml_name());
+            }
             assert_eq!(lookup(encoding, u32::MAX), None, "{}", encoding.xml_name());
         }
     }
@@ -63,7 +68,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn opcodes_with_conditions_narrows_the_union() {
         // SOP2_INST_LITERAL: 51 rows under each of three conditions, 51 distinct opcodes.

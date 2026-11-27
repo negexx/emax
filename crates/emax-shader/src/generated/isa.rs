@@ -22,12 +22,15 @@ pub const FLAG_IMMEDIATELY_EXECUTED: u8 = 16;
 
 /// One RDNA2 instruction encoding, named for the XML's `<Encoding>`.
 ///
-/// The declaration order is the XML's `<Encoding Order>` attribute, not the document order
-/// and not a decoding order: `Sop2InstLiteral` sorts *before* the one-dword `Sop2` it overlaps,
-/// so the first pattern match is not automatically the right encoding. A two-dword form such
-/// as `Sop2InstLiteral` also has the same leading-dword identifier as `Sop2`, and only its
-/// `conditions` and `words` distinguish it, so a decoder has to test `words` dwords and
-/// evaluate the conditions rather than take the first pattern match.
+/// The declaration order is the XML's `<Encoding Order>` attribute, not the document order,
+/// and it is *not* a decoding order.
+///
+/// For example, `Sop1` (Order -1, 1 dword) and `Sop1InstLiteral` (Order 24, 2 dwords) share the leading-dword pattern `0xbe80_0300`, and the longer form sorts after the shorter one here, so declaration order alone cannot pick the encoding.
+///
+/// A two-dword literal form shares the one-dword form's leading identifier, and only `words`
+/// and the `conditions` separate them. A decoder must therefore test `words` dwords and
+/// evaluate the conditions, and must not take the first pattern match or reorder
+/// `Encoding::ALL` to make it right.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Encoding {
     Sop1,
@@ -77,10 +80,8 @@ pub enum Encoding {
 /// One RDNA2 instruction, AMD's mnemonic in `UpperCamel` (`V_CMPX_EQ_F64` is
 /// `VCmpxEqF64`); `mnemonic` gives AMD's own lower-case spelling back.
 ///
-/// The declaration order is alphabetical by AMD's `InstructionName`, which is *not* quite
-/// mnemonic order: `IMAGE_GATHER4_C_O` (`ImageGather4CO`) sorts before `IMAGE_GATHER4_CL`
-/// (`ImageGather4Cl`) but its mnemonic sorts after. It is the order of `OPCODES`, and the
-/// discriminant of every variant indexes that table.
+/// The declaration order is alphabetical by `mnemonic`, which is the order of `OPCODES`, and
+/// the discriminant of every variant indexes that table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Opcode {
     BufferAtomicAdd,
@@ -1242,10 +1243,10 @@ pub enum Opcode {
 /// dword.
 ///
 /// A field with several ranges lists them in the XML's `Range Order`,
-/// least-significant chunk first; this is *not* bit-offset order. `ENC_MIMG`'s `OP` is
-/// `[offset 18, width 7]` then `[offset 0, width 1]`. Concatenate in list order: each later
-/// range is shifted left by the width accumulated so far, so no range is swapped by sorting
-/// the list.
+/// least-significant chunk first; this is *not* bit-offset order.
+/// `ENC_MIMG`'s `OP` is `[offset 18, width 7]` then `[offset 0, width 1]` — descending bit offsets, in the XML's order.
+/// Concatenate in list order: each later range is shifted left by the width accumulated so
+/// far, so no range is swapped by sorting the list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BitRange {
     pub offset: u8,
@@ -1265,8 +1266,8 @@ pub struct FieldSpec {
 /// encoding applies when any one of them holds, and the selectors inside one condition are
 /// conjoined. `SOP2_INST_LITERAL` lists `has_lit_0`, `has_lit_1` and `has_lit_0_has_lit_1`,
 /// which are mutually exclusive, so requiring all of them would reject every literal.
-/// An empty `selectors` list is vacuously true, not "unconditional": `SOPP`'s `default` has
-/// no selectors and always holds.
+/// An empty `selectors` list is vacuously true, not "unconditional".
+/// `ENC_SOPP`'s `default` is one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Condition {
     pub name: &'static str,
@@ -1285,18 +1286,19 @@ pub struct Selector {
 /// Everything the XML says about one encoding.
 ///
 /// `mask` and `identifiers` are little-endian dwords. An instruction's dwords belong to the
-/// encoding when one of `identifiers` matches (`word[i] & mask[i] == identifier[i]` for every
-/// `i`). The identifiers are AMD's per-row patterns, not the encoding's identifier alone: 84 of
-/// them, in `ENC_MUBUF`, `ENC_MIMG` and `MIMG_NSA1..3`, carry a bit outside `mask` because a
-/// `D16` form has a different opcode. Those bits are inside the `OP` field, so a decoder must
-/// read `OP` from `fields` and leave the extra bits out of the match.
+/// encoding when one of `identifiers` matches:
+/// `(word[i] & mask[i]) == (identifier[i] & mask[i])` for every `i`. Masking *both* sides
+/// matters: AMD's identifiers are per-row patterns, and some set a bit outside `mask` because
+/// the `D16` form of a form has a different opcode. Those bits lie inside the `OP` field, so
+/// read `OP` from `fields`; comparing `word & mask` with the bare identifier rejects those
+/// rows, and dropping the mask accepts unrelated instructions.
 ///
 /// `words` is the instruction's length in dwords including an inline literal.
 ///
 /// An empty `conditions` slice means the XML declares no `<EncodingConditions>` for this
-/// encoding; it does **not** mean the encoding applies unconditionally. `ENC_FLAT_GLBL` and
-/// `ENC_FLAT_SCRATCH` declare none, and `ENC_VOP3` declares only `default` while three of its
-/// rows name a condition it never declares.
+/// encoding; it does **not** mean the encoding applies unconditionally.
+/// Encodings that declare no `<EncodingConditions>`: `ENC_FLAT_GLBL` and `ENC_FLAT_SCRATCH`.
+/// Encodings with rows under a condition they do not declare: `ENC_VOP3`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncodingSpec {
     pub encoding: Encoding,
@@ -5722,7 +5724,8 @@ pub struct OpcodeEntry {
 
 /// What the tables say about one instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OpcodeInfo {    pub opcode: Opcode,
+pub struct OpcodeInfo {
+    pub opcode: Opcode,
     /// AMD's lower-case spelling.
     pub mnemonic: &'static str,
     /// The first encoding in the instruction's own `<InstructionEncoding>` list whose opcode

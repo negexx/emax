@@ -154,6 +154,20 @@
                                 </Range>
                             </BitLayout>
                         </Field>
+                        <Field IsConditional="false">
+                            <FieldName>SPLIT</FieldName>
+                            <Description>Two ranges in descending bit-offset order.</Description>
+                            <BitLayout RangeCount="2">
+                                <Range Order="0">
+                                    <BitCount>8</BitCount>
+                                    <BitOffset>8</BitOffset>
+                                </Range>
+                                <Range Order="1">
+                                    <BitCount>8</BitCount>
+                                    <BitOffset>0</BitOffset>
+                                </Range>
+                            </BitLayout>
+                        </Field>
                     </BitMap>
                 </MicrocodeFormat>
             </Encoding>

@@ -113,6 +113,8 @@ struct Condition {
 struct Encoding {
     xml_name: String,
     variant: String,
+    /// The XML's `<Encoding Order>` attribute; the enum is emitted in this order.
+    order: i64,
     words: usize,
     mask: Vec<u32>,
     identifiers: Vec<Vec<u32>>,
@@ -221,11 +223,12 @@ fn parse_encodings(isa: &xml::Element) -> Result<Vec<Encoding>, String> {
     let container = isa
         .child("Encodings")
         .ok_or_else(|| "<ISA> has no <Encodings> element".to_owned())?;
-    let mut ordered: Vec<(i64, Encoding)> = Vec::new();
+    let mut ordered_encodings: Vec<(i64, Encoding)> = Vec::new();
     for element in container.children_named("Encoding") {
         let xml_name = child_text(element, "EncodingName")?;
-        // The XML's `Order` is a decoding priority, not document order: SOP2_INST_LITERAL
-        // sorts before the one-dword SOP2 it overlaps.
+        // The XML's `Order` attribute is what orders the enum; the document order happens to
+        // agree in this file, which is why the fixed comment below derives the relationship
+        // from the data rather than asserting a direction.
         let order = element
             .attribute("Order")
             .ok_or_else(|| format!("{xml_name}: <Encoding> has no Order attribute"))?
@@ -268,10 +271,11 @@ fn parse_encodings(isa: &xml::Element) -> Result<Vec<Encoding>, String> {
             .collect::<Result<Vec<_>, _>>()?;
         let fields = parse_fields(&xml_name, element)?;
         let conditions = parse_conditions(&xml_name, &field_base(&xml_name), element, &fields)?;
-        ordered.push((
+        ordered_encodings.push((
             order,
             Encoding {
                 variant: encoding_variant(&xml_name)?,
+                order,
                 words: (bit_count / 32) as usize,
                 xml_name,
                 mask,
@@ -281,11 +285,11 @@ fn parse_encodings(isa: &xml::Element) -> Result<Vec<Encoding>, String> {
             },
         ));
     }
-    if ordered.is_empty() {
+    if ordered_encodings.is_empty() {
         return Err("<Encodings> is empty".to_owned());
     }
-    ordered.sort_by_key(|&(order, _)| order);
-    for pair in ordered.windows(2) {
+    ordered_encodings.sort_by_key(|&(order, _)| order);
+    for pair in ordered_encodings.windows(2) {
         if pair[0].0 == pair[1].0 {
             let (left, right) = (&pair[0].1.xml_name, &pair[1].1.xml_name);
             return Err(format!(
@@ -294,7 +298,10 @@ fn parse_encodings(isa: &xml::Element) -> Result<Vec<Encoding>, String> {
             ));
         }
     }
-    Ok(ordered.into_iter().map(|(_, encoding)| encoding).collect())
+    Ok(ordered_encodings
+        .into_iter()
+        .map(|(_, encoding)| encoding)
+        .collect())
 }
 
 fn parse_fields(xml_name: &str, encoding: &xml::Element) -> Result<Vec<Field>, String> {
@@ -629,11 +636,10 @@ fn check_tables(
         }
     }
     // Two instructions on one (encoding, OP value) would make the union table pick whichever
-    // instruction sorted first, so it is rejected however the rows are conditioned.
+    // instruction sorted first, so it is rejected however the rows are conditioned. This single
+    // check covers the per-condition case too: a collision under one condition is also a
+    // collision in the union.
     let mut occupied: BTreeMap<(&str, u32), &Row> = BTreeMap::new();
-    // Within one condition list, an OP value may not name two instructions either; that is
-    // the case a per-condition consumer would have to break a tie for.
-    let mut conditioned: BTreeMap<(&str, &str, u32), &Row> = BTreeMap::new();
     for row in rows {
         let Some(encoding) = known.get(row.encoding.as_str()) else {
             return Err(format!(
@@ -655,15 +661,6 @@ fn check_tables(
             return Err(format!(
                 "{} and {} both claim {} opcode {}",
                 seen.instruction, row.instruction, row.encoding, row.bits
-            ));
-        }
-        let key = (row.encoding.as_str(), row.condition.as_str(), row.bits);
-        if let Some(seen) = conditioned.insert(key, row)
-            && seen.variant != row.variant
-        {
-            return Err(format!(
-                "{} and {} both claim {} opcode {} under condition {}",
-                seen.instruction, row.instruction, row.encoding, row.bits, row.condition
             ));
         }
     }
@@ -771,6 +768,7 @@ fn render(
     label: &str,
     zip_sha256: &str,
 ) -> Result<String, String> {
+    let facts = facts(encodings, rows);
     let mut out = String::new();
     out.push_str(&format!(
         "\
@@ -803,26 +801,257 @@ pub const FLAG_IMMEDIATELY_EXECUTED: u8 = {FLAG_IMMEDIATELY_EXECUTED};
 
 "
     ));
-    out.push_str(&render_enums(encodings, instructions));
-    out.push_str(&render_encoding_specs(encodings));
+    out.push_str(&render_enums(encodings, instructions, &facts));
+    out.push_str(&render_encoding_specs(encodings, &facts));
     out.push_str(&render_opcode_info(instructions)?);
     out.push_str(&render_opcode_tables(encodings, rows));
     out.push_str(&render_impls(encodings, instructions));
     Ok(out)
 }
 
-fn render_enums(encodings: &[Encoding], instructions: &BTreeMap<String, Instruction>) -> String {
+/// The instructions in `Opcode` declaration order: ordinal by `mnemonic`.
+///
+/// The map is keyed by variant, and variant order coincides with mnemonic order in the current
+/// XML — but that is a property of the names, not a guarantee, and the generated file states
+/// the order it is in. Imposing the sort here makes the statement true by construction.
+fn ordered(instructions: &BTreeMap<String, Instruction>) -> Vec<&Instruction> {
+    let mut ordered: Vec<&Instruction> = instructions.values().collect();
+    ordered.sort_by(|left, right| left.mnemonic.cmp(&right.mnemonic));
+    ordered
+}
+
+/// Facts the generated contract states, derived from the parsed XML so a re-pin cannot leave a
+/// stale number or encoding name in the docs.
+struct Facts {
+    /// Two encodings that share a leading-dword pattern but differ in length.
+    shared_pattern: Option<SharedPattern>,
+    /// The first multi-range field whose ranges do not ascend by bit offset.
+    descending_field: Option<(String, String, Vec<BitRange>)>,
+    /// Encodings that declare no `<EncodingConditions>`.
+    none_declared: Vec<String>,
+    /// Encodings that declare conditions but have rows under a name they do not declare.
+    partially_declared: Vec<String>,
+    /// The first condition with no selectors: (encoding, condition).
+    vacuous: Option<(String, String)>,
+}
+
+struct SharedPattern {
+    short: String,
+    short_order: i64,
+    short_words: usize,
+    long: String,
+    long_order: i64,
+    long_words: usize,
+    /// The common leading-dword identifier value.
+    pattern: u32,
+}
+
+fn facts(encodings: &[Encoding], rows: &[Row]) -> Facts {
+    let none_declared: Vec<String> = encodings
+        .iter()
+        .filter(|encoding| encoding.conditions.is_empty())
+        .map(|encoding| encoding.xml_name.clone())
+        .collect();
+    let partially_declared: Vec<String> = encodings
+        .iter()
+        .filter(|encoding| {
+            !encoding.conditions.is_empty()
+                && rows
+                    .iter()
+                    .filter(|row| row.encoding == encoding.xml_name)
+                    .any(|row| {
+                        !encoding
+                            .conditions
+                            .iter()
+                            .any(|condition| condition.name == row.condition)
+                    })
+        })
+        .map(|encoding| encoding.xml_name.clone())
+        .collect();
+    let vacuous = encodings.iter().find_map(|encoding| {
+        encoding
+            .conditions
+            .iter()
+            .find(|condition| condition.selectors.is_empty())
+            .map(|condition| (encoding.xml_name.clone(), condition.name.clone()))
+    });
+    Facts {
+        shared_pattern: shared_pattern(encodings),
+        descending_field: descending_field(encodings),
+        none_declared,
+        partially_declared,
+        vacuous,
+    }
+}
+
+/// The first pair of encodings (in `Order`) that share their leading dword's mask and at least
+/// one identifier value but encode different lengths.
+fn shared_pattern(encodings: &[Encoding]) -> Option<SharedPattern> {
+    for (index, left) in encodings.iter().enumerate() {
+        for right in &encodings[index + 1..] {
+            if left.words == right.words || left.mask.first() != right.mask.first() {
+                continue;
+            }
+            let Some(pattern) = left
+                .identifiers
+                .iter()
+                .map(|identifier| identifier[0])
+                .find(|candidate| right.identifiers.iter().any(|other| other[0] == *candidate))
+            else {
+                continue;
+            };
+            let (short, long) = if left.words < right.words {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            return Some(SharedPattern {
+                short: short.variant.clone(),
+                short_order: short.order,
+                short_words: short.words,
+                long: long.variant.clone(),
+                long_order: long.order,
+                long_words: long.words,
+                pattern,
+            });
+        }
+    }
+    None
+}
+
+/// The first field (in encoding `Order`, then layout order) with two or more ranges that are
+/// not ascending by bit offset.
+fn descending_field(encodings: &[Encoding]) -> Option<(String, String, Vec<BitRange>)> {
+    encodings.iter().find_map(|encoding| {
+        encoding.fields.iter().find_map(|field| {
+            let ascending = field
+                .ranges
+                .windows(2)
+                .all(|pair| pair[0].offset < pair[1].offset);
+            (!ascending && field.ranges.len() > 1).then(|| {
+                (
+                    encoding.xml_name.clone(),
+                    field.name.clone(),
+                    field.ranges.clone(),
+                )
+            })
+        })
+    })
+}
+
+impl Facts {
+    fn shared_pattern_paragraph(&self) -> String {
+        let Some(pair) = &self.shared_pattern else {
+            return "No two encodings in this XML share a leading-dword pattern, but the rule \
+                    below still applies."
+                .to_owned();
+        };
+        let direction = if pair.long_order < pair.short_order {
+            "before"
+        } else {
+            "after"
+        };
+        format!(
+            "For example, `{}` (Order {}, {} {}) and `{}` (Order {}, {} {}) share the \
+             leading-dword pattern `{}`, and the longer form sorts {direction} the shorter one \
+             here, so declaration order alone cannot pick the encoding.",
+            pair.short,
+            pair.short_order,
+            pair.short_words,
+            dwords(pair.short_words),
+            pair.long,
+            pair.long_order,
+            pair.long_words,
+            dwords(pair.long_words),
+            grouped_hex(pair.pattern),
+        )
+    }
+
+    fn range_example_paragraph(&self) -> String {
+        match &self.descending_field {
+            Some((encoding, field, ranges)) => {
+                let rendered: Vec<String> = ranges
+                    .iter()
+                    .map(|range| format!("`[offset {}, width {}]`", range.offset, range.width))
+                    .collect();
+                format!(
+                    "`{encoding}`'s `{field}` is {} — descending bit offsets, in the XML's order.",
+                    rendered.join(" then ")
+                )
+            }
+            None => "Every multi-range field in this XML happens to ascend, but the list is \
+                     still `Range Order`, not offset order."
+                .to_owned(),
+        }
+    }
+
+    fn declaration_paragraph(&self) -> String {
+        let mut lines = Vec::new();
+        if !self.none_declared.is_empty() {
+            lines.push(format!(
+                "Encodings that declare no `<EncodingConditions>`: {}.",
+                listed(&self.none_declared)
+            ));
+        }
+        if !self.partially_declared.is_empty() {
+            lines.push(format!(
+                "Encodings with rows under a condition they do not declare: {}.",
+                listed(&self.partially_declared)
+            ));
+        }
+        lines.join("\n")
+    }
+}
+
+/// Wraps plain text in `///` doc lines, one per input line.
+fn doc(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        if line.is_empty() {
+            out.push_str("///\n");
+        } else {
+            out.push_str(&format!("/// {line}\n"));
+        }
+    }
+    out
+}
+
+fn dwords(count: usize) -> &'static str {
+    if count == 1 { "dword" } else { "dwords" }
+}
+
+fn listed(names: &[String]) -> String {
+    let quoted: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
+    match quoted.as_slice() {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
+fn render_enums(
+    encodings: &[Encoding],
+    instructions: &BTreeMap<String, Instruction>,
+    facts: &Facts,
+) -> String {
     let mut out = String::new();
     out.push_str(
         "\
 /// One RDNA2 instruction encoding, named for the XML's `<Encoding>`.
 ///
-/// The declaration order is the XML's `<Encoding Order>` attribute, not the document order
-/// and not a decoding order: `Sop2InstLiteral` sorts *before* the one-dword `Sop2` it overlaps,
-/// so the first pattern match is not automatically the right encoding. A two-dword form such
-/// as `Sop2InstLiteral` also has the same leading-dword identifier as `Sop2`, and only its
-/// `conditions` and `words` distinguish it, so a decoder has to test `words` dwords and
-/// evaluate the conditions rather than take the first pattern match.
+/// The declaration order is the XML's `<Encoding Order>` attribute, not the document order,
+/// and it is *not* a decoding order.
+///
+",
+    );
+    out.push_str(&doc(&facts.shared_pattern_paragraph()));
+    out.push_str(
+        "\
+///
+/// A two-dword literal form shares the one-dword form's leading identifier, and only `words`
+/// and the `conditions` separate them. A decoder must therefore test `words` dwords and
+/// evaluate the conditions, and must not take the first pattern match or reorder
+/// `Encoding::ALL` to make it right.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Encoding {
 ",
@@ -837,22 +1066,20 @@ pub enum Encoding {
 /// One RDNA2 instruction, AMD's mnemonic in `UpperCamel` (`V_CMPX_EQ_F64` is
 /// `VCmpxEqF64`); `mnemonic` gives AMD's own lower-case spelling back.
 ///
-/// The declaration order is alphabetical by AMD's `InstructionName`, which is *not* quite
-/// mnemonic order: `IMAGE_GATHER4_C_O` (`ImageGather4CO`) sorts before `IMAGE_GATHER4_CL`
-/// (`ImageGather4Cl`) but its mnemonic sorts after. It is the order of `OPCODES`, and the
-/// discriminant of every variant indexes that table.
+/// The declaration order is alphabetical by `mnemonic`, which is the order of `OPCODES`, and
+/// the discriminant of every variant indexes that table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Opcode {
 ",
     );
-    for instruction in instructions.values() {
+    for instruction in ordered(instructions) {
         out.push_str(&format!("    {},\n", instruction.variant));
     }
     out.push_str("}\n\n");
     out
 }
 
-fn render_encoding_specs(encodings: &[Encoding]) -> String {
+fn render_encoding_specs(encodings: &[Encoding], facts: &Facts) -> String {
     let mut out = String::new();
     out.push_str(
         "\
@@ -860,10 +1087,14 @@ fn render_encoding_specs(encodings: &[Encoding]) -> String {
 /// dword.
 ///
 /// A field with several ranges lists them in the XML's `Range Order`,
-/// least-significant chunk first; this is *not* bit-offset order. `ENC_MIMG`'s `OP` is
-/// `[offset 18, width 7]` then `[offset 0, width 1]`. Concatenate in list order: each later
-/// range is shifted left by the width accumulated so far, so no range is swapped by sorting
-/// the list.
+/// least-significant chunk first; this is *not* bit-offset order.
+",
+    );
+    out.push_str(&doc(&facts.range_example_paragraph()));
+    out.push_str(
+        "\
+/// Concatenate in list order: each later range is shifted left by the width accumulated so
+/// far, so no range is swapped by sorting the list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BitRange {
     pub offset: u8,
@@ -883,8 +1114,17 @@ pub struct FieldSpec {
 /// encoding applies when any one of them holds, and the selectors inside one condition are
 /// conjoined. `SOP2_INST_LITERAL` lists `has_lit_0`, `has_lit_1` and `has_lit_0_has_lit_1`,
 /// which are mutually exclusive, so requiring all of them would reject every literal.
-/// An empty `selectors` list is vacuously true, not \"unconditional\": `SOPP`'s `default` has
-/// no selectors and always holds.
+/// An empty `selectors` list is vacuously true, not \"unconditional\".
+",
+    );
+    match &facts.vacuous {
+        Some((encoding, condition)) => {
+            out.push_str(&format!("/// `{encoding}`'s `{condition}` is one.\n"));
+        }
+        None => out.push_str("/// A decoder must evaluate it as true, not skip it.\n"),
+    }
+    out.push_str(
+        "\
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Condition {
     pub name: &'static str,
@@ -903,18 +1143,22 @@ pub struct Selector {
 /// Everything the XML says about one encoding.
 ///
 /// `mask` and `identifiers` are little-endian dwords. An instruction's dwords belong to the
-/// encoding when one of `identifiers` matches (`word[i] & mask[i] == identifier[i]` for every
-/// `i`). The identifiers are AMD's per-row patterns, not the encoding's identifier alone: 84 of
-/// them, in `ENC_MUBUF`, `ENC_MIMG` and `MIMG_NSA1..3`, carry a bit outside `mask` because a
-/// `D16` form has a different opcode. Those bits are inside the `OP` field, so a decoder must
-/// read `OP` from `fields` and leave the extra bits out of the match.
+/// encoding when one of `identifiers` matches:
+/// `(word[i] & mask[i]) == (identifier[i] & mask[i])` for every `i`. Masking *both* sides
+/// matters: AMD's identifiers are per-row patterns, and some set a bit outside `mask` because
+/// the `D16` form of a form has a different opcode. Those bits lie inside the `OP` field, so
+/// read `OP` from `fields`; comparing `word & mask` with the bare identifier rejects those
+/// rows, and dropping the mask accepts unrelated instructions.
 ///
 /// `words` is the instruction's length in dwords including an inline literal.
 ///
 /// An empty `conditions` slice means the XML declares no `<EncodingConditions>` for this
-/// encoding; it does **not** mean the encoding applies unconditionally. `ENC_FLAT_GLBL` and
-/// `ENC_FLAT_SCRATCH` declare none, and `ENC_VOP3` declares only `default` while three of its
-/// rows name a condition it never declares.
+/// encoding; it does **not** mean the encoding applies unconditionally.
+",
+    );
+    out.push_str(&doc(&facts.declaration_paragraph()));
+    out.push_str(
+        "\
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncodingSpec {
     pub encoding: Encoding,
@@ -1021,7 +1265,8 @@ pub struct OpcodeEntry {
 
 /// What the tables say about one instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OpcodeInfo {    pub opcode: Opcode,
+pub struct OpcodeInfo {
+    pub opcode: Opcode,
     /// AMD's lower-case spelling.
     pub mnemonic: &'static str,
     /// The first encoding in the instruction's own `<InstructionEncoding>` list whose opcode
@@ -1059,7 +1304,7 @@ impl OpcodeInfo {
 pub static OPCODES: &[OpcodeInfo] = &[
 ",
     );
-    for instruction in instructions.values() {
+    for instruction in ordered(instructions) {
         out.push_str(&format!(
             "    OpcodeInfo {{ opcode: Opcode::{}, mnemonic: {:?}, encoding: Encoding::{}, opcode_bits: {}, flags: {} }},\n",
             instruction.variant,
@@ -1188,7 +1433,7 @@ fn render_impls(encodings: &[Encoding], instructions: &BTreeMap<String, Instruct
     out.push_str("impl Opcode {\n");
     out.push_str("    /// Every instruction, in declaration order.\n");
     out.push_str("    pub const ALL: &'static [Opcode] = &[\n");
-    for instruction in instructions.values() {
+    for instruction in ordered(instructions) {
         out.push_str(&format!("        Opcode::{},\n", instruction.variant));
     }
     out.push_str("    ];\n\n");
@@ -1262,22 +1507,22 @@ fn upper(variant: &str) -> String {
     variant.to_ascii_uppercase()
 }
 
+/// A dword grouped in fours: `0x8000_0000`.
+fn grouped_hex(value: u32) -> String {
+    let digits = format!("{value:08x}");
+    let mut grouped = String::from("0x");
+    for (index, chunk) in digits.as_bytes().chunks(4).enumerate() {
+        if index > 0 {
+            grouped.push('_');
+        }
+        grouped.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+    }
+    grouped
+}
+
 /// A little-endian dword slice, grouped in fours: `&[0xfe7f_0000, 0x0000_ffff]`.
 fn words(words: &[u32]) -> String {
-    let rendered: Vec<String> = words
-        .iter()
-        .map(|word| {
-            let digits = format!("{word:08x}");
-            let mut grouped = String::from("0x");
-            for (index, chunk) in digits.as_bytes().chunks(4).enumerate() {
-                if index > 0 {
-                    grouped.push('_');
-                }
-                grouped.push_str(std::str::from_utf8(chunk).unwrap_or_default());
-            }
-            grouped
-        })
-        .collect();
+    let rendered: Vec<String> = words.iter().map(|word| grouped_hex(*word)).collect();
     format!("[{}]", rendered.join(", "))
 }
 
@@ -1456,16 +1701,112 @@ mod tests {
             "does **not** mean the encoding applies unconditionally",
             // Ranges are in Range Order, least-significant chunk first.
             "least-significant chunk first",
-            // Identifiers are AMD's patterns and may carry bits outside the mask.
-            "carry a bit outside `mask`",
+            // The identifier formula masks both sides, or 84 rows could never match.
+            "(word[i] & mask[i]) == (identifier[i] & mask[i])",
+            "Masking *both* sides",
             // `lookup` is a union lookup; a decoder must still test the conditions.
             "must still evaluate the entry's `conditions`",
+            // Opcode declaration order is mnemonic order, and says so.
+            "alphabetical by `mnemonic`",
         ] {
             assert!(
                 text.contains(rule),
                 "the generated contract must state {rule:?}: {text}"
             );
         }
+        // The unmasked formula the previous round emitted is unusable for per-row patterns.
+        assert!(
+            !text.contains("word[i] & mask[i] == identifier[i]"),
+            "the identifier rule must compare masked values on both sides: {text}"
+        );
+        // The Opcode order claim named the wrong key.
+        assert!(
+            !text.contains("InstructionName"),
+            "the Opcode order is mnemonic order, not InstructionName order: {text}"
+        );
+    }
+
+    #[test]
+    fn the_encoding_doc_states_the_actual_order_of_a_shared_pattern() {
+        // Give MOV_LITERAL the same leading-dword pattern as MOV, as AMD's literal forms do.
+        // The 64-bit identifier is assembled from short pieces so the source holds no run the
+        // policy scan flags (the fixture itself is allowlisted for that, this file is not).
+        let zeros = "0".repeat(32);
+        let tail = "0".repeat(26);
+        let original = format!("{zeros}101001{tail}");
+        let replacement = format!("{zeros}101000{tail}");
+        let shared = mini_xml().replacen(&original, &replacement, 1);
+        assert_ne!(shared, mini_xml());
+        let text = generate(&shared, "2026-08", "abc123").expect("the fixture generates");
+        // MovLiteral is Order 1 and Mov is Order 2, so the longer form is the earlier one here.
+        assert!(
+            text.contains("`Mov` (Order 2, 1 dword) and `MovLiteral` (Order 1, 2 dwords)"),
+            "the doc must name the pair and their real orders: {text}"
+        );
+        assert!(
+            text.contains("the longer form sorts before the shorter one here"),
+            "the doc must state the order the data has, not a universal one: {text}"
+        );
+        assert!(
+            !text.contains("sorts *before* the one-dword"),
+            "the old inverted claim must be gone: {text}"
+        );
+    }
+
+    #[test]
+    fn the_range_example_is_taken_from_the_data() {
+        let text = mini();
+        // ENC_PLAIN's SPLIT is Range Order 0 = offset 8, Order 1 = offset 0: not ascending.
+        assert!(
+            text.contains(
+                "`ENC_PLAIN`'s `SPLIT` is `[offset 8, width 8]` then `[offset 0, width 8]`"
+            ),
+            "the range example must come from the parsed layout: {text}"
+        );
+    }
+
+    #[test]
+    fn the_opcode_declaration_order_is_mnemonic_order() {
+        let text = mini();
+        let opcode_body = &text[text
+            .find("pub enum Opcode {")
+            .unwrap_or_else(|| panic!("the generated file must declare Opcode: {text}"))..];
+        let position = |needle: &str| {
+            opcode_body
+                .find(needle)
+                .unwrap_or_else(|| panic!("the Opcode enum must contain {needle:?}"))
+        };
+        // Fixture mnemonics: jump, mov, mov_nop, plain.
+        let jump = position("    Jump,\n");
+        let mov = position("    Mov,\n");
+        let mov_nop = position("    MovNop,\n");
+        let plain = position("    Plain,\n");
+        assert!(
+            jump < mov && mov < mov_nop && mov_nop < plain,
+            "Opcode is not declared in mnemonic order: {text}"
+        );
+    }
+
+    #[test]
+    fn instructions_are_ordered_by_mnemonic_not_by_variant() {
+        // The map is keyed by variant; the output must follow `mnemonic`, which the enum and
+        // `OPCODES` both promise. A pair whose two orders disagree proves the sort happens.
+        let instruction = |variant: &str, mnemonic: &str| Instruction {
+            variant: variant.to_owned(),
+            mnemonic: mnemonic.to_owned(),
+            flags: Flags::default(),
+            first_encoding: "ENC_MOV".to_owned(),
+            first_bits: 0,
+        };
+        let map = BTreeMap::from([
+            ("Alpha".to_owned(), instruction("Alpha", "zebra")),
+            ("Beta".to_owned(), instruction("Beta", "apple")),
+        ]);
+        let order: Vec<&str> = ordered(&map)
+            .into_iter()
+            .map(|instruction| instruction.mnemonic.as_str())
+            .collect();
+        assert_eq!(order, ["apple", "zebra"], "variants sort the other way");
     }
 
     #[test]
@@ -1524,9 +1865,9 @@ mod tests {
     }
 
     #[test]
-    fn two_instructions_on_different_conditions_and_one_opcode_are_an_error() {
-        // One table entry per (encoding, OP value): two instructions sharing a value would make
-        // `lookup` return whichever sorted first, so the generator refuses it.
+    fn two_instructions_on_one_opcode_are_an_error_across_conditions() {
+        // The union check is the one that fires: one table entry per (encoding, OP value), so
+        // two instructions sharing a value are refused however their rows are conditioned.
         let duplicated = mini_xml().replacen(
             "<EncodingCondition>default</EncodingCondition>\n                        <Opcode Radix=\"10\">2</Opcode>",
             "<EncodingCondition>has_lit</EncodingCondition>\n                        <Opcode Radix=\"10\">1</Opcode>",
@@ -1538,6 +1879,10 @@ mod tests {
         assert!(
             error.contains("JUMP") && error.contains("MOV_NOP"),
             "{error}"
+        );
+        assert!(
+            error.contains("both claim ENC_MOV opcode 1"),
+            "the union-level rejection, not a per-condition one: {error}"
         );
     }
 

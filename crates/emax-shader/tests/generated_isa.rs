@@ -157,6 +157,50 @@ fn exp_has_no_opcode_field_and_looks_up_its_one_instruction() {
 }
 
 #[test]
+fn opcodes_are_declared_in_mnemonic_order() {
+    // The generated doc says the enum is alphabetical by mnemonic; that is load-bearing for
+    // `OPCODES[opcode as usize]`, so check it on the real tables.
+    let mut previous: Option<&str> = None;
+    for &opcode in Opcode::ALL {
+        let mnemonic = opcode.mnemonic();
+        if let Some(previous) = previous {
+            assert!(
+                previous < mnemonic,
+                "{previous} sorts after {mnemonic} in Opcode declaration order"
+            );
+        }
+        previous = Some(mnemonic);
+    }
+}
+
+#[test]
+fn identifiers_that_carry_op_bits_outside_the_mask_exist() {
+    // The emitted rule is `(word & mask) == (identifier & mask)` precisely because AMD's
+    // per-row patterns set bits the mask excludes (the D16 forms). If this ever drops to 0,
+    // the rule's justification changed and the doc should be revisited.
+    let mut outside = 0usize;
+    for &encoding in Encoding::ALL {
+        let spec = encoding.spec();
+        for identifier in spec.identifiers {
+            let external = identifier
+                .iter()
+                .zip(spec.mask)
+                .any(|(word, mask)| word & !mask != 0);
+            if external {
+                assert!(
+                    spec.field("OP").is_some(),
+                    "{}: an identifier sets bits outside the mask but the encoding has no OP \
+                     field to read them from",
+                    spec.xml_name
+                );
+                outside += 1;
+            }
+        }
+    }
+    assert_eq!(outside, 84, "identifiers that set a bit outside their mask");
+}
+
+#[test]
 fn the_terminal_and_branch_instructions_carry_their_flags() {
     let endpgm = Opcode::SEndpgm.info();
     assert_eq!(endpgm.mnemonic, "s_endpgm");
