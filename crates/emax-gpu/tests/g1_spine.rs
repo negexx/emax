@@ -42,6 +42,20 @@ fn spine(dev: &GpuDevice) -> Spine {
     Spine::new(dev, SpineConfig::default()).expect("the spine must start")
 }
 
+/// The completion slice the wake-up tests run the spine with. A missed wake then costs about
+/// this long, so it stands far above the scheduler noise of a shared CI runner (tens of ms).
+const WAKE_TEST_SLICE: Duration = Duration::from_secs(2);
+/// The most a prompt wake may lag in the wake-up tests: well under [`WAKE_TEST_SLICE`], well
+/// over runner noise. A lag this long means the completion thread waited out its slice.
+const WAKE_LIMIT: Duration = Duration::from_secs(1);
+
+/// A spine whose completion slice is [`WAKE_TEST_SLICE`], for the tests that prove every
+/// completion wakes the completion thread instead of waiting for its slice to time out.
+fn wake_spine(dev: &GpuDevice) -> Spine {
+    Spine::with_completion_slice(dev, SpineConfig::default(), WAKE_TEST_SLICE)
+        .expect("the spine must start")
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     match mutex.lock() {
         Ok(guard) => guard,
@@ -800,7 +814,7 @@ fn a_burst_tail_completes_without_waiting_for_the_slice() {
     let dev = device();
     dev.clear_validation_messages()
         .expect("the info queue must be available");
-    let spine = spine(&dev);
+    let spine = wake_spine(&dev);
     let gate = TitleFence::new(&dev).expect("the gate fence must be created");
     let callbacks = Arc::new(Mutex::new(Vec::<(u64, Instant)>::new()));
 
@@ -846,8 +860,8 @@ fn a_burst_tail_completes_without_waiting_for_the_slice() {
     eprintln!("completion lags after release: {lags:?}");
     for ((value, _), lag) in callbacks.iter().zip(&lags) {
         assert!(
-            *lag < Duration::from_millis(20),
-            "the callback for {value} ran {lag:?} after its release, more than 20 ms; \
+            *lag < WAKE_LIMIT,
+            "the callback for {value} ran {lag:?} after its release, more than {WAKE_LIMIT:?}; \
              lags: {lags:?}"
         );
     }
@@ -864,7 +878,7 @@ fn a_burst_released_without_queue_wakes_completes_promptly() {
     let dev = device();
     dev.clear_validation_messages()
         .expect("the info queue must be available");
-    let spine = spine(&dev);
+    let spine = wake_spine(&dev);
     let gate = TitleFence::new(&dev).expect("the gate fence must be created");
     let callbacks = Arc::new(Mutex::new(Vec::<(u64, Instant)>::new()));
 
@@ -911,8 +925,8 @@ fn a_burst_released_without_queue_wakes_completes_promptly() {
     eprintln!("completion lags without queue wakes: {lags:?}");
     for ((value, _), lag) in callbacks.iter().zip(&lags) {
         assert!(
-            *lag < Duration::from_millis(20),
-            "the callback for {value} ran {lag:?} after its release, more than 20 ms without a \
+            *lag < WAKE_LIMIT,
+            "the callback for {value} ran {lag:?} after its release, more than {WAKE_LIMIT:?} without a \
              queue wake; lags: {lags:?}"
         );
     }
@@ -929,7 +943,7 @@ fn a_caught_up_queue_wakes_on_the_next_submission() {
     let dev = device();
     dev.clear_validation_messages()
         .expect("the info queue must be available");
-    let spine = spine(&dev);
+    let spine = wake_spine(&dev);
     let first_ran = Arc::new(AtomicUsize::new(0));
     let second_ran = Arc::new(Mutex::new(None::<Instant>));
 
@@ -971,8 +985,8 @@ fn a_caught_up_queue_wakes_on_the_next_submission() {
     let lag = ran.duration_since(submitted);
     eprintln!("caught-up submission lag: {lag:?}");
     assert!(
-        lag < Duration::from_millis(20),
-        "a submission after the queue caught up waited {lag:?} for its callback, more than 20 ms"
+        lag < WAKE_LIMIT,
+        "a submission after the queue caught up waited {lag:?} for its callback, more than {WAKE_LIMIT:?}"
     );
 
     drop(spine);
@@ -985,12 +999,12 @@ fn a_caught_up_queue_wakes_on_the_next_submission() {
 #[test]
 fn an_idle_submission_never_waits_for_the_slice() {
     const SUBMISSIONS: usize = 300;
-    const LIMIT: Duration = Duration::from_millis(20);
+    const LIMIT: Duration = WAKE_LIMIT;
 
     let dev = device();
     dev.clear_validation_messages()
         .expect("the info queue must be available");
-    let spine = spine(&dev);
+    let spine = wake_spine(&dev);
     let ran = Arc::new(Mutex::new(None::<Instant>));
     let mut latencies = Vec::with_capacity(SUBMISSIONS);
 

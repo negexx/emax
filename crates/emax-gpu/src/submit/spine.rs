@@ -104,14 +104,18 @@ struct Shared {
     stopping: AtomicBool,
     injected_removal: AtomicBool,
     watchdog_events: AtomicU64,
+    /// How long the completion thread waits per wait, in milliseconds: [`SLICE_MS`] except in
+    /// the wake-up tests ([`Spine::with_completion_slice`]).
+    slice_ms: u32,
 }
 
 impl Shared {
-    fn new() -> Self {
+    fn new(slice_ms: u32) -> Self {
         Self {
             stopping: AtomicBool::new(false),
             injected_removal: AtomicBool::new(false),
             watchdog_events: AtomicU64::new(0),
+            slice_ms,
         }
     }
 
@@ -159,12 +163,32 @@ pub struct Spine {
 impl Spine {
     /// Creates the queues, the record workers and both threads.
     pub fn new(dev: &GpuDevice, cfg: super::SpineConfig) -> Result<Self, GpuError> {
+        Self::start(dev, cfg, SLICE_MS)
+    }
+
+    /// Test hook: a spine whose completion thread waits `slice` per wait instead of 100 ms.
+    ///
+    /// The wake-up tests use a long slice so a missed wake shows as about `slice` of lag, far
+    /// above any scheduler noise on a shared CI runner, while a prompt wake stays well under it.
+    /// `Spine::drop` may take up to one `slice` to join the completion thread.
+    #[cfg(feature = "test-memory")]
+    #[doc(hidden)]
+    pub fn with_completion_slice(
+        dev: &GpuDevice,
+        cfg: super::SpineConfig,
+        slice: Duration,
+    ) -> Result<Self, GpuError> {
+        let slice_ms = u32::try_from(slice.as_millis()).unwrap_or(u32::MAX).max(1);
+        Self::start(dev, cfg, slice_ms)
+    }
+
+    fn start(dev: &GpuDevice, cfg: super::SpineConfig, slice_ms: u32) -> Result<Self, GpuError> {
         let recorder = Recorder::new(dev, cfg.record_workers)?;
         let queues = Arc::new(Queues::new(dev)?);
         let ledger = Arc::new(Ledger::new());
         let retirement = Arc::new(Retirement::new());
         let progress = Arc::new(Progress::new());
-        let shared = Arc::new(Shared::new());
+        let shared = Arc::new(Shared::new(slice_ms));
         let next_value: Arc<[AtomicU64; QUEUES]> =
             Arc::new(std::array::from_fn(|_| AtomicU64::new(0)));
         let events = [
@@ -744,7 +768,7 @@ fn run_complete(
 
         let handles: [HANDLE; QUEUES] = std::array::from_fn(|index| events[index].0);
         // SAFETY: every handle is a live auto-reset event owned by this thread.
-        let wait = unsafe { WaitForMultipleObjects(&handles, false, SLICE_MS) };
+        let wait = unsafe { WaitForMultipleObjects(&handles, false, shared.slice_ms) };
         if wait == WAIT_FAILED {
             let reason = device_reason(&device);
             error!(reason = ?reason, "waiting for the queue fences failed");
