@@ -45,6 +45,12 @@ pub enum ShaderError {
     Decode(DecodeError),
     /// The program decoded, but the requested pass does not handle this instruction.
     Unsupported { pc: usize, mnemonic: &'static str },
+    /// Decoding stopped at an indirect branch whose target is not statically known, so the
+    /// program is missing code past that pc ([`Program::omitted`](crate::isa::Program)).
+    Incomplete { pc: usize },
+    /// The decoded program breaks an invariant a pass needs: a branch into the middle of a
+    /// block, a fall-through past the code, or a register range past the register file.
+    Malformed { pc: usize, what: &'static str },
 }
 
 impl fmt::Display for ShaderError {
@@ -54,6 +60,15 @@ impl fmt::Display for ShaderError {
             Self::Unsupported { pc, mnemonic } => {
                 write!(f, "unsupported instruction `{mnemonic}` at dword {pc}")
             }
+            Self::Incomplete { pc } => {
+                write!(
+                    f,
+                    "code after the indirect branch at dword {pc} is not decoded"
+                )
+            }
+            Self::Malformed { pc, what } => {
+                write!(f, "malformed program at dword {pc}: {what}")
+            }
         }
     }
 }
@@ -62,7 +77,7 @@ impl std::error::Error for ShaderError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Decode(error) => Some(error),
-            Self::Unsupported { .. } => None,
+            Self::Unsupported { .. } | Self::Incomplete { .. } | Self::Malformed { .. } => None,
         }
     }
 }

@@ -25,6 +25,9 @@
 //! - A modifier field an encoding does not declare is read as zero, not marked: only operand
 //!   fields go through the `<FIELD>`/`<src N>` markers, so `clamp`, `offset`, `format` and the
 //!   DPP/SDWA bits are silent when absent (VIctory reads raw bits and behaves the same).
+//!
+//! The operand-width tables at the end of the file are crate-visible: the IR's register effects
+//! must span exactly the dwords this printer names, so both read one table.
 
 use std::fmt::Write as _;
 
@@ -33,10 +36,16 @@ use crate::generated::Encoding;
 
 /// The instruction in SP3 syntax, e.g. `v_add_f32 v1, 0.5, v8`.
 ///
-/// A branch's label is relative to a program start at dword 0; use
-/// [`disassemble_program`] for a label in a program's own coordinates.
+/// A branch's label is relative to a program start at dword 0; use [`disassemble_at`] for a
+/// label in an instruction's own coordinates, or [`disassemble_program`] for a whole program.
 pub fn disassemble(instr: &Instr) -> String {
     text(instr, 0)
+}
+
+/// The instruction at dword `pc` in SP3 syntax, so a branch's label is in the program's own
+/// coordinates.
+pub fn disassemble_at(instr: &Instr, pc: usize) -> String {
+    text(instr, pc)
 }
 
 /// One line per instruction, each prefixed with its dword program counter and the operand text
@@ -410,7 +419,7 @@ fn smem(instr: &Instr) -> String {
 }
 
 /// The dwords SMEM's opcode loads or stores, `None` when it has no data operand.
-fn smem_data_dwords(name: &str) -> Option<u8> {
+pub(crate) fn smem_data_dwords(name: &str) -> Option<u8> {
     match name {
         "s_gl1_inv" | "s_dcache_inv" | "s_dcache_wb" => None,
         n if n.starts_with("s_dcache_discard") => None,
@@ -530,7 +539,7 @@ const IMAGE_DIMS: [&str; 8] = [
 ];
 
 /// The address VGPR fields in NSA order; the first is the packed form's base register.
-const IMAGE_ADDRESSES: [&str; 13] = [
+pub(crate) const IMAGE_ADDRESSES: [&str; 13] = [
     "VADDR", "VADDRA", "VADDRB", "VADDRC", "VADDRD", "VADDRE", "VADDRF", "VADDRG", "VADDRH",
     "VADDRI", "VADDRJ", "VADDRK", "VADDRL",
 ];
@@ -1227,7 +1236,7 @@ fn mask_text(name: &str) -> String {
     register_text(mask, LANES)
 }
 
-fn carries_in(name: &str) -> bool {
+pub(crate) fn carries_in(name: &str) -> bool {
     name.ends_with("_co_ci_u32") || name == "v_cndmask_b32"
 }
 
@@ -1239,7 +1248,7 @@ fn valu_dst_text(fields: &Fields, name: &str, dwords: u8) -> String {
 }
 
 /// The `OP` value of this instruction in its own encoding's table.
-fn opcode_bits(instr: &Instr) -> u32 {
+pub(crate) fn opcode_bits(instr: &Instr) -> u32 {
     instr
         .encoding
         .opcodes()
@@ -1249,7 +1258,7 @@ fn opcode_bits(instr: &Instr) -> u32 {
 }
 
 /// VOP3 opcodes that take two sources; the rest take three.
-const VOP3_TWO_SOURCES: &[&str] = &[
+pub(crate) const VOP3_TWO_SOURCES: &[&str] = &[
     "v_add_f64",
     "v_mul_f64",
     "v_min_f64",
@@ -1425,7 +1434,7 @@ fn type_dwords(token: &str) -> u8 {
 }
 
 /// (sdst, ssrc0, ssrc1) dwords of a scalar ALU opcode.
-fn salu_dwords(name: &str) -> (u8, [u8; 2]) {
+pub(crate) fn salu_dwords(name: &str) -> (u8, [u8; 2]) {
     match name {
         "s_lshl_b64" | "s_lshr_b64" | "s_ashr_i64" | "s_bfe_u64" | "s_bfe_i64"
         | "s_bitcmp0_b64" | "s_bitcmp1_b64" => (2, [2, 1]),
@@ -1440,7 +1449,7 @@ fn salu_dwords(name: &str) -> (u8, [u8; 2]) {
 }
 
 /// (vdst, [src0, src1, src2]) dwords of a VALU opcode.
-fn valu_dwords(name: &str) -> (u8, [u8; 3]) {
+pub(crate) fn valu_dwords(name: &str) -> (u8, [u8; 3]) {
     let parts: Vec<&str> = name.split('_').collect();
     match name {
         "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64" => (2, [1, 2, 2]),
@@ -1462,7 +1471,7 @@ fn valu_dwords(name: &str) -> (u8, [u8; 3]) {
 }
 
 /// Dwords of loaded, stored or atomic data, from the opcode name.
-fn data_dwords(name: &str) -> u8 {
+pub(crate) fn data_dwords(name: &str) -> u8 {
     let mut n: u8 = 1;
     for token in name.split('_') {
         n = match token {
@@ -1484,7 +1493,7 @@ fn data_dwords(name: &str) -> u8 {
 }
 
 /// LDS opcodes on two addresses (`ds_read2_b32`…), which write `offset0` and `offset1`.
-fn ds_pair(name: &str) -> bool {
+pub(crate) fn ds_pair(name: &str) -> bool {
     name.split('_').any(|token| {
         ["read2", "write2", "wrxchg2"]
             .iter()
@@ -1494,7 +1503,7 @@ fn ds_pair(name: &str) -> bool {
 
 /// Address dwords of an image opcode: offset, bias, compare, derivatives, coordinates, then
 /// LOD/clamp/mip, packed in pairs with `a16`.
-fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
+pub(crate) fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
     // (coordinates, derivatives per direction) for 1D 2D 3D CUBE 1D_ARRAY 2D_ARRAY 2D_MSAA
     // 2D_MSAA_ARRAY.
     const DIMS: [(u8, u8); 8] = [

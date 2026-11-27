@@ -18,6 +18,7 @@ pub mod sp3;
 
 use crate::generated::{Encoding, FieldSpec, Opcode};
 
+pub(crate) use decode::{Flow, flow_of};
 pub use decode::{Program, decode_one, decode_program};
 pub use encode::encode;
 

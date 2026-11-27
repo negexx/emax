@@ -146,7 +146,11 @@ pub fn decode_program(code: &[u32]) -> Result<Program, DecodeError> {
 }
 
 /// Where execution goes after an instruction.
-enum Flow {
+///
+/// Crate-visible so [`build`](crate::ir::build) cuts blocks on exactly the flow the decoder
+/// followed, rather than re-deriving it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Flow {
     Next,
     /// The end of the program.
     Stop,
@@ -158,7 +162,7 @@ enum Flow {
     Branch(usize),
 }
 
-fn flow_of(
+pub(crate) fn flow_of(
     instr: &Instr,
     pc: usize,
     next: usize,
