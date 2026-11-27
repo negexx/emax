@@ -41,16 +41,26 @@ pub fn disassemble(container: &[u8]) -> Result<String, OracleError> {
     let text = text.ok_or_else(|| {
         OracleError::Disassemble("the pinned DXC returned no disassembly".to_owned())
     })?;
-    // SAFETY: the blob is live and its pointer is valid for `GetBufferSize` bytes until it is
-    // released, which is after the copy below.
-    let bytes = unsafe {
-        std::slice::from_raw_parts(text.GetBufferPointer().cast::<u8>(), text.GetBufferSize())
-    };
     // DXC terminates its text blob with a NUL. A snapshot keeps the text verbatim, and a NUL
-    // would make it binary, which `cargo xtask policy` refuses to have in the tree.
-    Ok(String::from_utf8_lossy(bytes)
+    // would make it binary, which `cargo xtask policy` refuses to have in the tree. A zero-size
+    // blob yields a pointer that need not be dereferenceable, which `blob_bytes` guards.
+    // SAFETY: `text` is a live blob; both calls only read its fields.
+    let (ptr, len) = unsafe { (text.GetBufferPointer().cast::<u8>(), text.GetBufferSize()) };
+    let bytes = blob_bytes(ptr, len);
+    Ok(String::from_utf8_lossy(&bytes)
         .trim_end_matches('\0')
         .to_owned())
+}
+
+/// A copy of the `len` bytes at `ptr`. A zero-length blob yields an empty vector without
+/// dereferencing `ptr`, which the API does not promise is valid when the size is zero.
+fn blob_bytes(ptr: *const u8, len: usize) -> Vec<u8> {
+    if len == 0 {
+        return Vec::new();
+    }
+    // SAFETY: the caller passes a live blob's buffer pointer, valid for `len` bytes until the
+    // blob is released, which is after this copy.
+    unsafe { std::slice::from_raw_parts(ptr, len).to_vec() }
 }
 
 /// The shortest hex run the policy scanner calls a possible key or hash (32 digits).
@@ -154,6 +164,14 @@ fn hash_end(bytes: &[u8], index: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_zero_length_blob_is_an_empty_copy() {
+        // A zero-length blob's pointer need not be dereferenceable: the guard must not touch it.
+        assert!(blob_bytes(std::ptr::null(), 0).is_empty());
+        let bytes = b"disassembly\0";
+        assert_eq!(blob_bytes(bytes.as_ptr(), bytes.len()), bytes.to_vec());
+    }
 
     #[test]
     fn redaction_masks_paths_and_versions_and_keeps_opcodes() {

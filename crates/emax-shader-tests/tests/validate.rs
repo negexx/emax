@@ -250,5 +250,24 @@ fn the_container_hash_matches_the_one_dxil_dll_signs() {
             ours.len(),
             (ours.len() - 20) % 64,
         );
+
+        // Permanent negative control: hand the validator a copy with our digest zeroed. It
+        // recomputes the digest from the rest of the container, so the signed copy must still
+        // carry ours; a comparison that merely echoed the input would fail here.
+        let mut zeroed = ours.clone();
+        zeroed[4..20].fill(0);
+        let resigned = validate(&zeroed).unwrap_or_else(|error| {
+            panic!("the pinned dxil.dll rejected the {tail:?} zeroed copy: {error}")
+        });
+        assert_ne!(
+            &zeroed[4..20],
+            &resigned[4..20],
+            "{tail:?}: the validator must have recomputed the digest"
+        );
+        assert_eq!(
+            &resigned[4..20],
+            &ours[4..20],
+            "{tail:?}: the recomputed digest is not the one we computed"
+        );
     }
 }
