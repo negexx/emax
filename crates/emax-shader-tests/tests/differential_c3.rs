@@ -172,6 +172,27 @@ fn store_word(word: usize, value_reg: u8) -> Vec<Instr> {
     instrs
 }
 
+/// The hand cases' default input window: 16 words, word `i` = 11 * (i + 1).
+fn default_input() -> Vec<u32> {
+    (0..16).map(|i| (i + 1) * 11).collect()
+}
+
+/// Loads input word `word` into `reg` through window 0. The load is opaque to the clean-up
+/// folder, so an instruction that consumes it is emitted rather than constant-folded.
+fn load_word(reg: u8, word: usize) -> Vec<Instr> {
+    let mut instrs = set_addr(20, word as u64 * 4);
+    instrs.push(global(Opcode::GlobalLoadDword, 20, reg, 125, 0));
+    instrs
+}
+
+/// Loads input words 0 and 1 into `first` and `second` through window 0.
+fn load_pair(first: u8, second: u8) -> Vec<Instr> {
+    let mut instrs = set_addr(20, 0);
+    instrs.push(global(Opcode::GlobalLoadDword, 20, first, 125, 0));
+    instrs.push(global(Opcode::GlobalLoadDword, 20, second, 125, 4));
+    instrs
+}
+
 fn program(instrs: &[Instr]) -> Vec<u32> {
     instrs.iter().flat_map(encode).collect()
 }
@@ -196,24 +217,36 @@ fn assert_same(name: &str, lowered: &[u32], oracle: &[u32]) {
     }
 }
 
-/// One hand-computed program: its instructions and the output words whose values come from
-/// the ISA text, not from either path.
+/// One hand-computed program: its instructions, the input window its loads read, and the output
+/// words whose values come from the ISA text, not from either path.
 struct Case {
     name: &'static str,
     instrs: Vec<Instr>,
+    input: Vec<u32>,
     expected: Vec<(usize, u32)>,
 }
 
 fn push_case(
     cases: &mut Vec<Case>,
     name: &'static str,
+    instrs: Vec<Instr>,
+    expected: Vec<(usize, u32)>,
+) {
+    push_case_with_input(cases, name, instrs, expected, default_input());
+}
+
+fn push_case_with_input(
+    cases: &mut Vec<Case>,
+    name: &'static str,
     mut instrs: Vec<Instr>,
     expected: Vec<(usize, u32)>,
+    input: Vec<u32>,
 ) {
     instrs.push(end());
     cases.push(Case {
         name,
         instrs,
+        input,
         expected,
     });
 }
@@ -263,111 +296,188 @@ fn cases() -> Vec<Case> {
         vec![(0, 0x4148_0000)],
     );
 
-    // V_CVT_F32_U32: D = unsigned integer S0 as f32. 42 -> 42.0f = 0x42280000.
-    let mut p = vec![lit_v(0, 42), vop1(Opcode::VCvtF32U32, 1, 256)];
+    // V_CVT_F32_U32: D = unsigned integer S0 as f32. 42 -> 42.0f = 0x42280000. The operand comes
+    // from the input window, so the folder cannot evaluate the conversion at compile time.
+    let mut p = load_word(0, 0);
+    p.push(vop1(Opcode::VCvtF32U32, 1, 256));
     p.extend(store_word(0, 1));
-    push_case(&mut cases, "v_cvt_f32_u32", p, vec![(0, 0x4228_0000)]);
+    push_case_with_input(
+        &mut cases,
+        "v_cvt_f32_u32",
+        p,
+        vec![(0, 0x4228_0000)],
+        vec![42],
+    );
 
     // V_CVT_U32_F32: D = unsigned integer conversion of S0 (truncation toward zero).
-    // 2.5f is 0x40200000 and truncates to 2.
-    let mut p = vec![lit_v(0, 0x4020_0000), vop1(Opcode::VCvtU32F32, 1, 256)];
+    // 2.5f is 0x40200000 and truncates to 2. Runtime operand: the fptoui is emitted.
+    let mut p = load_word(0, 0);
+    p.push(vop1(Opcode::VCvtU32F32, 1, 256));
     p.extend(store_word(0, 1));
-    push_case(&mut cases, "v_cvt_u32_f32", p, vec![(0, 2)]);
+    push_case_with_input(
+        &mut cases,
+        "v_cvt_u32_f32",
+        p,
+        vec![(0, 2)],
+        vec![0x4020_0000],
+    );
 
-    // V_ADD_NC_U32: D = S0 + S1 modulo 2^32. 0xFFFFFFFF + 1 = 0.
-    let mut p = vec![lit_v(0, 0xFFFF_FFFF), lit_v(1, 1)];
+    // V_CVT_U32_F32 saturates out-of-range inputs and maps NaN to zero (RDNA2 ISA, VOP1 opcode
+    // 7: "out-of-range floating point values (including infinity) saturate. NAN is converted to
+    // 0."). -1.0f -> 0, NaN -> 0, +Inf -> 0xFFFFFFFF, and 4.3e9f (above 2^32) -> 0xFFFFFFFF.
+    // Every input is loaded from memory, so nothing folds.
+    let inputs = [
+        (-1.0f32).to_bits(),
+        f32::NAN.to_bits(),
+        f32::INFINITY.to_bits(),
+        4.3e9f32.to_bits(),
+    ];
+    let mut p = Vec::new();
+    for word in 0..inputs.len() {
+        p.extend(load_word(0, word));
+        p.push(vop1(Opcode::VCvtU32F32, 1, 256));
+        p.extend(store_word(word, 1));
+    }
+    push_case_with_input(
+        &mut cases,
+        "v_cvt_u32_f32 saturates",
+        p,
+        vec![(0, 0), (1, 0), (2, 0xFFFF_FFFF), (3, 0xFFFF_FFFF)],
+        inputs.to_vec(),
+    );
+
+    // V_ADD_NC_U32: D = S0 + S1 modulo 2^32. 0xFFFFFFFF + 1 = 0. Runtime operands keep the add
+    // in the emitted DXIL, so its binop record is written and validated.
+    let mut p = load_pair(0, 1);
     p.push(vop2(Opcode::VAddNcU32, 2, 256, 1));
     p.extend(store_word(0, 2));
-    push_case(&mut cases, "v_add_nc_u32 wraps", p, vec![(0, 0)]);
+    push_case_with_input(
+        &mut cases,
+        "v_add_nc_u32 wraps",
+        p,
+        vec![(0, 0)],
+        vec![0xFFFF_FFFF, 1],
+    );
 
     // V_SUB_NC_U32: D = S0 - S1 modulo 2^32. 0 - 1 = 0xFFFFFFFF.
-    let mut p = vec![lit_v(0, 0), lit_v(1, 1)];
+    let mut p = load_pair(0, 1);
     p.push(vop2(Opcode::VSubNcU32, 2, 256, 1));
     p.extend(store_word(0, 2));
-    push_case(&mut cases, "v_sub_nc_u32 wraps", p, vec![(0, 0xFFFF_FFFF)]);
+    push_case_with_input(
+        &mut cases,
+        "v_sub_nc_u32 wraps",
+        p,
+        vec![(0, 0xFFFF_FFFF)],
+        vec![0, 1],
+    );
 
     // V_LSHLREV_B32: D = S1 << (S0 & 31). 3 << 1 = 6.
-    let mut p = vec![lit_v(0, 1), lit_v(1, 3)];
+    let mut p = load_pair(0, 1);
     p.push(vop2(Opcode::VLshlrevB32, 2, 256, 1));
     p.extend(store_word(0, 2));
-    push_case(&mut cases, "v_lshlrev_b32", p, vec![(0, 6)]);
+    push_case_with_input(&mut cases, "v_lshlrev_b32", p, vec![(0, 6)], vec![1, 3]);
 
-    // V_LSHRREV_B32: D = S1 >> (S0 & 31), logical. 0x80000000 >> 4 = 0x08000000.
-    let mut p = vec![lit_v(0, 4), lit_v(1, 0x8000_0000)];
+    // V_LSHRREV_B32: D = S1 >> (S0 & 31), logical. 0x80000000 >> 4 = 0x08000000; the high bit
+    // makes a logical and an arithmetic shift differ.
+    let mut p = load_pair(0, 1);
     p.push(vop2(Opcode::VLshrrevB32, 2, 256, 1));
     p.extend(store_word(0, 2));
-    push_case(&mut cases, "v_lshrrev_b32", p, vec![(0, 0x0800_0000)]);
+    push_case_with_input(
+        &mut cases,
+        "v_lshrrev_b32",
+        p,
+        vec![(0, 0x0800_0000)],
+        vec![4, 0x8000_0000],
+    );
 
     // V_LSHLREV_B32: the shift amount is masked to five bits; 33 & 31 = 1, so 1 << 1 = 2.
-    let mut p = vec![lit_v(0, 33), lit_v(1, 1)];
+    let mut p = load_pair(0, 1);
     p.push(vop2(Opcode::VLshlrevB32, 2, 256, 1));
     p.extend(store_word(0, 2));
-    push_case(&mut cases, "v_lshlrev_b32 masks the shift", p, vec![(0, 2)]);
+    push_case_with_input(
+        &mut cases,
+        "v_lshlrev_b32 masks the shift",
+        p,
+        vec![(0, 2)],
+        vec![33, 1],
+    );
 
     // V_MUL_LO_U32: D = low 32 bits of S0 * S1. 0xFFFFFFFF * 2 = 0xFFFFFFFE.
-    let mut p = vec![lit_v(0, 0xFFFF_FFFF), lit_v(1, 2)];
+    let mut p = load_pair(0, 1);
     p.push(vop3(Opcode::VMulLoU32, 2, 256, 257, inline_int(0)));
     p.extend(store_word(0, 2));
-    push_case(&mut cases, "v_mul_lo_u32", p, vec![(0, 0xFFFF_FFFE)]);
+    push_case_with_input(
+        &mut cases,
+        "v_mul_lo_u32",
+        p,
+        vec![(0, 0xFFFF_FFFE)],
+        vec![0xFFFF_FFFF, 2],
+    );
 
     // V_AND_B32: D = S0 & S1. 0xF0F0F0F0 & 0x0FF00FFF = 0x00F000F0.
-    let mut p = vec![lit_v(0, 0xF0F0_F0F0), lit_v(1, 0x0FF0_0FFF)];
+    let mut p = load_pair(0, 1);
     p.push(vop2(Opcode::VAndB32, 2, 256, 1));
     p.extend(store_word(0, 2));
-    push_case(&mut cases, "v_and_b32", p, vec![(0, 0x00F0_00F0)]);
+    push_case_with_input(
+        &mut cases,
+        "v_and_b32",
+        p,
+        vec![(0, 0x00F0_00F0)],
+        vec![0xF0F0_F0F0, 0x0FF0_0FFF],
+    );
 
     // S_MOV_B32: D = S0. A 32-bit literal keeps every bit.
     let mut p = vec![lit_s(0, 0x1234_5678), mov_v(0, 0)];
     p.extend(store_word(0, 0));
     push_case(&mut cases, "s_mov_b32", p, vec![(0, 0x1234_5678)]);
 
-    // S_ADD_U32: D = S0 + S1. 5 + 7 = 12.
-    let mut p = vec![lit_s(0, 5), lit_s(1, 7), sop2(Opcode::SAddU32, 2, 0, 1)];
-    p.push(mov_v(0, 2));
+    // S_ADD_U32: D = S0 + S1. The operands are user SGPRs the harness binds as root constants:
+    // s0 = 0xA5A50000, s1 = 0xA5A50001, so D = 0x4B4A0001 (modulo 2^32). The folder cannot see
+    // through the cbuffer read, so the add is emitted rather than folded.
+    let mut p = vec![sop2(Opcode::SAddU32, 2, 0, 1), mov_v(0, 2)];
     p.extend(store_word(0, 0));
-    push_case(&mut cases, "s_add_u32", p, vec![(0, 12)]);
+    push_case(&mut cases, "s_add_u32", p, vec![(0, 0x4B4A_0001)]);
 
-    // S_SUB_U32: D = S0 - S1 modulo 2^32. 5 - 7 = 0xFFFFFFFE.
-    let mut p = vec![lit_s(0, 5), lit_s(1, 7), sop2(Opcode::SSubU32, 2, 0, 1)];
-    p.push(mov_v(0, 2));
+    // S_SUB_U32: D = S0 - S1 modulo 2^32. 0xA5A50000 - 0xA5A50001 = 0xFFFFFFFF.
+    let mut p = vec![sop2(Opcode::SSubU32, 2, 0, 1), mov_v(0, 2)];
     p.extend(store_word(0, 0));
-    push_case(&mut cases, "s_sub_u32", p, vec![(0, 0xFFFF_FFFE)]);
+    push_case(&mut cases, "s_sub_u32", p, vec![(0, 0xFFFF_FFFF)]);
 
-    // S_LSHL_B32: D = S0 << (S1 & 31). 1 << (33 & 31) = 2.
-    let mut p = vec![lit_s(0, 1), lit_s(1, 33), sop2(Opcode::SLshlB32, 2, 0, 1)];
-    p.push(mov_v(0, 2));
+    // S_LSHL_B32: D = S0 << (S1 & 31). 0xA5A50000 << (0xA5A50001 & 31 = 1) = 0x4B4A0000.
+    let mut p = vec![sop2(Opcode::SLshlB32, 2, 0, 1), mov_v(0, 2)];
     p.extend(store_word(0, 0));
-    push_case(&mut cases, "s_lshl_b32 masks the shift", p, vec![(0, 2)]);
+    push_case(
+        &mut cases,
+        "s_lshl_b32 masks the shift",
+        p,
+        vec![(0, 0x4B4A_0000)],
+    );
 
-    // S_LSHR_B32: D = S0 >> (S1 & 31), logical. 0x80000000 >> 4 = 0x08000000.
-    let mut p = vec![
-        lit_s(0, 0x8000_0000),
-        lit_s(1, 4),
-        sop2(Opcode::SLshrB32, 2, 0, 1),
-    ];
-    p.push(mov_v(0, 2));
+    // S_LSHR_B32: D = S0 >> (S1 & 31), logical. 0xA5A50000 >> 1 = 0x52D28000.
+    let mut p = vec![sop2(Opcode::SLshrB32, 2, 0, 1), mov_v(0, 2)];
     p.extend(store_word(0, 0));
-    push_case(&mut cases, "s_lshr_b32", p, vec![(0, 0x0800_0000)]);
+    push_case(&mut cases, "s_lshr_b32", p, vec![(0, 0x52D2_8000)]);
 
-    // S_MUL_I32: D = low 32 bits of S0 * S1. 0x10000 * 0x10000 = 0x1_0000_0000 -> 0.
-    let mut p = vec![
-        lit_s(0, 0x0001_0000),
-        lit_s(1, 0x0001_0000),
-        sop2(Opcode::SMulI32, 2, 0, 1),
-    ];
-    p.push(mov_v(0, 2));
+    // S_MUL_I32: D = low 32 bits of S0 * S1. s0 = 0xA5A50000 and s5 = 0xA5A50005;
+    // 0xA5A50000 * 5 = 0x3_3C39_0000, so the low word is 0x3C390000.
+    let mut p = vec![sop2(Opcode::SMulI32, 2, 0, 5), mov_v(0, 2)];
     p.extend(store_word(0, 0));
-    push_case(&mut cases, "s_mul_i32", p, vec![(0, 0)]);
+    push_case(&mut cases, "s_mul_i32", p, vec![(0, 0x3C39_0000)]);
 
-    // S_OR_B32 / S_XOR_B32 follow the same bitwise definition as the V forms.
-    let mut p = vec![
-        lit_s(0, 0xF0F0_0000),
-        lit_s(1, 0x0F0F_0000),
-        sop2(Opcode::SOrB32, 2, 0, 1),
-    ];
-    p.push(mov_v(0, 2));
+    // S_AND_B32 / S_XOR_B32 / S_OR_B32, from the user SGPRs. s3 = 0xA5A50003 (…0011) and
+    // s5 = 0xA5A50005 (…0101) so the three results differ: AND 0xA5A50001, OR 0xA5A50007, and
+    // XOR 0x00000006 (the shared high half cancels).
+    let mut p = vec![sop2(Opcode::SAndB32, 2, 3, 5), mov_v(0, 2)];
     p.extend(store_word(0, 0));
-    push_case(&mut cases, "s_or_b32", p, vec![(0, 0xFFFF_0000)]);
+    push_case(&mut cases, "s_and_b32", p, vec![(0, 0xA5A5_0001)]);
+
+    let mut p = vec![sop2(Opcode::SOrB32, 2, 3, 5), mov_v(0, 2)];
+    p.extend(store_word(0, 0));
+    push_case(&mut cases, "s_or_b32", p, vec![(0, 0xA5A5_0007)]);
+
+    let mut p = vec![sop2(Opcode::SXorB32, 2, 3, 5), mov_v(0, 2)];
+    p.extend(store_word(0, 0));
+    push_case(&mut cases, "s_xor_b32", p, vec![(0, 0x0000_0006)]);
 
     // GLOBAL_LOAD_DWORD from window 0 (the input), word 5. Input word 5 is 66.
     let mut p = set_addr(20, 5 * 4);
@@ -376,6 +486,7 @@ fn cases() -> Vec<Case> {
     let mut load_case = Case {
         name: "global_load_dword",
         instrs: p,
+        input: default_input(),
         expected: vec![(0, 66)],
     };
     load_case.instrs.push(end());
@@ -461,35 +572,30 @@ fn cases() -> Vec<Case> {
         vec![(0, root_constant(0))],
     );
 
-    // S_AND_B32 / S_XOR_B32.
-    let mut p = vec![
-        lit_s(0, 0xF0F0_F0F0),
-        lit_s(1, 0x0FF0_0FFF),
-        sop2(Opcode::SAndB32, 2, 0, 1),
-    ];
-    p.push(mov_v(0, 2));
-    p.extend(store_word(0, 0));
-    push_case(&mut cases, "s_and_b32", p, vec![(0, 0x00F0_00F0)]);
-
-    let mut p = vec![
-        lit_s(0, 0xFFFF_0000),
-        lit_s(1, 0x00FF_00FF),
-        sop2(Opcode::SXorB32, 2, 0, 1),
-    ];
-    p.push(mov_v(0, 2));
-    p.extend(store_word(0, 0));
-    push_case(&mut cases, "s_xor_b32", p, vec![(0, 0xFF00_00FF)]);
-
-    // V_OR_B32 / V_XOR_B32.
-    let mut p = vec![lit_v(0, 0xF0F0_0000), lit_v(1, 0x0F0F_0000)];
+    // V_OR_B32 / V_XOR_B32, with the operands loaded from the input window.
+    // 0xF0F00000 | 0x0F0F0000 = 0xFFFF0000.
+    let mut p = load_pair(0, 1);
     p.push(vop2(Opcode::VOrB32, 2, 256, 1));
     p.extend(store_word(0, 2));
-    push_case(&mut cases, "v_or_b32", p, vec![(0, 0xFFFF_0000)]);
+    push_case_with_input(
+        &mut cases,
+        "v_or_b32",
+        p,
+        vec![(0, 0xFFFF_0000)],
+        vec![0xF0F0_0000, 0x0F0F_0000],
+    );
 
-    let mut p = vec![lit_v(0, 0xFFFF_0000), lit_v(1, 0x00FF_00FF)];
+    // 0xFFFF0000 ^ 0x00FF00FF = 0xFF0000FF.
+    let mut p = load_pair(0, 1);
     p.push(vop2(Opcode::VXorB32, 2, 256, 1));
     p.extend(store_word(0, 2));
-    push_case(&mut cases, "v_xor_b32", p, vec![(0, 0xFF00_00FF)]);
+    push_case_with_input(
+        &mut cases,
+        "v_xor_b32",
+        p,
+        vec![(0, 0xFF00_00FF)],
+        vec![0xFFFF_0000, 0x00FF_00FF],
+    );
 
     cases
 }
@@ -499,10 +605,9 @@ fn hand_computed_results_match_both_paths() {
     let harness = Harness::new().expect("the WARP differential harness starts");
     let cases = cases();
     assert!(cases.len() >= 10, "at least ten hand-computed programs");
-    let input: Vec<u32> = (0..16).map(|i| (i + 1) * 11).collect();
 
     for case in cases {
-        let (lowered, oracle) = run(&harness, case.name, &case.instrs, &input);
+        let (lowered, oracle) = run(&harness, case.name, &case.instrs, &case.input);
         assert_same(case.name, &lowered, &oracle);
         for &(word, expected) in &case.expected {
             assert_eq!(
@@ -531,7 +636,7 @@ fn every_hand_computed_program_disassembles_to_its_snapshot() {
     let cases = cases();
     assert_eq!(
         cases.len(),
-        33,
+        34,
         "one snapshot per hand-computed program; a dropped case must not shrink the set silently"
     );
     for case in cases {
@@ -591,19 +696,22 @@ fn rows() -> Vec<(&'static str, Vec<Instr>, Vec<u32>)> {
     p.extend(store(0));
     add("s_mov_b32", p, Vec::new());
 
-    for (name, opcode) in [
-        ("s_add_u32", Opcode::SAddU32),
-        ("s_sub_u32", Opcode::SSubU32),
-        ("s_and_b32", Opcode::SAndB32),
-        ("s_or_b32", Opcode::SOrB32),
-        ("s_xor_b32", Opcode::SXorB32),
-        ("s_lshl_b32", Opcode::SLshlB32),
-        ("s_lshr_b32", Opcode::SLshrB32),
-        ("s_mul_i32", Opcode::SMulI32),
+    // The SALU operands are user SGPRs the harness binds as root constants: the folder cannot
+    // see through a cbuffer read, so every binop is emitted. s3 = …0003 and s5 = …0005 keep the
+    // three bitwise results distinct. The two draws are kept (unused) so the seed still fixes
+    // every later row's operands.
+    for (name, opcode, a, b) in [
+        ("s_add_u32", Opcode::SAddU32, 0, 1),
+        ("s_sub_u32", Opcode::SSubU32, 4, 5),
+        ("s_and_b32", Opcode::SAndB32, 3, 5),
+        ("s_or_b32", Opcode::SOrB32, 3, 5),
+        ("s_xor_b32", Opcode::SXorB32, 3, 5),
+        ("s_lshl_b32", Opcode::SLshlB32, 0, 6),
+        ("s_lshr_b32", Opcode::SLshrB32, 4, 7),
+        ("s_mul_i32", Opcode::SMulI32, 0, 5),
     ] {
-        let a = rng.next_u32();
-        let b = rng.next_u32();
-        let mut p = vec![lit_s(0, a), lit_s(1, b), sop2(opcode, 2, 0, 1), mov_v(0, 2)];
+        let _ = (rng.next_u32(), rng.next_u32());
+        let mut p = vec![sop2(opcode, 2, a, b), mov_v(0, 2)];
         p.extend(store(0));
         add(name, p, Vec::new());
     }
@@ -613,6 +721,8 @@ fn rows() -> Vec<(&'static str, Vec<Instr>, Vec<u32>)> {
     p.extend(store(0));
     add("v_mov_b32", p, Vec::new());
 
+    // Both operands are loaded from the input window, so the folder cannot evaluate the
+    // instruction's binop (or the writer's record for it) at compile time.
     for (name, opcode) in [
         ("v_add_nc_u32", Opcode::VAddNcU32),
         ("v_sub_nc_u32", Opcode::VSubNcU32),
@@ -622,9 +732,10 @@ fn rows() -> Vec<(&'static str, Vec<Instr>, Vec<u32>)> {
     ] {
         let a = rng.next_u32();
         let b = rng.next_u32();
-        let mut p = vec![lit_v(0, a), lit_v(1, b), vop2(opcode, 2, 256, 1)];
+        let mut p = load_pair(0, 1);
+        p.push(vop2(opcode, 2, 256, 1));
         p.extend(store(2));
-        add(name, p, Vec::new());
+        add(name, p, vec![a, b]);
     }
 
     for (name, opcode) in [
@@ -634,20 +745,18 @@ fn rows() -> Vec<(&'static str, Vec<Instr>, Vec<u32>)> {
         // S0 is the shift amount and S1 the value; random shifts exercise the & 31 mask.
         let shift = rng.next_u32();
         let value = rng.next_u32();
-        let mut p = vec![lit_v(0, shift), lit_v(1, value), vop2(opcode, 2, 256, 1)];
+        let mut p = load_pair(0, 1);
+        p.push(vop2(opcode, 2, 256, 1));
         p.extend(store(2));
-        add(name, p, Vec::new());
+        add(name, p, vec![shift, value]);
     }
 
     let a = rng.next_u32();
     let b = rng.next_u32();
-    let mut p = vec![
-        lit_v(0, a),
-        lit_v(1, b),
-        vop3(Opcode::VMulLoU32, 2, 256, 257, inline_int(0)),
-    ];
+    let mut p = load_pair(0, 1);
+    p.push(vop3(Opcode::VMulLoU32, 2, 256, 257, inline_int(0)));
     p.extend(store(2));
-    add("v_mul_lo_u32", p, Vec::new());
+    add("v_mul_lo_u32", p, vec![a, b]);
 
     for (name, opcode) in [
         ("v_add_f32", Opcode::VAddF32),
@@ -674,14 +783,16 @@ fn rows() -> Vec<(&'static str, Vec<Instr>, Vec<u32>)> {
     add("v_fma_f32", p, Vec::new());
 
     let value = rng.next_u32() & 0x00FF_FFFF;
-    let mut p = vec![lit_v(0, value), vop1(Opcode::VCvtF32U32, 1, 256)];
+    let mut p = load_word(0, 0);
+    p.push(vop1(Opcode::VCvtF32U32, 1, 256));
     p.extend(store(1));
-    add("v_cvt_f32_u32", p, Vec::new());
+    add("v_cvt_f32_u32", p, vec![value]);
 
     let value = ((rng.next_u32() % 1000) as f32).to_bits();
-    let mut p = vec![lit_v(0, value), vop1(Opcode::VCvtU32F32, 1, 256)];
+    let mut p = load_word(0, 0);
+    p.push(vop1(Opcode::VCvtU32F32, 1, 256));
     p.extend(store(1));
-    add("v_cvt_u32_f32", p, Vec::new());
+    add("v_cvt_u32_f32", p, vec![value]);
 
     // A wait for every counter before a load and its store: it has no data effect.
     let mut p = vec![waitcnt()];

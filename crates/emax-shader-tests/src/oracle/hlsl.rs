@@ -57,10 +57,15 @@ pub fn program(code: &[u32], interface: &ProgramInterface) -> Result<String, Ora
         "uint emax_ffma(uint a, uint b, uint c) { return asuint(mad(asfloat(a), asfloat(b), asfloat(c))); }\n",
     );
     if interface.user_sgprs > 0 {
-        // The lowering's CBV covers a whole 16-byte row, so declare the rounded count.
+        // The lowering's CBV covers a whole 16-byte row, so declare the rounded count. The
+        // declaration is a `uint4` array rather than `uint dwords[]` because a D3D12
+        // root-constants parameter lays the dwords out over 16-byte rows, and DXC compiles a
+        // scalar cbuffer array with a 16-byte stride per element: `root[1]` would then read the
+        // fifth bound dword instead of the second.
         let dwords = usize::from(interface.user_sgprs).next_multiple_of(4);
         out.push_str(&format!(
-            "cbuffer Root : register(b0) {{ uint root[{dwords}]; }}\n"
+            "cbuffer Root : register(b0) {{ uint4 root[{}]; }}\n",
+            dwords / 4
         ));
     }
     out.push_str(&format!(
@@ -77,7 +82,12 @@ pub fn program(code: &[u32], interface: &ProgramInterface) -> Result<String, Ora
         out.push_str(&format!("    s[{index}] = 0u;\n"));
     }
     for index in 0..usize::from(interface.user_sgprs).min(scalars) {
-        out.push_str(&format!("    s[{index}] = root[{index}];\n"));
+        // `uint4` rows: dword `index` is component `index % 4` of row `index / 4`.
+        out.push_str(&format!(
+            "    s[{index}] = root[{}][{}];\n",
+            index / 4,
+            index % 4
+        ));
     }
     out.push_str("    uint emax_discard = 0u;\n");
     out.push_str("    uint pc = 0u;\n");
