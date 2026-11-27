@@ -256,6 +256,7 @@ fn xor_modes_round_trip_with_both_configs() {
 #[test]
 fn retile_writes_only_element_bytes() {
     let cases = [
+        desc(64, 64, 7, 16, Swizzle::SW_64KB_D),
         xor_desc(250, 175, 8, 4, Swizzle::SW_64KB_R_X),
         xor_desc(100, 60, 7, 8, Swizzle::SW_4KB_D_X),
         Desc {
@@ -477,6 +478,39 @@ fn pitches_that_overflow_or_overlap_are_refused() {
         ),
         Err(TextureError::PitchOverflow)
     );
+
+    // A row pitch so large that a depth slice's bytes overflow, with more
+    // than one depth slice: PitchOverflow, and neither buffer is touched.
+    let mut big_row_tiled = vec![0x42u8; volume.size as usize];
+    let mut big_row_linear = [0xccu8; 96];
+    assert_eq!(
+        volume.detile(
+            &big_row_tiled,
+            0,
+            0,
+            &mut big_row_linear,
+            LinearRows {
+                row_pitch: usize::MAX,
+                depth_pitch: 0
+            }
+        ),
+        Err(TextureError::PitchOverflow)
+    );
+    assert_eq!(big_row_linear, [0xccu8; 96]);
+    assert_eq!(
+        volume.retile(
+            &mut big_row_tiled,
+            0,
+            0,
+            &big_row_linear,
+            LinearRows {
+                row_pitch: usize::MAX,
+                depth_pitch: 0
+            }
+        ),
+        Err(TextureError::PitchOverflow)
+    );
+    assert!(big_row_tiled.iter().all(|&b| b == 0x42));
 
     // Belobug f4a7ae21ad: depth slices must not overlap.
     for swizzle in [Swizzle::LINEAR, Swizzle::SW_4KB_S] {

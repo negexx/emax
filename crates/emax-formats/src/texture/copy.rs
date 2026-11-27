@@ -153,7 +153,10 @@ impl Layout {
         let linear_layout = self.desc.swizzle == Swizzle::LINEAR;
         let xor = self.desc.swizzle.is_xor();
         let bank = self.desc.pipe_bank_xor;
-        let alignment = self.alignment as usize;
+        // `Layout::new` sets `alignment` to a power of two (256 for linear,
+        // the block size otherwise) and the private `tables` field keeps
+        // other constructors out, so this mask is exact.
+        let alignment_mask = (self.alignment - 1) as usize;
         let runs = if linear_layout {
             Vec::new()
         } else {
@@ -173,7 +176,7 @@ impl Layout {
                 matches!(size, 8 | 16 | 32)
                     && body
                         .iter()
-                        .all(|&(offset, _, len)| len == size && offset % size == 0)
+                        .all(|&(offset, _, len)| len == size && offset & (size - 1) == 0)
                     && (!xor || self.row_low() & (size as u32 - 1) == 0)
             })
         };
@@ -199,7 +202,7 @@ impl Layout {
                     let row = XorRow {
                         tiled: (base + row_base) as usize,
                         term: row_term ^ bank,
-                        alignment,
+                        mask: alignment_mask,
                     };
                     match chunk {
                         Some(8) => copy_rows_chunked::<8, DETILE>(
@@ -358,27 +361,47 @@ fn copy_bytes<const DETILE: bool>(
     dst[to..][..len].copy_from_slice(&src[from..][..len]);
 }
 
-/// Copies equal runs of `N` bytes at fixed offsets, one `copy_from_slice`
-/// per chunk (Rust 1.85 has no `as_chunks`).
-fn copy_chunks<const N: usize, const DETILE: bool>(
+/// Copies whole runs of `N` bytes with `[u8; N]` sub-slices, so the fixed
+/// 8/16/32-byte path lowers to fixed-size copies (Rust 1.85 has no
+/// `as_chunks`).
+fn copy_chunk<const N: usize, const DETILE: bool>(
     src: &[u8],
     dst: &mut [u8],
     tiled: usize,
     linear: usize,
-    len: usize,
 ) {
     let (from, to) = if DETILE {
         (tiled, linear)
     } else {
         (linear, tiled)
     };
-    let mut offset = 0usize;
-    while offset < len {
-        let piece = (len - offset).min(N);
-        // The run was checked to lie inside both buffers.
-        dst[to + offset..][..piece].copy_from_slice(&src[from + offset..][..piece]);
-        offset += piece;
+    // The run lengths were checked against both buffers, so both chunks
+    // exist; copy what they hold instead of panicking on an internal bug.
+    let available = N
+        .min(src.len().saturating_sub(from))
+        .min(dst.len().saturating_sub(to));
+    if available < N {
+        // An out-of-range offset has nothing to copy.
+        if from <= src.len() && to <= dst.len() {
+            copy_bytes::<DETILE>(src, dst, tiled, linear, available);
+        }
+        return;
     }
+    let source: &[u8; N] = match <&[u8; N]>::try_from(&src[from..from + N]) {
+        Ok(source) => source,
+        Err(_) => {
+            copy_bytes::<DETILE>(src, dst, tiled, linear, N);
+            return;
+        }
+    };
+    let target: &mut [u8; N] = match <&mut [u8; N]>::try_from(&mut dst[to..to + N]) {
+        Ok(target) => target,
+        Err(_) => {
+            copy_bytes::<DETILE>(src, dst, tiled, linear, N);
+            return;
+        }
+    };
+    target.copy_from_slice(source);
 }
 
 /// Copies the body runs of a row, whose starts the caller aligned to `N`.
@@ -392,29 +415,29 @@ fn copy_rows_chunked<const N: usize, const DETILE: bool>(
     linear_row: usize,
     xor: Option<XorRow>,
 ) {
-    for &(raw, linear, len) in runs {
+    for &(raw, linear, _) in runs {
         let tiled = match xor {
             // Runs were kept inside one block, so the block base and the
-            // in-block term split cleanly. `alignment` is at most 64 KiB,
-            // so `raw % alignment` and the term fit 16 bits.
+            // in-block term split cleanly. `mask` is one less than the block
+            // size, a power of two.
             Some(row) => {
-                let term = raw % row.alignment;
+                let term = raw & row.mask;
                 tiled_row + (raw - term) + (term ^ row.term as usize)
             }
             None => tiled_row + raw,
         };
-        copy_chunks::<N, DETILE>(src, dst, tiled, linear_row + linear, len);
+        copy_chunk::<N, DETILE>(src, dst, tiled, linear_row + linear);
     }
 }
 
 /// The XOR terms of one row: the block base of the row (the slice and mip
 /// origins plus the block row), the in-block row term XORed with the
-/// pipe-bank XOR, and the block size in bytes.
+/// pipe-bank XOR, and the in-block mask (the block size minus one).
 #[derive(Clone, Copy)]
 struct XorRow {
     tiled: usize,
     term: u32,
-    alignment: usize,
+    mask: usize,
 }
 
 /// Copies one run of an XOR row in the largest power-of-two pieces whose
@@ -431,9 +454,9 @@ fn copy_xor_run<const DETILE: bool>(
     let mut done = 0usize;
     while done < len {
         let at = raw + done;
-        let term = at % row.alignment;
+        let term = at & row.mask;
         // Distance to the end of the block, which the split must respect.
-        let room = row.alignment - term;
+        let room = row.mask - term + 1;
         let limit = (len - done).min(room);
         let raw_low = if at == 0 {
             usize::BITS
@@ -450,8 +473,8 @@ fn copy_xor_run<const DETILE: bool>(
         // least the element size, so no piece is shorter than an element.
         let log2 = limit.ilog2().min(raw_low).min(xor_low);
         let piece = 1usize << log2;
-        // `alignment` is at most 64 KiB, so the term and the row term fit
-        // 16 bits.
+        // `mask` is at most 64 KiB minus one, so the term and the row term
+        // fit 16 bits.
         let tiled = row.tiled + (at - term) + (term ^ row.term as usize);
         copy_bytes::<DETILE>(src, dst, tiled, linear + done, piece);
         done += piece;
