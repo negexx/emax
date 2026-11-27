@@ -693,12 +693,16 @@ fn run_complete(
             &mut stall_logged,
         );
 
-        // Arm one event per queue for the next value it will signal. An event armed for a value
-        // that is already passed fires at once and costs one extra slice.
+        // Arm each queue's event for the next value it has not completed yet, so every
+        // completion of a burst noticed before the queue moved wakes this thread. An event
+        // armed for a value that is already passed fires at once and costs one extra slice.
         let mut arm_failed = None;
         for index in 0..QUEUES {
-            let target = issued[index].saturating_add(1);
-            if target <= armed[index] {
+            if completed[index] >= issued[index] {
+                continue;
+            }
+            let target = completed[index] + 1;
+            if target == armed[index] {
                 continue;
             }
             // SAFETY: the fence is live and `events[index]` is a valid auto-reset event handle

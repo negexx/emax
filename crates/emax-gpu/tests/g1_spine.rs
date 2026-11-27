@@ -778,6 +778,76 @@ fn touch_and_claim_reach_the_ledger_while_blocked() {
 }
 
 #[test]
+fn a_burst_tail_completes_without_waiting_for_the_slice() {
+    let dev = device();
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+    let spine = spine(&dev);
+    let gate = TitleFence::new(&dev).expect("the gate fence must be created");
+    let callbacks = Arc::new(Mutex::new(Vec::<(u64, Instant)>::new()));
+
+    // The five submissions are all noticed before any of them completes, so the completion
+    // thread sees a burst and each completion after the first must still wake it.
+    for value in 1..=5u64 {
+        let callbacks = Arc::clone(&callbacks);
+        spine
+            .submit(
+                QueueKind::Direct,
+                vec![
+                    Item::Wait(gate.clone(), value),
+                    Item::OnComplete(Box::new(move || {
+                        lock(&callbacks).push((value, Instant::now()));
+                    })),
+                ],
+            )
+            .expect("the blocked submissions must be accepted");
+    }
+    std::thread::sleep(Duration::from_millis(300));
+
+    let mut released = Vec::with_capacity(5);
+    for value in 1..=5u64 {
+        spine
+            .submit(QueueKind::Copy, vec![Item::Signal(gate.clone(), value)])
+            .expect("the gate signals must be accepted");
+        released.push(Instant::now());
+        std::thread::sleep(Duration::from_millis(30));
+    }
+
+    std::thread::sleep(Duration::from_millis(400));
+
+    let callbacks = lock(&callbacks).clone();
+    assert_eq!(
+        callbacks
+            .iter()
+            .map(|(value, _)| *value)
+            .collect::<Vec<_>>(),
+        (1..=5).collect::<Vec<u64>>(),
+        "every callback must have run, in submission order"
+    );
+    let lags: Vec<Duration> = callbacks
+        .iter()
+        .map(|(value, at)| {
+            at.checked_duration_since(released[(*value - 1) as usize])
+                .unwrap_or_default()
+        })
+        .collect();
+    eprintln!("completion lags after release: {lags:?}");
+    for ((value, _), lag) in callbacks.iter().zip(&lags) {
+        assert!(
+            *lag < Duration::from_millis(20),
+            "the callback for {value} ran {lag:?} after its release, more than 20 ms; \
+             lags: {lags:?}"
+        );
+    }
+
+    drop(spine);
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    assert!(errors.is_empty(), "validation errors: {errors:#?}");
+}
+
+#[test]
 fn frames_ahead_blocks_only_at_the_bound() {
     let dev = device();
     dev.clear_validation_messages()
