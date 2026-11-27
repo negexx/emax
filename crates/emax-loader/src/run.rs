@@ -1,0 +1,379 @@
+//! Booting a title: parse → map → bind → install TLS → protect → title process-attach callbacks → entry.
+//!
+//! `boot` never returns on success: it calls the title's entry point as `extern "system" fn() -> u32`, emits
+//! [`Event::Exited`] with the code, and ends the process with it through `ExitProcess`, which is what a PE loader does
+//! for an executable. Every failure before the entry is a [`LoaderError`], which the caller maps to a reserved code.
+//!
+//! `boot` runs in the host process and reads the image itself: the launcher never maps the title, so this is the one
+//! place the loader touches the file system in A1.
+//!
+//! Two addresses the title's headers name are *not* range-checked by `emax-pe` — the entry point and the TLS callbacks
+//! — and both are called by this module. Each is required to land inside the mapped image (the callbacks inside an
+//! executable section) before anything is called: a malformed directory is a [`LoaderError::Parse`], never a jump into
+//! memory this process does not own.
+
+use std::convert::Infallible;
+use std::ffi::c_void;
+use std::path::Path;
+
+use emax_pe::{PeError, PeImage};
+
+use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
+use windows::Win32::System::Threading::ExitProcess;
+
+use crate::LoaderError;
+use crate::bind::bind_imports;
+use crate::events::{Event, EventSink, flush_stdout};
+use crate::map::{MappedImage, map};
+use crate::tls::{TlsCallback, install, set_title_callbacks};
+
+/// `IMAGE_SCN_MEM_EXECUTE` (`winnt.h`): the section can be executed.
+const MEM_EXECUTE: u32 = 0x2000_0000;
+
+/// Maps `image` into this process, binds its imports, gives it static TLS, protects its sections, runs its TLS
+/// process-attach callbacks, then calls its entry point and ends this process with the code the title returned.
+///
+/// `scratch` must be a directory this process may write; [`install`] writes the TLS carrier there. It must belong to
+/// this run alone: the carrier's file name is fixed.
+///
+/// `force_relocate` maps the image somewhere other than its preferred base (the test title's `--relocate`).
+///
+/// # Errors
+/// Every step is a [`LoaderError`] with its own variant. Nothing of the title is called before the entry, so a failure
+/// leaves an unmapped or half-bound image unexecuted.
+pub fn boot(
+    image: &Path,
+    scratch: &Path,
+    force_relocate: bool,
+    sink: &'static dyn EventSink,
+) -> Result<Infallible, LoaderError> {
+    let bytes = std::fs::read(image).map_err(|source| LoaderError::Read {
+        path: image.to_path_buf(),
+        source,
+    })?;
+    let pe = PeImage::parse(&bytes).map_err(LoaderError::Parse)?;
+    let mapped = map(&pe, force_relocate)?;
+    // The thunk page is never freed and the process ends with the title, so it is not kept: every address table slot
+    // already points into it, and the page outlives this binding regardless of the handle.
+    let _thunks = bind_imports(&pe, &mapped, sink).map_err(LoaderError::Bind)?;
+    install(&pe, &mapped, scratch)?;
+    mapped.protect_sections(&pe)?;
+
+    let callbacks = rebased_callbacks(&pe, &mapped)?;
+    set_title_callbacks(mapped.base, callbacks.clone());
+    call_process_attach(&mapped, &callbacks);
+    let entry = entry_address(&pe, &mapped)?;
+
+    sink.emit(&Event::Mapped {
+        preferred_base: mapped.preferred_base,
+        actual_base: mapped.base,
+        relocated: mapped.relocated,
+    });
+
+    let code = call_entry(entry);
+    sink.emit(&Event::Exited { code });
+    // `ExitProcess` does not drain a buffered writer; the ordering is explicit even though `StdoutSink` flushes.
+    flush_stdout();
+    // SAFETY: ExitProcess accepts any code and does not return. The title has returned from its entry point, which is
+    // what an EXE's loader does for a title whose main thread returned; a thread the title left running is ended with
+    // the process, as Windows would.
+    unsafe { ExitProcess(code) }
+}
+
+/// The title's TLS callbacks, rebased for where the image was actually mapped, each required to name title code.
+///
+/// `emax-pe` rejects a callback below the image base but does not range-check it against `SizeOfImage`, so this is
+/// where a callback outside the image becomes an error rather than a call into unmapped memory.
+fn rebased_callbacks(pe: &PeImage<'_>, image: &MappedImage) -> Result<Vec<u64>, LoaderError> {
+    let Some(tls) = pe.tls().map_err(LoaderError::Parse)? else {
+        return Ok(Vec::new());
+    };
+    let mut callbacks = Vec::with_capacity(tls.callbacks.len());
+    for &callback in &tls.callbacks {
+        // `emax-pe` guarantees the callback is at or above the preferred base, and both that base and a user mapping
+        // end far below the end of the address space, so the offset is a small in-image RVA.
+        let offset = callback.wrapping_sub(image.preferred_base);
+        if !is_executable(pe, offset) {
+            return Err(LoaderError::Parse(PeError::Malformed {
+                what: "TLS callback address",
+                offset: callback as usize,
+            }));
+        }
+        callbacks.push(image.base.wrapping_add(offset));
+    }
+    Ok(callbacks)
+}
+
+/// Calls each of the title's `DLL_PROCESS_ATTACH` callbacks once, before the entry point.
+///
+/// Windows only runs a module's process-attach callbacks for modules its own loader loads; the title is mapped by
+/// [`map`], so this is the call Windows would otherwise make. Thread attach and detach are forwarded from the host's
+/// own TLS callback ([`crate::tls::forward_tls_callback`]), which Windows calls for every thread.
+fn call_process_attach(image: &MappedImage, callbacks: &[u64]) {
+    for &callback in callbacks {
+        let Some(callback) = callback_address(callback) else {
+            continue;
+        };
+        // SAFETY: `callback` is one of the addresses the title's own TLS directory holds, which `rebased_callbacks`
+        // checked names an executable section, rebased for this mapping. It is called with exactly what Windows would
+        // pass it: the title's base as the module handle, the loader's reason, and a null reserved value.
+        unsafe {
+            callback(
+                image.base as usize as *mut c_void,
+                DLL_PROCESS_ATTACH,
+                std::ptr::null_mut(),
+            )
+        };
+    }
+}
+
+/// An already-rebased callback address as a function pointer, or `None` for a null entry.
+fn callback_address(address: u64) -> Option<TlsCallback> {
+    if address == 0 {
+        return None;
+    }
+    // SAFETY: the caller only uses the result to call an address the title's TLS directory listed and `rebased_callbacks`
+    // validated as title code inside an executable section; turning it into an `extern "system"` pointer is what that
+    // entry is for.
+    Some(unsafe { std::mem::transmute::<u64, TlsCallback>(address) })
+}
+
+/// The title's entry point as an address in this process, required to lie in an executable section.
+fn entry_address(pe: &PeImage<'_>, image: &MappedImage) -> Result<u64, LoaderError> {
+    let entry = pe.headers().entry_rva.0;
+    if !is_executable(pe, u64::from(entry)) {
+        // `emax-pe` leaves the entry RVA unvalidated; an entry outside the image (or in data) has no code to call, and
+        // jumping there would fault in this process instead of reporting which field was wrong.
+        return Err(LoaderError::Parse(PeError::Malformed {
+            what: "entry point",
+            offset: entry as usize,
+        }));
+    }
+    Ok(image.base + u64::from(entry))
+}
+
+/// True when the RVA `rva` lies inside a section the image marks executable, over the same span
+/// [`MappedImage::protect_sections`] gives that protection: `VirtualSize`, or `SizeOfRawData` when the virtual size is
+/// zero.
+fn is_executable(pe: &PeImage<'_>, rva: u64) -> bool {
+    pe.sections().iter().any(|section| {
+        let start = u64::from(section.virtual_address.0);
+        let span = section.virtual_size.max(section.raw_size);
+        rva >= start && rva < start + u64::from(span) && section.characteristics & MEM_EXECUTE != 0
+    })
+}
+
+/// Calls the title's entry point as an executable's entry (`extern "system" fn() -> u32`) and returns its code.
+fn call_entry(address: u64) -> u32 {
+    // SAFETY: `address` is the title's entry, which `entry_address` placed inside a section `map` copied and
+    // `protect_sections` made executable. An executable's entry is `extern "system" fn() -> u32` (the console and the
+    // Windows x64 ABI agree on a no-CRT image's entry), which is the shape the A1 test title declares.
+    let entry: extern "system" fn() -> u32 = unsafe { std::mem::transmute(address) };
+    entry()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use emax_pe::Rva;
+
+    use crate::events::test_support::RecordingSink;
+    use crate::map::map;
+
+    const OPTIONAL: usize = 0x58;
+    const OPTIONAL_LEN: u16 = 0xF0;
+    const SECTION_TABLE: usize = OPTIONAL + OPTIONAL_LEN as usize;
+    /// File offset of the fixture's only section, whose RVA is 0x1000.
+    const TEXT: usize = 0x400;
+
+    /// One `.text` section at RVA 0x1000 with `characteristics`, `SizeOfImage` 0x2000 and entry `entry_rva`; its bytes
+    /// start at file offset `TEXT` and run to the end of the file, and no data directory is set except the one
+    /// relocation block below.
+    ///
+    /// The base relocation directory holds one block with one `DIR64` entry at RVA 0x1008, so the image can be forced
+    /// somewhere other than its preferred base.
+    fn text_image(characteristics: u32, entry_rva: u32) -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x800];
+        put(&mut bytes, 0, b"MZ");
+        put(&mut bytes, 0x3C, &0x40u32.to_le_bytes());
+        put(&mut bytes, 0x40, b"PE\0\0");
+        put(&mut bytes, 0x44, &0x8664u16.to_le_bytes());
+        put(&mut bytes, 0x46, &1u16.to_le_bytes());
+        put(&mut bytes, 0x54, &OPTIONAL_LEN.to_le_bytes());
+        put(&mut bytes, 0x56, &0x0022u16.to_le_bytes());
+        put(&mut bytes, OPTIONAL, &0x020Bu16.to_le_bytes());
+        put(&mut bytes, OPTIONAL + 16, &entry_rva.to_le_bytes());
+        put(&mut bytes, OPTIONAL + 24, &0x1_4000_0000u64.to_le_bytes());
+        put(&mut bytes, OPTIONAL + 32, &0x1000u32.to_le_bytes());
+        put(&mut bytes, OPTIONAL + 36, &0x200u32.to_le_bytes());
+        put(&mut bytes, OPTIONAL + 56, &0x2000u32.to_le_bytes());
+        put(&mut bytes, OPTIONAL + 60, &0x400u32.to_le_bytes());
+        put(&mut bytes, OPTIONAL + 68, &2u16.to_le_bytes());
+        put(&mut bytes, OPTIONAL + 108, &16u32.to_le_bytes());
+        put(&mut bytes, SECTION_TABLE, b".text\0\0\0");
+        put(&mut bytes, SECTION_TABLE + 8, &0x400u32.to_le_bytes());
+        put(&mut bytes, SECTION_TABLE + 12, &0x1000u32.to_le_bytes());
+        put(&mut bytes, SECTION_TABLE + 16, &0x400u32.to_le_bytes());
+        put(&mut bytes, SECTION_TABLE + 20, &(TEXT as u32).to_le_bytes());
+        put(
+            &mut bytes,
+            SECTION_TABLE + 36,
+            &characteristics.to_le_bytes(),
+        );
+        // One base relocation block at RVA 0x1300 with one DIR64 entry at RVA 0x1008, so `map` can move the image.
+        put(&mut bytes, OPTIONAL + 112 + 8 * 5, &0x1300u32.to_le_bytes());
+        put(&mut bytes, OPTIONAL + 112 + 8 * 5 + 4, &12u32.to_le_bytes());
+        put(&mut bytes, TEXT + 0x300, &0x1000u32.to_le_bytes());
+        put(&mut bytes, TEXT + 0x304, &12u32.to_le_bytes());
+        put(&mut bytes, TEXT + 0x308, &0xA008u16.to_le_bytes());
+        bytes
+    }
+
+    /// The image bytes `boot` would read, so the pieces under test can parse the same file.
+    fn put(bytes: &mut [u8], offset: usize, value: &[u8]) {
+        bytes[offset..offset + value.len()].copy_from_slice(value);
+    }
+
+    /// Points the TLS data directory (10th) at a 40-byte directory at RVA 0x1140 inside `.text`, whose callbacks list
+    /// is at RVA 0x1200 holding `callback` and a null terminator.
+    fn with_tls_callbacks(bytes: &mut [u8], callback: u64) {
+        put(bytes, OPTIONAL + 112 + 8 * 9, &0x1140u32.to_le_bytes());
+        put(bytes, OPTIONAL + 112 + 8 * 9 + 4, &40u32.to_le_bytes());
+        // Start/End of the (empty) template, then the index slot, then the callback list.
+        put(bytes, TEXT + 0x140, &0u64.to_le_bytes());
+        put(bytes, TEXT + 0x148, &0u64.to_le_bytes());
+        put(bytes, TEXT + 0x150, &0x1_4000_1180u64.to_le_bytes());
+        put(bytes, TEXT + 0x158, &0x1_4000_1200u64.to_le_bytes());
+        put(bytes, TEXT + 0x200, &callback.to_le_bytes());
+        put(bytes, TEXT + 0x208, &0u64.to_le_bytes());
+    }
+
+    #[test]
+    fn an_entry_outside_an_executable_section_is_a_typed_error() {
+        for (characteristics, entry) in [
+            // Read-only data: there is no code there.
+            (0x4000_0040u32, 0x1000u32),
+            // Past the section's span.
+            (0x6000_0020, 0x2000),
+            // The headers: not a section at all.
+            (0x6000_0020, 0x100),
+        ] {
+            let bytes = text_image(characteristics, entry);
+            let pe = PeImage::parse(&bytes).expect("the fixture parses");
+            let image = map(&pe, true).expect("the fixture maps elsewhere");
+
+            let error = entry_address(&pe, &image)
+                .expect_err("an entry outside executable code cannot be called");
+
+            assert!(
+                matches!(
+                    error,
+                    LoaderError::Parse(PeError::Malformed {
+                        what: "entry point",
+                        ..
+                    })
+                ),
+                "{characteristics:#010x}, entry {entry:#x}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_entry_inside_an_executable_section_is_the_mapped_address() {
+        let bytes = text_image(0x6000_0020, 0x1010);
+        let pe = PeImage::parse(&bytes).expect("the fixture parses");
+        let image = map(&pe, true).expect("the fixture maps elsewhere");
+
+        let entry = entry_address(&pe, &image).expect("the entry is in executable code");
+
+        assert_eq!(entry, image.base + 0x1010);
+    }
+
+    #[test]
+    fn a_tls_callback_outside_the_image_is_a_parse_error_not_a_call() {
+        // The TLS directory's `AddressOfCallBacks` is the tenth data directory; `emax-pe` checks a callback is at or
+        // above the image base and that the list ends inside its section, but not that the address maps code.
+        let mut bytes = text_image(0x6000_0020, 0x1000);
+        with_tls_callbacks(&mut bytes, 0x1_4000_9000);
+        let pe = PeImage::parse(&bytes).expect("the fixture parses");
+        assert_eq!(
+            pe.tls()
+                .expect("the directory parses")
+                .map(|tls| tls.callbacks),
+            Some(vec![0x1_4000_9000]),
+            "the fixture's directory names a callback past the image"
+        );
+        let image = map(&pe, true).expect("the fixture maps elsewhere");
+
+        let error = rebased_callbacks(&pe, &image)
+            .expect_err("a callback outside the image cannot be called");
+
+        assert!(
+            matches!(
+                error,
+                LoaderError::Parse(PeError::Malformed {
+                    what: "TLS callback address",
+                    ..
+                })
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_relocated_callback_is_rebased_by_the_load_delta() {
+        let mut bytes = text_image(0x6000_0020, 0x1000);
+        with_tls_callbacks(&mut bytes, 0x1_4000_1020);
+        let pe = PeImage::parse(&bytes).expect("the fixture parses");
+        assert_eq!(
+            pe.tls()
+                .expect("the directory parses")
+                .expect("the fixture has a directory")
+                .callbacks,
+            vec![0x1_4000_1020],
+            "the fixture's directory names one callback in `.text`"
+        );
+        let image = map(&pe, true).expect("the fixture maps elsewhere");
+        assert!(
+            image.relocated,
+            "the fixture must move for the rebase to show"
+        );
+
+        let callbacks = rebased_callbacks(&pe, &image).expect("the callback is title code");
+
+        assert_eq!(
+            callbacks,
+            vec![image.base + 0x1020],
+            "the callback moved with the image"
+        );
+    }
+
+    #[test]
+    fn boot_reports_a_missing_image_as_a_typed_error() {
+        let sink: &'static RecordingSink = Box::leak(Box::new(RecordingSink::new()));
+        let missing = std::env::temp_dir().join("emax-run-no-such-image.exe");
+
+        let error = boot(&missing, &std::env::temp_dir(), true, sink)
+            .expect_err("a missing image cannot be read");
+
+        assert!(matches!(error, LoaderError::Read { .. }), "{error:?}");
+        assert!(sink.events().is_empty(), "nothing was reported");
+    }
+
+    #[test]
+    fn is_executable_follows_the_sections_own_protection() {
+        let bytes = text_image(0x6000_0020, 0x1000);
+        let pe = PeImage::parse(&bytes).expect("the fixture parses");
+
+        assert!(is_executable(&pe, Rva(0x1000).0.into()));
+        assert!(is_executable(&pe, Rva(0x13FF).0.into()));
+        assert!(!is_executable(&pe, Rva(0x1400).0.into()));
+        assert!(!is_executable(&pe, Rva(0x0).0.into()));
+
+        // The same span with a read-only section: nothing in it is callable.
+        let bytes = text_image(0x4000_0040, 0x1000);
+        let pe = PeImage::parse(&bytes).expect("the fixture parses");
+        assert!(!is_executable(&pe, Rva(0x1000).0.into()));
+    }
+}

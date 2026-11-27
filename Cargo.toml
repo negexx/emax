@@ -14,6 +14,7 @@ publish = false
 emax-core = { path = "crates/emax-core" }
 emax-diag = { path = "crates/emax-diag" }
 emax-hle = { path = "crates/emax-hle" }
+emax-loader = { path = "crates/emax-loader" }
 emax-pe = { path = "crates/emax-pe" }
 insta = { version = "1", features = ["json"] }
 serde = { version = "1", features = ["derive"] }

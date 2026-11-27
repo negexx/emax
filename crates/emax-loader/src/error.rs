@@ -7,6 +7,11 @@ use emax_pe::PeError;
 /// error codes, taken from the failing call.
 #[derive(Debug)]
 pub enum LoaderError {
+    /// The image file could not be read (`path` is the path as given to `boot`; `source` is the I/O error).
+    Read {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
     /// The image is not a PE this loader accepts, or the image contradicts its own headers.
     Parse(PeError),
     /// A reservation or commit of `size` bytes at `base` failed (`base` is 0 when the address was left to Windows).
@@ -60,8 +65,9 @@ pub enum BindError {
 impl fmt::Display for LoaderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            // The one variant whose source is repeated here: the host prints a single line on stderr, so the
+            // Both variants whose source is repeated here: the host prints a single line on stderr, so the read or
             // parse detail has to be in it.
+            Self::Read { path, source } => write!(f, "cannot read {}: {source}", path.display()),
             Self::Parse(error) => write!(f, "cannot parse the image: {error}"),
             Self::Reserve { base, size, code } => {
                 if *base == 0 {
@@ -128,6 +134,7 @@ impl fmt::Display for CarrierError {
 impl Error for LoaderError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Read { source, .. } => Some(source),
             Self::Parse(error) => Some(error),
             Self::Carrier(error) => Some(error),
             Self::Bind(error) => Some(error),
@@ -174,6 +181,15 @@ mod tests {
     #[test]
     fn only_an_inner_error_variant_wraps_a_source() {
         assert!(LoaderError::Parse(truncated()).source().is_some());
+        assert!(
+            LoaderError::Read {
+                path: std::path::PathBuf::from("basic.exe"),
+                source: std::io::Error::other("no such file"),
+            }
+            .source()
+            .is_some(),
+            "a failed read keeps the I/O detail"
+        );
         assert!(
             LoaderError::Bind(BindError::ImportTable(truncated()))
                 .source()
