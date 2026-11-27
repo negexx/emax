@@ -112,7 +112,8 @@ fn register_bounds(instrs: &BTreeMap<usize, Instr>, user_sgprs: u8) -> (usize, u
         let fields = &instr.fields;
         observe(fields.vector("VDST"), &mut vectors, &mut scalars);
         observe(fields.scalar("SDST"), &mut vectors, &mut scalars);
-        // GLOBAL address pairs are `v[ADDR:ADDR+1]`; an SGPR base is `s[SADDR:SADDR+1]`.
+        // Without an SGPR base a GLOBAL address is `v[ADDR:ADDR+1]`; with one it is `v[ADDR]`
+        // on `s[SADDR:SADDR+1]`. Sizing for the pair unconditionally is a harmless overestimate.
         observe(fields.vector("ADDR"), &mut vectors, &mut scalars);
         if let Some(Operand::Vgpr(reg)) = fields.vector("ADDR") {
             vectors = vectors.max(usize::from(reg) + 2);

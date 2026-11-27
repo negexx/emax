@@ -417,7 +417,13 @@ fn cases() -> Vec<Case> {
     );
 
     // The SGPR-base address form: s[2:3] holds 0x1_0000_0004 and the VGPR addend is zero.
-    let mut p = vec![lit_s(2, 4), lit_s(3, 1), lit_v(20, 0), lit_v(21, 0)];
+    // `v21` is garbage: with an SGPR base the ISA reads only `v[ADDR]`, never `v[ADDR+1]`.
+    let mut p = vec![
+        lit_s(2, 4),
+        lit_s(3, 1),
+        lit_v(20, 0),
+        lit_v(21, 0xFFFF_FFFF),
+    ];
     p.push(lit_v(0, 0xCAFE));
     p.push(global(Opcode::GlobalStoreDword, 20, 0, 2, 0));
     push_case(
@@ -425,6 +431,23 @@ fn cases() -> Vec<Case> {
         "global_store_dword sgpr base",
         p,
         vec![(1, 0xCAFE)],
+    );
+
+    // The SGPR base carries into the window: 0x0000_0000_FFFF_FFFC + 8 = 0x1_0000_0004, so the
+    // store lands in window 1 at byte 4. `v21` is garbage and is not read either.
+    let mut p = vec![
+        lit_s(2, 0xFFFF_FFFC),
+        lit_s(3, 0),
+        lit_v(20, 8),
+        lit_v(21, 0xFFFF_FFFF),
+    ];
+    p.push(lit_v(0, 0xBEEF));
+    p.push(global(Opcode::GlobalStoreDword, 20, 0, 2, 0));
+    push_case(
+        &mut cases,
+        "global_store_dword sgpr base carries",
+        p,
+        vec![(1, 0xBEEF)],
     );
 
     // User SGPR s0 arrives as the root constant the harness binds; see `root_constant`.

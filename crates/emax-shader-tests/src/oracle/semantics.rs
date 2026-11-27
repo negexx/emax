@@ -12,8 +12,8 @@
 //!   `S_XOR_B32`, `S_LSHL_B32`, `S_LSHR_B32`, `S_MUL_I32`.
 //! - VOP1/VOP2/VOP3: `V_MOV_B32`, the `_NC_U32` adds/subs, the bitwise forms, the reversed
 //!   shifts, `V_MUL_LO_U32`, the f32 arithmetic, `V_FMA_F32` and the two conversions.
-//! - GLOBAL: `GLOBAL_LOAD_DWORD` / `GLOBAL_STORE_DWORD` address formation (VGPR pair plus an
-//!   optional SGPR pair base plus the sign-extended 12-bit `offset`).
+//! - GLOBAL: `GLOBAL_LOAD_DWORD` / `GLOBAL_STORE_DWORD` address formation (the VGPR pair, or a
+//!   32-bit VGPR addend on an SGPR-pair base, plus the sign-extended 12-bit `offset`).
 //!
 //! The emitted code stores every register as its 32-bit pattern in `uint` arrays: `v[]` holds
 //! the per-lane VGPRs, `s[]` the scalar registers, `win`/`off` split a 64-bit global address at
@@ -250,7 +250,9 @@ fn vector_float(
 }
 
 /// GLOBAL_LOAD_DWORD / GLOBAL_STORE_DWORD: form the 64-bit address, split it at bit 32, and
-/// reach the window through the resource descriptor heap.
+/// reach the window through the resource descriptor heap. An SGPR base is a 64-bit addend on its
+/// own: `s[SADDR:SADDR+1] + zext(v[ADDR])`, and `v[ADDR+1]` is not read. Without a base the
+/// address is the VGPR pair `v[ADDR:ADDR+1]`.
 fn memory(instr: &Instr, pc: usize, out: &mut String, load: bool) -> Result<(), OracleError> {
     let mnemonic = instr.opcode.mnemonic();
     let address = match vector_operand(instr, pc, "ADDR")? {
@@ -273,21 +275,26 @@ fn memory(instr: &Instr, pc: usize, out: &mut String, load: bool) -> Result<(), 
     // The 12-bit global offset is sign-extended before it is added to the 64-bit address.
     let offset = sign_extend(offset, 12);
 
-    let pair = address.wrapping_add(1);
     writeln!(out, "            {{").map_err(write_error)?;
-    writeln!(
-        out,
-        "                uint64_t a = (uint64_t)v[{address}] | ((uint64_t)v[{pair}] << 32);"
-    )
-    .map_err(write_error)?;
-    if let Some(base) = base {
-        // The optional SGPR base is the next pair in the scalar register file.
-        let base_hi = base.wrapping_add(1);
-        writeln!(
-            out,
-            "                a = a + ((uint64_t)s[{base}] | ((uint64_t)s[{base_hi}] << 32));"
-        )
-        .map_err(write_error)?;
+    match base {
+        Some(base) => {
+            // The SGPR pair is the 64-bit base; the VGPR is a zero-extended 32-bit addend and
+            // the next VGPR is ignored.
+            let base_hi = base.wrapping_add(1);
+            writeln!(
+                out,
+                "                uint64_t a = (uint64_t)v[{address}] + ((uint64_t)s[{base}] | ((uint64_t)s[{base_hi}] << 32));"
+            )
+            .map_err(write_error)?;
+        }
+        None => {
+            let pair = address.wrapping_add(1);
+            writeln!(
+                out,
+                "                uint64_t a = (uint64_t)v[{address}] | ((uint64_t)v[{pair}] << 32);"
+            )
+            .map_err(write_error)?;
+        }
     }
     if offset != 0 {
         writeln!(out, "                a = a + (uint64_t)(int)({offset});").map_err(write_error)?;
