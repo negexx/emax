@@ -143,7 +143,7 @@ const CASES: &[Case] = &[
 
 struct CaseReport {
     checked: u64,
-    standard_mips: u32,
+    checked_mips: u32,
     readback: &'static str,
     skipped: Vec<String>,
 }
@@ -178,8 +178,17 @@ fn run() -> Result<(), String> {
             println!("  {}: skipped {note}", case.name);
         }
         println!(
-            "  {}: {} elements checked over {} standard mips; readback via {}",
-            case.name, report.checked, report.standard_mips, report.readback
+            "  {}: {} elements checked over {} {} (standard, console tail excluded); \
+             readback via {}",
+            case.name,
+            report.checked,
+            report.checked_mips,
+            if report.checked_mips == 1 {
+                "mip"
+            } else {
+                "mips"
+            },
+            report.readback
         );
         total += report.checked;
     }
@@ -349,6 +358,7 @@ fn check_case(device: &ID3D12Device, case: &Case) -> Result<CaseReport, String> 
     }
     let mut skipped = Vec::new();
     let mut checked = 0u64;
+    let checked_mips = standard.min(layout.first_tail_mip);
     let mut readback = "Map on the texture";
     let mut map_error = None;
 
@@ -400,6 +410,9 @@ fn check_case(device: &ID3D12Device, case: &Case) -> Result<CaseReport, String> 
         let bytes = read_back(&context, &texture, &heap, allocation.SizeInBytes)?;
         for mip in 0..standard {
             if mip >= layout.first_tail_mip {
+                skipped.push(format!(
+                    "mip {mip} (standard in D3D12 but a console tail mip)"
+                ));
                 continue;
             }
             for slice in 0..array_size {
@@ -437,7 +450,7 @@ fn check_case(device: &ID3D12Device, case: &Case) -> Result<CaseReport, String> 
     }
     Ok(CaseReport {
         checked,
-        standard_mips: standard,
+        checked_mips,
         readback,
         skipped,
     })
@@ -882,14 +895,18 @@ fn check_subresource(
                     }
                     off += element_bytes;
                 }
+                let position = match actual {
+                    Some(offset) if element_bytes == 1 => format!(
+                        "found its marker at offset {offset}; a one-byte marker may match \
+                         coincidentally, so that position may not be the element"
+                    ),
+                    Some(offset) => format!("found its marker at offset {offset}"),
+                    None => "its marker is not in the subresource".to_owned(),
+                };
                 return Err(format!(
                     "{}: mip {mip} slice {slice} at ({x}, {y}): expected offset {expected} \
-                     (base {base}), {}",
+                     (base {base}), {position}",
                     case.name,
-                    match actual {
-                        Some(offset) => format!("found its marker at offset {offset}"),
-                        None => "its marker is not in the subresource".to_owned(),
-                    }
                 ));
             }
             checked += 1;
@@ -997,7 +1014,6 @@ fn submit(
     record(&list);
     // SAFETY: the list is in the recording state and its resources outlive the submission.
     unsafe { list.Close() }.map_err(|e| format!("Close: {e}"))?;
-    // SAFETY: the list is closed and live.
     let command_list: ID3D12CommandList = list
         .cast()
         .map_err(|e| format!("cast to ID3D12CommandList: {e}"))?;
@@ -1015,7 +1031,7 @@ fn submit(
     // SAFETY: the queue and fence are live.
     unsafe { context.queue.Signal(&context.fence, fence_value) }
         .map_err(|e| format!("Signal: {e}"))?;
-    // SAFETY: `context.event.0` is a valid, initially unsurprised event handle owned by the
+    // SAFETY: `context.event.0` is a valid, initially unsignaled event handle owned by the
     // context.
     let wait = unsafe { WaitForSingleObject(context.event.0, FENCE_WAIT_MS) };
     if wait == WAIT_OBJECT_0 {
