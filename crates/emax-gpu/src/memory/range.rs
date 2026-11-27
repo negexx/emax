@@ -37,8 +37,9 @@ pub enum WindowKind {
 /// What the title's memory is at a range. Slice A2's range registry implements this.
 ///
 /// Implementations must be cheap and non-blocking, and must not call back into `emax-gpu`.
-/// `pinned` runs on the `emax-gpu-open` worker; `unpinned` runs on the completion thread.
-/// When a pinned range fails to open, `unpinned` runs on the `emax-gpu-open` worker instead.
+/// `pinned` runs on the `emax-gpu-open` worker. `unpinned` runs on the completion thread
+/// normally, on the `emax-gpu-open` worker when a pinned range fails to open, and on the
+/// thread that drops the `Spine` when its final collect retires a window.
 pub trait TitleMemory: Send + Sync {
     /// What backs `[va, va + len)` now, or `None` if it isn't one contiguous, committed,
     /// uniformly protected range. It returns a range only if the title will not decommit,

@@ -48,7 +48,7 @@ const KINDS: [QueueKind; QUEUES] = [QueueKind::Direct, QueueKind::Compute, Queue
 
 /// One thing a submission asks its queue to do, in the order the title listed it.
 pub enum Item {
-    /// Closed command lists to execute together.
+    /// Closed command lists executed by one `ExecuteCommandLists` when the submission runs.
     Lists(Vec<Recorded>),
     /// Signal the title's fence from the GPU once the submission's earlier work has run.
     Signal(TitleFence, u64),
@@ -134,6 +134,10 @@ impl Shared {
 
 /// The title's handle on the submission spine. Dropping it drains the queues, collects the
 /// retirement and joins the threads.
+///
+/// [`Spine::completed`] reports the completion thread's last fence read, refreshed every 100 ms
+/// or sooner when a fence event fires, so it can be up to one slice stale; it is a sync point
+/// for callers, not a per-query fence read.
 pub struct Spine {
     recorder: Recorder,
     ledger: Arc<Ledger>,
@@ -240,12 +244,15 @@ impl Spine {
         if let Some(error) = self.progress.error() {
             return Err(error);
         }
-        let value = self.next_value[queue as usize].fetch_add(1, Ordering::SeqCst) + 1;
-        // The sender is cloned out of the lock so no lock is held across the send.
-        let sender = self.lock_jobs().as_ref().cloned();
-        let Some(sender) = sender else {
+        // The value and the enqueue are one step under the jobs lock. Taking a value without
+        // reaching the channel in the same order would let the queue signal 6 before 5, and
+        // retirement would then free what 5 still uses. The send is non-blocking (unbounded
+        // channel), so the lock is held only for the value assignment and the enqueue.
+        let jobs = self.lock_jobs();
+        let Some(sender) = jobs.as_ref() else {
             return Err(GpuError::SpineThread(SUBMIT_THREAD));
         };
+        let value = self.next_value[queue as usize].fetch_add(1, Ordering::SeqCst) + 1;
         sender
             .send(Submission {
                 queue,
@@ -511,6 +518,9 @@ fn execute(
                 if lists.is_empty() {
                     continue;
                 }
+                // One `ExecuteCommandLists` per `Lists` item, not per submission: a submission
+                // with `[Wait, Lists]` must keep its wait GPU-side ahead of the lists, which
+                // executing every submission's lists together would break.
                 let execute: Vec<Option<ID3D12CommandList>> = lists.into_iter().map(Some).collect();
                 // SAFETY: every list is closed by its record worker, and every allocator that
                 // owns one stays in `allocators` until the queue has passed `value`; the call

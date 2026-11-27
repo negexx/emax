@@ -40,8 +40,9 @@ type Outcome = Result<(ID3D12GraphicsCommandList, Allocator), GpuError>;
 pub struct Recorder {
     jobs: Mutex<Option<Sender<Request>>>,
     workers: Vec<JoinHandle<()>>,
-    /// The pools the workers take allocator and list pairs from. Kept here so a test can see a
-    /// pair return after a failed or panicking job.
+    /// The pools the workers take allocator and list pairs from. Kept here only so a test can
+    /// see a pair return after a failed or panicking job.
+    #[cfg(feature = "test-memory")]
     pools: Arc<Pools>,
 }
 
@@ -75,6 +76,7 @@ impl Recorder {
         Ok(Self {
             jobs: Mutex::new(Some(sender)),
             workers: handles,
+            #[cfg(feature = "test-memory")]
             pools,
         })
     }
@@ -224,6 +226,7 @@ impl Pool {
         self.lock_free().push(pieces);
     }
 
+    #[cfg(feature = "test-memory")]
     fn free_len(&self) -> usize {
         self.lock_free().len()
     }

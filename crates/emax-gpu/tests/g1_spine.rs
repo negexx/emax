@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use emax_core::switches::TestAdapter;
 use emax_gpu::memory::{Event, TestTitleMemory, WindowPolicy, WindowTable};
-use emax_gpu::ownership::QueueKind;
+use emax_gpu::ownership::{Home, QueueKind};
 use emax_gpu::probe::commit_status;
 use emax_gpu::submit::{Item, Spine, SpineConfig, SubmissionId, TitleFence, WATCHDOG};
 use emax_gpu::{GpuDevice, GpuError, create_device};
@@ -26,6 +26,8 @@ const MIB: u64 = 1 << 20;
 const TEST_WINDOW_BYTES: u64 = 256 * MIB;
 /// The G4 gate: the settled process commit may differ from the start by this much.
 const COMMIT_TOLERANCE: u64 = 16 * MIB;
+/// The G4 system-wide gate: the settled system commit may differ from the start by this much.
+const SYSTEM_COMMIT_TOLERANCE: u64 = 1 << 30;
 const COPY_BYTES: usize = 64 << 10;
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -301,6 +303,131 @@ fn on_complete_runs_in_submission_order_per_queue() {
 }
 
 #[test]
+fn concurrent_submits_keep_their_values_in_order() {
+    const PRODUCERS: u64 = 2;
+    const PER_PRODUCER: u64 = 100;
+
+    let dev = device();
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+    let spine = spine(&dev);
+    let values = Arc::new(Mutex::new(vec![0u64; (PRODUCERS * PER_PRODUCER) as usize]));
+    let log = Arc::new(Mutex::new(Vec::<usize>::new()));
+
+    std::thread::scope(|scope| {
+        for producer in 0..PRODUCERS {
+            let spine = &spine;
+            let values = Arc::clone(&values);
+            let log = Arc::clone(&log);
+            scope.spawn(move || {
+                for iteration in 0..PER_PRODUCER {
+                    let index = (producer * PER_PRODUCER + iteration) as usize;
+                    let callback_log = Arc::clone(&log);
+                    let id = spine
+                        .submit(
+                            QueueKind::Direct,
+                            vec![Item::OnComplete(Box::new(move || {
+                                lock(&callback_log).push(index);
+                            }))],
+                        )
+                        .expect("every concurrent submission must be accepted");
+                    lock(&values)[index] = id.value;
+                }
+            });
+        }
+    });
+
+    wait_until("every completion callback", || {
+        lock(&log).len() == (PRODUCERS * PER_PRODUCER) as usize
+    });
+    let values = lock(&values).clone();
+    let observed: Vec<u64> = lock(&log).iter().map(|index| values[*index]).collect();
+    assert_eq!(
+        observed,
+        (1..=PRODUCERS * PER_PRODUCER).collect::<Vec<u64>>(),
+        "two producers must reach the queue in the order their values were assigned"
+    );
+
+    drop(spine);
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    assert!(errors.is_empty(), "validation errors: {errors:#?}");
+}
+
+#[test]
+fn a_failed_recording_skips_only_its_submission() {
+    let dev = device();
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+    let spine = spine(&dev);
+    let failed_calls = Arc::new(AtomicUsize::new(0));
+    let later_calls = Arc::new(AtomicUsize::new(0));
+
+    let failing = spine.recorder().record(
+        QueueKind::Direct,
+        Box::new(|_| Err(GpuError::Record("intentional".to_owned()))),
+    );
+    let callback = Arc::clone(&failed_calls);
+    let failed = spine
+        .submit(
+            QueueKind::Direct,
+            vec![
+                Item::Lists(vec![failing]),
+                Item::OnComplete(Box::new(move || {
+                    callback.fetch_add(1, Ordering::SeqCst);
+                })),
+            ],
+        )
+        .expect("the failing submission must still be accepted");
+
+    let succeeding = spine
+        .recorder()
+        .record(QueueKind::Direct, Box::new(|_| Ok(())));
+    let callback = Arc::clone(&later_calls);
+    let later = spine
+        .submit(
+            QueueKind::Direct,
+            vec![
+                Item::Lists(vec![succeeding]),
+                Item::OnComplete(Box::new(move || {
+                    callback.fetch_add(1, Ordering::SeqCst);
+                })),
+            ],
+        )
+        .expect("the later submission must be accepted");
+
+    wait_for_values(&spine, &[failed, later]);
+    wait_until("the later submission's callback", || {
+        later_calls.load(Ordering::SeqCst) == 1
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        failed_calls.load(Ordering::SeqCst),
+        0,
+        "a failed submission's callbacks must be skipped, not run"
+    );
+    assert!(
+        spine.completed()[QueueKind::Direct as usize] >= failed.value,
+        "the queue fence must still signal the failed submission's value"
+    );
+
+    let after = spine
+        .recorder()
+        .record(QueueKind::Direct, Box::new(|_| Ok(())));
+    let after = spine
+        .submit(QueueKind::Direct, vec![Item::Lists(vec![after])])
+        .expect("the spine must keep working after a failed recording");
+    wait_for_values(&spine, &[after]);
+
+    drop(spine);
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    assert!(errors.is_empty(), "validation errors: {errors:#?}");
+}
+
+#[test]
 fn unpinned_waits_for_the_last_use_on_every_queue() {
     let dev = device();
     dev.clear_validation_messages()
@@ -418,13 +545,19 @@ fn window_open_close_cycles_return_commit() {
     }
     let system_settled = commit_status().expect("the commit figures").total_bytes;
     let delta = settled as i64 - before as i64;
+    let system_delta = system_settled as i64 - system_before as i64;
     eprintln!(
         "G4 commit: process before {before}, peak {peak}, settled {settled}, delta {delta:+}; \
-         system before {system_before}, settled {system_settled}"
+         system before {system_before}, settled {system_settled}, delta {system_delta:+}"
     );
     assert!(
         (delta.unsigned_abs()) <= COMMIT_TOLERANCE,
         "settled process commit changed by {delta:+} bytes, more than {COMMIT_TOLERANCE}"
+    );
+    assert!(
+        system_delta.unsigned_abs() <= SYSTEM_COMMIT_TOLERANCE,
+        "settled system commit changed by {system_delta:+} bytes, more than \
+         {SYSTEM_COMMIT_TOLERANCE}"
     );
 
     drop(spine);
@@ -523,6 +656,63 @@ fn device_removal_fails_pending_work_and_leaks_retired_objects() {
         "retired objects must be leaked, not dropped, after removal"
     );
 
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    assert!(errors.is_empty(), "validation errors: {errors:#?}");
+}
+
+#[test]
+fn touch_and_claim_reach_the_ledger_while_blocked() {
+    let dev = device();
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+    let spine = spine(&dev);
+    let fence = TitleFence::new(&dev).expect("the title fence must be created");
+    let id = spine.ledger().register(Home::Vram, 0x1000);
+    let va = 0x10_0000;
+    let len = 0x1000;
+
+    let touch = spine
+        .submit(
+            QueueKind::Direct,
+            vec![Item::Wait(fence.clone(), 1), Item::Touch(id)],
+        )
+        .expect("the touch submission must be accepted");
+    let claim = spine
+        .submit(
+            QueueKind::Direct,
+            vec![Item::Wait(fence.clone(), 1), Item::Claim { va, len }],
+        )
+        .expect("the claim submission must be accepted");
+
+    wait_until("the ledger touch", || {
+        spine.ledger().last_use(id) == Some([touch.value, 0, 0])
+    });
+    wait_until("the ledger claim", || {
+        spine.ledger().writes_in_flight(va, len, &spine.completed())
+    });
+    assert_eq!(
+        spine.completed()[QueueKind::Direct as usize],
+        0,
+        "the submissions are blocked on an unsignalled title fence"
+    );
+
+    let signal = spine
+        .submit(QueueKind::Compute, vec![Item::Signal(fence.clone(), 1)])
+        .expect("the signal must be accepted");
+    wait_for_values(&spine, &[touch, claim, signal]);
+    assert!(
+        !spine.ledger().writes_in_flight(va, len, &spine.completed()),
+        "a claim its queue has passed is no longer in flight"
+    );
+    assert_eq!(
+        spine.ledger().last_use(id),
+        Some([touch.value, 0, 0]),
+        "the touch stays recorded at the submission's value"
+    );
+
+    drop(spine);
     let errors = dev
         .validation_errors()
         .expect("the info queue must be available");
