@@ -52,6 +52,31 @@ use crate::submit::{Spine, SpineConfig, submit_latency_workload};
 
 pub type Measurements = Vec<(String, Value)>;
 
+/// A failed GPU step. `gpu_busy` is set when the work had already been submitted and may still
+/// be running, so the caller must leak, never free, everything that work could still touch.
+struct GpuStepFailure {
+    error: GpuError,
+    gpu_busy: bool,
+}
+
+impl GpuStepFailure {
+    fn busy(error: GpuError) -> Self {
+        Self {
+            error,
+            gpu_busy: true,
+        }
+    }
+}
+
+impl From<GpuError> for GpuStepFailure {
+    fn from(error: GpuError) -> Self {
+        Self {
+            error,
+            gpu_busy: false,
+        }
+    }
+}
+
 const MIB: u64 = 1 << 20;
 /// The size `from_address_rules` and `section_view` allocate, as the spec's table fixes it.
 const TRIAL_BYTES: u64 = 256 * MIB;
@@ -77,6 +102,7 @@ pub fn from_address_rules(dev: &GpuDevice) -> Result<Measurements, GpuError> {
     let device13 = dev.device.cast::<ID3D12Device13>();
     push(&mut m, "device13", device13.is_ok());
 
+    check_headroom(TRIAL_BYTES, commit_headroom())?;
     let whole = memory.alloc_whole(TRIAL_BYTES)?;
     let device3 = dev.device.cast::<ID3D12Device3>();
     let whole_ok = match &device3 {
@@ -114,6 +140,8 @@ pub fn from_address_rules(dev: &GpuDevice) -> Result<Measurements, GpuError> {
     // expected result, not something the caller's own checks should have to filter out.
     clear_expected_messages(dev)?;
 
+    // The whole allocation above is still live, so the part's allocation is the whole 512 MiB.
+    check_headroom(2 * TRIAL_BYTES, commit_headroom())?;
     let (_, part) = memory.alloc_with_part(2 * TRIAL_BYTES, TRIAL_BYTES, TRIAL_BYTES)?;
     match &device13 {
         Ok(device13) => match open_from_address1(device13, part, TRIAL_BYTES) {
@@ -124,6 +152,9 @@ pub fn from_address_rules(dev: &GpuDevice) -> Result<Measurements, GpuError> {
             Err(error) => {
                 push(&mut m, "part_ok", false);
                 push(&mut m, "part_hresult", hresult_hex(error.code().0));
+                // A refused part is the measurement, not something the caller's own checks
+                // should have to filter out of the debug layer's queue.
+                clear_expected_messages(dev)?;
             }
         },
         Err(_) => {
@@ -144,8 +175,10 @@ pub fn from_address_rules(dev: &GpuDevice) -> Result<Measurements, GpuError> {
 
 /// Whether a section view can stand under a heap and how much commit it costs.
 ///
-/// Without `consent` nothing is allocated. With it, the routine can lose up to 512 MiB of commit
-/// until reboot if the runtime leaks the section (ADR 0003), so only the user runs this.
+/// Without `consent` nothing is allocated. With it, the two sections' `TRIAL_BYTES` are checked
+/// against the commit margin before the first is made, because the routine can lose up to
+/// 512 MiB of commit until reboot if the runtime leaks the section (ADR 0003); only the user
+/// runs this.
 ///
 /// A failure after a section is open leaves that section mapped: the process should exit, and
 /// the commit the mapping leaves behind is exactly what the run is measuring.
@@ -154,6 +187,9 @@ pub fn section_view(dev: &GpuDevice, consent: bool) -> Result<Measurements, GpuE
     if !consent {
         return Err(GpuError::Unsupported("--accept-commit-loss required"));
     }
+    // Both sections commit `TRIAL_BYTES`; the check sits after the consent gate, so a caller
+    // that declines loses no memory and a short machine is refused before the first section.
+    check_headroom(2 * TRIAL_BYTES, commit_headroom())?;
 
     let meter_before = cross_process_commit();
     let before = commit_status().map(|status| status.total_bytes);
@@ -164,10 +200,25 @@ pub fn section_view(dev: &GpuDevice, consent: bool) -> Result<Measurements, GpuE
     let sec_commit_ok = committed.heap.is_some();
     let sec_reserve_ok = reserved.heap.is_some();
     let mut copy_seen = sec_commit_ok || sec_reserve_ok;
+    let mut copy_failure = None;
     for trial in [&committed, &reserved] {
         if trial.heap.is_some() {
-            copy_seen &= trial.copy_seen(dev)?;
+            match trial.copy_seen(dev) {
+                Ok(seen) => copy_seen &= seen,
+                Err(failure) => {
+                    copy_failure = Some(failure);
+                    break;
+                }
+            }
         }
+    }
+    if let Some(failure) = copy_failure {
+        if failure.gpu_busy {
+            // The GPU may still write one of the sections. Each trial owns its heaps, placed
+            // buffers, views and section handle, so both are leaked rather than released.
+            std::mem::forget((committed, reserved));
+        }
+        return Err(failure.error);
     }
 
     // The title's own view is unmapped while the heap stands on G1's second view: the measured
@@ -249,10 +300,18 @@ pub fn section_view(dev: &GpuDevice, consent: bool) -> Result<Measurements, GpuE
 }
 
 /// Allocates the first free 4 GiB-aligned address at or above 16 GiB, opens the heap there and
-/// verifies a copy at its start. Refuses with [`GpuError::CommitHeadroom`] rather than allocate
-/// when the commit headroom is short.
+/// verifies a copy at its start. Refuses with [`GpuError::BadRange`] a window shorter than the
+/// copy it verifies, and with [`GpuError::CommitHeadroom`] rather than allocate when the commit
+/// headroom is short.
 #[doc(hidden)]
 pub fn aligned_window(dev: &GpuDevice, window_bytes: u64) -> Result<Measurements, GpuError> {
+    if window_bytes < WINDOW_COPY_BYTES {
+        return Err(GpuError::BadRange {
+            va: 0,
+            len: window_bytes,
+            reason: "a window smaller than the copy aligned_window verifies",
+        });
+    }
     check_headroom(window_bytes, commit_headroom())?;
     let stride = reserve_strides(1, window_bytes)?
         .into_iter()
@@ -263,7 +322,7 @@ pub fn aligned_window(dev: &GpuDevice, window_bytes: u64) -> Result<Measurements
     let concrete = Arc::new(TestTitleMemory::new());
     concrete.adopt_stride(&stride);
     let memory: Arc<dyn TitleMemory> = concrete.clone();
-    let table = WindowTable::new(dev, memory, WindowPolicy::SHIPPING);
+    let table = WindowTable::new(dev, memory, WindowPolicy::measuring());
     let started = Instant::now();
     let id = table.open(base, window_bytes)?;
     let open_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -271,10 +330,19 @@ pub fn aligned_window(dev: &GpuDevice, window_bytes: u64) -> Result<Measurements
     let buffer = table
         .buffer(id)
         .ok_or(GpuError::Unsupported("the window has no buffer"))?;
-    gpu_fill(dev, &buffer, WINDOW_COPY_BYTES)?;
-    // SAFETY: `base` is the start of the committed allocation `stride` owns, which lives until
-    // the stride drops at the end of this function; the GPU copy of the first
-    // `WINDOW_COPY_BYTES` completed at the fence `gpu_fill` waited for.
+    if let Err(failure) = gpu_fill(dev, &buffer, WINDOW_COPY_BYTES) {
+        if failure.gpu_busy {
+            // The GPU may still be writing the window's first `WINDOW_COPY_BYTES`. The window
+            // allocation, the table that pins it, the buffer clone and the title-memory double
+            // are leaked rather than released under the running copy.
+            std::mem::forget((buffer, table, concrete, stride));
+        }
+        return Err(failure.error);
+    }
+    // SAFETY: `window_bytes` is at least `WINDOW_COPY_BYTES` (the guard at the top), `base` is
+    // the start of the committed allocation `stride` owns, and the allocation lives until the
+    // stride drops at the end of this function; the GPU copy of the first `WINDOW_COPY_BYTES`
+    // completed at the fence `gpu_fill` waited for.
     let view = unsafe {
         std::slice::from_raw_parts(base as usize as *const u8, WINDOW_COPY_BYTES as usize)
     };
@@ -306,6 +374,7 @@ pub fn home_bandwidth(dev: &GpuDevice) -> Result<Measurements, GpuError> {
     push(&mut m, "read_direction", "home -> DEFAULT staging buffer");
     push(&mut m, "write_direction", "DEFAULT staging buffer -> home");
 
+    check_headroom(BANDWIDTH_BYTES, commit_headroom())?;
     let staging = committed_buffer(
         dev,
         D3D12_HEAP_TYPE_DEFAULT,
@@ -315,6 +384,7 @@ pub fn home_bandwidth(dev: &GpuDevice) -> Result<Measurements, GpuError> {
     let mut lab = BandwidthLab::new(dev)?;
 
     let memory = TestTitleMemory::new();
+    check_headroom(BANDWIDTH_BYTES, commit_headroom())?;
     let va = memory.alloc_whole(BANDWIDTH_BYTES)?;
     let device3 = dev
         .device
@@ -333,7 +403,15 @@ pub fn home_bandwidth(dev: &GpuDevice) -> Result<Measurements, GpuError> {
         "imported_home",
         "whole VirtualAlloc allocation, OpenExistingHeapFromAddress",
     );
-    measure_home(dev, &mut lab, "imported", &imported, &staging, &mut m)?;
+    if let Err(failure) = measure_home(dev, &mut lab, "imported", &imported, &staging, &mut m) {
+        if failure.gpu_busy {
+            // The GPU may still copy into or out of the imported allocation: the buffer, the
+            // heap over the allocation, the title-memory double that owns it, the lab and the
+            // staging buffer are leaked rather than freed under the copy.
+            std::mem::forget((imported, imported_heap, memory, lab, staging));
+        }
+        return Err(failure.error);
+    }
     drop(imported);
     drop(imported_heap);
     dev.fence_round_trip()?;
@@ -346,7 +424,14 @@ pub fn home_bandwidth(dev: &GpuDevice) -> Result<Measurements, GpuError> {
                 "custom_l0_home",
                 "CreateHeap CUSTOM/WRITE_BACK/L0, placed buffer",
             );
-            measure_home(dev, &mut lab, "custom_l0", &buffer, &staging, &mut m)?;
+            if let Err(failure) =
+                measure_home(dev, &mut lab, "custom_l0", &buffer, &staging, &mut m)
+            {
+                if failure.gpu_busy {
+                    std::mem::forget((buffer, heap, lab, staging));
+                }
+                return Err(failure.error);
+            }
             drop(buffer);
             drop(heap);
         }
@@ -357,6 +442,7 @@ pub fn home_bandwidth(dev: &GpuDevice) -> Result<Measurements, GpuError> {
         Err(error) => return Err(error),
     }
 
+    check_headroom(BANDWIDTH_BYTES, commit_headroom())?;
     let vram = committed_buffer(
         dev,
         D3D12_HEAP_TYPE_DEFAULT,
@@ -364,10 +450,20 @@ pub fn home_bandwidth(dev: &GpuDevice) -> Result<Measurements, GpuError> {
         BANDWIDTH_BYTES,
     )?;
     push(&mut m, "default_home", "committed DEFAULT heap (VRAM)");
-    measure_home(dev, &mut lab, "default", &vram, &staging, &mut m)?;
+    if let Err(failure) = measure_home(dev, &mut lab, "default", &vram, &staging, &mut m) {
+        if failure.gpu_busy {
+            std::mem::forget((vram, lab, staging));
+        }
+        return Err(failure.error);
+    }
     drop(vram);
 
-    measure_gpu_upload(dev, &mut lab, &staging, &mut m)?;
+    if let Err(failure) = measure_gpu_upload(dev, &mut lab, &staging, &mut m) {
+        if failure.gpu_busy {
+            std::mem::forget((lab, staging));
+        }
+        return Err(failure.error);
+    }
 
     Ok(m)
 }
@@ -510,9 +606,11 @@ fn open_from_address1(
 /// A GPU copy of a known pattern into `dest`, waited for at a fence. The caller compares the
 /// pattern through the CPU's own view of the same memory.
 ///
-/// If the wait fails after submission, the objects the GPU may still touch are leaked; the
-/// caller's error path is expected to end the process.
-fn gpu_fill(dev: &GpuDevice, dest: &ID3D12Resource, bytes: u64) -> Result<(), GpuError> {
+/// A failure after submission reports `gpu_busy`: the objects this call made are leaked, and
+/// the caller must leak `dest` and everything behind it rather than free memory the GPU may
+/// still write.
+fn gpu_fill(dev: &GpuDevice, dest: &ID3D12Resource, bytes: u64) -> Result<(), GpuStepFailure> {
+    check_headroom(bytes, commit_headroom())?;
     let upload = committed_buffer(
         dev,
         D3D12_HEAP_TYPE_UPLOAD,
@@ -558,7 +656,7 @@ fn gpu_fill(dev: &GpuDevice, dest: &ID3D12Resource, bytes: u64) -> Result<(), Gp
     // SAFETY: `fence` and `event.0` are live; the guard closes the handle on every path except a
     // failed wait, which leaks it on purpose (the GPU may still signal it).
     if let Err(error) = unsafe { fence.SetEventOnCompletion(1, event.0) } {
-        return Err(GpuError::Fence(error));
+        return Err(GpuError::Fence(error).into());
     }
     let command_list: ID3D12CommandList = list.cast().map_err(GpuError::Fence)?;
 
@@ -568,17 +666,18 @@ fn gpu_fill(dev: &GpuDevice, dest: &ID3D12Resource, bytes: u64) -> Result<(), Gp
     // SAFETY: `queue` and `fence` are live.
     if let Err(error) = unsafe { queue.Signal(&fence, 1) } {
         std::mem::forget((event, fence, queue, allocator, list, upload));
-        return Err(GpuError::Fence(error));
+        device_alive(dev).map_err(GpuStepFailure::busy)?;
+        return Err(GpuStepFailure::busy(GpuError::Fence(error)));
     }
     // SAFETY: `event.0` is a valid event handle owned by the guard.
     let wait = unsafe { WaitForSingleObject(event.0, COPY_WAIT_MS) };
     if wait != WAIT_OBJECT_0 {
         std::mem::forget((event, fence, queue, allocator, list, upload));
-        device_alive(dev)?;
-        return Err(GpuError::Fence(Error::new(
+        device_alive(dev).map_err(GpuStepFailure::busy)?;
+        return Err(GpuStepFailure::busy(GpuError::Fence(Error::new(
             HRESULT::from_win32(wait.0),
             "the GPU copy did not finish",
-        )));
+        ))));
     }
     device_alive(dev)?;
     Ok(())
@@ -616,8 +715,10 @@ struct SectionTrial {
     /// The title's own view; `None` once it is unmapped.
     title_view: Option<usize>,
     g1_view: usize,
-    heap: Option<ID3D12Heap>,
+    /// Declared before `heap` so an implicit drop releases the resource before the heap it is
+    /// placed in.
     buffer: Option<ID3D12Resource>,
+    heap: Option<ID3D12Heap>,
     open_reason: Option<String>,
 }
 
@@ -626,7 +727,7 @@ impl SectionTrial {
         self.open_reason.clone()
     }
 
-    fn copy_seen(&self, dev: &GpuDevice) -> Result<bool, GpuError> {
+    fn copy_seen(&self, dev: &GpuDevice) -> Result<bool, GpuStepFailure> {
         let (Some(buffer), Some(title)) = (&self.buffer, self.title_view) else {
             return Ok(false);
         };
@@ -767,8 +868,8 @@ fn open_section(dev: &GpuDevice, committed: bool) -> Result<SectionTrial, GpuErr
         section,
         title_view: Some(title.Value as usize),
         g1_view: g1.Value as usize,
-        heap: None,
         buffer: None,
+        heap: None,
         open_reason: None,
     };
 
@@ -816,6 +917,7 @@ fn open_section(dev: &GpuDevice, committed: bool) -> Result<SectionTrial, GpuErr
 fn custom_l0_home(
     dev: &GpuDevice,
 ) -> Result<Result<(ID3D12Heap, ID3D12Resource), String>, GpuError> {
+    check_headroom(BANDWIDTH_BYTES, commit_headroom())?;
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: BANDWIDTH_BYTES,
         Properties: D3D12_HEAP_PROPERTIES {
@@ -857,6 +959,7 @@ fn custom_l0_home(
 }
 
 fn gpu_upload_home(dev: &GpuDevice) -> Result<Result<ID3D12Resource, String>, GpuError> {
+    check_headroom(BANDWIDTH_BYTES, commit_headroom())?;
     match committed_buffer(
         dev,
         D3D12_HEAP_TYPE_GPU_UPLOAD,
@@ -901,14 +1004,14 @@ fn measure_gpu_upload(
     lab: &mut BandwidthLab,
     staging: &ID3D12Resource,
     m: &mut Measurements,
-) -> Result<(), GpuError> {
+) -> Result<(), GpuStepFailure> {
     let supported = match gpu_upload_supported(dev) {
         Ok(Ok(supported)) => supported,
         Ok(Err(reason)) => {
             push(m, "gpu_upload_unsupported", reason);
-            return clear_expected_messages(dev);
+            return clear_expected_messages(dev).map_err(GpuStepFailure::from);
         }
-        Err(error) => return Err(error),
+        Err(error) => return Err(error.into()),
     };
     push(m, "options16_gpu_upload_heap", supported);
     if !supported {
@@ -922,15 +1025,24 @@ fn measure_gpu_upload(
     match gpu_upload_home(dev) {
         Ok(Ok(buffer)) => {
             push(m, "gpu_upload_home", "committed GPU_UPLOAD heap");
-            let measured = measure_home(dev, lab, "gpu_upload", &buffer, staging, m);
-            drop(buffer);
-            measured
+            match measure_home(dev, lab, "gpu_upload", &buffer, staging, m) {
+                Ok(()) => {
+                    drop(buffer);
+                    Ok(())
+                }
+                Err(failure) => {
+                    if failure.gpu_busy {
+                        std::mem::forget(buffer);
+                    }
+                    Err(failure)
+                }
+            }
         }
         Ok(Err(reason)) => {
             push(m, "gpu_upload_unsupported", reason);
-            clear_expected_messages(dev)
+            clear_expected_messages(dev).map_err(GpuStepFailure::from)
         }
-        Err(error) => Err(error),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -941,7 +1053,7 @@ fn measure_home(
     home: &ID3D12Resource,
     staging: &ID3D12Resource,
     m: &mut Measurements,
-) -> Result<(), GpuError> {
+) -> Result<(), GpuStepFailure> {
     let mut read = Vec::with_capacity(BANDWIDTH_RUNS);
     for _ in 0..BANDWIDTH_RUNS {
         read.push(lab.sample(dev, home, staging, BANDWIDTH_BYTES)?);
@@ -1021,11 +1133,13 @@ impl BandwidthLab {
             .map_err(GpuError::Fence)?;
         let query_heap =
             query_heap.ok_or_else(|| GpuError::Fence(Error::from_hresult(E_POINTER)))?;
+        let readback_bytes = 2 * size_of::<u64>() as u64;
+        check_headroom(readback_bytes, commit_headroom())?;
         let resolve = committed_buffer(
             dev,
             D3D12_HEAP_TYPE_READBACK,
             D3D12_RESOURCE_STATE_COPY_DEST,
-            2 * size_of::<u64>() as u64,
+            readback_bytes,
         )?;
 
         // SAFETY: `queue` is live; the call only reads its timestamp frequency.
@@ -1060,7 +1174,7 @@ impl BandwidthLab {
         source: &ID3D12Resource,
         dest: &ID3D12Resource,
         bytes: u64,
-    ) -> Result<f64, GpuError> {
+    ) -> Result<f64, GpuStepFailure> {
         // SAFETY: every earlier sample waited for its fence, so the allocator's list has
         // completed and resetting it is legal; the list itself was closed.
         unsafe { self.allocator.Reset() }.map_err(GpuError::Fence)?;
@@ -1098,28 +1212,28 @@ impl BandwidthLab {
         // SAFETY: `fence` and `event.0` are live and the event is owned by this call.
         if let Err(error) = unsafe { self.fence.SetEventOnCompletion(self.value, event.0) } {
             self.event = Some(event);
-            return Err(GpuError::Fence(error));
+            return Err(GpuError::Fence(error).into());
         }
         let command_list: ID3D12CommandList = self.list.cast().map_err(GpuError::Fence)?;
         // SAFETY: the list is closed and its resources and allocator are live. If signalling or
         // the wait fails, the GPU may still use them, so the event is leaked (never closed under
-        // a possible signal) and the caller's error path ends the run.
+        // a possible signal) and the failure reports `gpu_busy` so the caller leaks the lab.
         unsafe { self.queue.ExecuteCommandLists(&[Some(command_list)]) };
         // SAFETY: `self.queue` and `self.fence` are live.
         if let Err(error) = unsafe { self.queue.Signal(&self.fence, self.value) } {
             std::mem::forget(event);
-            device_alive(dev)?;
-            return Err(GpuError::Fence(error));
+            device_alive(dev).map_err(GpuStepFailure::busy)?;
+            return Err(GpuStepFailure::busy(GpuError::Fence(error)));
         }
         // SAFETY: `event.0` is a valid event handle owned by this call.
         let wait = unsafe { WaitForSingleObject(event.0, COPY_WAIT_MS) };
         if wait != WAIT_OBJECT_0 {
             std::mem::forget(event);
-            device_alive(dev)?;
-            return Err(GpuError::Fence(Error::new(
+            device_alive(dev).map_err(GpuStepFailure::busy)?;
+            return Err(GpuStepFailure::busy(GpuError::Fence(Error::new(
                 HRESULT::from_win32(wait.0),
                 "a timestamped copy did not finish",
-            )));
+            ))));
         }
         self.event = Some(event);
 
@@ -1141,10 +1255,9 @@ impl BandwidthLab {
         unsafe { self.resolve.Unmap(0, None) };
 
         if end <= start {
-            return Err(GpuError::Fence(Error::new(
-                E_POINTER,
-                "the timestamps did not advance",
-            )));
+            return Err(
+                GpuError::Fence(Error::new(E_POINTER, "the timestamps did not advance")).into(),
+            );
         }
         let seconds = (end - start) as f64 / self.frequency as f64;
         Ok(bytes as f64 / seconds / 1e9)

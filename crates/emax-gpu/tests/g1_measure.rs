@@ -4,7 +4,7 @@
 #![allow(clippy::expect_used, clippy::print_stdout)]
 
 use emax_core::switches::TestAdapter;
-use emax_gpu::memory::measure::{from_address_rules, home_bandwidth, section_view};
+use emax_gpu::memory::measure::{aligned_window, from_address_rules, home_bandwidth, section_view};
 use emax_gpu::probe::commit_status;
 use emax_gpu::{GpuDevice, GpuError, create_device};
 use serde_json::Value;
@@ -67,6 +67,25 @@ fn section_view_refuses_without_consent() {
         "section_view refusal: {refused:?}; commit_total moved by {moved} bytes ({before} -> {after})"
     );
 
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    assert!(errors.is_empty(), "validation errors: {errors:#?}");
+}
+
+#[test]
+fn aligned_window_refuses_a_window_smaller_than_its_copy() {
+    let dev = device();
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+
+    // 1 MiB is a valid stride window but shorter than the 64 MiB copy the routine verifies.
+    let refused = aligned_window(&dev, MIB);
+
+    assert!(
+        matches!(refused, Err(GpuError::BadRange { len, .. }) if len == MIB),
+        "a window shorter than the verified copy must be refused as a bad range, got {refused:?}"
+    );
     let errors = dev
         .validation_errors()
         .expect("the info queue must be available");
