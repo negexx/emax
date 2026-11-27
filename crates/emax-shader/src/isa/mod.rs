@@ -283,10 +283,10 @@ fn truncate(value: u32, width: u32) -> u32 {
 
 /// Reads an operand code as a scalar or constant operand, without the 9-bit VALU source range.
 ///
-/// Public because the SP3 disassembler prints register-pair bases whose field holds the base
-/// code divided by two or four (`SBASE`, `SRSRC`, `SSAMP`), which no [`Fields`] accessor can
+/// Crate-visible because the SP3 disassembler prints register-pair bases whose field holds the
+/// base code divided by two or four (`SBASE`, `SRSRC`, `SSAMP`), which no [`Fields`] accessor can
 /// scale.
-pub fn scalar_operand(code: u32) -> Option<Operand> {
+pub(crate) fn scalar_operand(code: u32) -> Option<Operand> {
     Some(match code {
         0..=105 => Operand::Sgpr(code as u8),
         106 => Operand::Vcc,
@@ -308,10 +308,10 @@ pub fn scalar_operand(code: u32) -> Option<Operand> {
 
 /// Reads a 9-bit VALU source code, substituting `literal` for the literal marker `0xff`.
 ///
-/// Public for the same reason as [`scalar_operand`]: an SDWA source's `S0`/`S1` bit selects
-/// between a VGPR and a scalar code, so the code is assembled here rather than read from one
-/// field.
-pub fn source_operand(code: u32, literal: u32) -> Option<Operand> {
+/// Crate-visible for the same reason as [`scalar_operand`]: an SDWA source's `S0`/`S1` bit
+/// selects between a VGPR and a scalar code, so the code is assembled here rather than read from
+/// one field.
+pub(crate) fn source_operand(code: u32, literal: u32) -> Option<Operand> {
     match code {
         0..=254 => scalar_operand(code),
         255 => Some(Operand::Literal(literal)),

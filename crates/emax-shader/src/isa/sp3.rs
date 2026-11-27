@@ -18,6 +18,13 @@
 //!   is what SP3 assembly names.
 //! - An operand code the tables or [`Operand`] do not name is printed in a marked form
 //!   (`<src 230>`) instead of panicking, because this text goes into diagnostics.
+//!
+//! Two behaviours that look like slips and are not:
+//! - SCRATCH takes no VGPR address when its `SADDR` is not null: the SGPR is the base, so the
+//!   address operand is written `off` (VIctory's rule; `scratch_load_dword v1, off, s0`).
+//! - A modifier field an encoding does not declare is read as zero, not marked: only operand
+//!   fields go through the `<FIELD>`/`<src N>` markers, so `clamp`, `offset`, `format` and the
+//!   DPP/SDWA bits are silent when absent (VIctory reads raw bits and behaves the same).
 
 use std::fmt::Write as _;
 
@@ -187,11 +194,11 @@ fn single_register(operand: Operand) -> String {
         Operand::Ttmp(index) => format!("ttmp{index}"),
         Operand::Vcc => "vcc_lo".to_owned(),
         Operand::VccHi => "vcc_hi".to_owned(),
-        Operand::VccZ => "vccz".to_owned(),
+        Operand::VccZ => "src_vccz".to_owned(),
         Operand::Exec => "exec_lo".to_owned(),
         Operand::ExecHi => "exec_hi".to_owned(),
-        Operand::ExecZ => "execz".to_owned(),
-        Operand::Scc => "scc".to_owned(),
+        Operand::ExecZ => "src_execz".to_owned(),
+        Operand::Scc => "src_scc".to_owned(),
         Operand::M0 => "m0".to_owned(),
         Operand::Null => "null".to_owned(),
         Operand::Inline(value) => value.to_string(),
@@ -208,13 +215,9 @@ fn literal_text(fields: &Fields) -> String {
     }
 }
 
-fn attr_text(index: u8, chan: u8, high: bool) -> String {
+fn attr_text(index: u8, chan: u8) -> String {
     let channel = ['x', 'y', 'z', 'w'][usize::from(chan & 3)];
-    let mut out = format!("attr{index}.{channel}");
-    if high {
-        out.push_str(" high");
-    }
-    out
+    format!("attr{index}.{channel}")
 }
 
 fn bit(fields: &Fields, name: &str) -> bool {
@@ -706,7 +709,6 @@ fn vintrp(instr: &Instr) -> String {
     let attr = attr_text(
         fields.get("ATTR").unwrap_or(0) as u8,
         fields.get("ATTRCHAN").unwrap_or(0) as u8,
-        false,
     );
     format!("{dst}, {src}, {attr}")
 }
@@ -1028,7 +1030,12 @@ fn sdwa_valu(instr: &Instr, sources: usize, compare: bool) -> Valu {
     }
     let neg = code("SRC0_NEG") as u8 | (code("SRC1_NEG") as u8) << 1;
     let abs = code("SRC0_ABS") as u8 | (code("SRC1_ABS") as u8) << 1;
-    let src_sel = [code("SRC0_SEL") as u8, code("SRC1_SEL") as u8];
+    // The `SDST` forms spend the `DST_SEL`/`DST_UNUSED` bits on `SD`/`SDST`, so an absent field
+    // means "no selection" (6) and "pad" (0), not `BYTE_0`.
+    let src_sel = [
+        fields.get("SRC0_SEL").unwrap_or(6) as u8,
+        fields.get("SRC1_SEL").unwrap_or(6) as u8,
+    ];
     let sext = code("SRC0_SEXT") as u8 | (code("SRC1_SEXT") as u8) << 1;
     let mut v = Valu {
         src,
@@ -1066,8 +1073,8 @@ fn sdwa_valu(instr: &Instr, sources: usize, compare: bool) -> Valu {
                 .then(|| register_text(Operand::Vcc, LANES))
         };
         v.sdwa = Some(Sdwa {
-            dst_sel: code("DST_SEL") as u8,
-            dst_unused: code("DST_UNUSED") as u8,
+            dst_sel: fields.get("DST_SEL").unwrap_or(6) as u8,
+            dst_unused: fields.get("DST_UNUSED").unwrap_or(0) as u8,
             src_sel,
             sext,
         });
@@ -1166,9 +1173,8 @@ fn vop3_valu(instr: &Instr) -> Valu {
         let field = VOP3_SOURCES[index];
         if index == 0 && name.starts_with("v_interp_") {
             let code = fields.get(field).unwrap_or(0);
-            let high = code >> 8 & 1 == 1;
-            src.push(attr_text((code & 0x3f) as u8, (code >> 6 & 3) as u8, high));
-            src0_high = high;
+            src.push(attr_text((code & 0x3f) as u8, (code >> 6 & 3) as u8));
+            src0_high = code >> 8 & 1 == 1;
         } else if index == 2 && carry_in {
             src.push(code_source_text(
                 fields.get(field).unwrap_or(0),
@@ -1572,13 +1578,24 @@ mod tests {
 
     #[test]
     fn scalar() {
-        // The first program is built in two statements: four adjacent 32-bit literals in one
-        // array are 32 hex digits, which `cargo xtask policy` reads as possible key material.
-        let mut words = vec![0xBF88_0001, 0xBF8C_0070];
-        words.push(0xBE80_03FF);
-        words.push(0x1234_5678);
+        // Built with the encoder: four adjacent 32-bit literal encodings in one array would be
+        // 32 hex digits, which `cargo xtask policy` reads as possible key material.
+        let mut program = encode(&built(
+            Opcode::SCbranchExecz,
+            Encoding::Sopp,
+            &[("SIMM16", 1)],
+        ));
+        program.extend(encode(&built(
+            Opcode::SWaitcnt,
+            Encoding::Sopp,
+            &[("SIMM16", 0x70)],
+        )));
+        let mut mov = Instr::new(Opcode::SMovB32, Encoding::Sop1InstLiteral);
+        assert!(mov.fields.set("SDST", 0));
+        assert!(mov.fields.set_literal(0x1234_5678));
+        program.extend(encode(&mov));
         assert_eq!(
-            texts(&words),
+            texts(&program),
             [
                 "s_cbranch_execz label_0008",
                 "s_waitcnt vmcnt(0) & lgkmcnt(0)",
@@ -1593,6 +1610,15 @@ mod tests {
         assert_eq!(
             one(&[0xF420_0144, 0x0400_0000]),
             "s_buffer_load_dword s5, s[8:11], s2"
+        );
+        // The read-only source codes 251-253 keep VIctory's `src_*` spelling.
+        assert_eq!(
+            disassemble(&built(
+                Opcode::SMovB32,
+                Encoding::Sop1,
+                &[("SDST", 0), ("SSRC0", 253)],
+            )),
+            "s_mov_b32 s0, src_scc"
         );
     }
 
@@ -1634,6 +1660,145 @@ mod tests {
         assert_eq!(
             one(&[0xCC20_0C01, 0x2C10_0702]),
             "v_fma_mix_f32 v1, -sel_hi(v2), s3, abs(v4)"
+        );
+        // VOP3 interpolation: the attribute's half-selection bit is the trailing `high`, once.
+        assert_eq!(
+            disassemble(&built(
+                Opcode::VInterpP2F16,
+                Encoding::Vop3,
+                &[("VDST", 1), ("SRC0", 0x141), ("SRC1", 258), ("SRC2", 259)],
+            )),
+            "v_interp_p2_f16 v1, v2, attr1.y, v3 high"
+        );
+    }
+
+    #[test]
+    fn sdwa_sources_and_destinations_are_named() {
+        // VOP1 SDWA with `S0` set: the source is the scalar code, sign-extended.
+        assert_eq!(
+            disassemble(&built(
+                Opcode::VMovB32,
+                Encoding::Vop1VopSdwa,
+                &[
+                    ("SRC0", 0xf9),
+                    ("VDST", 3),
+                    ("VSRC0", 1),
+                    ("S0", 1),
+                    ("SRC0_SEXT", 1),
+                    ("DST_SEL", 6),
+                    ("SRC0_SEL", 4),
+                    ("SRC1_SEL", 6),
+                ],
+            )),
+            "v_mov_b32 v3, sext(s1) src0_sel:WORD_0"
+        );
+        // VOP2 SDWA with `SD`/`SDST`: the carry-out is the SDST register, and the carry-in VCC
+        // follows the encoded sources.
+        assert_eq!(
+            disassemble(&built(
+                Opcode::VAddCoCiU32,
+                Encoding::Vop2VopSdwaSdstEnc,
+                &[
+                    ("SRC0", 0xf9),
+                    ("VDST", 3),
+                    ("VSRC0", 1),
+                    ("VSRC1", 2),
+                    ("SD", 1),
+                    ("SDST", 5),
+                    ("SRC0_SEL", 6),
+                    ("SRC1_SEL", 6),
+                ],
+            )),
+            "v_add_co_ci_u32 v3, s5, v1, v2, vcc"
+        );
+        // VOPC SDWA writes the compare result to `SDST` when `SD` is set, otherwise to the mask.
+        let compare = |sdst: u32, sd: u32| {
+            disassemble(&built(
+                Opcode::VCmpGtF32,
+                Encoding::VopcVopSdwaSdstEnc,
+                &[
+                    ("SRC0", 0xf9),
+                    ("VSRC0", 1),
+                    ("VSRC1", 2),
+                    ("SD", sd),
+                    ("SDST", sdst),
+                    ("SRC0_SEL", 6),
+                    ("SRC1_SEL", 6),
+                ],
+            ))
+        };
+        assert_eq!(compare(5, 1), "v_cmp_gt_f32 s[5:6], v1, v2");
+        assert_eq!(compare(0, 0), "v_cmp_gt_f32 vcc, v1, v2");
+    }
+
+    #[test]
+    fn vop3_sdst_is_the_carry_destination() {
+        assert_eq!(
+            disassemble(&built(
+                Opcode::VAddCoU32,
+                Encoding::Vop3SdstEnc,
+                &[("VDST", 2), ("SDST", 3), ("SRC0", 257), ("SRC1", 260)],
+            )),
+            "v_add_co_u32 v2, s[3:4], v1, v4"
+        );
+    }
+
+    #[test]
+    fn interpolation_operands_are_named() {
+        assert_eq!(
+            disassemble(&built(
+                Opcode::VInterpP1F32,
+                Encoding::Vintrp,
+                &[("VDST", 4), ("VSRC", 2), ("ATTR", 1), ("ATTRCHAN", 1)],
+            )),
+            "v_interp_p1_f32 v4, v2, attr1.y"
+        );
+        assert_eq!(
+            disassemble(&built(
+                Opcode::VInterpMovF32,
+                Encoding::Vintrp,
+                &[("VDST", 1), ("VSRC", 0), ("ATTR", 0), ("ATTRCHAN", 0)],
+            )),
+            "v_interp_mov_f32 v1, p10, attr0.x"
+        );
+    }
+
+    #[test]
+    fn scratch_takes_no_vgpr_address_with_an_sgpr_base() {
+        assert_eq!(
+            disassemble(&built(
+                Opcode::ScratchLoadDword,
+                Encoding::FlatScratch,
+                &[("VDST", 1), ("ADDR", 2), ("SADDR", 0)],
+            )),
+            "scratch_load_dword v1, off, s0"
+        );
+        assert_eq!(
+            disassemble(&built(
+                Opcode::ScratchLoadDword,
+                Encoding::FlatScratch,
+                &[("VDST", 1), ("ADDR", 2), ("SADDR", 125)],
+            )),
+            "scratch_load_dword v1, v2, null"
+        );
+    }
+
+    #[test]
+    fn mtbuf_names_its_format() {
+        assert_eq!(
+            disassemble(&built(
+                Opcode::TbufferLoadFormatXy,
+                Encoding::Mtbuf,
+                &[
+                    ("VDATA", 1),
+                    ("VADDR", 2),
+                    ("SRSRC", 1),
+                    ("SOFFSET", 0),
+                    ("OFFSET", 8),
+                    ("FORMAT", 22),
+                ],
+            )),
+            "tbuffer_load_format_xy v[1:2], v2, s[4:7], s0 offset:8 format:[BUF_FMT_32_FLOAT]"
         );
     }
 
