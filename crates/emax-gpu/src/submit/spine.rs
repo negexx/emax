@@ -139,6 +139,7 @@ impl Shared {
 /// or sooner when a fence event fires, so it can be up to one slice stale; it is a sync point
 /// for callers, not a per-query fence read.
 pub struct Spine {
+    device: ID3D12Device,
     recorder: Recorder,
     ledger: Arc<Ledger>,
     queues: Arc<Queues>,
@@ -214,6 +215,7 @@ impl Spine {
         };
 
         Ok(Self {
+            device: dev.device.clone(),
             recorder,
             ledger,
             queues,
@@ -230,6 +232,12 @@ impl Spine {
     /// The record workers every `Item::Lists` comes from.
     pub fn recorder(&self) -> &Recorder {
         &self.recorder
+    }
+
+    /// A COM clone of the device the spine's queues run on. The G1 latency workload creates the
+    /// buffers it copies through this; nothing on the title's path needs it.
+    pub(crate) fn device(&self) -> &ID3D12Device {
+        &self.device
     }
 
     /// The ledger the submit thread fills as submissions run.
