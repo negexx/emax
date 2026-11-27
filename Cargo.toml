@@ -13,9 +13,11 @@ publish = false
 [workspace.dependencies]
 emax-core = { path = "crates/emax-core" }
 emax-diag = { path = "crates/emax-diag" }
+emax-gpu = { path = "crates/emax-gpu" }
 emax-hle = { path = "crates/emax-hle" }
 emax-loader = { path = "crates/emax-loader" }
 emax-pe = { path = "crates/emax-pe" }
+emax-shader = { path = "crates/emax-shader" }
 insta = { version = "1", features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

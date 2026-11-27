@@ -1,0 +1,22 @@
+---
+source: crates/emax-shader/tests/ir_snapshots.rs
+expression: "ir::print(&f)"
+---
+function wave64 vgprs=256
+inputs:
+  %0 = exec_lo
+  %1 = exec_hi
+  %2 = v0
+block 0 pc=0 preds=[]
+  s_mov_b32 s0, 0 writes[s0=%3]
+  exit jump 1
+block 1 pc=1 preds=[0 1]
+  phi s0 %4 <- [%3 %8]
+  s_add_u32 s0, s0, 4 reads[s0=%4] writes[s0=%8 scc=%9]
+  s_cmp_lg_u32 s0, 8 reads[s0=%8] writes[scc=%10]
+  s_cbranch_scc1 label_0004 reads[scc=%10]
+  exit branch taken=1 not_taken=2
+block 2 pc=4 preds=[1]
+  v_mov_b32 v0, s0 reads[s0=%8] exec[exec_lo=%0 exec_hi=%1] preserved[v0=%2] writes[v0=%11]
+  s_endpgm
+  exit end

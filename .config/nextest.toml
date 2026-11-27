@@ -9,7 +9,7 @@ gpu = { max-threads = 1 }
 test_title = { max-threads = 1 }
 
 [[profile.default.overrides]]
-filter = 'package(emax-gpu)'
+filter = 'package(emax-gpu) | package(emax-shader-tests)'
 test-group = "gpu"
 slow-timeout = { period = "60s", terminate-after = 2 }
 

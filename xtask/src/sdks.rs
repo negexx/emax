@@ -3,7 +3,9 @@
 //! `xtask/sdk-pins.txt` holds one tab-separated record per SDK:
 //! `name  version  url  sha256  archive-path=>dest[;archive-path=>dest...]`.
 //! Each SDK lands in `target/sdks/<name>-<version>/` with only the listed members copied
-//! to their destinations; nothing is ever committed.
+//! to their destinations; nothing is ever committed. A pin of a single raw file names the
+//! download itself as `@download`, and several records with one name and version share
+//! the one directory (one record per file).
 
 use std::error::Error;
 use std::fs;
@@ -35,9 +37,13 @@ pub struct Pin {
     pub version: String,
     pub url: String,
     pub sha256: String,
-    /// `(path inside the archive, destination relative to the SDK directory)`.
+    /// `(path inside the archive, destination relative to the SDK directory)`. The member
+    /// `@download` names the downloaded file itself, which is not an archive.
     pub extract: Vec<(String, String)>,
 }
+
+/// Extract member standing for the download itself, for URLs that serve a single raw file.
+const DOWNLOAD_TOKEN: &str = "@download";
 
 impl Pin {
     fn dir_name(&self) -> String {
@@ -46,6 +52,11 @@ impl Pin {
 
     fn label(&self) -> String {
         format!("pin {} {}", self.name, self.version)
+    }
+
+    /// True when the pin is the download itself rather than an archive to unpack.
+    fn downloads_raw_file(&self) -> bool {
+        self.extract.len() == 1 && self.extract[0].0 == DOWNLOAD_TOKEN
     }
 
     /// Digest of the whole pin record: a changed hash, URL or extract list invalidates a built directory.
@@ -75,8 +86,29 @@ pub fn parse_pins(text: &str) -> std::result::Result<Vec<Pin>, String> {
             continue;
         }
         let pin = parse_pin(line).map_err(|reason| format!("line {}: {reason}", index + 1))?;
-        if pins.iter().any(|seen| seen.dir_name() == pin.dir_name()) {
-            return Err(format!("line {}: duplicate {}", index + 1, pin.label()));
+        let shares_a_directory = |seen: &&Pin| seen.dir_name() == pin.dir_name();
+        for seen in pins.iter().filter(shares_a_directory) {
+            // One directory is either one archive or one record per raw file; mixing the two
+            // would leave two downloads competing for one cache file.
+            if !seen.downloads_raw_file() || !pin.downloads_raw_file() {
+                return Err(format!(
+                    "line {}: {} shares a directory with an archive record; only `{DOWNLOAD_TOKEN}` records may share a name and version",
+                    index + 1,
+                    pin.label()
+                ));
+            }
+            if let Some((_, dest)) = pin.extract.iter().find(|(_, dest)| {
+                let folded = dest.to_ascii_lowercase();
+                seen.extract
+                    .iter()
+                    .any(|(_, other)| other.to_ascii_lowercase() == folded)
+            }) {
+                return Err(format!(
+                    "line {}: destination `{dest}` of {} is listed more than once",
+                    index + 1,
+                    pin.label()
+                ));
+            }
         }
         pins.push(pin);
     }
@@ -140,10 +172,28 @@ fn parse_extract(spec: &str) -> std::result::Result<Vec<(String, String)>, Strin
             let (member, dest) = entry
                 .split_once("=>")
                 .ok_or_else(|| format!("extract entry `{entry}` is not <archive path>=><dest>"))?;
-            check_relative(member, "archive path")?;
-            if member.starts_with('-') || member.contains(['*', '?', '[', ']']) {
+            if member == DOWNLOAD_TOKEN {
+                if spec.contains(';') {
+                    return Err(format!(
+                        "`{DOWNLOAD_TOKEN}` is the download itself and cannot be combined with archive members"
+                    ));
+                }
+            } else {
+                if member.contains(DOWNLOAD_TOKEN) {
+                    return Err(format!(
+                        "archive path `{member}` may not contain `{DOWNLOAD_TOKEN}`"
+                    ));
+                }
+                check_relative(member, "archive path")?;
+                if member.starts_with('-') || member.contains(['*', '?', '[', ']']) {
+                    return Err(format!(
+                        "archive path `{member}` may not be an option or a pattern"
+                    ));
+                }
+            }
+            if dest.contains(DOWNLOAD_TOKEN) {
                 return Err(format!(
-                    "archive path `{member}` may not be an option or a pattern"
+                    "destination `{dest}` may not contain `{DOWNLOAD_TOKEN}`"
                 ));
             }
             check_relative(dest, "destination")?;
@@ -180,34 +230,82 @@ pub fn fetch_all(root: &Path) -> Result<Vec<PathBuf>> {
     fetch_pins(&pins, &root.join(SDKS_DIR))
 }
 
+/// Records that share a name and version build one directory together, so a raw-file
+/// download and its siblings land as one SDK; every other pin is a group of one.
 pub fn fetch_pins(pins: &[Pin], sdks_dir: &Path) -> Result<Vec<PathBuf>> {
-    pins.iter().map(|pin| fetch_pin(pin, sdks_dir)).collect()
+    let mut groups: Vec<Vec<&Pin>> = Vec::new();
+    for pin in pins {
+        match groups
+            .iter_mut()
+            .find(|group| group[0].dir_name() == pin.dir_name())
+        {
+            Some(group) => group.push(pin),
+            None => groups.push(vec![pin]),
+        }
+    }
+    groups
+        .iter()
+        .map(|group| fetch_group(group, sdks_dir))
+        .collect()
 }
 
-fn fetch_pin(pin: &Pin, sdks_dir: &Path) -> Result<PathBuf> {
-    let dest = sdks_dir.join(pin.dir_name());
-    if is_complete(pin, &dest) {
+/// One record's digest for a single-record group, the joined digests otherwise, so any
+/// changed record rebuilds the shared directory.
+fn group_fingerprint(group: &[&Pin]) -> String {
+    match group {
+        [pin] => pin.fingerprint(),
+        _ => {
+            let records: Vec<String> = group.iter().map(|pin| pin.fingerprint()).collect();
+            sha256::hex(&sha256::digest(records.join("\n").as_bytes()))
+        }
+    }
+}
+
+/// Part of a cache or staging path, so records that share a directory get distinct names.
+/// The pinned digest is always 64 hex digits (`parse_pin` enforces it) and is stable when
+/// an unrelated field of the record changes; a record built by hand may still be shorter,
+/// so it is cut by `chars()` and zero-padded rather than sliced.
+fn short_tag(pin: &Pin) -> String {
+    let mut tag: String = pin.sha256.chars().take(16).collect();
+    tag.extend(std::iter::repeat_n('0', 16 - tag.len()));
+    tag
+}
+
+fn fetch_group(group: &[&Pin], sdks_dir: &Path) -> Result<PathBuf> {
+    let Some(&first) = group.first() else {
+        return Err("a pin group is never empty".into());
+    };
+    let dest = sdks_dir.join(first.dir_name());
+    if is_complete(group, &dest) {
         return Ok(dest);
     }
-    let _lock = PinLock::acquire(pin, sdks_dir)?;
+    let _lock = PinLock::acquire(first, sdks_dir)?;
     // Another process may have finished the job while this one waited for the lock.
-    if is_complete(pin, &dest) {
+    if is_complete(group, &dest) {
         return Ok(dest);
     }
-    let archive = archive_path(sdks_dir, pin);
-    if let Some(parent) = archive.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("{}: {}: {error}", pin.label(), parent.display()))?;
+    for pin in group {
+        let archive = archive_path(sdks_dir, group, pin);
+        if let Some(parent) = archive.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("{}: {}: {error}", pin.label(), parent.display()))?;
+        }
+        ensure_archive(pin, &archive)?;
     }
-    ensure_archive(pin, &archive)?;
-    extract(pin, &archive, sdks_dir, &dest)?;
+    extract(group, sdks_dir, &dest)?;
     Ok(dest)
 }
 
-fn archive_path(sdks_dir: &Path, pin: &Pin) -> PathBuf {
-    sdks_dir
-        .join(DOWNLOADS_DIR)
-        .join(format!("{}.archive", pin.dir_name()))
+/// The cached download for one record. A group of one keeps the documented
+/// `<name>-<version>.archive` name; records sharing a directory add their digest, so one
+/// record's download never stands in for another's.
+fn archive_path(sdks_dir: &Path, group: &[&Pin], pin: &Pin) -> PathBuf {
+    let name = if group.len() == 1 {
+        pin.dir_name()
+    } else {
+        format!("{}-{}", pin.dir_name(), short_tag(pin))
+    };
+    sdks_dir.join(DOWNLOADS_DIR).join(format!("{name}.archive"))
 }
 
 /// Holds `target/sdks/.lock-<name>-<version>` so two xtask runs never build the same
@@ -272,12 +370,16 @@ fn lock_is_stale(path: &Path) -> bool {
         .is_some_and(|age| age > LOCK_STALE_AFTER)
 }
 
-/// Complete means the marker holds the pin's fingerprint and every destination file exists.
-fn is_complete(pin: &Pin, dest: &Path) -> bool {
-    let fingerprint = pin.fingerprint();
+/// Complete means the marker holds the group's fingerprint and every destination exists.
+fn is_complete(group: &[&Pin], dest: &Path) -> bool {
+    let fingerprint = group_fingerprint(group);
     let marker_matches =
         fs::read_to_string(dest.join(MARKER)).is_ok_and(|marker| marker.trim() == fingerprint);
-    marker_matches && pin.extract.iter().all(|(_, rel)| dest.join(rel).is_file())
+    marker_matches
+        && group
+            .iter()
+            .flat_map(|pin| pin.extract.iter())
+            .all(|(_, rel)| dest.join(rel).is_file())
 }
 
 /// Streams the file through SHA-256, returning the hex digest and the byte count.
@@ -369,30 +471,81 @@ fn download(pin: &Pin, to: &Path) -> Result<()> {
     run_tool(command, pin, "curl.exe")
 }
 
-fn extract(pin: &Pin, archive: &Path, sdks_dir: &Path, dest: &Path) -> Result<()> {
-    let staging = sdks_dir.join(format!(".staging-{}", pin.dir_name()));
-    let partial = sdks_dir.join(format!("{}.partial", pin.dir_name()));
-    let built = build_directory(pin, archive, &staging, &partial).and_then(|()| {
+fn extract(group: &[&Pin], sdks_dir: &Path, dest: &Path) -> Result<()> {
+    let Some(&first) = group.first() else {
+        return Err("a pin group is never empty".into());
+    };
+    let staging = sdks_dir.join(format!(".staging-{}", first.dir_name()));
+    let partial = sdks_dir.join(format!("{}.partial", first.dir_name()));
+    let built = build_directory(group, sdks_dir, &staging, &partial).and_then(|()| {
         if dest.exists() {
             fs::remove_dir_all(dest)
-                .map_err(|error| format!("{}: {}: {error}", pin.label(), dest.display()))?;
+                .map_err(|error| format!("{}: {}: {error}", first.label(), dest.display()))?;
         }
         fs::rename(&partial, dest)
-            .map_err(|error| format!("{}: {}: {error}", pin.label(), dest.display()).into())
+            .map_err(|error| format!("{}: {}: {error}", first.label(), dest.display()).into())
     });
     let _ = fs::remove_dir_all(&staging);
     let _ = fs::remove_dir_all(&partial);
     built
 }
 
-fn build_directory(pin: &Pin, archive: &Path, staging: &Path, partial: &Path) -> Result<()> {
+fn build_directory(group: &[&Pin], sdks_dir: &Path, staging: &Path, partial: &Path) -> Result<()> {
+    let Some(&first) = group.first() else {
+        return Err("a pin group is never empty".into());
+    };
     for dir in [staging, partial] {
         let _ = fs::remove_dir_all(dir);
         fs::create_dir_all(dir)
-            .map_err(|error| format!("{}: {}: {error}", pin.label(), dir.display()))?;
+            .map_err(|error| format!("{}: {}: {error}", first.label(), dir.display()))?;
     }
+    for pin in group {
+        let archive = archive_path(sdks_dir, group, pin);
+        if pin.downloads_raw_file() {
+            copy_raw_download(pin, &archive, partial)?;
+        } else {
+            unpack_members(pin, &archive, staging, partial)?;
+        }
+    }
+    let marker = partial.join(MARKER);
+    fs::write(&marker, format!("{}\n", group_fingerprint(group)))
+        .map_err(|error| format!("{}: {}: {error}", first.label(), marker.display()))?;
+    Ok(())
+}
+
+/// A raw-file pin's download is already the member: copy it straight to its destination.
+fn copy_raw_download(pin: &Pin, from: &Path, partial: &Path) -> Result<()> {
+    let [(_, rel)] = pin.extract.as_slice() else {
+        return Err(format!(
+            "{}: a `{DOWNLOAD_TOKEN}` record lists exactly one destination",
+            pin.label()
+        )
+        .into());
+    };
+    let to = partial.join(rel);
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("{}: {}: {error}", pin.label(), parent.display()))?;
+    }
+    fs::copy(from, &to).map_err(|error| {
+        format!(
+            "{}: copying {} to {}: {error}",
+            pin.label(),
+            from.display(),
+            to.display()
+        )
+    })?;
+    Ok(())
+}
+
+fn unpack_members(pin: &Pin, archive: &Path, staging: &Path, partial: &Path) -> Result<()> {
+    // Every record of a group unpacks into its own staging tree, so members of two
+    // archives that share a path cannot overwrite each other.
+    let staging = staging.join(short_tag(pin));
+    fs::create_dir_all(&staging)
+        .map_err(|error| format!("{}: {}: {error}", pin.label(), staging.display()))?;
     let mut command = Command::new(system_tool("tar.exe"));
-    command.arg("-xf").arg(archive).arg("-C").arg(staging);
+    command.arg("-xf").arg(archive).arg("-C").arg(&staging);
     command.args(pin.extract.iter().map(|(member, _)| member));
     run_tool(command, pin, "tar.exe")?;
     for (member, rel) in &pin.extract {
@@ -419,9 +572,6 @@ fn build_directory(pin: &Pin, archive: &Path, staging: &Path, partial: &Path) ->
             )
         })?;
     }
-    let marker = partial.join(MARKER);
-    fs::write(&marker, format!("{}\n", pin.fingerprint()))
-        .map_err(|error| format!("{}: {}: {error}", pin.label(), marker.display()))?;
     Ok(())
 }
 
@@ -587,7 +737,7 @@ mod tests {
         let fx = fixture(&dir);
         let sdks = dir.join("sdks");
         fetch_pins(std::slice::from_ref(&fx.pin), &sdks).expect("first fetch");
-        let cached = archive_path(&sdks, &fx.pin);
+        let cached = archive_path(&sdks, &[&fx.pin], &fx.pin);
         fs::write(&cached, b"truncated").expect("corrupt the cached archive");
         fs::remove_dir_all(sdks.join("fx-1.0")).expect("remove the extracted directory");
         fetch_pins(&[fx.pin], &sdks).expect("corrupted archive is fetched again");
@@ -606,6 +756,89 @@ mod tests {
         fs::remove_file(sdks.join("fx-1.0").join("b.txt")).expect("delete an extracted file");
         fetch_pins(&[fx.pin], &sdks).expect("repair");
         assert!(sdks.join("fx-1.0").join("b.txt").is_file());
+    }
+
+    /// A pin for one raw file: no archive to unpack, the download is the member.
+    fn raw_pin(name: &str, version: &str, source: &Path, dest: &str) -> Pin {
+        let bytes = fs::read(source).expect("read the raw file");
+        Pin {
+            name: name.to_owned(),
+            version: version.to_owned(),
+            url: file_url(source),
+            sha256: sha256::hex(&sha256::digest(&bytes)),
+            extract: vec![("@download".to_owned(), dest.to_owned())],
+        }
+    }
+
+    #[test]
+    fn the_download_token_extracts_the_raw_file() {
+        let dir = TempDir::new("sdks-download-token");
+        let raw = dir.join("gfx10_asm_sop.s");
+        let text = "s_add_u32 s0, s1, s2 // GFX10: encoding: [0x00,0x00,0x00,0x00]\n";
+        fs::write(&raw, text).expect("write the raw file");
+        let pin = raw_pin("mc", "1", &raw, "mc/gfx10_asm_sop.s");
+        let flat = raw_pin("mc", "2", &raw, "x.txt");
+        let sdks = dir.join("sdks");
+        fetch_pins(&[flat, pin], &sdks).expect("a raw file is copied, not unpacked");
+        assert_eq!(
+            fs::read_to_string(sdks.join("mc-2").join("x.txt")).expect("a flat destination"),
+            text
+        );
+        let landed = sdks.join("mc-1").join("mc").join("gfx10_asm_sop.s");
+        assert_eq!(
+            fs::read_to_string(&landed).expect("the raw file lands at its destination"),
+            text
+        );
+        assert!(
+            !sdks.join("mc-1").join("gfx10_asm_sop.s").exists(),
+            "the raw file is not also copied under its archive name"
+        );
+    }
+
+    #[test]
+    fn raw_pins_sharing_a_directory_land_together() {
+        let dir = TempDir::new("sdks-shared-directory");
+        let mut pins = Vec::new();
+        for name in ["a.s", "b.s"] {
+            let raw = dir.join(name);
+            fs::write(
+                &raw,
+                format!("{name} // GFX10: encoding: [0x00,0x00,0x00,0x00]\n"),
+            )
+            .expect("write the raw file");
+            pins.push(raw_pin("mc", "7", &raw, &format!("mc/{name}")));
+        }
+        let sdks = dir.join("sdks");
+        let dirs = fetch_pins(&pins, &sdks).expect("both records build one directory");
+        assert_eq!(dirs, vec![sdks.join("mc-7")]);
+        for name in ["a.s", "b.s"] {
+            assert!(
+                sdks.join("mc-7").join("mc").join(name).is_file(),
+                "{name} is missing"
+            );
+        }
+        fs::remove_file(dir.join("a.s")).expect("remove the source so a download would fail");
+        fetch_pins(&pins, &sdks).expect("a second fetch needs no network");
+    }
+
+    #[test]
+    fn repairing_a_shared_directory_uses_the_cached_downloads() {
+        let dir = TempDir::new("sdks-shared-repair");
+        let mut pins = Vec::new();
+        for name in ["a.s", "b.s"] {
+            let raw = dir.join(name);
+            fs::write(&raw, format!("{name}\n")).expect("write the raw file");
+            pins.push(raw_pin("mc", "9", &raw, &format!("mc/{name}")));
+        }
+        let sdks = dir.join("sdks");
+        fetch_pins(&pins, &sdks).expect("first fetch");
+        fs::remove_dir_all(sdks.join("mc-9").join("mc")).expect("lose a file");
+        for pin in &pins {
+            fs::remove_file(pin.url.trim_start_matches("file:///")).expect("remove the source");
+        }
+        fetch_pins(&pins, &sdks).expect("a repair reuses the cached downloads");
+        assert!(sdks.join("mc-9").join("mc").join("a.s").is_file());
+        assert!(sdks.join("mc-9").join("mc").join("b.s").is_file());
     }
 
     #[test]
@@ -645,7 +878,7 @@ mod tests {
                 .expect("fetch thread did not panic")
                 .expect("both callers succeed");
         }
-        let cached = fs::read(archive_path(&sdks, &fx.pin)).expect("cached archive");
+        let cached = fs::read(archive_path(&sdks, &[&fx.pin], &fx.pin)).expect("cached archive");
         assert_eq!(sha256::hex(&sha256::digest(&cached)), fx.pin.sha256);
         assert_eq!(
             fs::read_to_string(sdks.join("fx-1.0").join("b.txt")).expect("b.txt"),
@@ -908,6 +1141,53 @@ mod tests {
     }
 
     #[test]
+    fn the_download_token_is_rejected_inside_paths() {
+        let hash = good_hash();
+        for spec in ["a/@download=>x", "@download/a=>x", "inner/@download=>x"] {
+            let mut fields = good_fields(&hash);
+            fields[4] = spec;
+            let error = parse_pins(&pin_line(fields)).expect_err("@download is not a path member");
+            assert!(error.contains("@download"), "{error}");
+        }
+        let mut fields = good_fields(&hash);
+        fields[4] = "inner/a.txt=>@download";
+        let error = parse_pins(&pin_line(fields)).expect_err("@download is not a destination");
+        assert!(error.contains("@download"), "{error}");
+    }
+
+    #[test]
+    fn the_download_token_cannot_be_combined_with_archive_members() {
+        let hash = good_hash();
+        let mut fields = good_fields(&hash);
+        fields[4] = "@download=>a.txt;inner/b.txt=>b.txt";
+        let error = parse_pins(&pin_line(fields)).expect_err("a raw file has no archive members");
+        assert!(error.contains("@download"), "{error}");
+    }
+
+    #[test]
+    fn pins_parse_rejects_a_destination_listed_by_two_records_of_one_sdk() {
+        let hash = good_hash();
+        let first = pin_line([
+            "mc",
+            "tag",
+            "https://example.com/a.s",
+            &hash,
+            "@download=>mc/x.s",
+        ]);
+        let second = pin_line([
+            "mc",
+            "tag",
+            "https://example.com/b.s",
+            &hash,
+            "@download=>MC/X.S",
+        ]);
+        let error =
+            parse_pins(&format!("{first}\n{second}\n")).expect_err("both records write x.s");
+        assert!(error.contains("line 2"), "{error}");
+        assert!(error.contains("x.s") || error.contains("X.S"), "{error}");
+    }
+
+    #[test]
     fn pins_parse_names_the_offending_line() {
         let hash = good_hash();
         let text = format!(
@@ -956,11 +1236,66 @@ broken line
                     "hlsl/ags_shader_intrinsics_dx12.hlsl",
                 ][..],
             ),
+            ("amd-isa", &["rdna2.xml"][..]),
         ] {
             let got = destinations(name);
             for dest in required {
                 assert!(got.iter().any(|g| g == dest), "{name} must extract {dest}");
             }
         }
+    }
+
+    #[test]
+    fn committed_llvm_mc_pins_share_one_directory_of_gfx10_sources() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let pins = load_pins(&root.join("xtask").join("sdk-pins.txt")).expect("committed pins");
+        let mc: Vec<&Pin> = pins
+            .iter()
+            .filter(|pin| pin.name == "llvm-mc-amdgpu")
+            .collect();
+        assert!(!mc.is_empty(), "the LLVM MC tests must be pinned");
+        let version = &mc[0].version;
+        assert!(
+            version.starts_with("llvmorg-"),
+            "the version label is the LLVM release tag: {version}"
+        );
+        for pin in &mc {
+            assert_eq!(&pin.version, version, "every record shares one tag");
+            assert!(
+                pin.downloads_raw_file(),
+                "{} is one raw file, pinned with @download",
+                pin.url
+            );
+            let (_, dest) = &pin.extract[0];
+            assert!(
+                dest.starts_with("mc/") && dest.ends_with(".s"),
+                "destination `{dest}` must be mc/<file>.s"
+            );
+            assert!(
+                pin.url.ends_with(dest.trim_start_matches("mc/")),
+                "{} and `{dest}` must name the same file",
+                pin.url
+            );
+        }
+    }
+
+    #[test]
+    fn committed_amd_isa_pin_is_the_unversioned_gpuopen_archive() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let pins = load_pins(&root.join("xtask").join("sdk-pins.txt")).expect("committed pins");
+        let pin = pins
+            .iter()
+            .find(|pin| pin.name == "amd-isa")
+            .expect("the AMD ISA XML is pinned");
+        assert_eq!(pin.version, "2026-08");
+        assert_eq!(
+            pin.url, "https://gpuopen.com/download/machine-readable-isa/latest/",
+            "the download URL is unversioned and the SHA-256 is the trust anchor"
+        );
+        assert_eq!(pin.sha256.len(), 64);
+        assert!(
+            !pin.downloads_raw_file(),
+            "the RDNA2 XML is a member of AMD's zip"
+        );
     }
 }

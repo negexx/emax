@@ -3,6 +3,7 @@
 
 mod allow;
 mod files;
+mod gen_isa;
 mod gen_test_title;
 mod json;
 mod policy;
@@ -11,6 +12,7 @@ mod sdks;
 mod sha256;
 #[cfg(test)]
 mod testdir;
+mod xml;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -24,11 +26,12 @@ fn main() -> ExitCode {
 fn run(args: &[String], root: &Path) -> u8 {
     match args.first().map(String::as_str) {
         Some("policy") => run_policy(root),
+        Some("gen-isa") => run_gen_isa(root, &args[1..]),
         Some("gen-test-title") => run_gen_test_title(root),
         Some("fetch-sdks") => run_fetch_sdks(root),
         Some("probe") => probe::run(root, &args[1..]),
         _ => {
-            eprintln!("usage: cargo xtask <policy|gen-test-title|fetch-sdks|probe>");
+            eprintln!("usage: cargo xtask <policy|gen-isa|gen-test-title|fetch-sdks|probe>");
             2
         }
     }
@@ -46,6 +49,40 @@ fn run_policy(root: &Path) -> u8 {
         Err(error) => {
             eprintln!("policy: {error}");
             2
+        }
+    }
+}
+
+/// Runs `gen-isa` and returns the exit code: 0 when the file was written or already matches,
+/// 1 when `--check` found it stale or the XML could not be read, 2 for a bad `--check` flag.
+fn run_gen_isa(root: &Path, args: &[String]) -> u8 {
+    let check = match args {
+        [] => false,
+        [flag] if flag == "--check" => true,
+        _ => {
+            eprintln!("usage: cargo xtask gen-isa [--check]");
+            return 2;
+        }
+    };
+    match gen_isa::run(root, check) {
+        Ok(gen_isa::Outcome::Written(path)) => {
+            println!("{}", path.display());
+            0
+        }
+        Ok(gen_isa::Outcome::Unchanged(path)) => {
+            println!("{}", path.display());
+            0
+        }
+        Ok(gen_isa::Outcome::Stale(path)) => {
+            eprintln!(
+                "gen-isa: {} is stale; run `cargo xtask gen-isa` and commit the result",
+                path.display()
+            );
+            1
+        }
+        Err(error) => {
+            eprintln!("gen-isa: {error}");
+            1
         }
     }
 }
@@ -140,5 +177,21 @@ mod tests {
         )
         .expect("write allowlist");
         assert_eq!(run(&args(&["policy"]), &dir), 2);
+    }
+
+    #[test]
+    fn gen_isa_rejects_an_unknown_flag_with_exit_2() {
+        let dir = TempDir::new("main-gen-isa-flag");
+        assert_eq!(run(&args(&["gen-isa", "--write"]), &dir), 2);
+        assert_eq!(run(&args(&["gen-isa", "--check", "extra"]), &dir), 2);
+    }
+
+    #[test]
+    fn gen_isa_check_exits_1_for_a_stale_file_and_0_once_current() {
+        let dir = TempDir::new("main-gen-isa-stale");
+        crate::gen_isa::fixture_root(&dir);
+        assert_eq!(run(&args(&["gen-isa", "--check"]), &dir), 1);
+        assert_eq!(run(&args(&["gen-isa"]), &dir), 0);
+        assert_eq!(run(&args(&["gen-isa", "--check"]), &dir), 0);
     }
 }

@@ -58,9 +58,13 @@ jobs:
         shell: pwsh
         run: cargo build -p emax-gpu --examples
 
+      # The LLVM MC test needs the pinned AMD ISA XML and MC files, which are fetched later in
+      # this job. On a cold cache it would take its pin-absent skip here, and this step runs with
+      # `CI` set (where the test fails instead of skipping), so it is excluded and enforced by the
+      # dedicated step after `fetch-sdks`. The xtask pin-file test stays: it needs no download.
       - name: Test (nextest on WARP)
         shell: pwsh
-        run: cargo nextest run --workspace --profile ci
+        run: cargo nextest run --workspace --profile ci -E 'not (package(emax-shader) and test(/llvm_mc/))'
 
       - name: Test title (nextest)
         shell: pwsh
@@ -101,6 +105,41 @@ jobs:
         with:
           path: target/sdks/.downloads
           key: sdks-${{ hashFiles('xtask/sdk-pins.txt') }}
+
+      # The decoder in crates/emax-shader/src/generated/ is generated from the pinned AMD ISA XML
+      # and committed, so this gate fails when the two drift. It follows the cache because it needs
+      # the extracted XML, and this is the first point in the job where a cache hit makes
+      # `fetch-sdks` a re-extract rather than a download. The probe step below would fetch the same
+      # archives later anyway, so a cold cache downloads nothing extra.
+      - name: Fetch SDKs
+        shell: pwsh
+        run: cargo xtask fetch-sdks
+
+      # The LLVM MC check lines and the RDNA2 XML both live under target/sdks/ after
+      # `fetch-sdks`, so the general WARP step above excludes this test and the gate is enforced
+      # here, where the pin exists and `CI` makes a missing pin a failure.
+      - name: Decoder vs LLVM MC
+        shell: pwsh
+        run: cargo nextest run -p emax-shader -E 'test(/llvm_mc/)' --profile ci
+
+      # The oracle modules are `#![cfg(feature = "shader-oracle")]`, so the workspace clippy
+      # step never compiles them. Lint the feature here, after the fetch that supplies DXC.
+      - name: Clippy (shader oracle)
+        shell: pwsh
+        run: cargo clippy -p emax-shader-tests --all-targets --features shader-oracle -- -D warnings
+
+      - name: Generated decoder is current
+        shell: pwsh
+        run: cargo xtask gen-isa --check
+
+      # ADR 0005: the HLSL oracle and the dxil.dll validator are test-only, behind the
+      # `shader-oracle` feature of crates/emax-shader-tests. This step follows the cache
+      # restore and `fetch-sdks` above, which put the pinned DXC in target/sdks/; the general
+      # WARP test step runs before any SDK is fetched, so the oracle cannot run there.
+      - name: Shader oracle tests (WARP)
+        shell: pwsh
+        timeout-minutes: 20
+        run: cargo nextest run -p emax-shader-tests --features shader-oracle --profile ci
 
       - name: Probes (WARP, CI gate)
         shell: pwsh

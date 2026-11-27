@@ -110,6 +110,20 @@ version = "0.0.0"
 [[package]]
 name = "emax-shader"
 version = "0.0.0"
+dependencies = [
+ "insta",
+]
+
+[[package]]
+name = "emax-shader-tests"
+version = "0.0.0"
+dependencies = [
+ "emax-core",
+ "emax-gpu",
+ "emax-shader",
+ "insta",
+ "windows",
+]
 
 [[package]]
 name = "encode_unicode"
