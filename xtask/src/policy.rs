@@ -1727,13 +1727,15 @@ mod tests {
 
     #[test]
     fn depending_on_emax_shader_tests_is_a_finding() {
-        assert_eq!(
-            kinds(
-                "crates/emax-gpu/Cargo.toml",
-                b"[dev-dependencies]\nemax-shader-tests = { path = \"../emax-shader-tests\" }\n"
-            ),
-            vec![FindingKind::DependsOnShaderTests]
-        );
+        for table in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            let manifest =
+                format!("[{table}]\nemax-shader-tests = {{ path = \"../emax-shader-tests\" }}\n");
+            assert_eq!(
+                kinds("crates/emax-gpu/Cargo.toml", manifest.as_bytes()),
+                vec![FindingKind::DependsOnShaderTests],
+                "a {table} entry"
+            );
+        }
     }
 
     #[test]
