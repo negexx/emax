@@ -1,4 +1,4 @@
-// Ported from VIctory (github.com/fxceless/victory-fork, GPL-3.0-or-later), crates/victory-shader/src/emit/bitcode/opt.rs @ 4c60466140f4. Changes: selection by a named `OptProfile` instead of a pass bitmask or environment variable, fast-math and the wide-load switch are not offered, and a module the builders could not produce is left unchanged instead of panicking.
+// Ported from VIctory (github.com/fxceless/victory-fork, GPL-3.0-or-later), crates/victory-shader/src/emit/bitcode/opt.rs @ 4c60466140f4. Changes: selection by a named `OptProfile` instead of a pass bitmask or environment variable, fast-math and the wide-load switch are not offered, the SFI0 usage scan is exposed to the lowering, and a module the builders could not produce is left unchanged instead of panicking.
 
 //! Clean-up of a finished module before it is written: the lowering emits one instruction after
 //! another as the console code names them, and nothing stands between it and the driver's
@@ -174,6 +174,11 @@ enum Effect {
 
 fn effect(f: &Func) -> Effect {
     let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
+    // A barrier has an effect even though its name is in the wave family: nothing may move
+    // across it, and LOADS/REUSE must not treat it as a lane read or a duplicate.
+    if name.starts_with("waveBarrier") {
+        return Effect::Writes;
+    }
     match f.attr {
         Some(Attr::ReadNone) => Effect::Pure,
         // A shader cannot write a constant buffer or resize a resource.
@@ -189,6 +194,94 @@ fn effect(f: &Func) -> Effect {
         _ if name.starts_with("wave") || name.starts_with("quad") => Effect::Lanes,
         _ => Effect::Writes,
     }
+}
+
+/// What the instructions a module writes use, of the features a shader declares by flag (the
+/// validator's "flags must match usage").
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    /// A wave or quad operation.
+    pub wave_ops: bool,
+    /// A 64-bit integer, as a result or an operand.
+    pub int64: bool,
+    /// A typed load of several components from a UAV.
+    pub typed_uav_loads: bool,
+    /// A handle from the view heap.
+    pub heap_views: bool,
+    /// A handle from the sampler heap.
+    pub heap_samplers: bool,
+    /// A 64-bit atomic.
+    pub atomic64: bool,
+}
+
+/// The features `m` uses over the blocks reached from the entry. Task 9 maps these fields to the
+/// `SFI0` bits it passes in [`ContainerMeta::features`](super::ContainerMeta); the validator
+/// rejects a shader whose declared flags do not match its instructions.
+pub fn usage(m: &Module) -> Usage {
+    let mut u = Usage::default();
+    let reached = m.reached();
+    let wide = |ty: Ty| matches!(m.types.get(ty.0 as usize), Some(TypeDef::Int(64)));
+    // The first field of a handle's annotation: its kind, with the UAV bit; the second: the
+    // component type and count.
+    let annotation = |h: V| -> Option<(i64, i64)> {
+        let V::Inst(a) = h else { return None };
+        let Op::Call(f, args) = m.insts.get(a as usize).map(|inst| &inst.op)? else {
+            return None;
+        };
+        if m.funcs.get(*f as usize)?.name != "dx.op.annotateHandle" {
+            return None;
+        }
+        let V::Const(props) = *args.get(2)? else {
+            return None;
+        };
+        let Const::Aggregate(fields) = &m.consts.get(props as usize)?.1 else {
+            return None;
+        };
+        match (
+            &m.consts.get(*fields.first()? as usize)?.1,
+            &m.consts.get(*fields.get(1)? as usize)?.1,
+        ) {
+            (Const::Int(kind), Const::Int(components)) => Some((*kind, *components)),
+            _ => None,
+        }
+    };
+    for (b, blk) in m.blocks.iter().enumerate() {
+        if !reached[b] {
+            continue;
+        }
+        for &i in blk.phis.iter().chain(&blk.body) {
+            let Some(inst) = m.insts.get(i as usize) else {
+                continue;
+            };
+            u.int64 |= wide(inst.ty);
+            for_each_operand(&inst.op, |v| {
+                u.int64 |= m.type_of(v).is_ok_and(wide);
+            });
+            let Op::Call(f, args) = &inst.op else {
+                continue;
+            };
+            let name = m.funcs.get(*f as usize).map_or("", |f| f.name.as_str());
+            let name = name.strip_prefix("dx.op.").unwrap_or(name);
+            if name.starts_with("wave") || name.starts_with("quad") {
+                u.wave_ops = true;
+            } else if name == "createHandleFromHeap" {
+                match args.get(2).and_then(|&s| m.int_k(s)) {
+                    Some((_, 0)) => u.heap_views = true,
+                    _ => u.heap_samplers = true,
+                }
+            } else if name.starts_with("atomic") && name.ends_with(".i64") {
+                u.atomic64 = true;
+            } else if name.starts_with("textureLoad") || name.starts_with("bufferLoad") {
+                u.typed_uav_loads |=
+                    args.get(1)
+                        .and_then(|&h| annotation(h))
+                        .is_none_or(|(kind, components)| {
+                            kind & 0x1000 != 0 && components >> 8 & 0xff > 1
+                        });
+            }
+        }
+    }
+    u
 }
 
 /// What makes two instructions without an effect the same value.
@@ -323,25 +416,6 @@ impl Module {
     /// Per function: what a call of it does.
     fn effects(&self) -> Vec<Effect> {
         self.funcs.iter().map(effect).collect()
-    }
-
-    /// The blocks reached from the entry.
-    fn reached(&self) -> Vec<bool> {
-        let mut seen = vec![false; self.blocks.len()];
-        if self.blocks.is_empty() {
-            return seen;
-        }
-        let mut stack = vec![0usize];
-        seen[0] = true;
-        while let Some(b) = stack.pop() {
-            for &s in successors(self.blocks[b].term).iter() {
-                if !seen[s] {
-                    seen[s] = true;
-                    stack.push(s);
-                }
-            }
-        }
-        seen
     }
 
     fn dominator_tree(&self) -> Tree {
@@ -582,7 +656,14 @@ impl Module {
                 if let (Some((bits, x)), Some((_, y))) = (self.int_k(a), self.int_k(b)) {
                     return Some(self.bool(holds(x, y, bits)));
                 }
-                if a == b {
+                // A same-value comparison folds, except an undefined value: `undef` need not
+                // equal itself (the fuzz interpreter reads it as zero, which would agree on a
+                // wrong answer).
+                let undef = |v: V| {
+                    matches!(v, V::Const(i)
+                        if matches!(self.consts.get(i as usize).map(|c| &c.1), Some(Const::Undef)))
+                };
+                if a == b && !undef(a) {
                     return Some(self.bool(holds(0, 0, 32)));
                 }
                 // A bit widened and tested again is the bit.
@@ -796,7 +877,9 @@ impl Module {
         // The reads of the block being walked since its last store.
         let mut read: HashMap<Key, V> = HashMap::new();
         let mut facts = Facts::default();
-        let (yes, no) = (self.bool(true), self.bool(false));
+        // The constants a fact stands for: only FACTS ever learns one, so only FACTS needs them
+        // interned.
+        let yn = (passes & FACTS != 0).then(|| (self.bool(true), self.bool(false)));
         enum Step {
             Enter(usize),
             Leave(Vec<Key>, Learned),
@@ -829,10 +912,10 @@ impl Module {
             {
                 self.learn(resolve(&repl, c), b == t, &mut facts, &mut learned, 8);
             }
-            let known_bit = |facts: &Facts, v: V| match facts.bits.get(&v) {
-                Some(true) => yes,
-                Some(false) => no,
-                None => v,
+            let known_bit = |facts: &Facts, v: V| match (facts.bits.get(&v), yn) {
+                (Some(true), Some((yes, _))) => yes,
+                (Some(false), Some((_, no))) => no,
+                _ => v,
             };
             read.clear();
             // Two joins of the same values from the same blocks are one.
@@ -875,6 +958,7 @@ impl Module {
                 });
                 if let Op::Cmp(p, x, y) = self.insts[i as usize].op
                     && let Some(&holds) = facts.compares.get(&(p, x, y))
+                    && let Some((yes, no)) = yn
                 {
                     repl[i as usize] = Some(if holds { yes } else { no });
                     changed = true;
@@ -1231,9 +1315,8 @@ mod tests {
 
     // The tests in this module are reused from VIctory (github.com/fxceless/victory-fork,
     // GPL-3.0-or-later), crates/victory-shader/src/emit/bitcode/opt.rs @ 4c60466140f4, except
-    // `the_none_profile_leaves_the_module_alone` and `the_safe_profile_runs_every_module_pass`.
-    // Every expected value is computed in the test or hand-derived in a comment; none was
-    // captured from the console SDK's compiler.
+    // the tests whose first comment marks them as emax's. Every expected value is computed in
+    // the test or hand-derived in a comment; none was captured from the console SDK's compiler.
 
     /// `main` with one block and a function of each kind of effect.
     struct Kit {
@@ -1607,7 +1690,6 @@ mod tests {
         let three = m.i32(3);
         let d = m.call(b, reads, vec![three, three]).expect("a read");
         let d = m.cmp(b, pred::NE, d, three).expect("a compare");
-        let both = m.bin(b, Bin::And, c, d).expect("an and");
         // Behind the branch: the condition again (a guard), its opposite comparison, and a
         // guarded write.
         let guard = m.bin(then, Bin::And, c, d).expect("an and");
@@ -1629,7 +1711,6 @@ mod tests {
         assert!(matches!(m.insts[sel as usize].op, Op::Select(g, a, z) if (g, a, z) == (d, x, y)));
         assert_eq!(stores(&m, other), [[y, y]]);
         assert_eq!(body(&m, join), 2);
-        let _ = both;
         write_bitcode(&m).expect("the module writes");
 
         // Both terms of an `and` that held hold behind it.
@@ -1672,9 +1753,7 @@ mod tests {
     fn a_branch_on_a_constant_goes_one_way() {
         // VIctory opt.rs @ 4c60466140f4; the expectation is structural.
         let Diamond {
-            k: Kit {
-                mut m, b, writes, ..
-            },
+            k: Kit { mut m, writes, .. },
             x,
             y,
             c,
@@ -1709,7 +1788,6 @@ mod tests {
             panic!("a phi")
         };
         assert_eq!(incoming, &vec![(x, meet), (y, other)]);
-        let _ = b;
         write_bitcode(&m).expect("the module writes");
     }
 
@@ -1755,20 +1833,17 @@ mod tests {
         let under = m.call(then, cb, vec![one, one]).expect("a load");
         m.call(then, writes, vec![under, under]).expect("a store");
         m.optimise_passes(REUSE | LOADS);
-        let stores = stores(&m, b);
-        assert_eq!(stores[0], [x, y], "the second read is the first");
-        let V::Inst(sum) = stores[1][0] else {
+        let stored = stores(&m, b);
+        assert_eq!(stored[0], [x, y], "the second read is the first");
+        let V::Inst(sum) = stored[1][0] else {
             panic!("an add")
         };
         assert!(
             matches!(m.insts[sum as usize].op, Op::Bin(Bin::Add, a, z) if a == after && z == after),
             "read again after the store, once"
         );
-        assert_eq!(stores[2], [top, top]);
-        assert_eq!(
-            super::tests::stores(&m, then),
-            [vec![below, below], vec![top, top]]
-        );
+        assert_eq!(stored[2], [top, top]);
+        assert_eq!(stores(&m, then), [vec![below, below], vec![top, top]]);
         write_bitcode(&m).expect("the module writes");
     }
 
@@ -2349,7 +2424,12 @@ mod tests {
                 SAFE,
             ] {
                 let mut m = random_program(seed);
-                m.optimise_passes(passes);
+                if passes == SAFE {
+                    // The public entry point, so the profile itself is what the fuzz proves.
+                    optimise(&mut m, OptProfile::Safe);
+                } else {
+                    m.optimise_passes(passes);
+                }
                 for (i, want) in inputs.iter().zip(&expected) {
                     assert_eq!(&run(&m, i), want, "seed {seed}, passes {passes}");
                 }
@@ -2379,14 +2459,275 @@ mod tests {
 
     #[test]
     fn the_safe_profile_runs_every_module_pass() {
-        // emax's test: the profile default is the safe set, per the spec.
+        // emax's test: the profile default is the safe set, and each module pass has work to do
+        // that only that pass does.
         assert_eq!(OptProfile::default(), OptProfile::Safe);
+        let add_zero = |m: &Module| {
+            body_count(
+                m,
+                |m, op| matches!(op, Op::Bin(Bin::Add, _, v) if m.int_value(*v) == Some(0)),
+            )
+        };
+        let pure_calls = |m: &Module| {
+            body_count(
+                m,
+                |m, op| matches!(op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.binary.i32"),
+            )
+        };
+        let selects = |m: &Module| body_count(m, |_, op| matches!(op, Op::Select(..)));
+        let reads = |m: &Module| {
+            body_count(
+                m,
+                |m, op| matches!(op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.bufferLoad.i32"),
+            )
+        };
+
+        let plain = one_of_each();
+        assert_eq!(add_zero(&plain), 1);
+        assert_eq!(pure_calls(&plain), 2);
+        assert_eq!(selects(&plain), 1);
+        assert_eq!(reads(&plain), 2);
+
+        let mut m = one_of_each();
+        optimise(&mut m, OptProfile::Safe);
+        assert_eq!(add_zero(&m), 0, "FOLD: x + 0 is x");
+        assert_eq!(pure_calls(&m), 1, "REUSE: the duplicate call is the first");
+        assert_eq!(selects(&m), 0, "FACTS: the guard is the branch's condition");
+        assert_eq!(reads(&m), 1, "LOADS: the repeated read is the first");
+        write_bitcode(&m).expect("the module writes");
+    }
+
+    /// A module with one instruction for each module pass: a fold, a duplicate pure call, a
+    /// guarded select behind its branch, and a repeated read.
+    fn one_of_each() -> Module {
+        let Kit {
+            mut m,
+            b,
+            pure,
+            reads,
+            writes,
+        } = kit();
+        let (zero, one, two) = (m.i32(0), m.i32(1), m.i32(2));
+        let x = m.call(b, pure, vec![one, two]).expect("a call");
+        // REUSE: the same pure call again.
+        let duplicate = m.call(b, pure, vec![one, two]).expect("a call");
+        // FOLD: x + 0.
+        let folded = m.bin(b, Bin::Add, x, zero).expect("an add");
+        // LOADS: the same read again, with no store between.
+        let first = m.call(b, reads, vec![one, one]).expect("a read");
+        let again = m.call(b, reads, vec![one, one]).expect("a read");
+        let cond = m.cmp(b, pred::IULT, x, first).expect("a compare");
+        // FACTS: behind the branch on `cond`, the same condition guards a write.
+        let (then, other, join) = (m.new_block(), m.new_block(), m.new_block());
+        m.terminate(b, Term::CondBr(cond, then, other))
+            .expect("a branch");
+        let guarded = m.select(then, cond, folded, duplicate).expect("a select");
+        m.call(then, writes, vec![guarded, duplicate])
+            .expect("a store");
+        m.terminate(then, Term::Br(join)).expect("a branch");
+        m.call(other, writes, vec![first, again]).expect("a store");
+        m.terminate(other, Term::Br(join)).expect("a branch");
+        m.call(join, writes, vec![x, folded]).expect("a store");
+        m.terminate(join, Term::Ret).expect("a return");
+        m
+    }
+
+    /// The instructions in blocks, by `f` (the writer's body and live phis, coarsely).
+    fn body_count(m: &Module, f: impl Fn(&Module, &Op) -> bool) -> usize {
+        m.blocks
+            .iter()
+            .flat_map(|b| b.phis.iter().chain(&b.body))
+            .filter_map(|&i| m.insts.get(i as usize))
+            .filter(|inst| f(m, &inst.op))
+            .count()
+    }
+
+    #[test]
+    fn a_module_with_an_index_out_of_range_is_left_unchanged() {
+        // emax's test: the builders cannot make this module; the guard must return instead of
+        // indexing past the end (without it, merge or drop_dead panics).
         let Kit { mut m, b, pure, .. } = kit();
         let one = m.i32(1);
         m.call(b, pure, vec![one, one]).expect("a call");
         m.terminate(b, Term::Ret).expect("a return");
+        let insts = m.insts.len();
+        m.blocks[b].body.push(insts as u32);
+        let malformed = m.blocks[b].body.clone();
+        assert!(
+            !m.consistent(),
+            "the body names an instruction past the end"
+        );
         optimise(&mut m, OptProfile::Safe);
-        assert_eq!(body(&m, b), 0, "the unread pure call is dead");
-        write_bitcode(&m).expect("the module writes");
+        assert_eq!(m.blocks[b].body, malformed);
+        assert_eq!(m.insts.len(), insts);
+
+        // A branch past the last block is malformed too.
+        let Kit { mut m, b, pure, .. } = kit();
+        let one = m.i32(1);
+        m.call(b, pure, vec![one, one]).expect("a call");
+        m.terminate(b, Term::Ret).expect("a return");
+        let past = m.blocks.len();
+        m.blocks[b].term = Some(Term::Br(past));
+        assert!(!m.consistent(), "the branch names a block past the end");
+        optimise(&mut m, OptProfile::Safe);
+        assert!(matches!(m.blocks[b].term, Some(Term::Br(t)) if t == past));
+    }
+
+    #[test]
+    fn a_wave_barrier_is_not_a_lane_operation() {
+        // emax's test: a barrier has an effect, so LOADS may not merge reads across it even
+        // though its name is in the wave family.
+        let Kit {
+            mut m,
+            b,
+            reads,
+            writes,
+            ..
+        } = kit();
+        let (i32t, void) = (m.int(32), m.void());
+        let fty = m.func_ty(void, vec![i32t]);
+        m.ptr(fty);
+        let barrier = m.function("dx.op.waveBarrier", fty, Some(Attr::NoDuplicate), false);
+        let one = m.i32(1);
+        let op = m.i32(111);
+        let first = m.call(b, reads, vec![one, one]).expect("a read");
+        m.call(b, barrier, vec![op]).expect("a barrier");
+        let second = m.call(b, reads, vec![one, one]).expect("a read");
+        let sum = m.bin(b, Bin::Add, first, second).expect("an add");
+        m.call(b, writes, vec![sum, sum]).expect("a store");
+        m.terminate(b, Term::Ret).expect("a return");
+        m.optimise_passes(LOADS);
+        let V::Inst(sum) = stores(&m, b)[0][0] else {
+            panic!("an add")
+        };
+        assert!(
+            matches!(m.insts[sum as usize].op, Op::Bin(Bin::Add, a, z) if a != z),
+            "the reads on either side of the barrier stay apart"
+        );
+    }
+
+    #[test]
+    fn a_comparison_of_undef_is_not_folded() {
+        // emax's test for the ported guard: `icmp eq undef, undef` is not a constant.
+        let Kit {
+            mut m, b, writes, ..
+        } = kit();
+        let i32t = m.int(32);
+        let undef = m.undef(i32t);
+        let c = m.cmp(b, pred::EQ, undef, undef).expect("a compare");
+        m.call(b, writes, vec![c, c]).expect("a store");
+        m.terminate(b, Term::Ret).expect("a return");
+        m.optimise_passes(FOLD);
+        assert!(
+            matches!(stores(&m, b)[0][0], V::Inst(i)
+                if matches!(m.insts[i as usize].op, Op::Cmp(pred::EQ, _, _))),
+            "the comparison of two undef values stays"
+        );
+    }
+
+    #[test]
+    fn merge_without_facts_interns_no_boolean_constants() {
+        // emax's test for the ported hygiene fix: only FACTS needs the true and false values.
+        let Kit {
+            mut m,
+            b,
+            reads,
+            writes,
+            ..
+        } = kit();
+        let one = m.i32(1);
+        let read = m.call(b, reads, vec![one, one]).expect("a read");
+        m.call(b, writes, vec![read, read]).expect("a store");
+        m.terminate(b, Term::Ret).expect("a return");
+        let consts = m.consts.len();
+        m.optimise_passes(LOADS);
+        assert_eq!(m.consts.len(), consts);
+    }
+
+    #[test]
+    fn usage_reports_wave_ops_wide_values_handles_and_64_bit_atomics() {
+        // emax's test for the ported SFI0 scan: each flag the validator checks.
+        let Kit { mut m, b, .. } = kit();
+        let (i32t, i64t) = (m.int(32), m.int(64));
+        let wide = m.int_const(i64t, 7);
+        m.bin(b, Bin::Add, wide, wide).expect("a 64-bit add");
+        let fty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(fty);
+        let wave = m.function(
+            "dx.op.waveReadLaneFirst.i32",
+            fty,
+            Some(Attr::NoUnwind),
+            false,
+        );
+        let one = m.i32(1);
+        m.call(b, wave, vec![one, one]).expect("a wave read");
+        let hfty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        m.ptr(hfty);
+        let heap = m.function(
+            "dx.op.createHandleFromHeap",
+            hfty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let zero = m.i32(0);
+        m.call(b, heap, vec![one, zero, zero])
+            .expect("a view handle");
+        m.call(b, heap, vec![one, one, one])
+            .expect("a sampler handle");
+        let aft = m.func_ty(i64t, vec![i32t, i64t, i64t]);
+        m.ptr(aft);
+        let atomic = m.function("dx.op.atomicBinOp.i64", aft, Some(Attr::NoUnwind), false);
+        m.call(b, atomic, vec![one, wide, wide])
+            .expect("a 64-bit atomic");
+        m.terminate(b, Term::Ret).expect("a return");
+        let u = usage(&m);
+        assert!(u.wave_ops);
+        assert!(u.int64);
+        assert!(u.heap_views);
+        assert!(u.heap_samplers);
+        assert!(u.atomic64);
+        assert!(!u.typed_uav_loads, "no buffer load");
+    }
+
+    /// A buffer load through an annotated UAV handle; the second annotation field packs the
+    /// component type and count.
+    fn typed_load_module(components: u32) -> Module {
+        let mut m = Module::default();
+        let (i32t, void) = (m.int(32), m.void());
+        let props_ty = m.named_struct("emax.handle", vec![i32t, i32t]);
+        let fty = m.func_ty(i32t, vec![i32t, i32t, props_ty]);
+        m.ptr(fty);
+        let annotate = m.function("dx.op.annotateHandle", fty, Some(Attr::ReadNone), false);
+        let lfty = m.func_ty(i32t, vec![i32t, i32t, i32t, i32t]);
+        m.ptr(lfty);
+        let load = m.function("dx.op.bufferLoad.i32", lfty, Some(Attr::ReadOnly), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        let zero = m.i32(0);
+        let opcode = m.i32(100);
+        let (uav, count) = (m.i32(0x1000), m.i32(components));
+        let props = m
+            .aggregate(props_ty, &[uav, count])
+            .expect("handle properties");
+        let handle = m
+            .call(b, annotate, vec![opcode, zero, props])
+            .expect("a handle");
+        m.call(b, load, vec![opcode, handle, zero, zero])
+            .expect("a load");
+        m.terminate(b, Term::Ret).expect("a return");
+        m
+    }
+
+    #[test]
+    fn usage_reports_a_typed_uav_load() {
+        // emax's test for the ported SFI0 scan: more than one component from a UAV is a typed
+        // load; one component is not.
+        assert!(usage(&typed_load_module(0x201)).typed_uav_loads);
+        assert!(
+            !usage(&typed_load_module(1)).typed_uav_loads,
+            "one component"
+        );
     }
 }

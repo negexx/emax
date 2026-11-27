@@ -7,25 +7,12 @@
 //! lays out: the bodies of the blocks reached from the entry, plus the phis something reads. A
 //! block nothing branches to and a phi nothing reads are not written and are not counted.
 
-use super::bitcode::{Module, successors};
+use super::bitcode::Module;
 
 /// The number of instructions the writer emits for `m`: the bodies of the blocks reached from
 /// the entry, plus the phis something reads. Blocks and function declarations are not counted.
 pub fn instruction_count(m: &Module) -> usize {
-    if m.blocks.is_empty() {
-        return 0;
-    }
-    let mut reached = vec![false; m.blocks.len()];
-    reached[0] = true;
-    let mut stack = vec![0usize];
-    while let Some(b) = stack.pop() {
-        for &s in successors(m.blocks[b].term).iter() {
-            if !reached[s] {
-                reached[s] = true;
-                stack.push(s);
-            }
-        }
-    }
+    let reached = m.reached();
     let live = m.live();
     m.blocks
         .iter()

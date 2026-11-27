@@ -17,4 +17,4 @@ pub mod opt;
 pub use bitcode::{Attr, Bin, Cast, Md, Module, Rmw, Term, Ty, V, pred, write_bitcode};
 pub use census::instruction_count;
 pub use container::{Binding, ContainerMeta, Mesh, SigElement, container};
-pub use opt::{OptProfile, optimise};
+pub use opt::{OptProfile, Usage, optimise, usage};

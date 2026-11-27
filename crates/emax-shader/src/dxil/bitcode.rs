@@ -598,6 +598,25 @@ impl Module {
         self.named.push((name.into(), nodes));
     }
 
+    /// The blocks reached from the entry: the ones `write` lays out.
+    pub(crate) fn reached(&self) -> Vec<bool> {
+        let mut seen = vec![false; self.blocks.len()];
+        if self.blocks.is_empty() {
+            return seen;
+        }
+        let mut stack = vec![0usize];
+        seen[0] = true;
+        while let Some(b) = stack.pop() {
+            for &s in successors(self.blocks[b].term).iter() {
+                if !seen[s] {
+                    seen[s] = true;
+                    stack.push(s);
+                }
+            }
+        }
+        seen
+    }
+
     /// Which instructions are written: every body instruction, the branch conditions, and
     /// whatever they read, transitively (a phi nothing reads is dropped). A worklist visits
     /// each instruction once, so a long chain of merges costs one pass, not one pass per merge.
