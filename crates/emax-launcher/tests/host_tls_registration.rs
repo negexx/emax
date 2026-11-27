@@ -1,0 +1,116 @@
+//! `emax-host` must register the loader's TLS callback in its own PE TLS directory: nothing else in the host calls
+//! `forward_tls_callback`, so a build that drops the `.CRT$XLB` registration silently stops forwarding thread attach
+//! and detach to the title.
+//!
+//! The host's static CRT contributes a `.CRT$XLB` entry of its own, so "the image has some TLS callback" stays true
+//! with the registration deleted (confirmed by deleting it: the directory still listed one, the CRT's). The host
+//! therefore exports `emax_host_tls_callback`, and this test requires that *that* address is in the callback list.
+#![allow(clippy::expect_used)]
+
+use emax_pe::{DirectoryIndex, PeImage, Rva};
+
+/// The host binary this package builds.
+const HOST: &str = env!("CARGO_BIN_EXE_emax-host");
+
+/// `IMAGE_SCN_MEM_EXECUTE` (`winnt.h`).
+const MEM_EXECUTE: u32 = 0x2000_0000;
+
+#[test]
+fn the_host_registers_a_tls_callback_in_executable_code() {
+    let bytes = std::fs::read(HOST).expect("read the built host image");
+    let pe = PeImage::parse(&bytes).expect("the host is a PE image");
+    let tls = pe
+        .tls()
+        .expect("the host's TLS directory parses")
+        .expect("the host has a TLS directory");
+
+    let callback_rva = export_rva(&pe, "emax_host_tls_callback");
+    let callback = pe.headers().image_base + u64::from(callback_rva);
+
+    assert!(
+        tls.callbacks.contains(&callback),
+        "the TLS directory does not call the host's registered callback: {:x?}",
+        tls.callbacks
+    );
+    assert_executable(&pe, callback_rva);
+}
+
+/// The RVA of a named export, read from the export directory's name, ordinal and function tables.
+///
+/// `emax_pe::Exports` lists names without their addresses, and this test only needs the one.
+fn export_rva(pe: &PeImage<'_>, want: &str) -> u32 {
+    let directory = pe
+        .data_directory(DirectoryIndex::Export)
+        .expect("the host exports its TLS callback");
+    let bytes = pe.bytes();
+    let at = pe
+        .rva_to_offset(directory.rva, 40)
+        .expect("the export directory is file-backed");
+    let function_count = u32_at(bytes, at + 20);
+    let name_count = u32_at(bytes, at + 24);
+    let functions_rva = u32_at(bytes, at + 28);
+    let names_rva = u32_at(bytes, at + 32);
+    let ordinals_rva = u32_at(bytes, at + 36);
+    let names_at = pe
+        .rva_to_offset(Rva(names_rva), name_count * 4)
+        .expect("the export name table is file-backed");
+    let ordinals_at = pe
+        .rva_to_offset(Rva(ordinals_rva), name_count * 2)
+        .expect("the export ordinal table is file-backed");
+
+    for index in 0..name_count as usize {
+        let name_rva = u32_at(bytes, names_at + 4 * index);
+        let name_at = pe
+            .rva_to_offset(Rva(name_rva), 1)
+            .expect("an export name is file-backed");
+        let name = &bytes[name_at..];
+        let end = name
+            .iter()
+            .position(|&byte| byte == 0)
+            .expect("an export name is NUL-terminated");
+        if &name[..end] == want.as_bytes() {
+            let ordinal = usize::from(u16_at(bytes, ordinals_at + 2 * index));
+            assert!(
+                u32::try_from(ordinal).expect("an ordinal fits a u32") < function_count,
+                "{want}'s ordinal names no function"
+            );
+            let functions_at = pe
+                .rva_to_offset(Rva(functions_rva), function_count * 4)
+                .expect("the export function table is file-backed");
+            return u32_at(bytes, functions_at + 4 * ordinal);
+        }
+    }
+    panic!("the host does not export {want}");
+}
+
+/// Asserts the RVA lies inside a section the image marks executable.
+fn assert_executable(pe: &PeImage<'_>, rva: u32) {
+    let rva = u64::from(rva);
+    let section = pe
+        .sections()
+        .iter()
+        .find(|section| {
+            let start = u64::from(section.virtual_address.0);
+            let span = if section.virtual_size == 0 {
+                u64::from(section.raw_size)
+            } else {
+                u64::from(section.virtual_size)
+            };
+            rva >= start && rva < start + span
+        })
+        .unwrap_or_else(|| panic!("RVA {rva:#x} is outside every section"));
+    assert!(
+        section.characteristics & MEM_EXECUTE != 0,
+        "RVA {rva:#x} is in {} ({:#x}), not executable code",
+        section.name,
+        section.characteristics
+    );
+}
+
+fn u32_at(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("four bytes"))
+}
+
+fn u16_at(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes(bytes[offset..offset + 2].try_into().expect("two bytes"))
+}

@@ -24,7 +24,7 @@ use windows::Win32::System::Threading::ExitProcess;
 use crate::LoaderError;
 use crate::bind::bind_imports;
 use crate::events::{Event, EventSink, flush_stdout};
-use crate::map::{MappedImage, map};
+use crate::map::{MappedImage, map, protection_length};
 use crate::tls::{TlsCallback, install, set_title_callbacks};
 
 /// `IMAGE_SCN_MEM_EXECUTE` (`winnt.h`): the section can be executed.
@@ -154,11 +154,12 @@ fn entry_address(pe: &PeImage<'_>, image: &MappedImage) -> Result<u64, LoaderErr
 
 /// True when the RVA `rva` lies inside a section the image marks executable, over the same span
 /// [`MappedImage::protect_sections`] gives that protection: `VirtualSize`, or `SizeOfRawData` when the virtual size is
-/// zero.
+/// zero. That is `map`'s `protection_length`, which both share, so the checked span can never exceed the protected
+/// one; a section's raw padding beyond `VirtualSize` is not mapped code.
 fn is_executable(pe: &PeImage<'_>, rva: u64) -> bool {
     pe.sections().iter().any(|section| {
         let start = u64::from(section.virtual_address.0);
-        let span = section.virtual_size.max(section.raw_size);
+        let span = protection_length(section.virtual_size, section.raw_size);
         rva >= start && rva < start + u64::from(span) && section.characteristics & MEM_EXECUTE != 0
     })
 }
@@ -359,6 +360,26 @@ mod tests {
 
         assert!(matches!(error, LoaderError::Read { .. }), "{error:?}");
         assert!(sink.events().is_empty(), "nothing was reported");
+    }
+
+    #[test]
+    fn is_executable_stops_at_the_protected_span_not_the_raw_padding() {
+        // A section's raw data is padded to `FileAlignment`, so `SizeOfRawData` can exceed `VirtualSize` — the test
+        // title's `.text` is 0x11F virtual against 0x200 raw. The loader maps `VirtualSize` bytes and
+        // `protect_sections` protects the same span, so an RVA in the padding is not code.
+        let mut bytes = text_image(0x6000_0020, 0x1000);
+        put(&mut bytes, SECTION_TABLE + 8, &0x300u32.to_le_bytes());
+        put(&mut bytes, SECTION_TABLE + 16, &0x400u32.to_le_bytes());
+        let pe = PeImage::parse(&bytes).expect("the fixture parses");
+
+        assert!(
+            is_executable(&pe, Rva(0x12FF).0.into()),
+            "the last byte of the virtual span is callable"
+        );
+        assert!(
+            !is_executable(&pe, Rva(0x1300).0.into()),
+            "the first byte of the raw padding is not part of the section"
+        );
     }
 
     #[test]

@@ -296,6 +296,7 @@ fn fold_events(stdout: &[u8], title_exe: String, exit_code: u32) -> Result<RunRe
             )),
             Some("exited") => exited = Some(required_u32(&event, "code", line)?),
             _ => {
+                // A later slice adding an event must keep old launchers working: this arm rejects one it does not know.
                 return Err(RunError::Protocol {
                     line: line.to_owned(),
                 });

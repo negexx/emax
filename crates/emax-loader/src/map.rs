@@ -300,7 +300,10 @@ fn copy_image(pe: &PeImage<'_>, image: &mut [u8]) -> Result<(), LoaderError> {
 }
 
 /// The span a section occupies in the image: `VirtualSize`, or `SizeOfRawData` when the virtual size is zero.
-fn protection_length(virtual_size: u32, raw_size: u32) -> u32 {
+///
+/// `map` copies and `protect_sections` protects this span; `run` validates the entry and the TLS callbacks against it.
+/// All three share this function so the executed span can never exceed the protected one.
+pub(crate) fn protection_length(virtual_size: u32, raw_size: u32) -> u32 {
     if virtual_size == 0 {
         raw_size
     } else {

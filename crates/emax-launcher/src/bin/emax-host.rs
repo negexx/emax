@@ -7,7 +7,7 @@
 //! [`emax_loader::ExitCode`] values with a one-line message on stderr.
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use std::ffi::OsString;
+use std::ffi::{OsString, c_void};
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -17,12 +17,26 @@ use emax_loader::{ExitCode, StdoutSink};
 
 const USAGE: &str = "usage: emax-host --image <abs path> --scratch <abs dir> [--relocate]";
 
+/// The callback registered with Windows. Exported (through `build.rs`) so `tests/host_tls_registration.rs` can match
+/// the TLS directory's entries against this exact address: the static CRT registers a callback of its own, so "the host
+/// has a TLS callback" stays true even with this registration deleted.
+#[unsafe(no_mangle)]
+unsafe extern "system" fn emax_host_tls_callback(
+    module: *mut c_void,
+    reason: u32,
+    reserved: *mut c_void,
+) {
+    // SAFETY: Windows calls a TLS callback with exactly this module handle, reason and reserved value, which is the
+    // contract `forward_tls_callback` documents.
+    unsafe { forward_tls_callback(module, reason, reserved) }
+}
+
 /// Registers the loader's TLS callback with the same `.CRT$XLB` array the test title uses. Windows calls the whole
 /// array for this process's attach and for every thread attach and detach in it, which is how a thread the host never
 /// created still reaches `forward_tls_callback` — and, through it, the title's own callbacks.
 #[unsafe(link_section = ".CRT$XLB")]
 #[used]
-static LOADER_TLS_CALLBACKS: [Option<TlsCallback>; 2] = [Some(forward_tls_callback), None];
+static LOADER_TLS_CALLBACKS: [Option<TlsCallback>; 2] = [Some(emax_host_tls_callback), None];
 
 fn main() {
     let args = match Args::parse(std::env::args_os().skip(1)) {

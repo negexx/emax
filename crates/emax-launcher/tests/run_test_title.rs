@@ -67,26 +67,32 @@ fn run_test_title_exits_0x45() {
     assert!(!report.relocated, "the preferred base was free");
     assert_eq!(report.actual_base, report.preferred_base);
     assert!(report.traps.is_empty(), "{:?}", report.traps);
+    assert_title_bindings(&report);
+}
 
+/// The title's eight imports and their binding rules, and the stub calls they produced.
+///
+/// Both run tests use this: a relocated run that still exits `0x45` but dropped its bindings must not pass.
+fn assert_title_bindings(report: &emax_launcher::run::RunReport) {
     assert_eq!(report.imports.len(), 8, "{:#?}", report.imports);
     for import in ["VirtualAlloc", "CreateThread", "WaitForSingleObject"] {
-        assert_eq!(rule_of(&report, "kernelx.dll", import), "hle", "{import}");
+        assert_eq!(rule_of(report, "kernelx.dll", import), "hle", "{import}");
     }
     for import in ["XGameRuntimeInitialize", "XTaskQueueCreate"] {
         assert_eq!(
-            rule_of(&report, "xgameruntime.dll", import),
+            rule_of(report, "xgameruntime.dll", import),
             "stub",
             "{import}"
         );
     }
     for ordinal in ["#1", "#7"] {
         assert_eq!(
-            rule_of(&report, "emax_synthetic_ordinals.dll", ordinal),
+            rule_of(report, "emax_synthetic_ordinals.dll", ordinal),
             "stub",
             "{ordinal}"
         );
     }
-    let xaudio = rule_of(&report, "xaudio2_9.dll", "XAudio2Create");
+    let xaudio = rule_of(report, "xaudio2_9.dll", "XAudio2Create");
     assert!(
         matches!(xaudio, "system_dll" | "passthrough_unavailable"),
         "{xaudio}"
@@ -122,6 +128,7 @@ fn run_test_title_relocated_exits_0x45() {
         "an allocation granularity"
     );
     assert!(report.traps.is_empty(), "{:?}", report.traps);
+    assert_title_bindings(&report);
 }
 
 #[test]
