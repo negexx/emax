@@ -2,9 +2,11 @@
 //! `forward_tls_callback`, so a build that drops the `.CRT$XLB` registration silently stops forwarding thread attach
 //! and detach to the title.
 //!
-//! The host's static CRT contributes a `.CRT$XLB` entry of its own, so "the image has some TLS callback" stays true
-//! with the registration deleted (confirmed by deleting it: the directory still listed one, the CRT's). The host
-//! therefore exports `emax_host_tls_callback`, and this test requires that *that* address is in the callback list.
+//! Rust std contributes a `.CRT$XLB` entry of its own (the thread-local destructor guard), so "the image has some TLS
+//! callback" stays true with the registration deleted (confirmed by deleting it: the directory still listed one, std's).
+//! The host therefore exports `emax_host_tls_callback`, and this test requires that *that* address is in the callback
+//! list *and* that std's entry still follows it before the null terminator: an array that ends with our own `None`
+//! would stop the list here and std's callback would never run.
 #![allow(clippy::expect_used)]
 
 use emax_pe::{DirectoryIndex, PeImage, Rva};
@@ -19,20 +21,31 @@ const MEM_EXECUTE: u32 = 0x2000_0000;
 fn the_host_registers_a_tls_callback_in_executable_code() {
     let bytes = std::fs::read(HOST).expect("read the built host image");
     let pe = PeImage::parse(&bytes).expect("the host is a PE image");
+    // A successful parse also proves the list is null-terminated inside its section: `emax-pe` returns `Truncated`
+    // when no null entry follows before the section ends.
     let tls = pe
         .tls()
         .expect("the host's TLS directory parses")
         .expect("the host has a TLS directory");
 
     let callback_rva = export_rva(&pe, "emax_host_tls_callback");
-    let callback = pe.headers().image_base + u64::from(callback_rva);
+    let base = pe.headers().image_base;
+    let callback = base + u64::from(callback_rva);
 
+    assert!(
+        tls.callbacks.len() >= 2,
+        "the list ends before std's own TLS callback, so std's thread-local destructor guard would never run: {:x?}",
+        tls.callbacks
+    );
     assert!(
         tls.callbacks.contains(&callback),
         "the TLS directory does not call the host's registered callback: {:x?}",
         tls.callbacks
     );
-    assert_executable(&pe, callback_rva);
+    for &entry in &tls.callbacks {
+        let rva = u32::try_from(entry - base).expect("a callback at or above the image base");
+        assert_executable(&pe, rva);
+    }
 }
 
 /// The RVA of a named export, read from the export directory's name, ordinal and function tables.

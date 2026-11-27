@@ -18,8 +18,8 @@ use emax_loader::{ExitCode, StdoutSink};
 const USAGE: &str = "usage: emax-host --image <abs path> --scratch <abs dir> [--relocate]";
 
 /// The callback registered with Windows. Exported (through `build.rs`) so `tests/host_tls_registration.rs` can match
-/// the TLS directory's entries against this exact address: the static CRT registers a callback of its own, so "the host
-/// has a TLS callback" stays true even with this registration deleted.
+/// the TLS directory's entries against this exact address: Rust std registers a callback of its own, so "the host has
+/// a TLS callback" stays true even with this registration deleted.
 #[unsafe(no_mangle)]
 unsafe extern "system" fn emax_host_tls_callback(
     module: *mut c_void,
@@ -34,9 +34,13 @@ unsafe extern "system" fn emax_host_tls_callback(
 /// Registers the loader's TLS callback with the same `.CRT$XLB` array the test title uses. Windows calls the whole
 /// array for this process's attach and for every thread attach and detach in it, which is how a thread the host never
 /// created still reaches `forward_tls_callback` — and, through it, the title's own callbacks.
+///
+/// A single pointer, not a null-terminated array: `.CRT$XLB` contributions merge in link order, and a `None` here
+/// would end the list before std's own TLS callback, silently disabling std's thread-local destructor guard. The CRT's
+/// `__xl_z` marker terminates the merged array.
 #[unsafe(link_section = ".CRT$XLB")]
 #[used]
-static LOADER_TLS_CALLBACKS: [Option<TlsCallback>; 2] = [Some(emax_host_tls_callback), None];
+static LOADER_TLS_CALLBACK: TlsCallback = emax_host_tls_callback;
 
 fn main() {
     let args = match Args::parse(std::env::args_os().skip(1)) {
