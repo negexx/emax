@@ -1,4 +1,5 @@
-//! Booting a title: parse → map → bind → install TLS → protect → title process-attach callbacks → entry.
+//! Booting a title: parse → map → bind → install TLS → protect → validate callbacks and entry → process-attach
+//! callbacks → entry.
 //!
 //! `boot` never returns on success: it calls the title's entry point as `extern "system" fn() -> u32`, emits
 //! [`Event::Exited`] with the code, and ends the process with it through `ExitProcess`, which is what a PE loader does
@@ -30,8 +31,9 @@ use crate::tls::{TlsCallback, install, set_title_callbacks};
 /// `IMAGE_SCN_MEM_EXECUTE` (`winnt.h`): the section can be executed.
 const MEM_EXECUTE: u32 = 0x2000_0000;
 
-/// Maps `image` into this process, binds its imports, gives it static TLS, protects its sections, runs its TLS
-/// process-attach callbacks, then calls its entry point and ends this process with the code the title returned.
+/// Maps `image` into this process, binds its imports, gives it static TLS, protects its sections, validates its TLS
+/// callbacks and entry point, then runs its TLS process-attach callbacks, calls its entry point, and ends this process
+/// with the code the title returned.
 ///
 /// `scratch` must be a directory this process may write; [`install`] writes the TLS carrier there. It must belong to
 /// this run alone: the carrier's file name is fixed.
@@ -51,7 +53,8 @@ const MEM_EXECUTE: u32 = 0x2000_0000;
 /// A5 does that, [`map`]'s own guarantee holds only from the moment `map` is entered.
 ///
 /// # Errors
-/// Every step is a [`LoaderError`] with its own variant. Nothing of the title is called before the entry, so a failure
+/// Every step is a [`LoaderError`] with its own variant. Every check — the callbacks' and the entry's addresses
+/// included — passes before any title code runs, and `Mapped` is emitted only for an image that will run, so a failure
 /// leaves an unmapped or half-bound image unexecuted.
 pub fn boot(
     image: &Path,
@@ -71,9 +74,10 @@ pub fn boot(
     install(&pe, &mapped, scratch)?;
     mapped.protect_sections(&pe)?;
 
+    // Both malformed-address checks run before anything of the title does, and `Mapped` is emitted only for an image
+    // that will run: a trap inside a process-attach callback is then a title outcome the launcher folds into a report,
+    // while a malformed entry is a loader failure that must not execute title code at all.
     let callbacks = rebased_callbacks(&pe, &mapped)?;
-    set_title_callbacks(mapped.base, callbacks.clone());
-    call_process_attach(&mapped, &callbacks);
     let entry = entry_address(&pe, &mapped)?;
 
     sink.emit(&Event::Mapped {
@@ -81,6 +85,9 @@ pub fn boot(
         actual_base: mapped.base,
         relocated: mapped.relocated,
     });
+
+    set_title_callbacks(mapped.base, callbacks.clone());
+    call_process_attach(&mapped, &callbacks);
 
     let code = call_entry(entry);
     sink.emit(&Event::Exited { code });
@@ -189,6 +196,8 @@ fn call_entry(address: u64) -> u32 {
 mod tests {
     use super::*;
 
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use emax_pe::Rva;
 
     use crate::events::test_support::RecordingSink;
@@ -199,6 +208,8 @@ mod tests {
     const SECTION_TABLE: usize = OPTIONAL + OPTIONAL_LEN as usize;
     /// File offset of the fixture's only section, whose RVA is 0x1000.
     const TEXT: usize = 0x400;
+    /// File offset of the two-section fixture's `.data`, whose RVA is 0x2000.
+    const DATA: usize = 0x800;
 
     /// One `.text` section at RVA 0x1000 with `characteristics`, `SizeOfImage` 0x2000 and entry `entry_rva`; its bytes
     /// start at file offset `TEXT` and run to the end of the file, and no data directory is set except the one
@@ -260,6 +271,102 @@ mod tests {
         put(bytes, TEXT + 0x158, &0x1_4000_1200u64.to_le_bytes());
         put(bytes, TEXT + 0x200, &callback.to_le_bytes());
         put(bytes, TEXT + 0x208, &0u64.to_le_bytes());
+    }
+
+    /// A two-section image for the boot-order test: `.text` (read-execute) at RVA 0x1000 holds a 16-byte TLS template at
+    /// RVA 0x1100, its index slot at 0x1120, the directory at 0x1140 and one callback at 0x1020; `.data` (read-write) at
+    /// RVA 0x2000 is where `entry_rva` points, on a page of its own (a shared page would be re-protected by the later
+    /// `VirtualProtect`). One `DIR64` entry at RVA 0x1100 (the template's first pointer) lets `map` move the image. The
+    /// callback's bytes are the caller's to fill in.
+    fn image_with_a_callback(entry_rva: u32) -> Vec<u8> {
+        let mut bytes = vec![0u8; DATA + 0x200];
+        put(&mut bytes, 0, b"MZ");
+        put(&mut bytes, 0x3C, &0x40u32.to_le_bytes());
+        put(&mut bytes, 0x40, b"PE\0\0");
+        put(&mut bytes, 0x44, &0x8664u16.to_le_bytes());
+        put(&mut bytes, 0x46, &2u16.to_le_bytes());
+        put(&mut bytes, 0x54, &OPTIONAL_LEN.to_le_bytes());
+        put(&mut bytes, 0x56, &0x0022u16.to_le_bytes());
+        put(&mut bytes, OPTIONAL, &0x020Bu16.to_le_bytes());
+        put(&mut bytes, OPTIONAL + 16, &entry_rva.to_le_bytes());
+        put(&mut bytes, OPTIONAL + 24, &0x1_4000_0000u64.to_le_bytes());
+        put(&mut bytes, OPTIONAL + 32, &0x1000u32.to_le_bytes());
+        put(&mut bytes, OPTIONAL + 36, &0x200u32.to_le_bytes());
+        put(&mut bytes, OPTIONAL + 56, &0x3000u32.to_le_bytes());
+        put(&mut bytes, OPTIONAL + 60, &0x400u32.to_le_bytes());
+        put(&mut bytes, OPTIONAL + 68, &2u16.to_le_bytes());
+        put(&mut bytes, OPTIONAL + 108, &16u32.to_le_bytes());
+        // `.text`, read-execute.
+        put(&mut bytes, SECTION_TABLE, b".text\0\0\0");
+        put(&mut bytes, SECTION_TABLE + 8, &0x400u32.to_le_bytes());
+        put(&mut bytes, SECTION_TABLE + 12, &0x1000u32.to_le_bytes());
+        put(&mut bytes, SECTION_TABLE + 16, &0x400u32.to_le_bytes());
+        put(&mut bytes, SECTION_TABLE + 20, &(TEXT as u32).to_le_bytes());
+        put(
+            &mut bytes,
+            SECTION_TABLE + 36,
+            &0x6000_0020u32.to_le_bytes(),
+        );
+        // `.data`, read-write: the entry point lands here, outside every executable section.
+        put(&mut bytes, SECTION_TABLE + 40, b".data\0\0\0");
+        put(&mut bytes, SECTION_TABLE + 40 + 8, &0x200u32.to_le_bytes());
+        put(
+            &mut bytes,
+            SECTION_TABLE + 40 + 12,
+            &0x2000u32.to_le_bytes(),
+        );
+        put(&mut bytes, SECTION_TABLE + 40 + 16, &0x200u32.to_le_bytes());
+        put(
+            &mut bytes,
+            SECTION_TABLE + 40 + 20,
+            &(DATA as u32).to_le_bytes(),
+        );
+        put(
+            &mut bytes,
+            SECTION_TABLE + 40 + 36,
+            &0xC000_0040u32.to_le_bytes(),
+        );
+        // One `DIR64` relocation at RVA 0x1100, the template's first pointer.
+        put(&mut bytes, OPTIONAL + 112 + 8 * 5, &0x1300u32.to_le_bytes());
+        put(&mut bytes, OPTIONAL + 112 + 8 * 5 + 4, &12u32.to_le_bytes());
+        put(&mut bytes, TEXT + 0x300, &0x1000u32.to_le_bytes());
+        put(&mut bytes, TEXT + 0x304, &12u32.to_le_bytes());
+        put(&mut bytes, TEXT + 0x308, &0xA100u16.to_le_bytes());
+        // The TLS directory: template 0x1100..0x1110 (its first pointer relocates), index 0x1120, one callback at
+        // 0x1020 and a null terminator.
+        put(&mut bytes, OPTIONAL + 112 + 8 * 9, &0x1140u32.to_le_bytes());
+        put(&mut bytes, OPTIONAL + 112 + 8 * 9 + 4, &40u32.to_le_bytes());
+        put(&mut bytes, TEXT + 0x100, &0x1_4000_1000u64.to_le_bytes());
+        put(&mut bytes, TEXT + 0x108, b"emax-tls");
+        put(&mut bytes, TEXT + 0x140, &0x1_4000_1100u64.to_le_bytes());
+        put(&mut bytes, TEXT + 0x148, &0x1_4000_1110u64.to_le_bytes());
+        put(&mut bytes, TEXT + 0x150, &0x1_4000_1120u64.to_le_bytes());
+        put(&mut bytes, TEXT + 0x158, &0x1_4000_1170u64.to_le_bytes());
+        put(&mut bytes, TEXT + 0x160, &8u32.to_le_bytes());
+        put(&mut bytes, TEXT + 0x170, &0x1_4000_1020u64.to_le_bytes());
+        put(&mut bytes, TEXT + 0x178, &0u64.to_le_bytes());
+        bytes
+    }
+
+    /// Writes `mov rax, counter; lock inc qword ptr [rax]; ret` at file offset `at`, so the callback the fixture's TLS
+    /// directory names records its call instead of returning silently. A title callback is called inside the mapped
+    /// image, where a Rust function cannot be placed; the counter is a process address, not an image RVA, so no
+    /// relocation entry names it.
+    fn write_recording_callback(bytes: &mut [u8], at: usize, counter: *const AtomicU64) {
+        let mut code = [0u8; 15];
+        code[..2].copy_from_slice(&[0x48, 0xB8]);
+        code[2..10].copy_from_slice(&(counter as usize as u64).to_le_bytes());
+        code[10..14].copy_from_slice(&[0xF0, 0x48, 0xFF, 0x00]);
+        code[14] = 0xC3;
+        bytes[at..at + code.len()].copy_from_slice(&code);
+    }
+
+    /// A scratch directory this test owns, emptied first so an earlier run's carrier cannot be loaded in its place.
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("emax-loader-run-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        path
     }
 
     #[test]
@@ -372,6 +479,43 @@ mod tests {
 
         assert!(matches!(error, LoaderError::Read { .. }), "{error:?}");
         assert!(sink.events().is_empty(), "nothing was reported");
+    }
+
+    #[test]
+    fn an_invalid_entry_is_rejected_before_a_tls_callback_runs() {
+        // A valid callback and an entry point in `.data`: before the entry is validated the callback is not called and
+        // nothing is announced as mapped. A callback that ran would record its call in `CALLS`.
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        let mut bytes = image_with_a_callback(0x2000);
+        write_recording_callback(&mut bytes, TEXT + 0x20, std::ptr::addr_of!(CALLS));
+        let dir = scratch("callback-order");
+        std::fs::create_dir_all(&dir).expect("the scratch directory is created");
+        let image = dir.join("callback.exe");
+        std::fs::write(&image, &bytes).expect("the fixture is written");
+        let sink: &'static RecordingSink = Box::leak(Box::new(RecordingSink::new()));
+
+        let error = boot(&image, &dir, true, sink).expect_err("an entry in .data cannot be called");
+
+        assert!(
+            matches!(
+                error,
+                LoaderError::Parse(PeError::Malformed {
+                    what: "entry point",
+                    ..
+                })
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            CALLS.load(Ordering::SeqCst),
+            0,
+            "the TLS callback ran before the entry point was validated"
+        );
+        assert!(
+            sink.events().is_empty(),
+            "nothing of the title is announced for an image that never runs: {:?}",
+            sink.events()
+        );
     }
 
     #[test]

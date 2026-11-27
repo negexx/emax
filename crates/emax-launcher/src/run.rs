@@ -538,6 +538,30 @@ mod tests {
     }
 
     #[test]
+    fn mapping_followed_by_a_trap_is_a_run_result_not_a_loader_failure() {
+        // What `boot` must produce when a process-attach callback hits a trap: `mapped` first, then `trap`, and no
+        // `exited`. The launcher folds that into a report carrying the trap and the host's reserved code; it is a run,
+        // not "the host could not load the title".
+        let stdout = stream(&[
+            mapped(false),
+            line(&emax_loader::Event::Trap {
+                dll: "kernelx.dll".to_owned(),
+                import: "ExitProcess".to_owned(),
+                reason: emax_loader::events::TRAP_UNRESOLVED,
+            }),
+        ]);
+
+        let report = fold_events(&stdout, b"", "basic.exe".to_owned(), 0xE0A0_0002)
+            .expect("a trap after mapping is a run's outcome");
+
+        assert_eq!(report.exit_code, 0xE0A0_0002);
+        assert_eq!(
+            report.traps,
+            ["kernelx.dll!ExitProcess (unresolved_import)"]
+        );
+    }
+
+    #[test]
     fn an_host_that_never_mapped_the_title_is_a_loader_failure() {
         // No `mapped` line: the host stopped before the title was in memory. It is not a title result.
         let error = fold_events(b"", b"", "basic.exe".to_owned(), 0xE0A0_0001)
