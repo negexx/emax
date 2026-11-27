@@ -56,6 +56,13 @@ pub struct Translated {
 }
 
 /// Translates one straight-line compute program to a DXIL container.
+///
+/// The subset is exact for the instructions that must lower: anything else that reaches the
+/// lowering is [`ShaderError::Unsupported`]. The IR removes data-free scheduling hints before
+/// the lowering (`s_waitcnt`, `s_nop`, `s_clause`, `s_inst_prefetch`, `s_sleep`,
+/// `s_ttracedata`, `v_nop`, ...), so a program containing them is accepted and they produce no
+/// DXIL. A program with more than one block, or with a terminator other than `s_endpgm`, is
+/// refused at that terminator.
 pub fn translate_compute(
     code: &[u32],
     iface: &ComputeInterface,
@@ -123,11 +130,16 @@ fn straight_line(function: &ir::Function) -> Result<(), ShaderError> {
             });
         }
         if !matches!(block.exit, Exit::End) {
-            let (pc, mnemonic) = block
-                .insts
-                .last()
-                .map_or((block.pc, "s_branch"), |inst| (inst.pc, inst.name()));
-            return Err(ShaderError::Unsupported { pc, mnemonic });
+            let Some(inst) = block.insts.last() else {
+                return Err(ShaderError::Malformed {
+                    pc: block.pc,
+                    what: "a block without instructions",
+                });
+            };
+            return Err(ShaderError::Unsupported {
+                pc: inst.pc,
+                mnemonic: inst.name(),
+            });
         }
     }
     if function.blocks.len() > 1 {
@@ -369,10 +381,7 @@ impl Lowerer {
 
     /// An operand field's raw value.
     pub(crate) fn field(&self, inst: &ir::Inst, name: &str) -> Result<u32, ShaderError> {
-        inst.instr.fields.get(name).ok_or(ShaderError::Malformed {
-            pc: inst.pc,
-            what: "an operand field its encoding does not declare",
-        })
+        field(inst, name)
     }
 
     /// Lowers one instruction of the C3 subset.
@@ -386,6 +395,8 @@ impl Lowerer {
                 valu::lower(self, inst)
             }
             "global_load_dword" | "global_store_dword" => memory::lower(self, inst),
+            // The IR drops `s_waitcnt`; kept here in case that list changes.
+            "s_waitcnt" => Ok(()),
             "s_endpgm" => Ok(()),
             mnemonic => Err(ShaderError::Unsupported {
                 pc: inst.pc,
@@ -625,6 +636,14 @@ impl Lowerer {
     }
 }
 
+/// An operand field's raw value.
+pub(crate) fn field(inst: &ir::Inst, name: &str) -> Result<u32, ShaderError> {
+    inst.instr.fields.get(name).ok_or(ShaderError::Malformed {
+        pc: inst.pc,
+        what: "an operand field its encoding does not declare",
+    })
+}
+
 /// The refusal for an instruction the C3 lowering does not handle.
 pub(crate) fn unsupported(inst: &ir::Inst) -> ShaderError {
     ShaderError::Unsupported {
@@ -643,7 +662,8 @@ fn is_call(m: &Module, i: u32, name: &str) -> bool {
     }
 }
 
-/// The subset, for the test cases and the report.
+/// The subset, for the test cases and the report. Every entry has an arm in
+/// [`Lowerer::lower_inst`], except `s_waitcnt`, which the IR drops before the lowering.
 #[cfg(test)]
 const SUBSET: &[&str] = &[
     "s_mov_b32",
@@ -821,6 +841,52 @@ pub(crate) mod test_support {
             },
             _ => None,
         }
+    }
+
+    /// The CBV size field of the `dx.resources` record, if there is one.
+    pub(crate) fn resource_size(m: &Module) -> Option<i64> {
+        use crate::dxil::bitcode::MdDef;
+        let (_, nodes) = m.named.iter().find(|(name, _)| name == "dx.resources")?;
+        let resources = *nodes.first()?;
+        let MdDef::Node(lists) = m.mds.get(resources.0 as usize)? else {
+            return None;
+        };
+        let cbvs = (*lists.get(2)?)?;
+        let MdDef::Node(records) = m.mds.get(cbvs.0 as usize)? else {
+            return None;
+        };
+        let record = (*records.first()?)?;
+        let MdDef::Node(fields) = m.mds.get(record.0 as usize)? else {
+            return None;
+        };
+        let size = (*fields.get(6)?)?;
+        let MdDef::Value(_, V::Const(i)) = m.mds.get(size.0 as usize)? else {
+            return None;
+        };
+        match m.consts.get(*i as usize).map(|c| &c.1) {
+            Some(Const::Int(value)) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// The (kind, second) property words of every `annotateHandle` call.
+    pub(crate) fn annotate_props(m: &Module) -> Vec<(i32, i32)> {
+        calls(m, "dx.op.annotateHandle")
+            .iter()
+            .filter_map(|args| {
+                let V::Const(i) = *args.get(2)? else {
+                    return None;
+                };
+                let Const::Aggregate(fields) = &m.consts.get(i as usize)?.1 else {
+                    return None;
+                };
+                let word = |slot: usize| match m.consts.get(*fields.get(slot)? as usize)?.1 {
+                    Const::Int(value) => Some(value as i32),
+                    _ => None,
+                };
+                Some((word(0)?, word(1)?))
+            })
+            .collect()
     }
 
     fn call_args<'a>(m: &'a Module, value: V, name: &str) -> Option<&'a Vec<V>> {
@@ -1034,6 +1100,51 @@ mod tests {
             built.features & 0x200_0000,
             0,
             "the resource descriptor heap is declared"
+        );
+    }
+
+    #[test]
+    fn root_constants_are_declared_at_a_whole_16_byte_row() {
+        // A user_sgprs count that is not a multiple of 4 is legal: the CBV covers a whole
+        // 16-byte row, because cbufferLoadLegacy reads one. Task 10 must declare the same
+        // rounded count as 32-bit root constants.
+        let instrs = vec![
+            mov_v(2, 0), // v2 = s0
+            mov_v(4, 128),
+            mov_v(5, 128),
+            global(Opcode::GlobalStoreDword, 4, 2),
+            Instr::canonical(Opcode::SEndpgm),
+        ];
+        let mut custom = iface();
+        custom.user_sgprs = 5;
+        let built = built(&instrs, &custom);
+        assert_eq!(
+            resource_size(&built.module),
+            Some(32),
+            "dx.resources: round4(5) dwords = 32 bytes"
+        );
+        assert!(
+            annotate_props(&built.module).contains(&(13, 32)),
+            "the CBV handle carries the same 32-byte size"
+        );
+    }
+
+    #[test]
+    fn a_branch_refuses_the_program() {
+        // `s_branch 1` splits the program into blocks; C3 is straight-line only.
+        let instrs = vec![
+            with(Opcode::SBranch, &[("SIMM16", 1)]),
+            mov_v(0, 128),
+            Instr::canonical(Opcode::SEndpgm),
+        ];
+        let error = translate_compute(&program(&instrs), &iface())
+            .expect_err("a branch is not straight-line");
+        assert_eq!(
+            error,
+            ShaderError::Unsupported {
+                pc: 0,
+                mnemonic: "s_branch"
+            }
         );
     }
 

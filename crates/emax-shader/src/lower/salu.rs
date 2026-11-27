@@ -61,7 +61,7 @@ fn destination(inst: &Inst) -> Result<Option<Reg>, ShaderError> {
 
 /// An 8-bit scalar source field; `0xff` names the inline literal.
 fn source(inst: &Inst, name: &str) -> Result<Operand, ShaderError> {
-    let code = lowerer_field(inst, name)?;
+    let code = super::field(inst, name)?;
     if code == 0xff {
         let literal = inst
             .instr
@@ -71,11 +71,4 @@ fn source(inst: &Inst, name: &str) -> Result<Operand, ShaderError> {
         return Ok(Operand::Literal(literal));
     }
     crate::isa::scalar_operand(code).ok_or_else(|| unsupported(inst))
-}
-
-fn lowerer_field(inst: &Inst, name: &str) -> Result<u32, ShaderError> {
-    inst.instr.fields.get(name).ok_or(ShaderError::Malformed {
-        pc: inst.pc,
-        what: "an operand field its encoding does not declare",
-    })
 }
