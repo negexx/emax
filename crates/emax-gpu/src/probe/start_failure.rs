@@ -32,6 +32,13 @@ fn error_stage(error: &GpuError) -> &'static str {
         GpuError::Memory(_) => "memory",
         GpuError::Library(..) => "library",
         GpuError::ShaderCompile(_) => "shader_compile",
+        GpuError::Unsupported(_) | GpuError::WindowKindGated(_) => "unsupported",
+        GpuError::BadRange { .. } | GpuError::WindowOverlap { .. } => "bad_range",
+        GpuError::TooManyWindows | GpuError::CommitHeadroom { .. } => "limits",
+        GpuError::OpenHeap(_) => "open_heap",
+        GpuError::DeviceRemoved(_) => "device_removed",
+        GpuError::SpineThread(_) | GpuError::Record(_) => "submission",
+        GpuError::Busy => "busy",
     }
 }
 

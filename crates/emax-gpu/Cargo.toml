@@ -11,12 +11,16 @@ publish.workspace = true
 workspace = true
 
 [features]
+# The title-memory test double and the measuring-only gates, for this crate's own tests and
+# for slice A2. A shipping build must never enable it.
+test-memory = []
 # DXC and AMD AGS probes (4 and 5). Off by default: the default build never references
 # `dxcompiler` or `amd_ags`, and DXC is a test/probe tool, not part of the shipping path.
 probe-shaders = ["windows/Win32_Graphics_Direct3D_Dxc"]
 
 [dependencies]
 emax-core = { workspace = true }
+tracing = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
@@ -34,5 +38,8 @@ windows = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+# Enables `test-memory` for this crate's integration tests and examples; a feature enabled
+# only through a self dev-dependency keeps it out of every normal build.
+emax-gpu = { path = ".", features = ["test-memory"] }
 emax-pe = { workspace = true }
 serde_json = { workspace = true }
