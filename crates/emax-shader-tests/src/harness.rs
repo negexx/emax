@@ -15,6 +15,7 @@
 //! The dispatch runs one thread group of `iface.threads`; C3 programs are lane-independent, so
 //! every lane computes the same values and the stores are identical.
 
+use std::cell::Cell;
 use std::fmt;
 use std::mem::ManuallyDrop;
 
@@ -95,6 +96,8 @@ pub enum HarnessError {
     DeviceRemoved { stage: &'static str, hresult: i32 },
     /// The GPU did not finish within the timeout.
     TimedOut,
+    /// The debug layer stored error or corruption messages for a dispatch.
+    DebugLayer(Vec<String>),
 }
 
 impl fmt::Display for HarnessError {
@@ -118,6 +121,12 @@ impl fmt::Display for HarnessError {
                 )
             }
             Self::TimedOut => write!(f, "the GPU did not finish within {WAIT_MS} ms"),
+            Self::DebugLayer(messages) => write!(
+                f,
+                "the debug layer reported {} error(s): {}",
+                messages.len(),
+                messages.join("; ")
+            ),
         }
     }
 }
@@ -144,6 +153,7 @@ fn call<T>(stage: &'static str, result: WinResult<T>) -> Result<T, HarnessError>
 /// A device the differential tests reuse across programs.
 pub struct Harness {
     device: GpuDevice,
+    injected_error_pending: Cell<bool>,
 }
 
 impl Harness {
@@ -152,7 +162,23 @@ impl Harness {
     pub fn new() -> Result<Self, HarnessError> {
         let adapter = TestAdapter::from_env().map_err(HarnessError::Switch)?;
         let device = create_device(adapter).map_err(HarnessError::Gpu)?;
-        Ok(Self { device })
+        Ok(Self {
+            device,
+            injected_error_pending: Cell::new(false),
+        })
+    }
+
+    /// Test hook: makes the next dispatch provoke one debug-layer error, so a test can prove
+    /// the drain fails the run.
+    #[doc(hidden)]
+    pub fn inject_debug_layer_error_on_next_dispatch(&self) {
+        self.injected_error_pending.set(true);
+    }
+
+    /// Text of the debug layer's stored error and corruption messages.
+    #[doc(hidden)]
+    pub fn debug_layer_errors(&self) -> Result<Vec<String>, HarnessError> {
+        self.device.validation_errors().map_err(HarnessError::Gpu)
     }
 
     /// Translates `code`, validates it, compiles the oracle, and runs both once.
@@ -200,6 +226,12 @@ impl Harness {
         roots: &[u32],
         input: &[u32],
     ) -> Result<Vec<u32>, HarnessError> {
+        self.device
+            .clear_validation_messages()
+            .map_err(HarnessError::Gpu)?;
+        if self.injected_error_pending.take() {
+            self.device.provoke_validation_error();
+        }
         let work = build(&self.device, root, pso, roots, input)?;
         if let Err(error) = execute(&self.device, &work) {
             if let HarnessError::TimedOut
@@ -213,7 +245,20 @@ impl Harness {
             }
             return Err(error);
         }
+        self.check_debug_layer()?;
         read_back(&self.device, &work)
+    }
+
+    /// Fails with the debug layer's own text if the dispatch stored any error or corruption
+    /// message. Messages are stored during recording or execution and the fence has completed,
+    /// so the queue is complete when this runs.
+    fn check_debug_layer(&self) -> Result<(), HarnessError> {
+        let errors = self.debug_layer_errors()?;
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(HarnessError::DebugLayer(errors))
+        }
     }
 }
 
@@ -603,14 +648,16 @@ fn transition(
 }
 
 fn record(device: &GpuDevice, work: &Work, roots: &[u32]) -> Result<(), HarnessError> {
+    // `CopyBufferRegion` promotes a destination out of COMMON to COPY_DEST on first use, so the
+    // following transition must declare COPY_DEST as its before state.
     let input_upload = transition(
         &work.input,
-        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_COPY_DEST,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
     );
     let output_upload = transition(
         &work.output,
-        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_COPY_DEST,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
     );
     let output_copy = transition(
