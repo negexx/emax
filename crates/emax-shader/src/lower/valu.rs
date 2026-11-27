@@ -2,6 +2,11 @@
 
 //! Vector ALU: moves, 32-bit arithmetic and logic, shifts, `v_mul_lo_u32`, the f32 arithmetic
 //! and fused multiply-add, and the two integer/float conversions.
+//!
+//! `v_fma_f32` lowers to DXIL `dx.op.tertiary.f32` (opcode 46, FMad), whose contract is
+//! `a * b + c`. RDNA2 drivers realise FMad as a fused `v_fma_f32`, so the result matches the
+//! console there, but DXIL does not guarantee fusion: another driver may round the product and
+//! the sum separately. C6 (NVIDIA) re-examines this (see the track C plan's follow-ups).
 
 use crate::dxil::bitcode::{Attr, Bin, Cast};
 use crate::error::ShaderError;

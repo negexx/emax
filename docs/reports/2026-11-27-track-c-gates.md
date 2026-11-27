@@ -35,22 +35,36 @@ crates/emax-shader/tests/snapshots/ir_snapshots__ir_of_a_loop.snap.new
 
 ## C3 — straight-line compute to validated DXIL
 
-Differential tests on WARP, run under `--profile ci` (19 run: 18 pass; the one failure is
+Differential tests on WARP, run under `--profile ci` (20 run: 19 pass; the one failure is
 `every_hand_computed_program_disassembles_to_its_snapshot` recording its pending snapshots):
 
-- `hand_computed_results_match_both_paths` — **33 hand-computed programs**, every expected value
+- `hand_computed_results_match_both_paths` — **34 hand-computed programs**, every expected value
   written from AMD's ISA text; the lowering and the independent HLSL oracle both must equal it.
 - `every_subset_instruction_matches_the_oracle` — **28 per-instruction rows**, one per subset
-  mnemonic, fixed-seed operands, output windows identical.
+  mnemonic, fixed-seed operands, output windows identical. The VALU integer, shift, multiply and
+  conversion rows take their operands from `global_load_dword` reads of the input window; the
+  SALU rows take theirs from the user SGPRs (root constants), so the clean-up folder cannot fold
+  an integer, shift or multiply op and each one's DXIL and writer record is executed on WARP.
 - `every_hand_computed_program_disassembles_to_its_snapshot` — **one DXIL disassembly per
-  hand-computed program (33)**, `insta` snapshots pending below; the test asserts the case count
-  so a dropped program cannot shrink the set silently.
+  hand-computed program (34)**, `insta` snapshots pending below; the test asserts the case count
+  so a dropped program cannot shrink the set silently. The set shows, on SSA values rather than
+  constants: `and i32 %…, 31` followed by `shl`/`lshr` (the V and S shift forms), `mul` (`v`/`s`),
+  `add`, `sub`, `and`, `or` and `xor` (VALU from raw-buffer loads, SALU from cbuffer loads), and
+  `fptoui` for both conversions plus the saturation case.
 - `the_oracle_shares_no_code_with_the_lowering` — structural independence check.
 - Seven validator-backed containers: `lower_validate` (4 tests: empty program, root constants and a
   store, a load and a store, every ALU instruction) and `validate` (3 tests: a minimal compute
   module, shared-memory pointer operations, the container hash against the one `dxil.dll` signs)
-  all pass the pinned `dxil.dll`. The two `harness_debug_layer` tests pass too, as do the crate
-  self-test, the `IDXC` blob-GUID test and the four disassembly-redaction unit tests.
+  all pass the pinned `dxil.dll`. The hash test now also hands the validator a copy with our
+  digest zeroed and asserts the recomputed digest still equals ours (a permanent negative
+  control, so the comparison cannot pass vacuously). The two `harness_debug_layer` tests pass too,
+  as do the crate self-test, the `IDXC` blob-GUID test and the five disassembly-redaction unit
+  tests.
+
+The oracle's root-constant cbuffer is declared as `uint4` rows, not `uint dwords[]`: DXC lays a
+scalar cbuffer array out at a 16-byte stride per element, so `root[1]` compiled to row 1, extract
+0 — the fifth bound dword. It read the wrong dwords as soon as the SALU rows took their operands
+from `s1..s7`; the runtime-operand change is what exposed it.
 
 Instruction counts of the C3 test programs, pinned by
 `crates/emax-shader/src/lower/mod.rs::c3_program_instruction_counts_are_pinned`:
@@ -87,14 +101,14 @@ runs the oracle after `cargo xtask fetch-sdks`.
 
 | Command | Result |
 |---|---|
-| `cargo check --workspace --all-targets` | `Finished` dev profile in 0.22s |
-| `cargo nextest run --workspace` | 714 run: 708 passed, **6 failed**, 21 skipped — exactly the six pending snapshots below |
+| `cargo check --workspace --all-targets` | `Finished` dev profile |
+| `cargo nextest run --workspace` | 715 run: 709 passed, **6 failed**, 21 skipped — exactly the six pending snapshots below |
 | `cargo test --doc --workspace` | `test result: ok` (all crates) |
-| `cargo clippy --workspace --all-targets -- -D warnings` | `Finished` dev profile in 0.29s |
+| `cargo clippy --workspace --all-targets -- -D warnings` | `Finished` dev profile |
 | `cargo fmt --all -- --check` | exit 0 |
 | `cargo xtask policy` | `policy: 0 finding(s)` |
-| `cargo nextest run -p emax-shader-tests --features shader-oracle --profile ci` | 19 run: 18 passed, **1 failed** (the pending disassembly snapshots), 0 skipped |
-| `cargo clippy -p emax-shader-tests --all-targets --features shader-oracle -- -D warnings` | `Finished` dev profile in 0.67s |
+| `cargo nextest run -p emax-shader-tests --features shader-oracle --profile ci` | 20 run: 19 passed, **1 failed** (the pending disassembly snapshots, stopping at the first case, `v_mov_b32`), 0 skipped |
+| `cargo clippy -p emax-shader-tests --all-targets --features shader-oracle -- -D warnings` | `Finished` dev profile |
 | `cargo xtask gen-test-title` then `cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)' --no-tests=fail` | 13 run: 13 passed, 722 skipped |
 
 The disassembly snapshots are plain UTF-8: `disasm::disassemble` strips DXC's trailing NUL and
@@ -105,7 +119,7 @@ was then deleted and no `.snap` from this set remains.
 
 ## Pending snapshots — for the user's `cargo insta review`
 
-39 in total, six from C2 and the earlier DXIL work plus 33 C3 disassemblies:
+40 in total, six from C2 and the earlier DXIL work plus 34 C3 disassemblies:
 
 ```
 crates/emax-shader/src/dxil/snapshots/emax_shader__dxil__bitcode__tests__written_bytes_unchanged_64x64.snap.new
@@ -116,7 +130,7 @@ crates/emax-shader/tests/snapshots/ir_snapshots__ir_of_a_divergent_if.snap.new
 crates/emax-shader/tests/snapshots/ir_snapshots__ir_of_a_loop.snap.new
 ```
 
-The 33 C3 disassemblies all live under `crates/emax-shader-tests/tests/snapshots/` as
+The 34 C3 disassemblies all live under `crates/emax-shader-tests/tests/snapshots/` as
 `differential_c3__dxil_disassembly_<program>.snap.new`, one per hand-computed program:
 
 ```
@@ -125,7 +139,7 @@ global_store_dword_negative_offset, global_store_dword_offset,
 global_store_dword_sgpr_base, global_store_dword_sgpr_base_carries, s_add_u32, s_and_b32,
 s_lshl_b32_masks_the_shift, s_lshr_b32, s_mov_b32, s_mul_i32, s_or_b32, s_sub_u32, s_xor_b32,
 user_sgpr_is_a_root_constant, v_add_f32, v_add_nc_u32_wraps, v_and_b32, v_cvt_f32_u32,
-v_cvt_u32_f32, v_fma_f32, v_fma_f32_exact_larger, v_lshlrev_b32,
+v_cvt_u32_f32, v_cvt_u32_f32_saturates, v_fma_f32, v_fma_f32_exact_larger, v_lshlrev_b32,
 v_lshlrev_b32_masks_the_shift, v_lshrrev_b32, v_mov_b32, v_mul_f32, v_mul_lo_u32, v_or_b32,
 v_sub_f32, v_sub_nc_u32_wraps, v_xor_b32
 ```
