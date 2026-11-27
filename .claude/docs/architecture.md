@@ -39,7 +39,7 @@ emax runs an Xbox Series title's own x64 code natively on Windows. A launcher st
 | diag | `crates/emax-diag` | `tracing` subscriber: Tracy layer, in-memory ring buffer dumped on crash, frame log, GPU timer plumbing |
 | pe | `crates/emax-pe` | PE/COFF parsing, no OS calls |
 | loader | `crates/emax-loader` | child process, mapping, import binding, TLS carrier, file hooks, overlay, AMD-only instruction fallback |
-| hle | `crates/emax-hle` | kernelx memory/threads, XGameRuntime passthrough, audio, D3D12.X front end, `PresentX`/pacing |
+| hle | `crates/emax-hle` | kernelx memory/threads, XGameRuntime passthrough, audio, DirectStorage-style request queues, D3D12.X front end, `PresentX`/pacing |
 | gpu | `crates/emax-gpu` | per-resource memory ownership, heap windows, VRAM pages, descriptors, submission threads, pipelines, capture/replay |
 | shader | `crates/emax-shader` | generated RDNA2 decoder, SSA, structuring, wave-region recognition, DXIL writer, HLSL oracle (tests only) |
 | formats | `crates/emax-formats` | console hardware data formats: zlib, BCPack, texture detiling, XMA2 |

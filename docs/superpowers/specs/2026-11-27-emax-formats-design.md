@@ -36,7 +36,7 @@
 - `pub fn inflate_raw_exact(stream: &[u8], expected_len: usize) -> Result<Vec<u8>, InflateError>` — the same for raw deflate (no zlib header), since the console's decompression unit accepts both. *My call: both now; it is one parameter.*
 - `pub struct Inflater` — streaming wrapper (`new(Wrapping) -> Self`, `fn feed(&mut self, input: &[u8], out: &mut [u8]) -> Result<Progress, InflateError>`) for chunked streaming later; *my call*: included in F1 because the HLE queue (A-track) will stream, and the wrapper is small.
 - `pub enum InflateError { Corrupt { at: u64 }, Truncated, TooLong { expected: usize }, TooShort { expected: usize, got: usize } }`.
-- Tests: round-trips against streams produced by `zlib-rs`'s own `compress_slice` at several levels; truncated / corrupt / over-long / under-long streams; an expected length larger than the real output does not pre-allocate it (assert the error and that peak buffer stays within 2× real output); a fixed-seed fuzz of random byte flips never panics; a throughput benchmark-style test records MB/s in its output (not asserted).
+- Tests: round-trips against streams produced by `zlib-rs`'s own `compress_slice` at several levels; truncated / corrupt / over-long / under-long streams; an expected length larger than the real output does not pre-allocate it (assert the error, and that peak buffer stays within `min(expected_len, max(4096, 4 × stream.len(), 2 × real_output))` bytes); a fixed-seed fuzz of random byte flips never panics; a throughput benchmark-style test records MB/s in its output (not asserted).
 - F1 also updates `.claude/CLAUDE.md` and `.claude/docs/architecture.md` to drop "archives" from `emax-formats`.
 
 ### F2–F4 (outlined; each gets its own plan when scheduled)

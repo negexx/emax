@@ -56,11 +56,15 @@ impl Inflater {
 
     /// Decompress as much of `input` into `out` as both allow.
     ///
-    /// An `Err` means the stream is corrupt, and bytes this call already wrote into `out` are not
-    /// reported to the caller. With an empty `out` the call makes no progress and reports
-    /// `{0, 0, false}`; once the stream has ended every call reports `{0, 0, true}`. An empty
-    /// `input` with room in `out` still drains output `zlib-rs` has already buffered, which the
-    /// over-length probe relies on.
+    /// An empty `out` is allowed: `zlib-rs` can still consume the end-of-block bit and the Adler
+    /// trailer with no room left, so a caller with an exactly sized buffer observes
+    /// `finished: true` from a call that produces nothing. An empty `input` with room in `out`
+    /// drains output `zlib-rs` has already buffered, which the over-length probe relies on. Once
+    /// the stream has ended every call reports `{0, 0, true}`.
+    ///
+    /// Errors are sticky: after an `Err`, the stream is not resumable and later calls report
+    /// `Err(Corrupt)` again rather than restarting. Bytes an erroring call already wrote into
+    /// `out` are not reported to the caller.
     pub fn feed(&mut self, input: &[u8], out: &mut [u8]) -> Result<Progress, InflateError> {
         if self.finished {
             return Ok(Progress {
@@ -70,22 +74,16 @@ impl Inflater {
             });
         }
 
-        if out.is_empty() {
-            return Ok(Progress {
-                consumed: 0,
-                produced: 0,
-                finished: false,
-            });
-        }
-
         let consumed_before = self.inflate.total_in();
         let produced_before = self.inflate.total_out();
 
         let status = self
             .inflate
             .decompress(input, out, InflateFlush::NoFlush)
-            // Every `InflateError` variant is a data error here: the window is already allocated
-            // by `Inflate::new`, and `NeedDict`/`StreamError` are unreachable at `decompress`.
+            // `NeedDict` is reachable when a zlib header sets FDICT; emax has no
+            // preset-dictionary API, so it is reported as `Corrupt`. `StreamError` and
+            // `MemError` cannot occur: the pointers come from slices, and `Inflate::new`
+            // allocates the window up front.
             .map_err(|_| InflateError::Corrupt {
                 at: self.inflate.total_in(),
             })?;
@@ -106,13 +104,18 @@ impl Inflater {
 ///
 /// The output buffer grows as data arrives, so a header that declares a huge length cannot
 /// force a matching allocation up front: the result is a [`InflateError::TooShort`] once the
-/// real stream ends.
+/// real stream ends. Peak allocation is at most
+/// `min(expected_len, max(4096, 4 × stream.len(), 2 × real_output))` bytes. Trailing input
+/// after the stream's end is ignored.
 pub fn inflate_exact(stream: &[u8], expected_len: usize) -> Result<Vec<u8>, InflateError> {
     inflate_to_exact(stream, expected_len, Wrapping::Zlib)
 }
 
 /// Inflate a raw-deflate stream (no zlib header) that must decode to exactly `expected_len`
 /// bytes.
+///
+/// Allocation is bounded the same way as [`inflate_exact`]; trailing input after the stream's
+/// end is ignored.
 pub fn inflate_raw_exact(stream: &[u8], expected_len: usize) -> Result<Vec<u8>, InflateError> {
     inflate_to_exact(stream, expected_len, Wrapping::Raw)
 }
@@ -133,22 +136,27 @@ fn inflate_to_exact(
         }
 
         capacity = next_capacity(capacity, expected_len, stream.len());
-        let produced = output.len();
+        let mut written = output.len();
         output.resize(capacity, 0);
 
-        // `feed` consumes at most the input it was handed, so `fed` stays within `stream`.
-        let progress = inflater.feed(&stream[fed..], &mut output[produced..])?;
-        fed += progress.consumed;
-        output.truncate(produced + progress.produced);
+        // `zlib-rs` clamps `avail_in`/`avail_out` to `u32::MAX` (`stable.rs:195-196`), so a
+        // window above 4 GiB is filled over several calls: re-feed the same window until it is
+        // full or the stream ends. Only a call that neither consumes input nor produces output,
+        // with room left in the window, means nothing more can arrive: that is `Truncated`.
+        // Every other iteration makes progress, so the loop terminates.
+        while written < capacity {
+            let progress = inflater.feed(&stream[fed..], &mut output[written..])?;
+            fed += progress.consumed;
+            written += progress.produced;
 
-        if progress.finished {
-            return finish(output, expected_len);
-        }
+            if progress.finished {
+                output.truncate(written);
+                return finish(output, expected_len);
+            }
 
-        if output.len() < capacity {
-            // The decompressor stopped with room left in the buffer, so it has no input left
-            // to make progress: the stream was cut short.
-            return Err(InflateError::Truncated);
+            if progress.consumed == 0 && progress.produced == 0 {
+                return Err(InflateError::Truncated);
+            }
         }
     }
 }
@@ -372,6 +380,28 @@ mod tests {
     }
 
     #[test]
+    fn a_preset_dictionary_header_is_corrupt() {
+        // 0x78 0x20 is a valid zlib header with FDICT set, followed by the 4-byte dictionary
+        // id 0x00000001 and an empty final deflate block. `zlib-rs` answers `NeedDict`; emax
+        // has no preset-dictionary API, so the stream is reported as corrupt.
+        let stream = [0x78, 0x20, 0x00, 0x00, 0x00, 0x01, 0x03, 0x00];
+
+        let mut raw = Inflate::new(true, WINDOW_BITS);
+        let mut out = [0u8; 16];
+        let status = raw.decompress(&stream, &mut out, InflateFlush::NoFlush);
+        assert!(
+            matches!(status, Err(zlib_rs::InflateError::NeedDict { .. })),
+            "the fixture must reproduce NeedDict: {status:?}"
+        );
+
+        let result = inflate_exact(&stream, 16);
+        assert!(
+            matches!(result, Err(InflateError::Corrupt { .. })),
+            "an FDICT header is corrupt: {result:?}"
+        );
+    }
+
+    #[test]
     fn byte_at_a_time_streaming_matches_one_shot() {
         let data = fixed_bytes(1 << 20);
         let stream = zlib_stream(&data, 6);
@@ -407,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn streaming_reports_finished_exactly_once() {
+    fn finished_is_reported_with_the_last_bytes_and_stays_set() {
         let data = fixed_bytes(64 * 1024);
         let stream = zlib_stream(&data, 6);
         let mut inflater = Inflater::new(Wrapping::Zlib);
@@ -454,44 +484,37 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_output_buffer_makes_no_progress() {
+    fn an_empty_output_buffer_can_still_finish() {
         let data = fixed_bytes(64 * 1024);
         let stream = zlib_stream(&data, 6);
-        let one_shot = inflate_exact(&stream, data.len()).expect("the stream is valid");
         let mut inflater = Inflater::new(Wrapping::Zlib);
 
-        let no_progress = Progress {
-            consumed: 0,
-            produced: 0,
-            finished: false,
-        };
-        assert_eq!(inflater.feed(&stream, &mut []), Ok(no_progress));
+        // Feed the deflate payload but not the 4-byte Adler trailer into an exactly sized
+        // buffer. The last literal fills the buffer and decoding stops before the trailer can
+        // be checked, so the stream is not finished yet - only a zero-length-output call can
+        // consume the trailer and observe the end.
+        let payload = &stream[..stream.len() - 4];
+        let mut output = vec![0u8; data.len()];
+        let filled = inflater
+            .feed(payload, &mut output)
+            .expect("the stream is valid");
+        assert_eq!(filled.produced, data.len());
+        assert_eq!(output, data);
+        assert!(!filled.finished, "the Adler trailer is still unfed");
 
-        // `consumed: 0` tells the caller to re-pass the same input, which the loop below does; an
-        // inflater that had silently eaten header bytes would then choke on the repeated input.
-        let mut output = vec![0u8; data.len() + 64];
-        let mut fed = 0;
-        let mut produced = 0;
-        let mut calls = 0;
-        let bound = stream.len() + data.len() + 64;
-        loop {
-            calls += 1;
-            assert!(calls <= bound, "no finish after {calls} feed calls");
-
-            let progress = inflater
-                .feed(&stream[fed..], &mut output[produced..])
-                .expect("the stream is valid");
-            fed += progress.consumed;
-            produced += progress.produced;
-
-            if progress.finished {
-                break;
+        let end = inflater
+            .feed(&stream[filled.consumed..], &mut [])
+            .expect("the stream is valid");
+        assert_eq!(
+            end,
+            Progress {
+                consumed: stream.len() - filled.consumed,
+                produced: 0,
+                finished: true,
             }
-        }
-        assert_eq!(fed, stream.len(), "all input must be consumed");
-        assert_eq!(&output[..produced], one_shot.as_slice());
+        );
 
-        // The sticky finish wins over the empty-out rule.
+        // The sticky finish wins: every later call does no work and still reports the end.
         assert_eq!(
             inflater.feed(&[], &mut []),
             Ok(Progress {
@@ -525,7 +548,7 @@ mod tests {
         assert!(!progress.finished);
         assert!(
             progress.produced > 0,
-            "zlib-rs keeps decoded output buffered between calls"
+            "a match interrupted by a full buffer resumes without new input"
         );
         assert_eq!(
             &drained[..progress.produced],
@@ -555,6 +578,10 @@ mod tests {
                     output.len(),
                     SIZE,
                     "iteration {iteration} produced a bad length"
+                );
+                assert_eq!(
+                    output, data,
+                    "iteration {iteration} passed the Adler check with wrong bytes"
                 );
             }
 
@@ -592,7 +619,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::print_stdout)]
     fn throughput_is_reported() {
         const SIZE: usize = 8 << 20;
         const ITERATIONS: usize = 10;
