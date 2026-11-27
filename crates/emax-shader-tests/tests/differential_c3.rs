@@ -747,6 +747,13 @@ fn rows() -> Vec<Row> {
     ] {
         let first = rng.next_u32();
         let second = rng.next_u32();
+        // A logical shift only differs from an arithmetic one when the value's high bit is set,
+        // so the drawn value is forced there before it is bound or its expected value computed.
+        let first = if opcode == Opcode::SLshrB32 {
+            first | 0x8000_0000
+        } else {
+            first
+        };
         let mut roots = defaults.clone();
         roots[a as usize] = first;
         roots[b as usize] = second;
@@ -792,9 +799,16 @@ fn rows() -> Vec<Row> {
         ("v_lshlrev_b32", Opcode::VLshlrevB32),
         ("v_lshrrev_b32", Opcode::VLshrrevB32),
     ] {
-        // S0 is the shift amount and S1 the value; random shifts exercise the & 31 mask.
+        // S0 is the shift amount and S1 the value; random shifts exercise the & 31 mask. The
+        // logical shift's value is forced to have its high bit set, so it differs from an
+        // arithmetic shift.
         let shift = rng.next_u32();
         let value = rng.next_u32();
+        let value = if opcode == Opcode::VLshrrevB32 {
+            value | 0x8000_0000
+        } else {
+            value
+        };
         let mut p = load_pair(0, 1);
         p.push(vop2(opcode, 2, 256, 1));
         p.extend(store(2));
