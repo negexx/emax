@@ -30,6 +30,7 @@
 //! EXPRESS OR IMPLIED.
 
 use crate::error::TextureError;
+use crate::texture::address::{self, AddressTables};
 use crate::texture::patterns::CONFIGS;
 
 /// A swizzle mode, by its hardware number (addrlib's `ADDR_SW_*` order).
@@ -178,7 +179,7 @@ pub struct Tail {
 }
 
 /// A texture's size, alignment, slices and per-mip placement.
-#[allow(clippy::manual_non_exhaustive)] // `tables` is a placeholder until the address core names its type
+#[allow(clippy::manual_non_exhaustive)] // `tables` is private outside the crate
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
     pub desc: Desc,
@@ -196,9 +197,9 @@ pub struct Layout {
     /// The first mip in the tail; `mips.len()` without one.
     pub first_tail_mip: u32,
     pub mips: Vec<Mip>,
-    /// The address tables of the swizzle mode; a placeholder the address
-    /// core replaces with its own type.
-    pub(crate) tables: (),
+    /// The address tables of the swizzle mode, shared between layouts; the
+    /// empty linear tables for linear and multisampled layouts.
+    pub(crate) tables: &'static AddressTables,
 }
 
 const MAX_MIPS: u32 = 16;
@@ -334,7 +335,7 @@ impl Layout {
             alignment: 256,
             first_tail_mip: d.mips,
             mips,
-            tables: (),
+            tables: &address::LINEAR_TABLES,
         })
     }
 
@@ -545,6 +546,19 @@ impl Layout {
         let size = slice_size
             .checked_mul(u64::from(slices))
             .ok_or(TextureError::PitchOverflow)?;
+        // Multisampled layouts are sized but never addressed, and their block
+        // dimensions depend on the sample count: they must not seed a
+        // single-sampled row's shared tables.
+        let tables = if d.samples > 1 {
+            &address::LINEAR_TABLES
+        } else {
+            address::tables_for(&d, thick, element_log2, block).ok_or(
+                TextureError::UnknownPipeConfig {
+                    pipes_log2: d.pipe.pipes_log2,
+                    packers_log2: d.pipe.packers_log2,
+                },
+            )?
+        };
         Ok(Layout {
             desc: d,
             block,
@@ -555,7 +569,7 @@ impl Layout {
             alignment: block_bytes,
             first_tail_mip,
             mips,
-            tables: (),
+            tables,
         })
     }
 }
