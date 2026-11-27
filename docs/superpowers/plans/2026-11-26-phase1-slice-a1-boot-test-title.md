@@ -57,7 +57,7 @@
 
 **Interfaces:**
 - Produces:
-  - `pub enum LoaderError { Parse(PeError), Reserve { base: u64, size: u32, code: i32 }, PreferredBaseUnavailable { base: u64 }, UnsupportedRelocation { rva: u32, kind: u8 }, Protect { rva: u32, code: i32 }, Carrier(CarrierError), Bind(BindError) }` (+ `Display`, `Error`; `CarrierError`/`BindError` defined in Tasks 4–5, add variants then).
+  - `pub enum LoaderError { Read { path: std::path::PathBuf, source: std::io::Error }, Parse(PeError), Reserve { base: u64, size: u32, code: i32 }, PreferredBaseUnavailable { base: u64 }, UnsupportedRelocation { rva: u32, kind: u8 }, Protect { rva: u32, code: i32 }, Carrier(CarrierError), Bind(BindError) }` (+ `Display`, `Error`; `CarrierError`/`BindError` defined in Tasks 4–5, add variants then). `Read` added during the A1 review: the image file could not be read, `Display` names only its file name, and the value keeps the full path for callers.
   - `pub enum ExitCode` in `exit.rs`: `LoaderFailed = 0xE0A0_0001`, `UnresolvedImport = 0xE0A0_0002`, `BadArguments = 0xE0A0_0003`; `pub const TITLE_TLS_BROKEN: u32 = 0x46` (documentation constant, the title owns it).
   - `pub fn apply_relocations(image: &mut [u8], entries: &[Relocation], delta: i64) -> Result<(), LoaderError>` (pure, no OS).
   - `pub struct MappedImage { pub base: u64, pub preferred_base: u64, pub size: usize, pub relocated: bool }` with `pub fn map(pe: &PeImage<'_>, force_relocate: bool) -> Result<MappedImage, LoaderError>` (reserve → commit RW → copy headers/sections → relocate) and `pub fn protect_sections(&self, pe: &PeImage<'_>) -> Result<(), LoaderError>` (called after binding).

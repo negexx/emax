@@ -1,5 +1,6 @@
 use std::error::Error;
 use std::fmt;
+use std::path::Path;
 
 use emax_pe::PeError;
 
@@ -67,7 +68,14 @@ impl fmt::Display for LoaderError {
         match self {
             // Both variants whose source is repeated here: the host prints a single line on stderr, so the read or
             // parse detail has to be in it.
-            Self::Read { path, source } => write!(f, "cannot read {}: {source}", path.display()),
+            //
+            // `Read` names only the image's file name: the host's one line is what a user sees, and the A1 spec keeps
+            // paths in messages relative. The full path stays in the value for callers. A path with no file name (a
+            // drive root, `..`) has no directory components to hide, so it is shown as given rather than omitted.
+            Self::Read { path, source } => {
+                let named = path.file_name().unwrap_or(path.as_os_str());
+                write!(f, "cannot read {}: {source}", Path::new(named).display())
+            }
             Self::Parse(error) => write!(f, "cannot parse the image: {error}"),
             Self::Reserve { base, size, code } => {
                 if *base == 0 {
@@ -290,6 +298,54 @@ mod tests {
         };
         assert!(protect.to_string().contains("0x1000"), "{protect}");
         assert!(protect.to_string().contains('5'), "{protect}");
+    }
+
+    #[test]
+    fn a_read_error_names_only_the_images_file_name() {
+        let full = std::path::PathBuf::from(r"C:\games\title\basic.exe");
+        let error = LoaderError::Read {
+            path: full.clone(),
+            source: std::io::Error::other("no such file"),
+        };
+
+        let message = error.to_string();
+        assert!(message.contains("basic.exe"), "{message}");
+        assert!(
+            !message.contains("games"),
+            "the message names the image, not where the user keeps it: {message}"
+        );
+        assert!(!message.contains(r"C:\"), "{message}");
+        assert!(
+            message.contains("no such file"),
+            "the read detail stays in the one line: {message}"
+        );
+        assert!(
+            matches!(&error, LoaderError::Read { path, .. } if *path == full),
+            "the value keeps the full path for callers: {error:?}"
+        );
+    }
+
+    #[test]
+    fn a_read_error_for_a_path_with_no_file_name_shows_the_path() {
+        // `C:\` is absolute, so the host's own argument check accepts it as `--image`, but a root has no file name.
+        // It also has no directory components below it, so showing the path as given hides nothing; the alternative
+        // would be a message that names no resource at all.
+        let root = LoaderError::Read {
+            path: std::path::PathBuf::from(r"C:\"),
+            source: std::io::Error::other("access denied"),
+        };
+        let message = root.to_string();
+        assert!(message.contains(r"C:\"), "{message}");
+        assert!(message.contains("access denied"), "{message}");
+
+        // A directory path does have a last component, and only that component is shown — never its parents.
+        let directory = LoaderError::Read {
+            path: std::path::PathBuf::from(r"C:\games\title"),
+            source: std::io::Error::other("access denied"),
+        };
+        let message = directory.to_string();
+        assert!(message.contains("title"), "{message}");
+        assert!(!message.contains("games"), "{message}");
     }
 
     #[test]
