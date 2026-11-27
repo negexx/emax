@@ -14,7 +14,12 @@ workspace = true
 [features]
 # The HLSL oracle and the DXIL validator (ADR 0005). Off by default: DXC is a test tool,
 # never part of the shipping path, and `cargo xtask policy` fails if another manifest names it.
-shader-oracle = ["windows/Win32_Graphics_Direct3D_Dxc"]
+shader-oracle = [
+    "windows/Win32_Foundation",
+    "windows/Win32_Graphics_Direct3D_Dxc",
+    "windows/Win32_System_Diagnostics_Debug",
+    "windows/Win32_System_LibraryLoader",
+]
 
 [dependencies]
 emax-gpu = { workspace = true }

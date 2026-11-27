@@ -51,6 +51,9 @@ pub enum ShaderError {
     /// The decoded program breaks an invariant a pass needs: a branch into the middle of a
     /// block, a fall-through past the code, or a register range past the register file.
     Malformed { pc: usize, what: &'static str },
+    /// The compiler broke an invariant of its own writer: a module it built, or a value it
+    /// passed to the writer, cannot be encoded. Never a property of the title's program.
+    Internal { what: &'static str },
 }
 
 impl fmt::Display for ShaderError {
@@ -69,6 +72,9 @@ impl fmt::Display for ShaderError {
             Self::Malformed { pc, what } => {
                 write!(f, "malformed program at dword {pc}: {what}")
             }
+            Self::Internal { what } => {
+                write!(f, "internal shader compiler error: {what}")
+            }
         }
     }
 }
@@ -77,8 +83,18 @@ impl std::error::Error for ShaderError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Decode(error) => Some(error),
-            Self::Unsupported { .. } | Self::Incomplete { .. } | Self::Malformed { .. } => None,
+            Self::Unsupported { .. }
+            | Self::Incomplete { .. }
+            | Self::Malformed { .. }
+            | Self::Internal { .. } => None,
         }
+    }
+}
+
+impl ShaderError {
+    /// The compiler's writer broke one of its own invariants.
+    pub(crate) fn internal(what: &'static str) -> Self {
+        Self::Internal { what }
     }
 }
 
