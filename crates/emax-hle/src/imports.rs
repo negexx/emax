@@ -245,4 +245,34 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn no_two_rows_share_a_dll_and_key_pair() {
+        for (later_index, later) in TABLE.0.iter().enumerate() {
+            for (earlier_index, earlier) in TABLE.0[..later_index].iter().enumerate() {
+                let duplicate = dll_matches(earlier.dll, later.dll)
+                    && key_matches(&earlier.key, as_import_key(&later.key));
+                assert!(
+                    !duplicate,
+                    "TABLE rows {earlier_index} and {later_index} both answer `{}!{}`, so `lookup` can never return the later one",
+                    strip_dll_suffix(later.dll),
+                    key_text(&later.key),
+                );
+            }
+        }
+    }
+
+    fn as_import_key(key: &Key) -> ImportKey<'_> {
+        match key {
+            Key::Name(name) => ImportKey::Name(name),
+            Key::Ordinal(ordinal) => ImportKey::Ordinal(*ordinal),
+        }
+    }
+
+    fn key_text(key: &Key) -> String {
+        match key {
+            Key::Name(name) => (*name).to_owned(),
+            Key::Ordinal(ordinal) => format!("#{ordinal}"),
+        }
+    }
 }
