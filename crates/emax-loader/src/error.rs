@@ -18,8 +18,23 @@ pub enum LoaderError {
     UnsupportedRelocation { rva: u32, kind: u8 },
     /// Setting the protection of the section at `rva` failed.
     Protect { rva: u32, code: i32 },
+    /// Giving the title its static TLS slot through the carrier DLL failed.
+    Carrier(CarrierError),
     /// Binding the import table failed.
     Bind(BindError),
+}
+
+/// Why installing the TLS carrier failed. The carrier is written into the scratch directory and loaded with
+/// `LoadLibraryExW`; nothing else about it can fail, because the title's own TLS directory is `emax-pe`'s to validate.
+#[derive(Debug)]
+pub enum CarrierError {
+    /// Creating the scratch directory or writing the carrier DLL into it failed.
+    Write(std::io::Error),
+    /// `LoadLibraryExW` on the carrier failed (`code` is that call's Win32 error).
+    Load(i32),
+    /// The carrier has no TLS index: the DLL that was written has no TLS directory or no index slot, or Windows
+    /// loaded it without assigning a slot and left the writer's sentinel in the slot.
+    NoIndex,
 }
 
 /// Why binding failed. A missing passthrough DLL is not one of these: it binds a reported stub instead.
@@ -69,6 +84,7 @@ impl fmt::Display for LoaderError {
                 f,
                 "cannot set the protection of the section at RVA {rva:#x} (Win32 error {code})"
             ),
+            Self::Carrier(error) => write!(f, "cannot install the TLS carrier: {error}"),
             Self::Bind(error) => write!(f, "cannot bind the imports: {error}"),
         }
     }
@@ -99,10 +115,21 @@ impl fmt::Display for BindError {
     }
 }
 
+impl fmt::Display for CarrierError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Write(error) => write!(f, "cannot write the carrier DLL: {error}"),
+            Self::Load(code) => write!(f, "cannot load the carrier DLL (Win32 error {code})"),
+            Self::NoIndex => f.write_str("the loaded carrier DLL has no TLS index"),
+        }
+    }
+}
+
 impl Error for LoaderError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Parse(error) => Some(error),
+            Self::Carrier(error) => Some(error),
             Self::Bind(error) => Some(error),
             Self::Reserve { .. }
             | Self::PreferredBaseUnavailable { .. }
@@ -120,6 +147,15 @@ impl Error for BindError {
             | Self::ThunkPage(_)
             | Self::ThunkSetTooLarge { .. }
             | Self::IatOutOfRange { .. } => None,
+        }
+    }
+}
+
+impl Error for CarrierError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Write(error) => Some(error),
+            Self::Load(_) | Self::NoIndex => None,
         }
     }
 }
@@ -144,6 +180,17 @@ mod tests {
                 .is_some()
         );
         assert!(
+            LoaderError::Carrier(CarrierError::Write(std::io::Error::other("disk full")))
+                .source()
+                .is_some(),
+            "a carrier write failure keeps the I/O detail"
+        );
+        assert!(
+            CarrierError::Write(std::io::Error::other("disk full"))
+                .source()
+                .is_some()
+        );
+        assert!(
             BindError::ImportTable(truncated()).source().is_some(),
             "the import-table failure keeps the parse detail"
         );
@@ -151,6 +198,11 @@ mod tests {
             BindError::ThunkPage(8).source().is_none(),
             "a Win32 code is not an inner error"
         );
+        assert!(
+            CarrierError::Load(126).source().is_none(),
+            "a Win32 code is not an inner error"
+        );
+        assert!(CarrierError::NoIndex.source().is_none());
         assert!(BindError::IatOutOfRange { rva: 0 }.source().is_none());
         assert!(
             BindError::ThunkSetTooLarge { thunks: 1 << 60 }
@@ -258,5 +310,19 @@ mod tests {
         assert!(slot.to_string().contains("0x0"), "{slot}");
         let wrapped = LoaderError::Bind(slot);
         assert!(wrapped.to_string().contains("0x0"), "{wrapped}");
+    }
+
+    #[test]
+    fn carrier_errors_name_the_failing_resource() {
+        let write = CarrierError::Write(std::io::Error::other("disk full"));
+        assert!(write.to_string().contains("disk full"), "{write}");
+        let load = CarrierError::Load(126);
+        assert!(load.to_string().contains("126"), "{load}");
+        assert!(load.to_string().contains("carrier"), "{load}");
+        let no_index = CarrierError::NoIndex;
+        assert!(no_index.to_string().contains("TLS index"), "{no_index}");
+        let wrapped = LoaderError::Carrier(load);
+        assert!(wrapped.to_string().contains("carrier"), "{wrapped}");
+        assert!(wrapped.to_string().contains("126"), "{wrapped}");
     }
 }
