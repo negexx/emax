@@ -78,6 +78,7 @@ G1 gives the GPU the title's memory **in place**: heaps opened on the title's ow
 | Belobug/VIctory-Belobug-AMD | `4eb6cfdf9e61` | GPL-3.0 | `docs/findings.md`; `port.rs`, `port_cbv.rs`, `port_journal.rs`, `pool.rs`, `land.rs`, `titlewrite.rs` |
 | avatarmanz/VIctory-7900XTX | `014d52dedf83` | GPL-3.0 | Same GPU memory design as Belobug (`port*`, `land`, `pool` present); not re-read file by file |
 | DexNom/VIctory | `8114ff779b5e` | GPL-3.0 | `writeback.rs` (ownership of guest bytes under in-flight GPU writes), `memory/` probes |
+| TaynanGT/Vice-Tay | `fe8a7a26cdfd` | GPL-3.0 | Docs only: `this-fork.md`, `findings-rtx4090.md`, `measurements.md`, `laptop-16gb.md`, `rtx4070-performance.md`. A NVIDIA-first fork on avatarmanz's GPU code: 47.3 ms frame with 33.7 ms of submission preparation (Series S). Its best presets are hybrids (private buffers in place, windows in ReBAR VRAM, small VRAM copies): 16.5 → 21.6 fps on an RTX 5070 Ti |
 | stellarr-studio/kelvaroq | `92606ea7f5da` | GPL-3.0 | `documentation.md`; patches `0062-remap`, `0063-uma`, `0038-direct-constants`, `0053-submit` (`0049-xcl-fixes` not opened) |
 | xcl-dev/xcl | `06f90c1986f4` | LICENSE file reads GPL-3.0; emax's rules treat it as GPL-2.0-only | `README.md`, `HANDOFF.md`; at the user's request also the code of `gpu/uma.rs`, `hle/d3d12x/{sparse,vram,uma_driver,late_release,cpu_writes,fence_x,alloc_pool,title_list}.rs`, `hle/kernelx/lazy.rs`. Read for ideas and measurements only; no XCL code enters emax |
 
@@ -165,7 +166,7 @@ Decided 27/11/2026: the user asked for the best approach for performance and sta
 
 ### G2 — VRAM homes and moves at fences (next slice, outlined)
 
-- **VRAM pages:** a `VramHeap` type (the only type that may take tile mappings), 64 KiB pages, reserved resources for GPU-owned targets.
+- **VRAM pages:** a `VramHeap` type (the only type that may take tile mappings), 64 KiB pages, reserved resources for GPU-owned targets. Placements stay on 64 KiB on AMD: Vice-Tay found that 4 KiB pooled texture placements lost the device on an RX 7900 XTX.
 - **Moving a buffer to VRAM:**
   - copy a buffer between in place and VRAM only when `Ledger::may_move` says it is idle;
   - CPU writes to a moved range are found by write watch on that range only, and sent up as changed chunks on the copy queue;
