@@ -48,19 +48,20 @@ impl Swizzle {
     pub const SW_64KB_D_T: Swizzle = Swizzle(18);
     pub const SW_4KB_S_X: Swizzle = Swizzle(21);
     pub const SW_4KB_D_X: Swizzle = Swizzle(22);
+    /// Named for addrlib's numbering; this crate does not lay the mode out.
     pub const SW_4KB_R_X: Swizzle = Swizzle(23);
     pub const SW_64KB_Z_X: Swizzle = Swizzle(24);
     pub const SW_64KB_S_X: Swizzle = Swizzle(25);
     pub const SW_64KB_D_X: Swizzle = Swizzle(26);
     pub const SW_64KB_R_X: Swizzle = Swizzle(27);
 
-    /// log2 of the block size in bytes (0 for linear); `None` for modes
-    /// GFX10 does not have.
+    /// log2 of the block size in bytes (0 for linear); `None` for modes this
+    /// crate does not lay out, including ones GFX10 does not have.
     pub fn block_log2(self) -> Option<u32> {
         Some(match self.0 {
             0 => 0,
             1 | 2 => 8,
-            5 | 6 | 21..=23 => 12,
+            5 | 6 | 21 | 22 => 12,
             9 | 10 | 17 | 18 | 24..=27 => 16,
             _ => return None,
         })
@@ -197,7 +198,6 @@ pub struct Layout {
     pub mips: Vec<Mip>,
     /// The address tables of the swizzle mode; a placeholder the address
     /// core replaces with its own type.
-    #[allow(clippy::manual_non_exhaustive)]
     pub(crate) tables: (),
 }
 
@@ -447,8 +447,9 @@ impl Layout {
                         .ok_or(TextureError::PitchOverflow)?;
                     break;
                 }
-                // Padded sides are at most 16384 + 31, so the next multiple
-                // of a block side stays within `u32`.
+                // Padded sides are at most 16384 + 255 (a block side is at
+                // most 256), so the next multiple of a block side stays
+                // within `u32`.
                 let pitch = w.next_multiple_of(block[0]);
                 let rows = h.next_multiple_of(block[1]);
                 let depth = mip_depth(i).next_multiple_of(block[2]);
@@ -700,7 +701,7 @@ mod tests {
                 block: 1
             })
         );
-        for mode in [3, 99] {
+        for mode in [3, 23, 99] {
             assert_eq!(
                 Layout::new(&desc(4, 4, 1, 4, Swizzle(mode))),
                 Err(TextureError::UnknownSwizzle { mode })
@@ -769,7 +770,7 @@ mod tests {
     /// most 16 mips, so nothing sizes a layout by its input (claim 2).
     #[test]
     fn layout_tables_are_bounded() {
-        const ALL_MODES: [Swizzle; 16] = [
+        const ALL_MODES: [Swizzle; 15] = [
             Swizzle::LINEAR,
             Swizzle::SW_256B_S,
             Swizzle::SW_256B_D,
@@ -781,7 +782,6 @@ mod tests {
             Swizzle::SW_64KB_D_T,
             Swizzle::SW_4KB_S_X,
             Swizzle::SW_4KB_D_X,
-            Swizzle::SW_4KB_R_X,
             Swizzle::SW_64KB_Z_X,
             Swizzle::SW_64KB_S_X,
             Swizzle::SW_64KB_D_X,
