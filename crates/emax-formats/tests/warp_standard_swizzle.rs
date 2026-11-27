@@ -68,7 +68,7 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Interface, PCWSTR};
 
 /// A fence that takes longer than this fails the test instead of hanging it.
-const FENCE_WAIT_MS: u32 = 120_000;
+const FENCE_WAIT_MS: u32 = 60_000;
 
 /// The D3D12 tile these layouts are made of.
 const TILE_BYTES: u64 = 64 * 1024;
