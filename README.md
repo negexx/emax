@@ -10,6 +10,10 @@ emax ships no game data, keys or decryption code. It only reads files the user s
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
 
+## Credits
+
+Parts of the shader compiler are ported or adapted from [VIctory](https://github.com/fxceless/victory-fork) (GPL-3.0-or-later), pinned at commit `4c60466140f4`. Each ported file carries a header naming the upstream path and what changed.
+
 ## Commands
 
 | Task | Command |
