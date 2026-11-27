@@ -9,7 +9,9 @@
 use emax_shader::generated::{Encoding, Opcode};
 use emax_shader::isa::{Instr, encode};
 use emax_shader::lower::{ComputeInterface, translate_compute};
-use emax_shader_tests::harness::{Harness, OUTPUT_WINDOW, WINDOW_WORDS, root_constant};
+use emax_shader_tests::harness::{
+    Harness, OUTPUT_WINDOW, WINDOW_WORDS, default_roots, root_constant,
+};
 use emax_shader_tests::oracle::disasm;
 
 const VGPRS: u16 = 32;
@@ -198,8 +200,18 @@ fn program(instrs: &[Instr]) -> Vec<u32> {
 }
 
 fn run(harness: &Harness, name: &str, instrs: &[Instr], input: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    run_with_roots(harness, name, instrs, input, &default_roots(USER_SGPRS))
+}
+
+fn run_with_roots(
+    harness: &Harness,
+    name: &str,
+    instrs: &[Instr],
+    input: &[u32],
+    roots: &[u32],
+) -> (Vec<u32>, Vec<u32>) {
     let code = program(instrs);
-    match harness.run(&code, &iface(), input) {
+    match harness.run_with_roots(&code, &iface(), input, roots) {
         Ok(pair) => pair,
         Err(error) => panic!("{name}: {error}"),
     }
@@ -310,7 +322,8 @@ fn cases() -> Vec<Case> {
     );
 
     // V_CVT_U32_F32: D = unsigned integer conversion of S0 (truncation toward zero).
-    // 2.5f is 0x40200000 and truncates to 2. Runtime operand: the fptoui is emitted.
+    // 2.7f is 0x402CCCCD: truncation gives 2 and round-to-nearest would give 3, so the case
+    // pins truncation. Runtime operand: the fptoui is emitted.
     let mut p = load_word(0, 0);
     p.push(vop1(Opcode::VCvtU32F32, 1, 256));
     p.extend(store_word(0, 1));
@@ -319,7 +332,7 @@ fn cases() -> Vec<Case> {
         "v_cvt_u32_f32",
         p,
         vec![(0, 2)],
-        vec![0x4020_0000],
+        vec![0x402C_CCCD],
     );
 
     // V_CVT_U32_F32 saturates out-of-range inputs and maps NaN to zero (RDNA2 ISA, VOP1 opcode
@@ -650,7 +663,8 @@ fn every_hand_computed_program_disassembles_to_its_snapshot() {
     }
 }
 
-/// A small xorshift so every row's operands are fixed by the seed and printed on failure.
+/// A small xorshift so every row's operands — including the SALU root constants — are fixed by
+/// the seed and printed on failure.
 struct XorShift(u64);
 
 impl XorShift {
@@ -679,27 +693,48 @@ const FLOAT_VALUES: &[f32] = &[
     0.0, 0.5, -0.5, 1.0, -1.0, 2.0, -2.0, 3.0, 4.0, 0.25, 100.0, -100.0, 1024.0, 0.125,
 ];
 
-fn rows() -> Vec<(&'static str, Vec<Instr>, Vec<u32>)> {
+/// One random row: the program, its input window, the root constants it binds as user SGPRs,
+/// and the SALU value the seed's drawn operands imply.
+struct Row {
+    name: &'static str,
+    instrs: Vec<Instr>,
+    input: Vec<u32>,
+    roots: Vec<u32>,
+    expected: Option<u32>,
+}
+
+fn rows() -> Vec<Row> {
     let mut rng = XorShift::new(0x005E_EDC3);
+    let defaults = default_roots(USER_SGPRS);
     let mut rows = Vec::new();
     let store = |reg: u8| store_word(0, reg);
-    let mut add = |name: &'static str, mut instrs: Vec<Instr>, input: Vec<u32>| {
+    let mut add = |name: &'static str,
+                   mut instrs: Vec<Instr>,
+                   input: Vec<u32>,
+                   roots: Vec<u32>,
+                   expected: Option<u32>| {
         instrs.push(end());
-        rows.push((name, instrs, input));
+        rows.push(Row {
+            name,
+            instrs,
+            input,
+            roots,
+            expected,
+        });
     };
 
     // S_ENDpgm on its own: nothing runs and both output windows stay zero.
-    add("s_endpgm", Vec::new(), Vec::new());
+    add("s_endpgm", Vec::new(), Vec::new(), defaults.clone(), None);
 
     let value = rng.next_u32();
     let mut p = vec![lit_s(0, value), mov_v(0, 0)];
     p.extend(store(0));
-    add("s_mov_b32", p, Vec::new());
+    add("s_mov_b32", p, Vec::new(), defaults.clone(), None);
 
-    // The SALU operands are user SGPRs the harness binds as root constants: the folder cannot
-    // see through a cbuffer read, so every binop is emitted. s3 = …0003 and s5 = …0005 keep the
-    // three bitwise results distinct. The two draws are kept (unused) so the seed still fixes
-    // every later row's operands.
+    // The SALU operands are user SGPRs, bound per row as root constants: the folder cannot see
+    // through a cbuffer read, so every binop is emitted. Each row keeps its two draws and binds
+    // them to the SGPRs it reads, so the seed fixes the operands and `expected` is the ISA's
+    // value for those drawn operands.
     for (name, opcode, a, b) in [
         ("s_add_u32", Opcode::SAddU32, 0, 1),
         ("s_sub_u32", Opcode::SSubU32, 4, 5),
@@ -710,16 +745,31 @@ fn rows() -> Vec<(&'static str, Vec<Instr>, Vec<u32>)> {
         ("s_lshr_b32", Opcode::SLshrB32, 4, 7),
         ("s_mul_i32", Opcode::SMulI32, 0, 5),
     ] {
-        let _ = (rng.next_u32(), rng.next_u32());
+        let first = rng.next_u32();
+        let second = rng.next_u32();
+        let mut roots = defaults.clone();
+        roots[a as usize] = first;
+        roots[b as usize] = second;
+        let expected = match opcode {
+            Opcode::SAddU32 => first.wrapping_add(second),
+            Opcode::SSubU32 => first.wrapping_sub(second),
+            Opcode::SAndB32 => first & second,
+            Opcode::SOrB32 => first | second,
+            Opcode::SXorB32 => first ^ second,
+            Opcode::SLshlB32 => first.wrapping_shl(second & 31),
+            Opcode::SLshrB32 => first.wrapping_shr(second & 31),
+            Opcode::SMulI32 => first.wrapping_mul(second),
+            _ => unreachable!("only the eight SALU ops"),
+        };
         let mut p = vec![sop2(opcode, 2, a, b), mov_v(0, 2)];
         p.extend(store(0));
-        add(name, p, Vec::new());
+        add(name, p, Vec::new(), roots, Some(expected));
     }
 
     let bits = rng.next_u32();
     let mut p = vec![lit_v(0, bits)];
     p.extend(store(0));
-    add("v_mov_b32", p, Vec::new());
+    add("v_mov_b32", p, Vec::new(), defaults.clone(), None);
 
     // Both operands are loaded from the input window, so the folder cannot evaluate the
     // instruction's binop (or the writer's record for it) at compile time.
@@ -735,7 +785,7 @@ fn rows() -> Vec<(&'static str, Vec<Instr>, Vec<u32>)> {
         let mut p = load_pair(0, 1);
         p.push(vop2(opcode, 2, 256, 1));
         p.extend(store(2));
-        add(name, p, vec![a, b]);
+        add(name, p, vec![a, b], defaults.clone(), None);
     }
 
     for (name, opcode) in [
@@ -748,7 +798,7 @@ fn rows() -> Vec<(&'static str, Vec<Instr>, Vec<u32>)> {
         let mut p = load_pair(0, 1);
         p.push(vop2(opcode, 2, 256, 1));
         p.extend(store(2));
-        add(name, p, vec![shift, value]);
+        add(name, p, vec![shift, value], defaults.clone(), None);
     }
 
     let a = rng.next_u32();
@@ -756,7 +806,7 @@ fn rows() -> Vec<(&'static str, Vec<Instr>, Vec<u32>)> {
     let mut p = load_pair(0, 1);
     p.push(vop3(Opcode::VMulLoU32, 2, 256, 257, inline_int(0)));
     p.extend(store(2));
-    add("v_mul_lo_u32", p, vec![a, b]);
+    add("v_mul_lo_u32", p, vec![a, b], defaults.clone(), None);
 
     for (name, opcode) in [
         ("v_add_f32", Opcode::VAddF32),
@@ -767,7 +817,7 @@ fn rows() -> Vec<(&'static str, Vec<Instr>, Vec<u32>)> {
         let b = rng.pick(FLOAT_VALUES).to_bits();
         let mut p = vec![lit_v(0, a), lit_v(1, b), vop2(opcode, 2, 256, 1)];
         p.extend(store(2));
-        add(name, p, Vec::new());
+        add(name, p, Vec::new(), defaults.clone(), None);
     }
 
     let a = rng.pick(FLOAT_VALUES).to_bits();
@@ -780,19 +830,19 @@ fn rows() -> Vec<(&'static str, Vec<Instr>, Vec<u32>)> {
         vop3(Opcode::VFmaF32, 3, 256, 257, 258),
     ];
     p.extend(store(3));
-    add("v_fma_f32", p, Vec::new());
+    add("v_fma_f32", p, Vec::new(), defaults.clone(), None);
 
     let value = rng.next_u32() & 0x00FF_FFFF;
     let mut p = load_word(0, 0);
     p.push(vop1(Opcode::VCvtF32U32, 1, 256));
     p.extend(store(1));
-    add("v_cvt_f32_u32", p, vec![value]);
+    add("v_cvt_f32_u32", p, vec![value], defaults.clone(), None);
 
     let value = ((rng.next_u32() % 1000) as f32).to_bits();
     let mut p = load_word(0, 0);
     p.push(vop1(Opcode::VCvtU32F32, 1, 256));
     p.extend(store(1));
-    add("v_cvt_u32_f32", p, vec![value]);
+    add("v_cvt_u32_f32", p, vec![value], defaults.clone(), None);
 
     // A wait for every counter before a load and its store: it has no data effect.
     let mut p = vec![waitcnt()];
@@ -801,18 +851,18 @@ fn rows() -> Vec<(&'static str, Vec<Instr>, Vec<u32>)> {
     p.push(waitcnt());
     p.extend(store_word(0, 4));
     let input: Vec<u32> = (0..16).map(|_| rng.next_u32()).collect();
-    add("s_waitcnt", p, input);
+    add("s_waitcnt", p, input, defaults.clone(), None);
 
     let mut p = set_addr(20, 9 * 4);
     p.push(global(Opcode::GlobalLoadDword, 20, 4, 125, 0));
     p.extend(store_word(0, 4));
     let input: Vec<u32> = (0..16).map(|_| rng.next_u32()).collect();
-    add("global_load_dword", p, input);
+    add("global_load_dword", p, input, defaults.clone(), None);
 
     let value = rng.next_u32();
     let mut p = vec![lit_v(0, value)];
     p.extend(store_word(3, 0));
-    add("global_store_dword", p, Vec::new());
+    add("global_store_dword", p, Vec::new(), defaults.clone(), None);
 
     rows
 }
@@ -823,13 +873,26 @@ fn every_subset_instruction_matches_the_oracle() {
     let rows = rows();
     assert_eq!(rows.len(), SUBSET.len(), "one row per subset instruction");
 
-    for (name, instrs, input) in rows {
+    for row in rows {
+        let Row {
+            name,
+            instrs,
+            input,
+            roots,
+            expected,
+        } = row;
         assert!(
             SUBSET.contains(&name),
             "{name} is not in the plan's subset table"
         );
-        let (lowered, oracle) = run(&harness, name, &instrs, &input);
+        let (lowered, oracle) = run_with_roots(&harness, name, &instrs, &input, &roots);
         assert_same(name, &lowered, &oracle);
+        if let Some(expected) = expected {
+            assert_eq!(
+                lowered[0], expected,
+                "{name}: output word 0 is the ISA value for the drawn operands"
+            );
+        }
         if name != "s_endpgm" {
             assert!(
                 lowered.iter().any(|&word| word != 0),

@@ -100,8 +100,9 @@ pub fn instruction(instr: &Instr, pc: usize, out: &mut String) -> Result<(), Ora
             let dest = vector_dest(instr, pc)?;
             writeln!(out, "            {dest} = asuint((float){a});").map_err(write_error)
         }
-        // V_CVT_U32_F32: D = u32(S0), truncating toward zero. Out-of-range and NaN inputs are
-        // undefined on the hardware too, so the tests keep to representable values.
+        // V_CVT_U32_F32: D = u32(S0), truncating toward zero. RDNA2 saturates out-of-range
+        // inputs and maps NaN to 0 (VOP1 opcode 7); DXIL's fptoui leaves those results
+        // unspecified, so the saturating case leans on WARP as the oracle (C6 follow-up).
         "v_cvt_u32_f32" => {
             let a = value(instr, pc, source(instr, pc, "SRC0")?)?;
             let dest = vector_dest(instr, pc)?;

@@ -10,7 +10,8 @@
 //! (the descriptor heap is indexed by `window`), plus one 32-bit-constants parameter at `b0`
 //! space 0 when the interface delivers user SGPRs. Its count is the same rounded count the
 //! lowering's CBV declares (`round4(user_sgprs)`), because `cbufferLoadLegacy` reads a whole
-//! 16-byte row.
+//! 16-byte row. [`Harness::run`] binds [`default_roots`]; [`Harness::run_with_roots`] binds a
+//! program's own dwords so a test can choose the user SGPR values.
 //!
 //! The dispatch runs one thread group of `iface.threads`; C3 programs are lane-independent, so
 //! every lane computes the same values and the stores are identical.
@@ -69,8 +70,9 @@ pub fn root_constant(index: usize) -> u32 {
     0xA5A5_0000u32.wrapping_add(index as u32)
 }
 
-fn root_values(user_sgprs: u8) -> Vec<u32> {
-    // The CBV rows are 16 bytes; declare and bind the rounded count.
+/// The root-constant dwords `run` binds by default: `root_constant(i)` for every user SGPR
+/// dword, rounded up to the CBV row's 16-byte stride.
+pub fn default_roots(user_sgprs: u8) -> Vec<u32> {
     let dwords = usize::from(user_sgprs).next_multiple_of(4);
     (0..dwords).map(root_constant).collect()
 }
@@ -198,10 +200,30 @@ impl Harness {
         iface: &ComputeInterface,
         input: &[u32],
     ) -> Result<(Vec<u32>, Vec<u32>), HarnessError> {
+        self.run_with_roots(code, iface, input, &default_roots(iface.user_sgprs))
+    }
+
+    /// [`Harness::run`], binding `roots` as the root constants (user SGPRs `s0..`) instead of
+    /// the default [`default_roots`]. Both programs receive the same values.
+    pub fn run_with_roots(
+        &self,
+        code: &[u32],
+        iface: &ComputeInterface,
+        input: &[u32],
+        roots: &[u32],
+    ) -> Result<(Vec<u32>, Vec<u32>), HarnessError> {
         if input.len() > WINDOW_WORDS {
             return Err(HarnessError::Input(format!(
                 "the input is {} words; a window holds {WINDOW_WORDS}",
                 input.len()
+            )));
+        }
+        let expected_roots = usize::from(iface.user_sgprs).next_multiple_of(4);
+        if roots.len() != expected_roots {
+            return Err(HarnessError::Input(format!(
+                "{} root dwords given, but s0..s{} needs {expected_roots}",
+                roots.len(),
+                iface.user_sgprs
             )));
         }
         let translated = translate_compute(code, iface).map_err(HarnessError::Translate)?;
@@ -217,7 +239,6 @@ impl Harness {
         .map_err(HarnessError::Oracle)?;
         let oracle_dxil = hlsl::compile(&source).map_err(HarnessError::Oracle)?;
 
-        let roots = root_values(iface.user_sgprs);
         self.device
             .clear_validation_messages()
             .map_err(HarnessError::Gpu)?;
@@ -228,8 +249,8 @@ impl Harness {
         let lowered_pso = pipeline(&self.device, &root, &translated.dxil)?;
         let oracle_pso = pipeline(&self.device, &root, &oracle_dxil)?;
 
-        let lowered = self.dispatch(&root, &lowered_pso, &roots, input)?;
-        let oracle = self.dispatch(&root, &oracle_pso, &roots, input)?;
+        let lowered = self.dispatch(&root, &lowered_pso, roots, input)?;
+        let oracle = self.dispatch(&root, &oracle_pso, roots, input)?;
         // Covers the last dispatch's readback; earlier readbacks were caught by the next check.
         self.check_debug_layer()?;
         Ok((lowered, oracle))
