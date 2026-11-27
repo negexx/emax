@@ -123,15 +123,21 @@ impl ThunkPage {
     /// slot.
     ///
     /// # Panics
-    /// When `position` names a thunk the page does not hold; the binder derives it from the page's own entries.
+    /// When `position` names a thunk the page does not hold; the binder derives it from the page's own entries. The
+    /// bound is computed with `checked_mul`, so the message is trustworthy for a `position` no page could hold either.
     pub(crate) fn thunk_address(&self, position: usize) -> *const u8 {
-        assert!(
-            position * THUNK_LEN < self.len,
-            "thunk {position} is inside the page"
-        );
-        // SAFETY: the assertion holds `position * THUNK_LEN` below `len`, which counts bytes written to a committed
-        // allocation at least that long, so the addition cannot leave it.
-        unsafe { self.base.add(position * THUNK_LEN) }
+        let offset = position
+            .checked_mul(THUNK_LEN)
+            .filter(|&offset| offset < self.len);
+        let Some(offset) = offset else {
+            panic!(
+                "thunk {position} is not inside a page of {} thunks",
+                self.thunk_count()
+            );
+        };
+        // SAFETY: `offset` is `position * THUNK_LEN` and is below `len`, which counts bytes written to a committed
+        // allocation at least that long, so it cannot leave it.
+        unsafe { self.base.add(offset) }
     }
 
     /// How many thunks the page holds.
@@ -146,6 +152,9 @@ impl ThunkPage {
 /// Every step is checked. A `count` whose byte span or rounded span cannot be represented is
 /// [`BindError::ThunkSetTooLarge`] — a size that cannot be expressed, which must never be reported as an allocation
 /// failure.
+///
+/// `page_size(0)` is `(0, 0)`; it is [`build_page`]'s empty short-circuit that decides an empty plan allocates nothing,
+/// so this function never sees it.
 fn page_size(count: usize) -> Result<(usize, usize), BindError> {
     let len = count
         .checked_mul(THUNK_LEN)
@@ -530,8 +539,8 @@ mod tests {
 
     #[test]
     fn sizing_uses_checked_arithmetic_and_names_an_unsizable_set() {
-        // A count whose byte span overflows `usize` is a sizing failure of its own, not an allocation failure: no
-        // reservation is ever attempted for it.
+        // The multiply: a count whose byte span overflows `usize` is a sizing failure of its own, not an allocation
+        // failure, so no reservation is ever attempted for it. Two counts, both past `usize::MAX / THUNK_LEN`.
         assert!(matches!(
             page_size(usize::MAX),
             Err(BindError::ThunkSetTooLarge { thunks }) if thunks == usize::MAX
@@ -540,17 +549,21 @@ mod tests {
             page_size(usize::MAX / THUNK_LEN + 1),
             Err(BindError::ThunkSetTooLarge { .. })
         ));
-        // A span that fits but whose rounding up to the granularity would overflow is also unsizable, not a huge page.
+        // The round-up: the largest count whose `count * THUNK_LEN` still leaves room for `G - 1` sizes fine, and the
+        // next one does not. Only the second can catch an unchecked `(len + G - 1) & !(G - 1)`: at `near_top` the
+        // addition does not overflow, so an assertion there would pass either way and prove nothing.
         let near_top = (usize::MAX - (ALLOCATION_GRANULARITY - 1)) / THUNK_LEN;
-        if near_top
-            .checked_mul(THUNK_LEN)
-            .is_some_and(|len| len > usize::MAX - (ALLOCATION_GRANULARITY - 1))
-        {
-            assert!(
-                matches!(page_size(near_top), Err(BindError::ThunkSetTooLarge { .. })),
-                "the round-up is checked too"
-            );
-        }
+        assert!(
+            page_size(near_top).is_ok(),
+            "the largest span the round-up can still take sizes"
+        );
+        assert!(
+            matches!(
+                page_size(near_top + 1),
+                Err(BindError::ThunkSetTooLarge { thunks }) if thunks == near_top + 1
+            ),
+            "one thunk more overflows the round-up, and is reported as unsizable rather than as a huge page"
+        );
     }
 
     #[test]
@@ -628,10 +641,21 @@ mod tests {
         let trap = stdout
             .lines()
             .find(|line| line.contains("\"event\":\"trap\""))
-            .unwrap_or_else(|| panic!("no trap line in the child's output:\n{stdout}"));
-        assert!(trap.contains("\"dll\":\"kernelx.dll\""), "{trap}");
-        assert!(trap.contains("\"import\":\"ExitProcess\""), "{trap}");
-        assert!(trap.contains("\"reason\":\"unresolved_import\""), "{trap}");
+            .unwrap_or_else(|| {
+                panic!("no trap line in the child's output:\nstdout:\n{stdout}\nstderr:\n{stderr}")
+            });
+        assert!(
+            trap.contains("\"dll\":\"kernelx.dll\""),
+            "{trap}\nstderr:\n{stderr}"
+        );
+        assert!(
+            trap.contains("\"import\":\"ExitProcess\""),
+            "{trap}\nstderr:\n{stderr}"
+        );
+        assert!(
+            trap.contains("\"reason\":\"unresolved_import\""),
+            "{trap}\nstderr:\n{stderr}"
+        );
     }
 
     #[test]
@@ -648,12 +672,16 @@ mod tests {
         let trap = stdout
             .lines()
             .find(|line| line.contains("\"event\":\"trap\""))
-            .unwrap_or_else(|| panic!("no panic trap line in the child's output:\n{stdout}"));
+            .unwrap_or_else(|| {
+                panic!(
+                    "no panic trap line in the child's output:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                )
+            });
         assert!(
             trap.contains("\"dll\":\"xgameruntime.dll\"")
                 && trap.contains("\"import\":\"XTaskQueueCreate\"")
                 && trap.contains("\"reason\":\"panic\""),
-            "the trap names the import and the reason:\n{trap}"
+            "the trap names the import and the reason:\n{trap}\nstderr:\n{stderr}"
         );
         assert!(
             stderr.contains("panics on purpose"),
