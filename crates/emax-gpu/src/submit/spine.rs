@@ -9,7 +9,7 @@
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -38,6 +38,10 @@ const SLICE_MS: u32 = 100;
 
 /// The shutdown drain's cap per queue, in milliseconds.
 const DRAIN_TIMEOUT_MS: u32 = 5_000;
+
+/// How long the submit thread parks on its channel before it re-checks the spine's error flag,
+/// so device removal stops it without waiting for `Spine::drop`.
+const SUBMIT_PARK: Duration = Duration::from_millis(SLICE_MS as u64);
 
 /// The submit thread's name, as it appears in a `GpuError::SpineThread`.
 const SUBMIT_THREAD: &str = "emax-gpu-submit";
@@ -448,7 +452,15 @@ fn run_submit(
     notices: Sender<Notice>,
 ) {
     let mut guard = FatalGuard::new(&shared, &progress, &retirement, SUBMIT_THREAD);
-    while let Ok(submission) = jobs.recv() {
+    loop {
+        if shared.stopping() || progress.error().is_some() {
+            break;
+        }
+        let submission = match jobs.recv_timeout(SUBMIT_PARK) {
+            Ok(submission) => submission,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
         if shared.stopping() || progress.error().is_some() {
             break;
         }

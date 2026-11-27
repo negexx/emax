@@ -1,8 +1,26 @@
 //! The `TitleMemory` test double: real allocations and the ranges they describe.
 
+#![allow(clippy::expect_used)]
+
+use emax_gpu::GpuError;
 use emax_gpu::memory::{Backing, Event, TestTitleMemory, TitleMemory, TitleRange};
+use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::Threading::GetCurrentProcess;
 
 const MIB: u64 = 1 << 20;
+
+/// This process's own commit charge (`PagefileUsage`). A refused allocation must not move it.
+fn process_commit() -> u64 {
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `counters` is a valid out slot whose `cb` is its size, and `GetCurrentProcess`
+    // returns this process's pseudo-handle; the call only reads the process's counters.
+    unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) }
+        .expect("the process memory counters must be available");
+    counters.PagefileUsage as u64
+}
 
 #[test]
 fn describe_reports_each_backing() {
@@ -86,4 +104,36 @@ fn a_reserved_section_commits_its_view() {
         unsafe { std::ptr::read_volatile(view as usize as *const u8) },
         0x5A
     );
+}
+
+#[test]
+fn allocations_refuse_without_headroom_and_commit_nothing() {
+    let memory = TestTitleMemory::new();
+    let before = process_commit();
+
+    memory.set_headroom_override(Some(0));
+    for (what, result) in [
+        ("a whole allocation", memory.alloc_whole(MIB).map(|_| ())),
+        (
+            "a part",
+            memory.alloc_with_part(2 * MIB, 0, MIB).map(|_| ()),
+        ),
+        ("a section", memory.alloc_section(MIB, true).map(|_| ())),
+    ] {
+        match result {
+            Err(GpuError::CommitHeadroom { available: 0, .. }) => {}
+            other => panic!("{what} without headroom must be refused: {other:?}"),
+        }
+    }
+
+    let after = process_commit();
+    assert!(
+        after.saturating_sub(before) < 16 * MIB,
+        "a refused allocation must commit nothing: {before} -> {after}"
+    );
+
+    memory.set_headroom_override(None);
+    memory
+        .alloc_whole(MIB)
+        .expect("the override must restore the system's headroom");
 }

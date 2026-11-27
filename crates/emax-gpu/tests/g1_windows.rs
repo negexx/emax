@@ -4,13 +4,15 @@
 
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use emax_core::switches::TestAdapter;
 use emax_gpu::memory::{
     Backing, Event, MAX_WINDOW_BYTES, MAX_WINDOWS, TestTitleMemory, WindowKind, WindowPolicy,
     WindowTable,
 };
-use emax_gpu::submit::{Spine, SpineConfig};
+use emax_gpu::ownership::QueueKind;
+use emax_gpu::submit::{Item, Spine, SpineConfig, TitleFence};
 use emax_gpu::{GpuDevice, GpuError, create_device};
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::{
@@ -67,6 +69,40 @@ fn wait_for_unpinned(memory: &TestTitleMemory, va: u64) {
             "the window at {va:#x} must unpin"
         );
         std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// Waits until `va` has been unpinned `times` times, so a reopened range is not mistaken for
+/// an earlier window's event.
+fn wait_for_unpins(memory: &TestTitleMemory, va: u64, times: usize) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while memory
+        .events()
+        .iter()
+        .filter(|(event, at)| *event == Event::Unpinned && *at == va)
+        .count()
+        < times
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the window at {va:#x} must unpin {times} times"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Waits until every queue has passed the value in its submission id.
+fn wait_for_values(spine: &Spine, ids: &[emax_gpu::submit::SubmissionId]) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ids
+        .iter()
+        .all(|id| spine.completed()[id.queue as usize] >= id.value)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the submitted fence values must be reached"
+        );
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -266,6 +302,8 @@ fn whole_window_round_trips_a_copy() {
         "the title's own view must hold the pattern"
     );
 
+    drop(buffer);
+    table.close_without_spine_for_test(id);
     drop(table);
     let errors = dev
         .validation_errors()
@@ -306,6 +344,8 @@ fn translate_stays_inside_one_window() {
         "a range before the window is outside it"
     );
 
+    drop(buffer);
+    table.close_without_spine_for_test(id);
     drop(table);
     let errors = dev
         .validation_errors()
@@ -479,6 +519,7 @@ fn bad_ranges_are_refused_with_their_reason() {
         "a seventeenth window must be refused"
     );
 
+    table.close_all(&spine);
     drop(spine);
     drop(table);
     let errors = dev
@@ -538,6 +579,102 @@ fn failed_open_unpins() {
         "a failed open must pin and then unpin its range"
     );
 
+    drop(table);
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    assert!(errors.is_empty(), "validation errors: {errors:#?}");
+}
+
+#[test]
+fn a_closing_range_cannot_reopen_before_its_unpin() {
+    let dev = device();
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+    let memory = Arc::new(TestTitleMemory::new());
+    let va = memory.alloc_whole(MIB).expect("a whole allocation");
+    let table = WindowTable::new(&dev, memory.clone(), WindowPolicy::SHIPPING);
+    let spine = Spine::new(&dev, SpineConfig::default()).expect("the spine must start");
+    let fence = TitleFence::new(&dev).expect("the title fence must be created");
+
+    let id = table.open(va, MIB).expect("a whole window must open");
+    let blocked = spine
+        .submit(QueueKind::Direct, vec![Item::Wait(fence.clone(), 1)])
+        .expect("the blocked submission must be accepted");
+    table.close(id, &spine);
+
+    assert!(
+        matches!(
+            table.open(va, MIB),
+            Err(GpuError::WindowOverlap { va: overlap }) if overlap == va
+        ),
+        "a range whose heap is still retiring must not reopen"
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        memory.events(),
+        vec![(Event::Pinned, va)],
+        "a closed window with queued work must not unpin"
+    );
+
+    let signal = spine
+        .submit(QueueKind::Compute, vec![Item::Signal(fence.clone(), 1)])
+        .expect("the signal must be accepted");
+    wait_for_values(&spine, &[blocked, signal]);
+    wait_for_unpinned(&memory, va);
+
+    // The closing range is removed immediately after the window's `unpinned`; give that a
+    // moment and reopen the same range.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let reopened = loop {
+        match table.open(va, MIB) {
+            Ok(reopened) => break reopened,
+            Err(GpuError::WindowOverlap { .. }) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the range must reopen once its old window has unpinned"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(err) => panic!("the reopened window must open: {err:?}"),
+        }
+    };
+    table.close(reopened, &spine);
+    wait_for_unpins(&memory, va, 2);
+
+    drop(spine);
+    drop(table);
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    assert!(errors.is_empty(), "validation errors: {errors:#?}");
+}
+
+#[test]
+fn close_all_retires_every_open_window() {
+    let dev = device();
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+    let memory = Arc::new(TestTitleMemory::new());
+    let table = WindowTable::new(&dev, memory.clone(), WindowPolicy::SHIPPING);
+    let spine = Spine::new(&dev, SpineConfig::default()).expect("the spine must start");
+    let mut vas = Vec::new();
+
+    for _ in 0..3 {
+        let va = memory.alloc_whole(MIB).expect("a whole allocation");
+        table.open(va, MIB).expect("a whole window must open");
+        vas.push(va);
+    }
+    table.close_all(&spine);
+    for va in &vas {
+        wait_for_unpinned(&memory, *va);
+    }
+    assert!(
+        table.translate(vas[0], 4096).is_none(),
+        "a window closed by close_all must be gone"
+    );
+
+    drop(spine);
     drop(table);
     let errors = dev
         .validation_errors()

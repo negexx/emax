@@ -1,5 +1,9 @@
 //! In-place heap windows: a D3D12 heap opened over title memory, one buffer placed over all of
 //! it, and the table that owns them.
+//!
+//! Every recording that names a window's buffer must be submitted before
+//! [`WindowTable::close`]: `close` retires the window behind the last values the spine had
+//! submitted at that call, and a recording submitted later does not extend that retirement.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -38,10 +42,13 @@ const OPEN_THREAD_NAME: &str = "emax-gpu-open";
 
 /// Which window kinds a [`WindowTable`] may open. Part windows and section views are measured
 /// shapes: they stay off until their probes clear (ADR 0003, ADR 0005).
+///
+/// The fields are private so a non-test caller can name only [`WindowPolicy::SHIPPING`]; the
+/// measuring policy exists only behind the `test-memory` feature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowPolicy {
-    pub parts: bool,
-    pub section_views: bool,
+    parts: bool,
+    section_views: bool,
 }
 
 impl WindowPolicy {
@@ -183,10 +190,18 @@ struct Reserved {
     len: u64,
 }
 
+/// A range a [`WindowTable::close`] has released whose heap is still in retirement. A reopen of
+/// an overlapping range is [`GpuError::WindowOverlap`] until the old window's `unpinned` ran.
+struct ClosingRange {
+    va: u64,
+    len: u64,
+}
+
 #[derive(Default)]
 struct State {
     windows: HashMap<WindowId, Window>,
     reserved: Vec<Reserved>,
+    closing: Vec<ClosingRange>,
     next: u32,
 }
 
@@ -238,6 +253,12 @@ impl Shared {
                     .reserved
                     .iter()
                     .map(|reserved| (reserved.va, reserved.len)),
+            )
+            .chain(
+                state
+                    .closing
+                    .iter()
+                    .map(|closing| (closing.va, closing.len)),
             )
             .find(|(open_va, open_len)| overlaps(*open_va, *open_len, va, len));
         if let Some((open_va, _)) = overlapping {
@@ -493,18 +514,56 @@ impl WindowTable {
             .map(|window| window.buffer().clone())
     }
 
-    /// Removes a window from the table so it can be retired; Task 6 hands it to `Retirement`.
-    pub(crate) fn take(&self, id: WindowId) -> Option<Window> {
-        self.shared.lock().windows.remove(&id)
-    }
-
     /// Closes a window: it is taken out of the table at once and dropped on the completion
     /// thread only after every queue has passed the last value it had submitted at this call.
-    /// `unpinned` follows the drop.
+    /// `unpinned` follows the drop, and only then may the range be opened again.
+    ///
+    /// Every recording that names the window's buffer must be submitted to a queue *before*
+    /// `close`; the snapshot of last submitted values covers only submissions already made. A
+    /// recording submitted afterwards does not extend the window's retirement, so the caller
+    /// must order that recording before `close`, not race it.
     pub fn close(&self, id: WindowId, spine: &Spine) {
-        if let Some(window) = self.take(id) {
-            spine.retire(Box::new(window), spine.last_submitted());
+        let window = {
+            let mut state = self.shared.lock();
+            let Some(window) = state.windows.remove(&id) else {
+                return;
+            };
+            state.closing.push(ClosingRange {
+                va: window.range.va,
+                len: window.range.len,
+            });
+            window
+        };
+        let range_va = window.range.va;
+        spine.retire(
+            Box::new(ClosingWindow {
+                window: Some(window),
+                shared: Arc::clone(&self.shared),
+                va: range_va,
+            }),
+            spine.last_submitted(),
+        );
+    }
+
+    /// Closes every open window through [`WindowTable::close`]: each is retired with the last
+    /// values the spine had submitted, so no window is released on the caller's thread.
+    pub fn close_all(&self, spine: &Spine) {
+        let ids: Vec<WindowId> = self.shared.lock().windows.keys().copied().collect();
+        for id in ids {
+            self.close(id, spine);
         }
+    }
+
+    /// Test hook: releases one window synchronously, without retirement.
+    ///
+    /// Only for a table whose open windows no queue work can still touch, so the tests that
+    /// have no [`Spine`] can drop a window before the table. A table that still holds windows at
+    /// drop is a bug: their heaps would bypass retirement.
+    #[cfg(feature = "test-memory")]
+    #[doc(hidden)]
+    pub fn close_without_spine_for_test(&self, id: WindowId) {
+        let window = self.shared.lock().windows.remove(&id);
+        drop(window);
     }
 
     fn start_opener(&self) -> std::io::Result<Opener> {
@@ -524,6 +583,45 @@ impl WindowTable {
             Ok(opener) => opener,
             Err(poisoned) => poisoned.into_inner(),
         }
+    }
+}
+
+impl Drop for WindowTable {
+    fn drop(&mut self) {
+        // Join the open worker first: an open still in flight would otherwise insert a window
+        // after the check, and that window would be released on this thread without retirement.
+        let opener = self.lock_opener().take();
+        drop(opener);
+        let open = self.shared.lock().windows.len();
+        debug_assert!(
+            open == 0,
+            "a WindowTable dropped with {open} windows still open; close them through the spine"
+        );
+        if open != 0 {
+            tracing::error!(
+                windows = open,
+                "a WindowTable dropped with open windows; their heaps are released without retirement"
+            );
+        }
+    }
+}
+
+/// One closed window in retirement. Its `Drop` releases the window (and so calls `unpinned`)
+/// first, and only then removes the range from the table's closing set, so a reopen cannot
+/// overlap a heap whose `unpinned` has not run.
+struct ClosingWindow {
+    window: Option<Window>,
+    shared: Arc<Shared>,
+    va: u64,
+}
+
+impl Drop for ClosingWindow {
+    fn drop(&mut self) {
+        drop(self.window.take());
+        self.shared
+            .lock()
+            .closing
+            .retain(|closing| closing.va != self.va);
     }
 }
 

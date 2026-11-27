@@ -13,8 +13,10 @@ use windows::Win32::System::Memory::{
 };
 use windows::core::PCWSTR;
 
+use super::stride::check_headroom;
 use super::{Backing, RawHandle, Stride, TitleMemory, TitleRange};
 use crate::error::GpuError;
+use crate::probe::context::commit_headroom;
 
 /// A `pinned` or `unpinned` call, in the order it happened, with the range's `va`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +54,8 @@ struct State {
     pinned: HashSet<u64>,
     /// A backing the next successful `describe` reports instead of what it found.
     lie: Option<Backing>,
+    /// Overrides the system's commit headroom, so a refusal can be reproduced on any machine.
+    headroom_override: Option<u64>,
 }
 
 /// Real title memory for tests. Every allocation is freed on drop, which also asserts in
@@ -76,6 +80,7 @@ impl TestTitleMemory {
 
     /// A whole committed read-write `VirtualAlloc` allocation; returns its base.
     pub fn alloc_whole(&self, len: u64) -> Result<u64, GpuError> {
+        check_headroom(len, self.headroom())?;
         let base = virtual_alloc(len)?;
         self.lock().whole.push(WholeAllocation { base, len });
         Ok(base)
@@ -129,6 +134,7 @@ impl TestTitleMemory {
                 reason: "the part is not inside the allocation",
             });
         }
+        check_headroom(total, self.headroom())?;
         let base = virtual_alloc(total)?;
         self.lock().parts.push(PartAllocation {
             base,
@@ -142,6 +148,7 @@ impl TestTitleMemory {
     /// `committed` the section is `SEC_COMMIT`; otherwise it is `SEC_RESERVE` and the view's
     /// pages are committed through `VirtualAlloc(MEM_COMMIT)`.
     pub fn alloc_section(&self, len: u64, committed: bool) -> Result<u64, GpuError> {
+        check_headroom(len, self.headroom())?;
         let protection = if committed { SEC_COMMIT } else { SEC_RESERVE };
         // SAFETY: INVALID_HANDLE_VALUE asks for a pagefile-backed section; no security
         // attributes or name are passed. The returned handle is owned here until it is
@@ -210,6 +217,17 @@ impl TestTitleMemory {
     #[doc(hidden)]
     pub fn lie_next(&self, backing: Backing) {
         self.lock().lie = Some(backing);
+    }
+
+    /// Test hook: replaces the system's commit headroom for the following allocations, so the
+    /// `CommitHeadroom` refusal can be tested deterministically. `None` restores the query.
+    #[doc(hidden)]
+    pub fn set_headroom_override(&self, headroom: Option<u64>) {
+        self.lock().headroom_override = headroom;
+    }
+
+    fn headroom(&self) -> Option<u64> {
+        self.lock().headroom_override.or_else(commit_headroom)
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {

@@ -14,9 +14,10 @@ use emax_gpu::probe::commit_status;
 use emax_gpu::submit::{Item, Spine, SpineConfig, SubmissionId, TitleFence, WATCHDOG};
 use emax_gpu::{GpuDevice, GpuError, create_device};
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_UPLOAD,
-    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_STATE_GENERIC_READ,
-    D3D12_RESOURCE_STATES, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Resource,
+    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_READBACK,
+    D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATES,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
@@ -152,22 +153,42 @@ fn filled_upload(dev: &GpuDevice) -> ID3D12Resource {
     upload
 }
 
-/// Records a copy of the pattern into the window buffer at offset 0. Both buffers are in the
-/// `COMMON` state, which D3D12 promotes implicitly to `COPY_DEST`/`COPY_SOURCE` for buffers.
+/// Records a copy of the pattern into `dest` at offset 0. Both buffers are in the `COMMON`
+/// state, which D3D12 promotes implicitly to `COPY_DEST`/`COPY_SOURCE` for buffers.
 fn record_copy(
     spine: &Spine,
     queue: QueueKind,
     dest: &ID3D12Resource,
     upload: &ID3D12Resource,
 ) -> emax_gpu::submit::Recorded {
+    record_region(spine, queue, dest, upload)
+}
+
+/// Records a copy from `source` into `dest` at offset 0: the read-only direction, so a window's
+/// buffer can be used on a second queue without a cross-queue write.
+fn record_read_copy(
+    spine: &Spine,
+    queue: QueueKind,
+    dest: &ID3D12Resource,
+    source: &ID3D12Resource,
+) -> emax_gpu::submit::Recorded {
+    record_region(spine, queue, dest, source)
+}
+
+fn record_region(
+    spine: &Spine,
+    queue: QueueKind,
+    dest: &ID3D12Resource,
+    source: &ID3D12Resource,
+) -> emax_gpu::submit::Recorded {
     let dest = dest.clone();
-    let upload = upload.clone();
+    let source = source.clone();
     spine.recorder().record(
         queue,
         Box::new(move |list| {
             // SAFETY: the list is recording, and both resources are live for the whole call.
             unsafe {
-                list.CopyBufferRegion(&dest, 0, &upload, 0, COPY_BYTES as u64);
+                list.CopyBufferRegion(&dest, 0, &source, 0, COPY_BYTES as u64);
             }
             Ok(())
         }),
@@ -439,50 +460,87 @@ fn unpinned_waits_for_the_last_use_on_every_queue() {
     let id = table.open(va, 4 * MIB).expect("a whole window must open");
     let buffer = table.buffer(id).expect("the window must have a buffer");
     let upload = filled_upload(&dev);
-    let fence = TitleFence::new(&dev).expect("the title fence must be created");
-    let callbacks = Arc::new(AtomicUsize::new(0));
+    let direct_fence = TitleFence::new(&dev).expect("the direct title fence must be created");
+    let compute_fence = TitleFence::new(&dev).expect("the compute title fence must be created");
 
-    let recorded = record_copy(&spine, QueueKind::Direct, &buffer, &upload);
-    let callback = Arc::clone(&callbacks);
-    let copy = spine
+    // The direct queue writes the pattern into the window; the compute queue only reads it, so
+    // no two queues ever write the same buffer.
+    let write = record_copy(&spine, QueueKind::Direct, &buffer, &upload);
+    let direct = spine
         .submit(
             QueueKind::Direct,
             vec![
-                Item::Wait(fence.clone(), 1),
-                Item::Lists(vec![recorded]),
-                Item::OnComplete(Box::new(move || {
-                    callback.fetch_add(1, Ordering::SeqCst);
-                })),
+                Item::Wait(direct_fence.clone(), 1),
+                Item::Lists(vec![write]),
             ],
         )
-        .expect("the blocked copy must be accepted");
+        .expect("the blocked write must be accepted");
+
+    let readback = committed(
+        &dev,
+        D3D12_HEAP_TYPE_READBACK,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+        COPY_BYTES as u64,
+    );
+    let read = record_read_copy(&spine, QueueKind::Compute, &readback, &buffer);
+    let compute = spine
+        .submit(
+            QueueKind::Compute,
+            vec![
+                Item::Wait(compute_fence.clone(), 1),
+                Item::Lists(vec![read]),
+            ],
+        )
+        .expect("the blocked read must be accepted");
 
     table.close(id, &spine);
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(
         memory.events(),
         vec![(Event::Pinned, va)],
-        "a window whose copy is still blocked on a title fence must not unpin"
-    );
-    assert_eq!(
-        callbacks.load(Ordering::SeqCst),
-        0,
-        "the copy cannot have run while its wait is unsignalled"
+        "a window whose work on every queue is still blocked on a title fence must not unpin"
     );
 
-    let signal = spine
-        .submit(QueueKind::Compute, vec![Item::Signal(fence.clone(), 1)])
-        .expect("the signal must be accepted");
-    wait_for_values(&spine, &[copy, signal]);
-    wait_until("the copy's callback", || {
-        callbacks.load(Ordering::SeqCst) == 1
-    });
+    // Release the direct queue only: the compute queue's last use is still unsignalled, so the
+    // window must stay pinned.
+    let release_direct = spine
+        .submit(QueueKind::Copy, vec![Item::Signal(direct_fence.clone(), 1)])
+        .expect("the direct signal must be accepted");
+    wait_for_values(&spine, &[direct, release_direct]);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        memory.events(),
+        vec![(Event::Pinned, va)],
+        "the window must not unpin until the compute queue has passed its last use too"
+    );
+
+    let release_compute = spine
+        .submit(
+            QueueKind::Copy,
+            vec![Item::Signal(compute_fence.clone(), 1)],
+        )
+        .expect("the compute signal must be accepted");
+    wait_for_values(&spine, &[compute, release_compute]);
+    wait_until("the window to unpin", || unpinned(&memory, va));
+
     assert_eq!(
         title_bytes(va),
         pattern(),
         "the GPU copy must land in the title's own view"
     );
-    wait_until("the window to unpin", || unpinned(&memory, va));
+    let mut mapped = std::ptr::null_mut();
+    // SAFETY: `mapped` is a valid out slot; subresource 0 of a buffer is its only one.
+    unsafe { readback.Map(0, None, Some(&mut mapped)) }.expect("a readback buffer must map");
+    // SAFETY: Map succeeded, so `mapped` points at `COPY_BYTES` readable bytes that stay mapped
+    // until the Unmap below; the compute queue's copy finished before its fence was observed.
+    let seen = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), COPY_BYTES) }.to_vec();
+    // SAFETY: the buffer is mapped (above) and the slice is not used past this point.
+    unsafe { readback.Unmap(0, None) };
+    assert_eq!(
+        seen,
+        pattern(),
+        "the compute queue's read copy must see the pattern after the direct queue wrote it"
+    );
 
     drop(spine);
     drop(table);

@@ -350,7 +350,8 @@ pub fn aligned_window(dev: &GpuDevice, window_bytes: u64) -> Result<Measurements
 
     drop(buffer);
     // No queue work is in flight: the copy above was fenced before its buffer was released, so
-    // the table may drop its window (and unpin the stride) synchronously here.
+    // the window may be released synchronously (and unpin the stride) before the table drops.
+    table.close_without_spine_for_test(id);
     drop(table);
     drop(concrete);
     drop(stride);
