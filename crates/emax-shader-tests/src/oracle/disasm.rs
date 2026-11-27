@@ -11,7 +11,12 @@ use crate::oracle::hlsl;
 
 /// The pinned DXC's textual disassembly of a DXIL container.
 pub fn disassemble(container: &[u8]) -> Result<String, OracleError> {
-    let compiler = hlsl::pinned_compiler()?;
+    // A missing or unloadable pinned DLL reaches us as a compile error; the disassembler did
+    // not compile anything, so re-tag it.
+    let compiler = hlsl::pinned_compiler().map_err(|error| match error {
+        OracleError::Compile(message) => OracleError::Disassemble(message),
+        other => other,
+    })?;
     let buffer = DxcBuffer {
         Ptr: container.as_ptr().cast(),
         Size: container.len(),
@@ -45,8 +50,8 @@ pub fn disassemble(container: &[u8]) -> Result<String, OracleError> {
 }
 
 /// Replaces host-dependent text in a disassembly so a snapshot does not pin a checkout path or a
-/// DXC version: an absolute `C:\...` path becomes `<path>` and a dotted `1.2.3.4` becomes
-/// `<version>`.
+/// DXC version: an absolute `C:\...` path becomes `<path>` and a dotted version such as
+/// `1.9.2609.5` or `1.9.2609` becomes `<version>`.
 pub fn redact(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -66,6 +71,12 @@ pub fn redact(text: &str) -> String {
         }
     }
     out.push_str(&text[copied..]);
+    // The scan masks every `X:\` run it sees; a leftover one means the text carries a host path
+    // the snapshots must not pin.
+    assert!(
+        !out.contains(":\\"),
+        "the redaction left an absolute path in the disassembly"
+    );
     out
 }
 
@@ -84,8 +95,9 @@ fn path_end(bytes: &[u8], index: usize) -> Option<usize> {
     Some(end)
 }
 
-/// Where the dotted version starting at `index` ends, if one starts there. Requires three dots,
-/// so instruction opcodes, immediate floats and register numbers are left alone.
+/// Where the dotted version starting at `index` ends, if one starts there. Requires two dots
+/// (three components), so instruction opcodes, immediate floats (one dot) and register numbers
+/// are left alone.
 fn version_end(bytes: &[u8], index: usize) -> Option<usize> {
     if !bytes.get(index)?.is_ascii_digit() {
         return None;
@@ -101,7 +113,7 @@ fn version_end(bytes: &[u8], index: usize) -> Option<usize> {
         }
         end += 1;
     }
-    (dots >= 3 && bytes[end - 1].is_ascii_digit()).then_some(end)
+    (dots >= 2 && bytes[end - 1].is_ascii_digit()).then_some(end)
 }
 
 #[cfg(test)]
@@ -120,7 +132,25 @@ mod tests {
         assert!(redacted.contains("<version>"), "{redacted}");
         assert!(!redacted.contains("C:\\work"), "{redacted}");
         assert!(!redacted.contains("1.9.2609.5"), "{redacted}");
+        assert!(!redacted.contains(":\\"), "{redacted}");
         assert!(redacted.contains("rawBufferLoad.i32(i32 139"), "{redacted}");
         assert!(redacted.contains("0.5"), "{redacted}");
+    }
+
+    #[test]
+    fn redaction_masks_a_two_dot_version_and_a_forward_slash_path() {
+        let redacted = redact("; version 1.9.2609, built from D:/build/x.dll\n");
+
+        assert!(redacted.contains("<version>"), "{redacted}");
+        assert!(redacted.contains("<path>"), "{redacted}");
+        assert!(!redacted.contains("1.9.2609"), "{redacted}");
+        assert!(!redacted.contains("D:/build"), "{redacted}");
+        assert!(!redacted.contains(":\\"), "{redacted}");
+    }
+
+    #[test]
+    #[should_panic(expected = "left an absolute path")]
+    fn redaction_refuses_a_path_it_cannot_mask() {
+        let _ = redact("odd :\\ fragment that is not a drive path\n");
     }
 }

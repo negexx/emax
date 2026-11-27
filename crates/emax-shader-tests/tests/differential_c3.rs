@@ -529,6 +529,11 @@ fn hand_computed_results_match_both_paths() {
 #[test]
 fn every_hand_computed_program_disassembles_to_its_snapshot() {
     let cases = cases();
+    assert_eq!(
+        cases.len(),
+        33,
+        "one snapshot per hand-computed program; a dropped case must not shrink the set silently"
+    );
     for case in cases {
         let code = program(&case.instrs);
         let translated = translate_compute(&code, &iface())
