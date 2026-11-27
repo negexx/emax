@@ -1,6 +1,6 @@
 # `emax-formats` — design
 
-**Status:** draft, awaiting approval · **Date:** 27/11/2026
+**Status:** approved by the user 27/11/2026 · **Date:** 27/11/2026
 **Roadmap:** mostly phase 3 ("A correct world"); slice F1 is pulled into phase 1 because track C's container parser (slice C2b) needs zlib inflate.
 
 ## Intent
