@@ -3,7 +3,7 @@
 //! path loads `dxcompiler.dll`.
 
 use windows::Win32::Graphics::Direct3D::Dxc::{
-    DXC_OUT_DISASSEMBLY, DxcBuffer, IDxcBlobEncoding, IDxcResult,
+    DXC_OUT_DISASSEMBLY, DxcBuffer, IDxcBlob, IDxcBlobEncoding, IDxcResult,
 };
 
 use crate::oracle::OracleError;
@@ -43,24 +43,27 @@ pub fn disassemble(container: &[u8]) -> Result<String, OracleError> {
     })?;
     // DXC terminates its text blob with a NUL. A snapshot keeps the text verbatim, and a NUL
     // would make it binary, which `cargo xtask policy` refuses to have in the tree. A zero-size
-    // blob yields a pointer that need not be dereferenceable, which `blob_bytes` guards.
-    // SAFETY: `text` is a live blob; both calls only read its fields.
-    let (ptr, len) = unsafe { (text.GetBufferPointer().cast::<u8>(), text.GetBufferSize()) };
-    let bytes = blob_bytes(ptr, len);
+    // blob yields a pointer that need not be dereferenceable, which `blob_bytes` never reads.
+    let bytes = blob_bytes(&text);
     Ok(String::from_utf8_lossy(&bytes)
         .trim_end_matches('\0')
         .to_owned())
 }
 
-/// A copy of the `len` bytes at `ptr`. A zero-length blob yields an empty vector without
-/// dereferencing `ptr`, which the API does not promise is valid when the size is zero.
-fn blob_bytes(ptr: *const u8, len: usize) -> Vec<u8> {
-    if len == 0 {
+/// A copy of a blob's bytes. A zero-length blob yields an empty vector without reading its
+/// buffer, which the API does not promise is dereferenceable when the size is zero.
+fn blob_bytes(blob: &IDxcBlob) -> Vec<u8> {
+    // SAFETY: `blob` is a live object for the whole call; both getters only read its fields.
+    let size = unsafe { blob.GetBufferSize() };
+    if size == 0 {
         return Vec::new();
     }
-    // SAFETY: the caller passes a live blob's buffer pointer, valid for `len` bytes until the
-    // blob is released, which is after this copy.
-    unsafe { std::slice::from_raw_parts(ptr, len).to_vec() }
+    // SAFETY: `blob` is borrowed for the whole of this call, so the buffer `GetBufferPointer`
+    // returns stays valid for `size` bytes until the copy completes.
+    unsafe {
+        let pointer = blob.GetBufferPointer().cast::<u8>();
+        std::slice::from_raw_parts(pointer, size).to_vec()
+    }
 }
 
 /// The shortest hex run the policy scanner calls a possible key or hash (32 digits).
@@ -167,10 +170,24 @@ mod tests {
 
     #[test]
     fn a_zero_length_blob_is_an_empty_copy() {
-        // A zero-length blob's pointer need not be dereferenceable: the guard must not touch it.
-        assert!(blob_bytes(std::ptr::null(), 0).is_empty());
+        use windows::Win32::Graphics::Direct3D::Dxc::DXC_CP_UTF8;
+
+        // A real zero-length blob through the pinned `IDxcUtils`: its buffer is whatever
+        // `CreateBlob` chose, which the API does not promise is dereferenceable, so the copy
+        // must key off the size alone.
+        let utils = hlsl::pinned_utils().expect("the pinned IDxcUtils");
         let bytes = b"disassembly\0";
-        assert_eq!(blob_bytes(bytes.as_ptr(), bytes.len()), bytes.to_vec());
+        // SAFETY: `bytes` outlives both calls, and each size is a byte count within its bounds.
+        let empty = unsafe { utils.CreateBlob(bytes.as_ptr().cast(), 0, DXC_CP_UTF8) }
+            .expect("a zero-length blob");
+        assert!(blob_bytes(&empty).is_empty());
+
+        // The non-empty path: the whole buffer, including the trailing NUL `disassemble` strips.
+        // SAFETY: `bytes` outlives the call, and its length is the true byte count.
+        let full =
+            unsafe { utils.CreateBlob(bytes.as_ptr().cast(), bytes.len() as u32, DXC_CP_UTF8) }
+                .expect("a blob over the test bytes");
+        assert_eq!(blob_bytes(&full), bytes.to_vec());
     }
 
     #[test]

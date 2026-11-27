@@ -4,7 +4,9 @@ Branch `feat/track-c`, head after the merge with `main` (current merge-base with
 `663be9d`; `c5143e5` and `9b7d33e` were the earlier review bases). This page is the
 PR body's measured record: the decoder corpus, the IR snapshots, the C3 differential counts, the
 command results and the deviations from ADR 0005. Snapshots are pending user acceptance, not
-accepted here.
+accepted here. The head measured below is the `fix: make the disassembly blob copy a sound API`
+commit on top of `dbcccc1`, the last change before the PR: `disasm::blob_bytes` now takes the
+borrowed `&IDxcBlob`, so no safe caller can hand it a raw pointer.
 
 ## C1 — decoder against LLVM's MC encodings
 
@@ -58,8 +60,8 @@ Differential tests on WARP, run under `--profile ci` (20 run: 19 pass; the one f
   all pass the pinned `dxil.dll`. The hash test now also hands the validator a copy with our
   digest zeroed and asserts the recomputed digest still equals ours (a permanent negative
   control, so the comparison cannot pass vacuously). The two `harness_debug_layer` tests pass too,
-  as do the crate self-test, the `IDXC` blob-GUID test and the five disassembly-redaction unit
-  tests.
+  as do the crate self-test, the `IDXC` blob-GUID test, the five disassembly-redaction unit
+  tests and `a_zero_length_blob_is_an_empty_copy` (now built from a real pinned `CreateBlob`).
 
 The oracle's root-constant cbuffer is declared as `uint4` rows, not `uint dwords[]`: DXC lays a
 scalar cbuffer array out at a 16-byte stride per element, so `root[1]` compiled to row 1, extract
@@ -99,6 +101,11 @@ runs the oracle after `cargo xtask fetch-sdks`.
 
 ## Done gate at this head
 
+Measured on the `fix: make the disassembly blob copy a sound API` head (`dbcccc1` plus that
+commit). The blob-copy change is test-only, so the table was re-measured and every row is
+unchanged; the test-title row's skip count reads 723 here against 722 recorded at `dbcccc1`,
+with the same 13 tests passing (no test-title file changed).
+
 | Command | Result |
 |---|---|
 | `cargo check --workspace --all-targets` | `Finished` dev profile |
@@ -109,7 +116,7 @@ runs the oracle after `cargo xtask fetch-sdks`.
 | `cargo xtask policy` | `policy: 0 finding(s)` |
 | `cargo nextest run -p emax-shader-tests --features shader-oracle --profile ci` | 20 run: 19 passed, **1 failed** (the pending disassembly snapshots, stopping at the first case, `v_mov_b32`), 0 skipped |
 | `cargo clippy -p emax-shader-tests --all-targets --features shader-oracle -- -D warnings` | `Finished` dev profile |
-| `cargo xtask gen-test-title` then `cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)' --no-tests=fail` | 13 run: 13 passed, 722 skipped |
+| `cargo xtask gen-test-title` then `cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)' --no-tests=fail` | 13 run: 13 passed, 723 skipped |
 
 The disassembly snapshots are plain UTF-8: `disasm::disassemble` strips DXC's trailing NUL and
 `disasm::redact` masks the `; shader hash:` value, so accepting them cannot make
@@ -129,6 +136,9 @@ crates/emax-shader/tests/snapshots/ir_snapshots__ir_of_straight_line_alu.snap.ne
 crates/emax-shader/tests/snapshots/ir_snapshots__ir_of_a_divergent_if.snap.new
 crates/emax-shader/tests/snapshots/ir_snapshots__ir_of_a_loop.snap.new
 ```
+
+Re-running the oracle after the blob-copy fix rewrote the first failing case's `.snap.new`
+(`v_mov_b32`); all 40 files were SHA-256 compared before and after and are byte-identical.
 
 The 34 C3 disassemblies all live under `crates/emax-shader-tests/tests/snapshots/` as
 `differential_c3__dxil_disassembly_<program>.snap.new`, one per hand-computed program:

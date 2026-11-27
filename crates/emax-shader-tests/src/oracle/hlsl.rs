@@ -19,6 +19,8 @@ use windows::Win32::Graphics::Direct3D::Dxc::{
     CLSID_DxcCompiler, DXC_CP_UTF8, DXC_OUT_ERRORS, DXC_OUT_OBJECT, DxcBuffer, IDxcBlob,
     IDxcBlobUtf8, IDxcCompiler3, IDxcIncludeHandler, IDxcResult,
 };
+#[cfg(test)]
+use windows::Win32::Graphics::Direct3D::Dxc::{CLSID_DxcUtils, IDxcUtils};
 use windows::Win32::System::LibraryLoader::GetProcAddress;
 use windows::core::{GUID, Interface, PCSTR, PCWSTR};
 
@@ -218,6 +220,18 @@ pub fn compile(source: &str) -> Result<Vec<u8>, OracleError> {
 /// The pinned `dxcompiler.dll`'s compiler object, with `dxil.dll` loaded first so DXC's own
 /// by-name request for it reuses that module.
 pub(crate) fn pinned_compiler() -> Result<IDxcCompiler3, OracleError> {
+    create(pinned_create_instance()?, &CLSID_DxcCompiler)
+}
+
+/// The pinned `IDxcUtils`, for blobs that need no compiler call.
+#[cfg(test)]
+pub(crate) fn pinned_utils() -> Result<IDxcUtils, OracleError> {
+    create(pinned_create_instance()?, &CLSID_DxcUtils)
+}
+
+/// `DxcCreateInstance` from the pinned `dxcompiler.dll`, with `dxil.dll` loaded first so DXC's
+/// own by-name request for it reuses that module.
+fn pinned_create_instance() -> Result<CreateInstanceFn, OracleError> {
     let dir = validate::pinned_bin_dir().map_err(OracleError::Compile)?;
     // dxil.dll is loaded first, and never unloaded: DXC's own by-name request for it then
     // reuses this module. The returned HMODULE is deliberately kept alive for the process.
@@ -239,10 +253,9 @@ pub(crate) fn pinned_compiler() -> Result<IDxcCompiler3, OracleError> {
     // SAFETY: `DxcCreateInstance` has exactly this prototype (dxcapi.h
     // `DxcCreateInstanceProc`), and `extern "system"` is the x64 calling convention of the
     // export.
-    let create_instance = unsafe {
+    Ok(unsafe {
         std::mem::transmute::<unsafe extern "system" fn() -> isize, CreateInstanceFn>(address)
-    };
-    create(create_instance, &CLSID_DxcCompiler)
+    })
 }
 
 fn error_log(result: &IDxcResult) -> String {
