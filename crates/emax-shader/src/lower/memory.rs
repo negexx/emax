@@ -126,6 +126,12 @@ fn add_offset(
 }
 
 /// A raw-UAV handle for heap window `index`, allowed to differ between lanes.
+///
+/// C5: `index` is the high 32 bits of a title's global address, so the title controls it and it
+/// is unbounded — a pointer such as `0x200_xxxx_xxxx` indexes past the descriptor heap the host
+/// binds. That is undefined behaviour in SM 6.6 and removes the device on AMD. The host must
+/// bound the window to the heap it binds, or the shader must clamp it to a null descriptor,
+/// before any title runs.
 fn heap_handle(
     lowerer: &mut Lowerer,
     index: crate::dxil::bitcode::V,

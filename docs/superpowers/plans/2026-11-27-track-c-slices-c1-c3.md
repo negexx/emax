@@ -145,3 +145,8 @@
 ## After the last task
 
 Per-task review, then the whole-branch review. The PR records: LLVM MC pass rate, the instruction counts of the C3 test programs, the differential pass counts on WARP (and on AMD if run locally), pending snapshots for the user, and ADR 0005's acceptance.
+
+## Follow-ups
+
+- **C5: bound the heap window, or clamp it to a null descriptor.** `crates/emax-shader/src/lower/memory.rs`'s `heap_handle` takes the high 32 bits of a title global address as an `createHandleFromHeap` window index; the title controls it and it is unbounded (undefined behaviour in SM 6.6, device removal on AMD). At C5, bound it to the descriptor heap the host binds, or clamp an out-of-range window to a null descriptor in the shader, and add a WARP test that stores through window `0xFFFFFFFF` and asserts the device is not lost.
+- **C4: `psv()` truncation and the phi `u64::MAX`.** `crates/emax-shader/src/dxil/container.rs`'s `psv()` narrows with `as u8`/`as u16` and `crates/emax-shader/src/dxil/bitcode.rs` writes `u64::MAX` for a phi edge from an unlaid-out block. Neither is reachable in C3; both must become typed errors when graphics stages and C4's control flow land.
