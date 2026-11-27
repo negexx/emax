@@ -1,0 +1,182 @@
+//! kernelx forwards for slice A1: the imports the rule table binds to own HLE.
+//!
+//! A1 forwards each to the Win32 function of the same name, with Win32's x64 signature, so a title calling through its
+//! import address table gets the real Win32 behaviour; faithful kernelx memory and thread semantics are A2's work.
+//! This crate never calls into the loader: the dependency runs loader → hle, because the rule table lives here.
+#![allow(non_snake_case)]
+
+use std::ffi::c_void;
+
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::Memory::{
+    PAGE_PROTECTION_FLAGS, VIRTUAL_ALLOCATION_TYPE, VirtualAlloc as win32_virtual_alloc,
+};
+use windows::Win32::System::Threading::WaitForSingleObject as win32_wait_for_single_object;
+
+/// The thread entry a title declares: the shape of `LPTHREAD_START_ROUTINE`.
+pub type ThreadStart = unsafe extern "system" fn(parameter: *mut c_void) -> u32;
+
+/// `kernel32.dll`'s `CreateThread`, declared through `link!` rather than taken from the `windows` crate: that
+/// declaration needs the `Win32_Security` feature for `SECURITY_ATTRIBUTES`, a namespace this crate does not
+/// otherwise call, and A1 enables only `Win32_Foundation`, `Win32_System_Memory` and `Win32_System_Threading`. Same
+/// DLL, same x64 signature, with the attribute pointer left untyped.
+mod kernel32 {
+    use std::ffi::c_void;
+
+    use super::ThreadStart;
+
+    windows::core::link!("kernel32.dll" "system" fn CreateThread(
+        lpthreadattributes: *const c_void,
+        dwstacksize: usize,
+        lpstartaddress: Option<ThreadStart>,
+        lpparameter: *const c_void,
+        dwcreationflags: u32,
+        lpthreadid: *mut u32,
+    ) -> *mut c_void);
+}
+
+/// Forwards to `VirtualAlloc` (public Win32 docs), including its null-address "let Windows choose" case.
+///
+/// The loader writes this function's address into the title's import slot, so the `extern "system"` signature is the
+/// ABI: the allocation type and protection cross as the `u32` values the title's import declares.
+///
+/// # Safety
+/// As `VirtualAlloc`: `address` is null or an address in this process, `size` a region size, and the allocation type
+/// and protection are the documented flags.
+pub unsafe extern "system" fn VirtualAlloc(
+    address: *mut c_void,
+    size: usize,
+    allocation_type: u32,
+    protect: u32,
+) -> *mut c_void {
+    // A title's null is Win32's "let the system choose", which the `windows` wrapper spells as `None`.
+    let address = if address.is_null() {
+        None
+    } else {
+        Some(address.cast_const())
+    };
+    // SAFETY: the caller upholds `VirtualAlloc`'s contract; `size` and the flags are passed through unchanged.
+    unsafe {
+        win32_virtual_alloc(
+            address,
+            size,
+            VIRTUAL_ALLOCATION_TYPE(allocation_type),
+            PAGE_PROTECTION_FLAGS(protect),
+        )
+    }
+}
+
+/// Forwards to `CreateThread` (public Win32 docs).
+///
+/// A1 does nothing else here: the TLS carrier already gives every thread its slot and the host's own TLS callback
+/// already forwards thread attach and detach, so running the title's callbacks again from this forward would run them
+/// twice. A2 hooks thread creation here instead.
+///
+/// # Safety
+/// As `CreateThread`: `start` must be an entry point valid for the new thread and `parameter` whatever it expects.
+pub unsafe extern "system" fn CreateThread(
+    attributes: *mut c_void,
+    stack_size: usize,
+    start: Option<ThreadStart>,
+    parameter: *mut c_void,
+    flags: u32,
+    thread_id: *mut u32,
+) -> *mut c_void {
+    // SAFETY: the caller upholds `CreateThread`'s contract; every argument is passed through unchanged, and a null
+    // attribute pointer stays null, which Win32 reads as "default security".
+    unsafe {
+        kernel32::CreateThread(
+            attributes.cast_const(),
+            stack_size,
+            start,
+            parameter.cast_const(),
+            flags,
+            thread_id,
+        )
+    }
+}
+
+/// Forwards to `WaitForSingleObject` (public Win32 docs) and returns its `WAIT_EVENT` value.
+///
+/// A title's thread handle is the opaque value [`CreateThread`] returned, so it crosses as a pointer; a null handle
+/// is passed through, and Win32 reports `WAIT_FAILED` for it.
+///
+/// # Safety
+/// As `WaitForSingleObject`: `handle` must be a waitable handle that stays valid for the call.
+pub unsafe extern "system" fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32 {
+    // SAFETY: the caller upholds `WaitForSingleObject`'s contract; the handle is passed through unchanged.
+    unsafe { win32_wait_for_single_object(HANDLE(handle), milliseconds) }.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use windows::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualFree,
+    };
+    use windows::Win32::System::Threading::{GetCurrentThread, INFINITE};
+
+    /// `WAIT_OBJECT_0`: the wait was satisfied by the object.
+    const WAIT_OBJECT_0: u32 = 0;
+    /// `WAIT_TIMEOUT`: the interval elapsed with the object still unsignaled.
+    const WAIT_TIMEOUT: u32 = 258;
+
+    unsafe extern "system" fn thread_main(_parameter: *mut c_void) -> u32 {
+        0
+    }
+
+    #[test]
+    fn virtual_alloc_forwards_both_directions_of_the_allocation() {
+        // SAFETY: a null address lets Windows choose a fresh region, released below; the flags are the documented
+        // reserve-and-commit pair.
+        let region = unsafe {
+            VirtualAlloc(
+                std::ptr::null_mut(),
+                0x1000,
+                (MEM_RESERVE | MEM_COMMIT).0,
+                PAGE_READWRITE.0,
+            )
+        };
+        assert!(!region.is_null(), "the forward reserves and commits");
+
+        // SAFETY: `region` is the allocation just made here and this is its only release; MEM_RELEASE takes the base
+        // of the allocation and a size of 0.
+        let released = unsafe { VirtualFree(region, 0, MEM_RELEASE) };
+        assert!(released.is_ok(), "the region is released");
+    }
+
+    #[test]
+    fn create_thread_and_wait_for_single_object_forward_to_win32() {
+        // SAFETY: the start routine takes a null parameter and returns at once; no attributes, default stack size,
+        // no creation flags, no thread id requested. The handle is closed below.
+        let thread = unsafe {
+            CreateThread(
+                std::ptr::null_mut(),
+                0,
+                Some(thread_main),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(!thread.is_null(), "the forward creates a thread");
+
+        // SAFETY: `thread` is the handle just returned; waiting with INFINITE returns once the routine has returned.
+        let waited = unsafe { WaitForSingleObject(thread, INFINITE) };
+        assert_eq!(waited, WAIT_OBJECT_0, "the thread ran to its return");
+
+        // SAFETY: `thread` is the handle just waited on and this is its only close.
+        let closed = unsafe { windows::Win32::Foundation::CloseHandle(HANDLE(thread)) };
+        assert!(closed.is_ok(), "the handle is closed");
+    }
+
+    #[test]
+    fn wait_for_single_object_forwards_an_unsignaled_result() {
+        // GetCurrentThread returns a pseudo-handle for the running thread, which cannot be signaled while this test
+        // runs, so a zero-millisecond wait reports the timeout rather than failing.
+        // SAFETY: waiting zero milliseconds on the current thread's pseudo-handle only inspects its state.
+        let waited = unsafe { WaitForSingleObject(GetCurrentThread().0, 0) };
+        assert_eq!(waited, WAIT_TIMEOUT);
+    }
+}

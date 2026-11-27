@@ -17,6 +17,9 @@ use crate::read::{NameBudget, u16_at, u32_at, u64_at};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportModule {
     pub dll: String,
+    /// RVA of the module's import address table (`FirstThunk`, or the delay descriptor's IAT): entry `i` of `entries`
+    /// is the 8-byte slot at `iat_rva + 8 * i`.
+    pub iat_rva: Rva,
     pub entries: Vec<ImportEntry>,
 }
 
@@ -85,6 +88,7 @@ impl PeImage<'_> {
             let thunks = if lookup != 0 { lookup } else { address };
             modules.push(ImportModule {
                 dll: self.name_at(Rva(name), "import DLL name", &mut totals.names)?,
+                iat_rva: Rva(address),
                 entries: read_thunks(self, Rva(thunks), &mut totals)?,
             });
         }
@@ -106,6 +110,7 @@ impl PeImage<'_> {
         for (index, descriptor) in table.chunks_exact(DELAY_DESCRIPTOR_LEN).enumerate() {
             let attributes = u32_at(descriptor, 0, "delay import attributes")?;
             let name = u32_at(descriptor, 4, "delay import DLL name RVA")?;
+            let iat = u32_at(descriptor, 12, "delay import address table RVA")?;
             let names_table = u32_at(descriptor, 16, "delay import name table RVA")?;
             let is_terminator = descriptor.iter().all(|&byte| byte == 0);
             if is_terminator {
@@ -132,6 +137,7 @@ impl PeImage<'_> {
             }
             modules.push(ImportModule {
                 dll: self.name_at(Rva(name), "delay import DLL name", &mut totals.names)?,
+                iat_rva: Rva(iat),
                 entries: read_thunks(self, Rva(names_table), &mut totals)?,
             });
         }
@@ -216,10 +222,11 @@ fn decode_thunk(
 mod tests {
     use super::{ImportEntry, ImportModule};
     use crate::test_builder::{
-        DATA_RVA, DELAY_DIR, DELAY_INT, KERNELX_IAT, PeBuilder, data_rva, full_directory_fixture,
-        image_with_data, patch, put_bytes, put_cstr, put_u16, put_u32, put_u64,
+        DATA_RVA, DELAY_DIR, DELAY_IAT, DELAY_INT, KERNELX_IAT, PeBuilder, SYNTH_IAT, data_rva,
+        full_directory_fixture, image_with_data, patch, put_bytes, put_cstr, put_u16, put_u32,
+        put_u64,
     };
-    use crate::{DirectoryIndex, PeError, PeImage};
+    use crate::{DirectoryIndex, PeError, PeImage, Rva};
 
     const ORDINAL_FLAG: u64 = 1 << 63;
 
@@ -248,14 +255,33 @@ mod tests {
             [
                 ImportModule {
                     dll: "kernelx.dll".to_owned(),
+                    iat_rva: Rva(data_rva(KERNELX_IAT)),
                     entries: vec![by_name(1, "VirtualAlloc"), by_name(2, "CreateThread")],
                 },
                 ImportModule {
                     dll: "emax_synthetic_ordinals.dll".to_owned(),
+                    iat_rva: Rva(data_rva(SYNTH_IAT)),
                     entries: vec![ImportEntry::ByOrdinal(1), ImportEntry::ByOrdinal(7)],
                 },
             ]
         );
+    }
+
+    #[test]
+    fn import_modules_report_their_iat_rva() {
+        // The address table starts at RVA 0x2000 and is empty (its first slot is the terminator); the descriptor's
+        // FirstThunk must come back verbatim, because binding writes entry `i` at `iat_rva + 8 * i`.
+        let mut data = vec![0u8; 0x48];
+        put_cstr(&mut data, 0x10, "a.dll");
+        put_u32(&mut data, 0x20 + 12, data_rva(0x10));
+        put_u32(&mut data, 0x20 + 16, DATA_RVA);
+        let bytes = image_with_data(&data, &[(DirectoryIndex::Import, 0x20, 40)]);
+        let image = PeImage::parse(&bytes).expect("fixture parses");
+
+        let modules = image.imports().expect("imports parse");
+
+        assert_eq!(modules.len(), 1);
+        assert_eq!(modules[0].iat_rva, Rva(0x2000));
     }
 
     #[test]
@@ -272,6 +298,7 @@ mod tests {
             image.imports().expect("imports parse"),
             [ImportModule {
                 dll: "a.dll".to_owned(),
+                iat_rva: Rva(data_rva(0x40)),
                 entries: vec![ImportEntry::ByOrdinal(9)],
             }]
         );
@@ -473,6 +500,7 @@ mod tests {
             image.imports().expect("imports parse"),
             [ImportModule {
                 dll: "far.dll".to_owned(),
+                iat_rva: Rva(0x3000),
                 entries: vec![by_name(7, "Far"), ImportEntry::ByOrdinal(4)],
             }]
         );
@@ -678,6 +706,7 @@ mod tests {
             image.delay_imports().expect("delay imports parse"),
             [ImportModule {
                 dll: "xaudio2_9.dll".to_owned(),
+                iat_rva: Rva(data_rva(DELAY_IAT)),
                 entries: vec![by_name(3, "XAudio2Create")],
             }]
         );
