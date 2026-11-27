@@ -9,6 +9,10 @@
 # To re-pin: re-download the new archive, diff its extracted members against the old ones, then
 # update the version, URL and hash here (and the extract list if members moved).
 #
+# A URL that serves one raw file names the download itself as the member: `@download=><dest>`.
+# Records with the same name and version share one directory, one record per file, so a whole
+# directory of small files is pinned file by file (`llvm-mc-amdgpu` below).
+#
 # Licences (no SDK file is committed or redistributed):
 #   agility  Microsoft DirectX Agility SDK, NuGet Microsoft.Direct3D.D3D12 (Microsoft software
 #            licence terms for DirectX, LICENSE.txt inside the package). Needs 1.613+ for GPU upload heaps.
@@ -18,6 +22,34 @@
 #   ags      AMD GPU Services (AGS) SDK 6.x, GPUOpen-LibrariesAndSDKs/AGS_SDK, MIT licence
 #            (ags_lib/LICENSE.txt). The release has no uploaded assets, so this pins the GitHub tag
 #            archive; if GitHub ever regenerates it with different bytes the fetch fails loudly.
+#   amd-isa  AMD machine-readable ISA XML from GPUOpen. AMD publishes no licence for these spec
+#            files and no checksum, and the download URL is unversioned ("latest"): the version
+#            label `2026-08` is only a directory name (the file it serves today is
+#            AMD_GPU_MR_ISA_XML_2026_08_06.zip), and our own SHA-256 is the trust anchor. Only the
+#            RDNA2 XML is kept, and the generated decoder is committed while the XML never is
+#            (spec decision 6, 27/11/2026). When AMD replaces the zip the pin fails loudly and is
+#            re-pinned deliberately.
+#   llvm-mc  LLVM's AMDGPU MC assembler tests, from llvm/llvm-project's `llvmorg-23.1.6` release
+#            tag (Apache-2.0 WITH LLVM-exception). A test oracle for the decoder, never shipped.
+#            One record per `gfx10*` file under llvm/test/MC/AMDGPU that carries GFX10 encoding
+#            check lines; see the commit that added them for the list and the line counts.
 agility	1.620.2	https://www.nuget.org/api/v2/package/Microsoft.Direct3D.D3D12/1.620.2	70489669c2bbeaf318b62d72b0ac3e753d521387bfc848c9763791c4e920bfcc	build/native/bin/x64/D3D12Core.dll=>bin/x64/D3D12Core.dll;build/native/bin/x64/d3d12SDKLayers.dll=>bin/x64/d3d12SDKLayers.dll
 dxc	1.9.2609.5	https://www.nuget.org/api/v2/package/Microsoft.Direct3D.DXC/1.9.2609.5	73cfa082245918c2cc1ec6740250eb7377e83a757b3b3a3e16e0d71535bfbfc3	build/native/bin/x64/dxcompiler.dll=>bin/x64/dxcompiler.dll;build/native/bin/x64/dxil.dll=>bin/x64/dxil.dll
 ags	6.3.1	https://github.com/GPUOpen-LibrariesAndSDKs/AGS_SDK/archive/refs/tags/v6.3.1.zip	46d5390997144516a919f63925c4584e2160305e81ee6fb3007149b7926daa75	AGS_SDK-6.3.1/ags_lib/lib/amd_ags_x64.dll=>amd_ags_x64.dll;AGS_SDK-6.3.1/ags_lib/inc/amd_ags.h=>amd_ags.h;AGS_SDK-6.3.1/ags_lib/hlsl/ags_shader_intrinsics_dx12.hlsl=>hlsl/ags_shader_intrinsics_dx12.hlsl
+amd-isa	2026-08	https://gpuopen.com/download/machine-readable-isa/latest/	82404f1126761b7877595b622afa7e1f311f2f41e89a3abe9aaf8ad045c082e2	amdgpu_isa_rdna2.xml=>rdna2.xml
+llvm-mc-amdgpu	llvmorg-23.1.6	https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.6/llvm/test/MC/AMDGPU/gfx10_asm_dpp16.s	79cf9cd838bf39bba740f21c4743e2dd8ec72ddc797914d31bf39db050bcfbc7	@download=>mc/gfx10_asm_dpp16.s
+llvm-mc-amdgpu	llvmorg-23.1.6	https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.6/llvm/test/MC/AMDGPU/gfx10_asm_dpp8.s	86e071193d939abef407853717f54c2607dca1a9480138760b6f7004d2fb29af	@download=>mc/gfx10_asm_dpp8.s
+llvm-mc-amdgpu	llvmorg-23.1.6	https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.6/llvm/test/MC/AMDGPU/gfx10_asm_ds.s	cca0484e9fa71100d641f69f7604ab22e0bbd552df735d7629b4a9206cfbbdd9	@download=>mc/gfx10_asm_ds.s
+llvm-mc-amdgpu	llvmorg-23.1.6	https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.6/llvm/test/MC/AMDGPU/gfx10_asm_flat.s	940356f17131bf3bc08ba0dbe7f317aec4c4a7e910727a30d80ee370e3207d7e	@download=>mc/gfx10_asm_flat.s
+llvm-mc-amdgpu	llvmorg-23.1.6	https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.6/llvm/test/MC/AMDGPU/gfx10_asm_mimg.s	566deaba5937a083c5f1946b9b6533c4f37c86ef47f6f03a4b74286d42af9503	@download=>mc/gfx10_asm_mimg.s
+llvm-mc-amdgpu	llvmorg-23.1.6	https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.6/llvm/test/MC/AMDGPU/gfx10_asm_mubuf.s	d44b6fdfdf0dffcf08ec0961314d3e6e8dc66b68bb32d0d60bbec6bb9550d300	@download=>mc/gfx10_asm_mubuf.s
+llvm-mc-amdgpu	llvmorg-23.1.6	https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.6/llvm/test/MC/AMDGPU/gfx10_asm_smem.s	aba7f1ca6a28e22ef734b33dfc958d6b4a03efff442b88ada313c0ba9e10f220	@download=>mc/gfx10_asm_smem.s
+llvm-mc-amdgpu	llvmorg-23.1.6	https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.6/llvm/test/MC/AMDGPU/gfx10_asm_sop.s	ab267c114cf86c9cae55026f27c2fef11e3417b76a22be18bb851adad41ea2cd	@download=>mc/gfx10_asm_sop.s
+llvm-mc-amdgpu	llvmorg-23.1.6	https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.6/llvm/test/MC/AMDGPU/gfx10_asm_vop1.s	f956bcae2254158da4da9d7b7e44e427379dc85e62031fecd527735537737908	@download=>mc/gfx10_asm_vop1.s
+llvm-mc-amdgpu	llvmorg-23.1.6	https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.6/llvm/test/MC/AMDGPU/gfx10_asm_vop2.s	932b1c7da16919d68196f4e3e14c4aebe73ff2645051a331cf31cf5e6313ff1f	@download=>mc/gfx10_asm_vop2.s
+llvm-mc-amdgpu	llvmorg-23.1.6	https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.6/llvm/test/MC/AMDGPU/gfx10_asm_vop3.s	66391f96235777124cbbb3e68d73e8b0e01ad9e8a24f80948b0b738385db1ead	@download=>mc/gfx10_asm_vop3.s
+llvm-mc-amdgpu	llvmorg-23.1.6	https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.6/llvm/test/MC/AMDGPU/gfx10_asm_vopcx.s	c82b2669791713ee2cad7e4deed8c04005bb5ea88d6f3db4d11847a448a6113f	@download=>mc/gfx10_asm_vopcx.s
+llvm-mc-amdgpu	llvmorg-23.1.6	https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.6/llvm/test/MC/AMDGPU/gfx10-constant-bus.s	53ff0cc1c5b68bd11a12671133b0a4291cfed99fa91fa1183ba20176302e09d0	@download=>mc/gfx10-constant-bus.s
+llvm-mc-amdgpu	llvmorg-23.1.6	https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.6/llvm/test/MC/AMDGPU/gfx10-vop2be-literal.s	a7ce4326d2d1f06d2b5f96768b7bde54cd9f9ec628fbe9cf26799255aa5f4a71	@download=>mc/gfx10-vop2be-literal.s
+llvm-mc-amdgpu	llvmorg-23.1.6	https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.6/llvm/test/MC/AMDGPU/gfx1011_dlops.s	1a126036322bee6e3d096a92bc2ab5b1e27de42accc374ff7b0abf148419a4f7	@download=>mc/gfx1011_dlops.s
+llvm-mc-amdgpu	llvmorg-23.1.6	https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.6/llvm/test/MC/AMDGPU/gfx1030_new.s	3b43729800f34cf79f36a899db04b4ca07a9d0f234d3967ec71e50c3a51c4f87	@download=>mc/gfx1030_new.s
