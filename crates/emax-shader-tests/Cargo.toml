@@ -27,6 +27,11 @@ shader-oracle = [
     "windows/Win32_System_Threading",
 ]
 
+[dev-dependencies]
+# The DXIL disassembly snapshots (`.claude/rules/shader-compiler.md`). Already a workspace
+# dependency; this only makes it nameable from this crate's tests.
+insta = { workspace = true }
+
 [dependencies]
 # The adapter choice for `create_device`; only the oracle feature builds a device.
 emax-core = { workspace = true, optional = true }

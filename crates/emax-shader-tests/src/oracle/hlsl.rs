@@ -158,31 +158,7 @@ fn create<T: Interface>(create_instance: CreateInstanceFn, class: &GUID) -> Resu
 
 /// Compiles `source` with the pinned `dxcompiler.dll` for `cs_6_6`.
 pub fn compile(source: &str) -> Result<Vec<u8>, OracleError> {
-    let dir = validate::pinned_bin_dir().map_err(OracleError::Compile)?;
-    // dxil.dll is loaded first, and never unloaded: DXC's own by-name request for it then
-    // reuses this module. The returned HMODULE is deliberately kept alive for the process.
-    let _validator: HMODULE =
-        validate::load_dll(&dir.join("dxil.dll")).map_err(OracleError::Compile)?;
-    let compiler_library =
-        validate::load_dll(&dir.join("dxcompiler.dll")).map_err(OracleError::Compile)?;
-    // SAFETY: `compiler_library` is a live module handle (never freed) and the name is a
-    // NUL-terminated byte string.
-    let address = unsafe {
-        GetProcAddress(
-            compiler_library,
-            PCSTR(c"DxcCreateInstance".as_ptr().cast()),
-        )
-    }
-    .ok_or_else(|| {
-        OracleError::Compile("the pinned dxcompiler.dll lacks DxcCreateInstance".to_owned())
-    })?;
-    // SAFETY: `DxcCreateInstance` has exactly this prototype (dxcapi.h
-    // `DxcCreateInstanceProc`), and `extern "system"` is the x64 calling convention of the
-    // export.
-    let create_instance = unsafe {
-        std::mem::transmute::<unsafe extern "system" fn() -> isize, CreateInstanceFn>(address)
-    };
-    let compiler: IDxcCompiler3 = create(create_instance, &CLSID_DxcCompiler)?;
+    let compiler = pinned_compiler()?;
 
     // `-Ges` is harmless here; `-HV 2021` is needed for direct descriptor-heap indexing.
     let arguments: Vec<Vec<u16>> = ["-E", "main", "-T", "cs_6_6", "-Ges", "-HV", "2021"]
@@ -227,6 +203,36 @@ pub fn compile(source: &str) -> Result<Vec<u8>, OracleError> {
         )
     };
     Ok(bytes.to_vec())
+}
+
+/// The pinned `dxcompiler.dll`'s compiler object, with `dxil.dll` loaded first so DXC's own
+/// by-name request for it reuses that module.
+pub(crate) fn pinned_compiler() -> Result<IDxcCompiler3, OracleError> {
+    let dir = validate::pinned_bin_dir().map_err(OracleError::Compile)?;
+    // dxil.dll is loaded first, and never unloaded: DXC's own by-name request for it then
+    // reuses this module. The returned HMODULE is deliberately kept alive for the process.
+    let _validator: HMODULE =
+        validate::load_dll(&dir.join("dxil.dll")).map_err(OracleError::Compile)?;
+    let compiler_library =
+        validate::load_dll(&dir.join("dxcompiler.dll")).map_err(OracleError::Compile)?;
+    // SAFETY: `compiler_library` is a live module handle (never freed) and the name is a
+    // NUL-terminated byte string.
+    let address = unsafe {
+        GetProcAddress(
+            compiler_library,
+            PCSTR(c"DxcCreateInstance".as_ptr().cast()),
+        )
+    }
+    .ok_or_else(|| {
+        OracleError::Compile("the pinned dxcompiler.dll lacks DxcCreateInstance".to_owned())
+    })?;
+    // SAFETY: `DxcCreateInstance` has exactly this prototype (dxcapi.h
+    // `DxcCreateInstanceProc`), and `extern "system"` is the x64 calling convention of the
+    // export.
+    let create_instance = unsafe {
+        std::mem::transmute::<unsafe extern "system" fn() -> isize, CreateInstanceFn>(address)
+    };
+    create(create_instance, &CLSID_DxcCompiler)
 }
 
 fn error_log(result: &IDxcResult) -> String {

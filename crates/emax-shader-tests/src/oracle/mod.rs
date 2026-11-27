@@ -8,6 +8,7 @@ use std::fmt;
 
 use emax_shader::error::DecodeError;
 
+pub mod disasm;
 pub mod hlsl;
 pub mod semantics;
 
@@ -32,6 +33,8 @@ pub enum OracleError {
     },
     /// The pinned DXC rejected the dispatcher, or could not be loaded.
     Compile(String),
+    /// The pinned DXC could not disassemble a container.
+    Disassemble(String),
 }
 
 impl fmt::Display for OracleError {
@@ -57,6 +60,7 @@ impl fmt::Display for OracleError {
                 )
             }
             Self::Compile(log) => write!(f, "the oracle's HLSL did not compile: {log}"),
+            Self::Disassemble(message) => f.write_str(message),
         }
     }
 }

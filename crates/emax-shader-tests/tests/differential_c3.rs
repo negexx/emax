@@ -8,8 +8,9 @@
 
 use emax_shader::generated::{Encoding, Opcode};
 use emax_shader::isa::{Instr, encode};
-use emax_shader::lower::ComputeInterface;
+use emax_shader::lower::{ComputeInterface, translate_compute};
 use emax_shader_tests::harness::{Harness, OUTPUT_WINDOW, WINDOW_WORDS, root_constant};
+use emax_shader_tests::oracle::disasm;
 
 const VGPRS: u16 = 32;
 const USER_SGPRS: u8 = 8;
@@ -516,6 +517,26 @@ fn hand_computed_results_match_both_paths() {
             "{}: the output window",
             case.name
         );
+    }
+}
+
+/// One DXIL disassembly per hand-computed program, pending for the user's `cargo insta review`.
+///
+/// `.claude/rules/shader-compiler.md` requires DXIL disassembly snapshots of small hand-written
+/// programs. These are the C3 programs the test writes from AMD's ISA text, disassembled out of
+/// the container our own lowering emits, so the emitted operations can be read back without
+/// trusting WARP, `dxil.dll` or VIctory's byte-identical modules.
+#[test]
+fn every_hand_computed_program_disassembles_to_its_snapshot() {
+    let cases = cases();
+    for case in cases {
+        let code = program(&case.instrs);
+        let translated = translate_compute(&code, &iface())
+            .unwrap_or_else(|error| panic!("{}: the program translates: {error}", case.name));
+        let text = disasm::disassemble(&translated.dxil)
+            .unwrap_or_else(|error| panic!("{}: the container disassembles: {error}", case.name));
+        let name = format!("dxil_disassembly_{}", case.name.replace(' ', "_"));
+        insta::assert_snapshot!(name, disasm::redact(&text));
     }
 }
 

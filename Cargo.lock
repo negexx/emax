@@ -119,6 +119,7 @@ dependencies = [
  "emax-core",
  "emax-gpu",
  "emax-shader",
+ "insta",
  "windows",
 ]
 
