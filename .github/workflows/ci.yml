@@ -58,9 +58,13 @@ jobs:
         shell: pwsh
         run: cargo build -p emax-gpu --examples
 
+      # The LLVM MC test needs the pinned AMD ISA XML and MC files, which are fetched later in
+      # this job. On a cold cache it would take its pin-absent skip here, and this step runs with
+      # `CI` set (where the test fails instead of skipping), so it is excluded and enforced by the
+      # dedicated step after `fetch-sdks`. The xtask pin-file test stays: it needs no download.
       - name: Test (nextest on WARP)
         shell: pwsh
-        run: cargo nextest run --workspace --profile ci
+        run: cargo nextest run --workspace --profile ci -E 'not (package(emax-shader) and test(/llvm_mc/))'
 
       - name: Test title (nextest)
         shell: pwsh
@@ -112,8 +116,8 @@ jobs:
         run: cargo xtask fetch-sdks
 
       # The LLVM MC check lines and the RDNA2 XML both live under target/sdks/ after
-      # `fetch-sdks`; on a cold cache the general WARP step above runs first and the test can
-      # only take its pin-absent skip there, so run it here where the pin exists.
+      # `fetch-sdks`, so the general WARP step above excludes this test and the gate is enforced
+      # here, where the pin exists and `CI` makes a missing pin a failure.
       - name: Decoder vs LLVM MC
         shell: pwsh
         run: cargo nextest run -p emax-shader -E 'test(/llvm_mc/)' --profile ci
