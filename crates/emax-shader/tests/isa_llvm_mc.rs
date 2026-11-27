@@ -159,7 +159,7 @@ fn decode_program_records_an_unresolved_indirect_branch() {
 
 #[test]
 fn llvm_mc_encodings_decode_to_their_mnemonics() {
-    let Some(mc) = llvm_mc_dir() else {
+    let Some(mc) = required_llvm_mc(llvm_mc_dir(), std::env::var_os("CI").is_some()) else {
         println!(
             "note: the llvm-mc-amdgpu pin is absent under target/sdks; \
              run `cargo xtask fetch-sdks` to exercise the MC encodings"
@@ -293,6 +293,29 @@ fn without_encoding_suffix(mnemonic: &str) -> &str {
         }
     }
     mnemonic
+}
+
+/// Fails when CI is set and the pin is absent: the LLVM MC gate must not pass vacuously
+/// because `cargo xtask fetch-sdks` did not run. Locally a missing pin is only a printed note.
+fn required_llvm_mc(dir: Option<PathBuf>, ci: bool) -> Option<PathBuf> {
+    if dir.is_none() && ci {
+        panic!(
+            "the llvm-mc-amdgpu pin is absent under target/sdks and CI is set; \
+             run `cargo xtask fetch-sdks`"
+        );
+    }
+    dir
+}
+
+#[test]
+#[should_panic(expected = "llvm-mc-amdgpu pin is absent")]
+fn a_missing_llvm_mc_pin_fails_when_ci_is_set() {
+    let _ = required_llvm_mc(None, true);
+}
+
+#[test]
+fn a_missing_llvm_mc_pin_is_only_a_note_outside_ci() {
+    assert!(required_llvm_mc(None, false).is_none());
 }
 
 /// The pinned `llvm-mc-amdgpu-*/mc` directory, if `cargo xtask fetch-sdks` has run.
