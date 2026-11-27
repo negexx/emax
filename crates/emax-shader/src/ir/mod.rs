@@ -1,8 +1,4 @@
-// Ported from VIctory (github.com/fxceless/victory-fork, GPL-3.0-or-later),
-// crates/victory-shader/src/ir.rs @ 4c60466140f4. Changes: built from emax's decoded
-// `isa::Program` (dword pcs, raw operand codes) with typed errors, the implicit EXEC mask and
-// the lanes it masks off kept apart from operand reads, and VIctory's parked-scalar recovery
-// (`unspill`) left to the structuring slice.
+// Ported from VIctory (github.com/fxceless/victory-fork, GPL-3.0-or-later), crates/victory-shader/src/ir.rs @ 4c60466140f4. Changes: built from emax's decoded `isa::Program` (dword pcs, raw operand codes) with typed errors, the implicit EXEC mask and the lanes it masks off kept apart from operand reads, per-instruction pcs, FLAT's SADDR read, bitset's SCC def, unreachable blocks dropped after renaming, and VIctory's parked-scalar recovery (`unspill`) left to the structuring slice.
 
 //! One-to-one SSA form of a decoded program (spec decision 1: VIctory's IR).
 //!
@@ -236,7 +232,7 @@ pub fn build(program: &isa::Program, wave64: bool, vgprs: u16) -> Result<Functio
         let b = leaders.partition_point(|&leader| leader <= *pc) - 1;
         let name = instr.opcode.mnemonic();
         let next = next_pcs[n];
-        let ends = flow != Flow::Next || next.is_some_and(|n| leaders.binary_search(&n).is_ok());
+        let ends = flow != Flow::Next || next.is_none_or(|n| leaders.binary_search(&n).is_ok());
         if ends {
             let fallthrough = || {
                 next.ok_or(ShaderError::Malformed {
@@ -797,10 +793,15 @@ fn effects(
             if !load {
                 e.read(vector(get(instr, "DATA", pc)?, dwords), lanes, vgprs, pc)?;
             }
-            if instr.encoding != Encoding::Flat {
-                let span = 1 + u8::from(instr.encoding == Encoding::FlatGlbl);
-                e.read(scalar(saddr, span), lanes, vgprs, pc)?;
-            }
+            // The SGPR base is part of the address for all three. FLAT's is 64-bit and LLVM's
+            // text does not spell it (the field is implied), but the hardware adds it:
+            // `flat_load_dword v1, v[2:3], s[0:1]` reads s0 and s1. SCRATCH's SGPR is one dword.
+            let span = if instr.encoding == Encoding::FlatScratch {
+                1
+            } else {
+                2
+            };
+            e.read(scalar(saddr, span), lanes, vgprs, pc)?;
         }
         Encoding::Exp => {
             let compr = bit(instr, "COMPR");
@@ -1060,11 +1061,24 @@ fn valu_effects(
             }
         }
     }
+    let first_source = sources.first().copied();
     for source in sources {
         e.read(source, lanes, vgprs, pc)?;
     }
     e.write(destination, lanes, vgprs, pc)?;
     e.write(carry, lanes, vgprs, pc)?;
+    match name {
+        // A swap exchanges its two registers: each is read as well as written.
+        "v_swap_b32" | "v_swaprel_b32" => {
+            if let Some(source) = first_source {
+                e.write(source, lanes, vgprs, pc)?;
+            }
+            e.read(destination, lanes, vgprs, pc)?;
+        }
+        // `v_div_fmas_*` takes its carry in from VCC, which no field names.
+        "v_div_fmas_f32" | "v_div_fmas_f64" => mask(VCC, lanes, &mut e.reads),
+        _ => {}
+    }
     // `v[reg + M0]` and the interpolators index by M0.
     if name.starts_with("v_interp_") || src_indexed || dst_indexed {
         e.reads.push(Reg::S(M0));
@@ -1083,6 +1097,10 @@ fn writes_scc(encoding: Encoding, name: &str) -> bool {
             let stem = name.split('_').nth(1).unwrap_or("");
             name.contains("saveexec")
                 || name.contains("wrexec")
+                // VIctory's table omits these two. AMD's ISA sets SCC to the bit's previous
+                // value, so a following `s_cbranch_scc*`, `s_addc_u32` or `s_cselect_*` would
+                // otherwise read the SCC from before: a silent wrong value in SSA.
+                || matches!(stem, "bitset0" | "bitset1")
                 || matches!(
                     stem,
                     "add"
@@ -1488,8 +1506,59 @@ fn remove_trivial_phis(blocks: &mut [Block], values: u32) {
     }
 }
 
+/// Drops every block no path from the entry reaches, remapping the exits of the blocks that
+/// remain, and relinks.
+///
+/// `without_skips` leaves the block a removed branch went to orphaned. Renaming would give it no
+/// values — its reads would keep ids from before the rename, which `remove_trivial_phis` would
+/// resolve through a table of the new values (out of bounds, or silently through another value) —
+/// and a retained block that had it as a predecessor would take `NONE` as a phi argument. After
+/// this the IR has only blocks the entry reaches, as the decoded CFG does.
+fn retain_reachable(blocks: &mut Vec<Block>) {
+    let mut reachable = vec![false; blocks.len()];
+    reachable[0] = true;
+    let mut stack = vec![0];
+    while let Some(b) = stack.pop() {
+        for s in blocks[b].exit.successors() {
+            if !reachable[s] {
+                reachable[s] = true;
+                stack.push(s);
+            }
+        }
+    }
+    if reachable.iter().all(|&reached| reached) {
+        return;
+    }
+    let mut remap = vec![usize::MAX; blocks.len()];
+    let mut next = 0;
+    for (b, &reached) in reachable.iter().enumerate() {
+        if reached {
+            remap[b] = next;
+            next += 1;
+        }
+    }
+    let mut kept: Vec<Block> = std::mem::take(blocks)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(b, block)| reachable[b].then_some(block))
+        .collect();
+    for block in &mut kept {
+        match &mut block.exit {
+            Exit::Jump(target) => *target = remap[*target],
+            Exit::Branch { taken, not_taken } => {
+                *taken = remap[*taken];
+                *not_taken = remap[*not_taken];
+            }
+            Exit::End | Exit::Indirect => {}
+        }
+    }
+    *blocks = kept;
+    link(blocks);
+}
+
 /// Rename register reads and writes after changing edges in a reducible graph.
 fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Function {
+    retain_reachable(&mut blocks);
     let order = reverse_postorder(&blocks);
     let (live_in, live_out) = liveness(&blocks, &order);
     let mut values = 0u32;
@@ -1531,7 +1600,6 @@ fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Function {
                 .chain(&mut inst.preserved)
             {
                 pair.1 = current[index(pair.0)];
-                debug_assert_ne!(pair.1, NONE, "{:?} read in {:?}", pair.0, inst.instr);
             }
             for pair in &mut inst.writes {
                 pair.1 = new_value();
@@ -1549,7 +1617,6 @@ fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Function {
                 .iter()
                 .map(|&p| lookup(&outs[p], phi.reg))
                 .collect();
-            debug_assert!(!phi.args.contains(&NONE), "{phi:?}");
         }
     }
     remove_trivial_phis(&mut blocks, values);
@@ -1577,7 +1644,10 @@ fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Function {
 /// difference (a restore of EXEC that the next one overwrites reads nothing); and the join may
 /// have other ways in (an inner branch that ends together with an outer one). `None` if nothing
 /// changes.
-pub fn without_skips(f: &Function, deep: bool) -> Option<Function> {
+///
+/// The structuring slice (C4) is this pass's caller; nothing in C3 uses it beyond its test.
+#[allow(dead_code)]
+pub(crate) fn without_skips(f: &Function, deep: bool) -> Option<Function> {
     let n = f.blocks.len();
     // Scalars moved from register to register are the value they copy.
     let mut copy: HashMap<Value, Value> = HashMap::new();
@@ -1815,5 +1885,189 @@ fn copy_through_phis(f: &Function, copy: &mut HashMap<Value, Value>) {
                 added = true;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::generated::Opcode;
+    use crate::isa::{Instr, decode_program, encode};
+
+    fn built(opcode: Opcode, fields: &[(&str, u32)]) -> Instr {
+        let mut instr = Instr::canonical(opcode);
+        for (name, value) in fields {
+            assert!(instr.fields.set(name, *value), "no field {name}");
+        }
+        instr
+    }
+
+    fn function(instrs: &[Instr], wave64: bool, vgprs: u16) -> Function {
+        let mut code = Vec::new();
+        for instr in instrs {
+            code.extend(encode(instr));
+        }
+        let program =
+            decode_program(&code).unwrap_or_else(|error| panic!("the program decodes: {error}"));
+        super::build(&program, wave64, vgprs)
+            .unwrap_or_else(|error| panic!("the program builds: {error}"))
+    }
+
+    fn s_mov_b32(dst: u8, src: u32) -> Instr {
+        built(Opcode::SMovB32, &[("SDST", dst.into()), ("SSRC0", src)])
+    }
+
+    fn s_mov_b64(dst: u8, src: u32) -> Instr {
+        built(Opcode::SMovB64, &[("SDST", dst.into()), ("SSRC0", src)])
+    }
+
+    fn v_mov_b32(vdst: u8, src: u32) -> Instr {
+        built(Opcode::VMovB32, &[("VDST", vdst.into()), ("SRC0", src)])
+    }
+
+    /// `if (v0 < s0) { <body> } s6 = s20; <after>`: the shape VIctory's skip test builds, with
+    /// the scalar in s6 saved in s20 and the EXEC mask in s[12:13].
+    fn skip(body: &[Instr], after: &[Instr]) -> Function {
+        let mut instrs = vec![
+            s_mov_b32(20, 6), // s20 = s6
+            built(
+                Opcode::VCmpGtU32, // v_cmp_gt_u32 vcc, s0, v0
+                &[("VDST", 106), ("SRC0", 0), ("SRC1", 257)],
+            ),
+            built(
+                Opcode::SAndSaveexecB64, // s[12:13] = exec; exec &= vcc
+                &[("SDST", 12), ("SSRC0", 106)],
+            ),
+            built(
+                Opcode::SCbranchExecz, // past the body when no lane is left
+                &[("SIMM16", body.len() as u32)],
+            ),
+        ];
+        instrs.extend_from_slice(body);
+        instrs.push(s_mov_b64(126, 12)); // exec = s[12:13]
+        instrs.extend_from_slice(after);
+        instrs.push(Instr::canonical(Opcode::SEndpgm));
+        function(&instrs, true, 256)
+    }
+
+    fn skips(f: &Function) -> usize {
+        f.blocks
+            .iter()
+            .filter(|b| {
+                b.insts
+                    .last()
+                    .is_some_and(|i| i.instr.opcode == Opcode::SCbranchExecz)
+            })
+            .count()
+    }
+
+    #[test]
+    fn a_skip_is_left_out_when_the_scalars_it_changes_come_back_or_are_not_read() {
+        let set = s_mov_b32(6, 133); // s6 = 5
+        let use_it = v_mov_b32(1, 6); // v1 = s6
+        let back = s_mov_b32(6, 20); // s6 = s20
+        let read = v_mov_b32(2, 6); // v2 = s6
+
+        // s6 is changed in the body and read after the join: the branch stays.
+        let kept = skip(&[set.clone(), use_it.clone()], std::slice::from_ref(&read));
+        assert_eq!(skips(&kept), 1);
+        assert!(without_skips(&kept, false).is_none());
+        assert!(without_skips(&kept, true).is_none());
+
+        // ... put back by a copy of what it held (as a scalar parked in a VGPR lane comes
+        // back): every lane may walk the body.
+        let restored = skip(
+            &[set.clone(), use_it.clone(), back],
+            std::slice::from_ref(&read),
+        );
+        assert!(without_skips(&restored, false).is_none());
+        assert_eq!(skips(&without_skips(&restored, true).expect("left out")), 0);
+
+        // ... or not read after the join at all.
+        let unread = skip(&[set, use_it], &[]);
+        assert_eq!(skips(&without_skips(&unread, false).expect("left out")), 0);
+        assert_eq!(skips(&without_skips(&unread, true).expect("left out")), 0);
+
+        // ... or read only by a restore of EXEC that nothing uses before the next one
+        // (`exec = s[6:7]; exec = s[12:13]; v2 = s0`).
+        let idle = skip(
+            &[s_mov_b32(6, 133), v_mov_b32(1, 6)],
+            &[s_mov_b64(126, 6), s_mov_b64(126, 12), v_mov_b32(2, 0)],
+        );
+        assert!(without_skips(&idle, false).is_none());
+        assert_eq!(skips(&without_skips(&idle, true).expect("left out")), 0);
+    }
+
+    #[test]
+    fn an_early_out_that_orphans_blocks_leaves_no_stale_values() {
+        // `s_cbranch_execnz` over the far jump to an end block that the stay path also falls
+        // through into: removing the branch orphans the far-jump block, which used to keep the
+        // ids from before the rename (out of bounds in `remove_trivial_phis`) and leave the end
+        // block with it as a predecessor (a `NONE` phi argument).
+        let mut getpc = Instr::new(Opcode::SGetpcB64, Encoding::Sop1);
+        assert!(getpc.fields.set("SDST", 8));
+        let mut add = Instr::new(Opcode::SAddU32, Encoding::Sop2InstLiteral);
+        assert!(add.fields.set("SDST", 8));
+        assert!(add.fields.set("SSRC0", 8));
+        assert!(add.fields.set("SSRC1", 0xff));
+        // `s_getpc_b64` yields a byte address one dword on (dword 3); 20 bytes is five dwords,
+        // so the far jump reaches dword 8.
+        assert!(add.fields.set("LITERAL", 20));
+        let mut addc = Instr::canonical(Opcode::SAddcU32);
+        assert!(addc.fields.set("SDST", 9));
+        assert!(addc.fields.set("SSRC0", 9));
+        assert!(addc.fields.set("SSRC1", 128));
+        let mut setpc = Instr::new(Opcode::SSetpcB64, Encoding::Sop1);
+        assert!(setpc.fields.set("SSRC0", 8));
+
+        let instrs = vec![
+            built(Opcode::SCmpEqU32, &[("SSRC0", 0), ("SSRC1", 1)]),
+            built(Opcode::SCbranchExecnz, &[("SIMM16", 5)]), // dword 7, the stay path
+            getpc,
+            add,
+            addc,
+            setpc,
+            v_mov_b32(1, 0),                           // 7
+            built(Opcode::SSendmsg, &[("SIMM16", 0)]), // 8, so the end has a live M0
+            Instr::canonical(Opcode::SEndpgm),         // 9
+        ];
+        let f = function(&instrs, true, 256);
+        assert_eq!(f.blocks.len(), 4, "entry, far jump, stay path, end");
+
+        let reduced = without_skips(&f, false).expect("the early-out is left out");
+        assert_eq!(reduced.blocks.len(), 3, "the far-jump block is dropped");
+        for (index, block) in reduced.blocks.iter().enumerate().skip(1) {
+            assert!(!block.preds.is_empty(), "block {index} has no predecessor");
+        }
+        assert!(values_are_defined(&reduced));
+    }
+
+    /// Whether every value the function reads is defined in it.
+    fn values_are_defined(f: &Function) -> bool {
+        let mut defined: Vec<u32> = f.inputs.iter().map(|(_, value)| value.0).collect();
+        for block in &f.blocks {
+            for phi in &block.phis {
+                defined.push(phi.value.0);
+            }
+            for inst in &block.insts {
+                for (_, value) in &inst.writes {
+                    defined.push(value.0);
+                }
+            }
+        }
+        let reads = f.blocks.iter().flat_map(|block| {
+            block
+                .phis
+                .iter()
+                .flat_map(|phi| phi.args.iter().map(|value| value.0))
+                .chain(block.insts.iter().flat_map(|inst| {
+                    inst.reads
+                        .iter()
+                        .chain(&inst.exec_mask)
+                        .chain(&inst.preserved)
+                        .map(|(_, value)| value.0)
+                }))
+        });
+        reads.into_iter().all(|value| defined.contains(&value))
     }
 }

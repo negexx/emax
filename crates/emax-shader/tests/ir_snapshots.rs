@@ -1,5 +1,8 @@
-//! VIctory's seven `ir.rs` tests on encoder-built programs, snapshots of three small programs,
-//! and the uniformity analysis.
+//! VIctory's `ir.rs` tests on encoder-built programs, effect-derivation coverage for every
+//! instruction family, and snapshots of three small programs.
+//!
+//! The seventh `ir.rs` test (`without_skips`) lives beside that pass in `ir/mod.rs`, which is
+//! crate-visible only; the uniformity analysis is tested in its own module.
 //!
 //! Every program here is built with [`Instr::canonical`]/[`encode`] and then decoded, so the
 //! input is the same hand-written machine code the console's compiler would emit, never a
@@ -50,50 +53,9 @@ fn s_mov_b32(dst: u8, src: u32) -> Instr {
     built(Opcode::SMovB32, &[("SDST", dst.into()), ("SSRC0", src)])
 }
 
-/// `s_mov_b64 dst, src`.
-fn s_mov_b64(dst: u8, src: u32) -> Instr {
-    built(Opcode::SMovB64, &[("SDST", dst.into()), ("SSRC0", src)])
-}
-
 /// `v_mov_b32 vdst, src`, the source as a 9-bit VALU code.
 fn v_mov_b32(vdst: u8, src: u32) -> Instr {
     built(Opcode::VMovB32, &[("VDST", vdst.into()), ("SRC0", src)])
-}
-
-/// `if (v0 < s0) { <body> } s6 = s20; <after>`: the shape VIctory's skip test builds, with the
-/// scalar in s6 saved in s20 and the EXEC mask in s[12:13].
-fn skip(body: &[Instr], after: &[Instr]) -> Function {
-    let mut instrs = vec![
-        s_mov_b32(20, 6), // s20 = s6
-        built(
-            Opcode::VCmpGtU32, // v_cmp_gt_u32 vcc, s0, v0
-            &[("VDST", 106), ("SRC0", 0), ("SRC1", 257)],
-        ),
-        built(
-            Opcode::SAndSaveexecB64, // s[12:13] = exec; exec &= vcc
-            &[("SDST", 12), ("SSRC0", 106)],
-        ),
-        built(
-            Opcode::SCbranchExecz, // past the body when no lane is left
-            &[("SIMM16", body.len() as u32)],
-        ),
-    ];
-    instrs.extend_from_slice(body);
-    instrs.push(s_mov_b64(126, 12)); // exec = s[12:13]
-    instrs.extend_from_slice(after);
-    instrs.push(Instr::canonical(Opcode::SEndpgm));
-    build(&instrs, true, 256)
-}
-
-fn skips(f: &Function) -> usize {
-    f.blocks
-        .iter()
-        .filter(|b| {
-            b.insts
-                .last()
-                .is_some_and(|i| i.instr.opcode == Opcode::SCbranchExecz)
-        })
-        .count()
 }
 
 fn vgprs(regs: &[(Reg, Value)]) -> Vec<u8> {
@@ -103,6 +65,22 @@ fn vgprs(regs: &[(Reg, Value)]) -> Vec<u8> {
             _ => None,
         })
         .collect()
+}
+
+/// The scalar register codes of `regs`, masks and SCC included.
+fn sgprs(regs: &[(Reg, Value)]) -> Vec<u8> {
+    regs.iter()
+        .filter_map(|(reg, _)| match reg {
+            Reg::S(code) => Some(*code),
+            _ => None,
+        })
+        .collect()
+}
+
+fn unique(mut regs: Vec<u8>) -> Vec<u8> {
+    regs.sort_unstable();
+    regs.dedup();
+    regs
 }
 
 fn names(f: &Function, block: usize) -> Vec<&'static str> {
@@ -116,52 +94,6 @@ fn names(f: &Function, block: usize) -> Vec<&'static str> {
 // ---------------------------------------------------------------------------------------------
 // VIctory's ir.rs tests, on encoder-built programs
 // ---------------------------------------------------------------------------------------------
-
-#[test]
-fn a_skip_is_left_out_when_the_scalars_it_changes_come_back_or_are_not_read() {
-    let set = s_mov_b32(6, 133); // s6 = 5
-    let use_it = v_mov_b32(1, 6); // v1 = s6
-    let back = s_mov_b32(6, 20); // s6 = s20
-    let read = v_mov_b32(2, 6); // v2 = s6
-
-    // s6 is changed in the body and read after the join: the branch stays.
-    let kept = skip(&[set.clone(), use_it.clone()], std::slice::from_ref(&read));
-    assert_eq!(skips(&kept), 1);
-    assert!(ir::without_skips(&kept, false).is_none());
-    assert!(ir::without_skips(&kept, true).is_none());
-
-    // ... put back by a copy of what it held (as a scalar parked in a VGPR lane comes back):
-    // every lane may walk the body.
-    let restored = skip(
-        &[set.clone(), use_it.clone(), back],
-        std::slice::from_ref(&read),
-    );
-    assert!(ir::without_skips(&restored, false).is_none());
-    assert_eq!(
-        skips(&ir::without_skips(&restored, true).expect("left out")),
-        0
-    );
-
-    // ... or not read after the join at all.
-    let unread = skip(&[set, use_it], &[]);
-    assert_eq!(
-        skips(&ir::without_skips(&unread, false).expect("left out")),
-        0
-    );
-    assert_eq!(
-        skips(&ir::without_skips(&unread, true).expect("left out")),
-        0
-    );
-
-    // ... or read only by a restore of EXEC that nothing uses before the next one
-    // (`exec = s[6:7]; exec = s[12:13]; v2 = s0`).
-    let idle = skip(
-        &[s_mov_b32(6, 133), v_mov_b32(1, 6)],
-        &[s_mov_b64(126, 6), s_mov_b64(126, 12), v_mov_b32(2, 0)],
-    );
-    assert!(ir::without_skips(&idle, false).is_none());
-    assert_eq!(skips(&ir::without_skips(&idle, true).expect("left out")), 0);
-}
 
 #[test]
 fn joins_get_phis_only_where_values_differ() {
@@ -229,6 +161,30 @@ fn in_place_scalar_ops_read_their_destination() {
     assert_eq!(bitset.read(Reg::S(13)), Some(input(&p, Reg::S(13))));
     assert_eq!(addk.read(Reg::S(14)), Some(input(&p, Reg::S(14))));
     assert_eq!(mov.read(Reg::S(15)), None);
+}
+
+#[test]
+fn bitset_sets_the_carry_bit() {
+    // AMD's ISA has `s_bitset0/1_b32` set SCC to the bit's previous value; VIctory's table omits
+    // it, so the port adds it (see `writes_scc`). A carry-in here must read the bitset's SCC.
+    let f = build(
+        &[
+            built(Opcode::SBitset1B32, &[("SDST", 13), ("SSRC0", 148)]), // s_bitset1_b32 s13, 20
+            built(
+                Opcode::SAddcU32,
+                &[("SDST", 0), ("SSRC0", 0), ("SSRC1", 128)],
+            ),
+            Instr::canonical(Opcode::SEndpgm),
+        ],
+        false,
+        256,
+    );
+    let insts = &f.blocks[0].insts;
+    assert!(
+        insts[0].write(Reg::Scc).is_some(),
+        "s_bitset1_b32 writes SCC"
+    );
+    assert_eq!(insts[1].read(Reg::Scc), insts[0].write(Reg::Scc));
 }
 
 #[test]
@@ -405,63 +361,182 @@ fn a_program_with_omitted_code_is_incomplete() {
     );
 }
 
-#[test]
-fn scalar_results_are_uniform() {
-    let f = build(
-        &[
-            s_mov_b32(0, 133), // s0 = 5
-            built(Opcode::SAddU32, &[("SDST", 1), ("SSRC0", 0), ("SSRC1", 0)]),
-            v_mov_b32(0, 1), // v0 = s1
-            built(Opcode::VAddF32, &[("VDST", 1), ("SRC0", 256), ("VSRC1", 0)]), // v1 = v0 + v0
-            Instr::canonical(Opcode::SEndpgm),
-        ],
-        true,
-        256,
-    );
-    let u = ir::uniformity(&f);
-    let insts = &f.blocks[0].insts;
-    for (index, reg) in [
-        (0, Reg::S(0)),
-        (1, Reg::S(1)),
-        (2, Reg::V(0)),
-        (3, Reg::V(1)),
-    ] {
-        let value = insts[index].write(reg).expect("the write");
-        assert!(u.is_uniform(value), "{reg:?} is computed only from scalars");
-    }
-    assert!(
-        u.is_uniform(insts[1].write(Reg::Scc).expect("scc")),
-        "SCC is a scalar"
-    );
+// ---------------------------------------------------------------------------------------------
+// Effect derivation, one test per instruction family
+// ---------------------------------------------------------------------------------------------
 
-    // A VGPR nothing defines uniformly is per-lane.
-    let per_lane = build(
-        &[v_mov_b32(0, 256), Instr::canonical(Opcode::SEndpgm)],
+#[test]
+fn valu_effects_span_their_sources() {
+    // v_fma_f32 v0, v1, 0.5, v2: VOP3 takes three sources.
+    let fma = built(
+        Opcode::VFmaF32,
+        &[("VDST", 0), ("SRC0", 257), ("SRC1", 240), ("SRC2", 258)],
+    );
+    // v_pk_add_f16 v3, v4, v5: the packed VOP3P add takes two.
+    let packed = built(
+        Opcode::VPkAddF16,
+        &[("VDST", 3), ("SRC0", 260), ("SRC1", 261)],
+    );
+    // v_pk_fma_f16 v6, v7, v8, v9: the packed fma takes three.
+    let packed_fma = built(
+        Opcode::VPkFmaF16,
+        &[("VDST", 6), ("SRC0", 263), ("SRC1", 264), ("SRC2", 265)],
+    );
+    let f = build(
+        &[fma, packed, packed_fma, Instr::canonical(Opcode::SEndpgm)],
         true,
         256,
     );
-    let u = ir::uniformity(&per_lane);
-    assert!(!u.is_uniform(input(&per_lane, Reg::V(0))));
-    assert!(!u.is_uniform(per_lane.blocks[0].insts[0].write(Reg::V(0)).expect("v0")));
+    let [fma, packed, packed_fma, _] = &f.blocks[0].insts[..] else {
+        panic!("{:?}", f.blocks[0].insts)
+    };
+    assert_eq!(vgprs(&fma.reads), [1, 2]);
+    assert_eq!(vgprs(&fma.preserved), [0]);
+    assert_eq!(vgprs(&packed.reads), [4, 5]);
+    assert_eq!(vgprs(&packed.preserved), [3]);
+    assert_eq!(vgprs(&packed_fma.reads), [7, 8, 9]);
+    assert_eq!(vgprs(&packed_fma.preserved), [6]);
 }
 
 #[test]
-fn lane_ids_are_not_uniform() {
+fn relative_moves_and_swaps_read_what_they_exchange() {
+    // v_movrelsd_2_b32 v0, v2 with four VGPRs: both sides span v0..v3 / v2..v3.
+    let movrel = built(Opcode::VMovrelsd2B32, &[("VDST", 0), ("SRC0", 258)]);
+    // v_swaprel_b32 v0, v1: the source register is written and the destination read.
+    let swaprel = built(Opcode::VSwaprelB32, &[("VDST", 0), ("SRC0", 257)]);
+    let f = build(
+        &[movrel, swaprel, Instr::canonical(Opcode::SEndpgm)],
+        true,
+        4,
+    );
+    let [movrel, swaprel, _] = &f.blocks[0].insts[..] else {
+        panic!("{:?}", f.blocks[0].insts)
+    };
+    assert_eq!(vgprs(&movrel.reads), [2, 3]);
+    assert_eq!(vgprs(&movrel.writes), [0, 1, 2, 3]);
+    assert_eq!(vgprs(&movrel.preserved), [0, 1]);
+    assert!(movrel.read(Reg::S(124)).is_some(), "the index is in M0");
+    assert_eq!(unique(vgprs(&swaprel.reads)), [0, 1, 2, 3]);
+    assert_eq!(unique(vgprs(&swaprel.writes)), [0, 1, 2, 3]);
+    assert!(swaprel.read(Reg::S(124)).is_some());
+}
+
+#[test]
+fn div_fmas_reads_its_carry() {
+    // v_div_fmas_f32 v0, s1, v1, v2: the carry arrives in VCC, which no field names.
     let f = build(
         &[
-            // v_mbcnt_lo_u32_b32 v0, exec_lo, v1: the lane's index, not a scalar.
             built(
-                Opcode::VMbcntLoU32B32,
-                &[("VDST", 0), ("SRC0", 126), ("SRC1", 257)],
+                Opcode::VDivFmasF32,
+                &[("VDST", 0), ("SRC0", 1), ("SRC1", 257), ("SRC2", 258)],
             ),
             Instr::canonical(Opcode::SEndpgm),
         ],
         true,
         256,
     );
-    let u = ir::uniformity(&f);
-    assert!(!u.is_uniform(input(&f, Reg::S(126))), "EXEC is a lane mask");
-    assert!(!u.is_uniform(f.blocks[0].insts[0].write(Reg::V(0)).expect("v0")));
+    let inst = &f.blocks[0].insts[0];
+    assert!(
+        inst.reads.iter().any(|(reg, _)| *reg == Reg::S(106)),
+        "v_div_fmas reads VCC"
+    );
+}
+
+#[test]
+fn memory_effects_span_their_operands() {
+    // buffer_load_dwordx2 v[4:5], v[2:3], s[8:11], s1 idxen offen
+    let buffer = built(
+        Opcode::BufferLoadDwordx2,
+        &[
+            ("VDATA", 4),
+            ("VADDR", 2),
+            ("SRSRC", 2),
+            ("SOFFSET", 1),
+            ("OFFEN", 1),
+            ("IDXEN", 1),
+        ],
+    );
+    // image_sample_lz v[8:9], v[1:2], s[16:23], s[4:7] dmask:0x7 dim:2D d16
+    let image = built(
+        Opcode::ImageSampleLz,
+        &[
+            ("VDATA", 8),
+            ("VADDR", 1),
+            ("SRSRC", 4),
+            ("SSAMP", 1),
+            ("DMASK", 7),
+            ("DIM", 1),
+            ("D16", 1),
+        ],
+    );
+    // ds_read2_b32 v[6:7], v1
+    let ds = built(Opcode::DsRead2B32, &[("VDST", 6), ("ADDR", 1)]);
+    let f = build(
+        &[buffer, image, ds, Instr::canonical(Opcode::SEndpgm)],
+        true,
+        256,
+    );
+    let [buffer, image, ds, _] = &f.blocks[0].insts[..] else {
+        panic!("{:?}", f.blocks[0].insts)
+    };
+    assert_eq!(vgprs(&buffer.reads), [2, 3]);
+    assert_eq!(sgprs(&buffer.reads), [8, 9, 10, 11, 1]);
+    assert_eq!(vgprs(&buffer.writes), [4, 5]);
+    assert_eq!(vgprs(&buffer.preserved), [4, 5]);
+    assert_eq!(vgprs(&image.reads), [1, 2]);
+    assert_eq!(
+        sgprs(&image.reads),
+        [16, 17, 18, 19, 20, 21, 22, 23, 4, 5, 6, 7]
+    );
+    assert_eq!(vgprs(&image.writes), [8, 9]);
+    assert_eq!(vgprs(&image.preserved), [8, 9]);
+    assert_eq!(vgprs(&ds.reads), [1]);
+    assert_eq!(vgprs(&ds.writes), [6, 7]);
+    assert_eq!(vgprs(&ds.preserved), [6, 7]);
+}
+
+#[test]
+fn flat_and_export_effects_span_their_operands() {
+    // flat_load_dword v1, v[2:3], s[0:1]: FLAT adds the SGPR pair, which LLVM's text omits.
+    let flat = built(
+        Opcode::FlatLoadDword,
+        &[("VDST", 1), ("ADDR", 2), ("SADDR", 0), ("OFFSET", 4)],
+    );
+    // global_load_dword v3, v2, s[0:1]: one VGPR address dword when SADDR is not null.
+    let global = built(
+        Opcode::GlobalLoadDword,
+        &[("VDST", 3), ("ADDR", 2), ("SADDR", 0)],
+    );
+    // exp mrt0, v2, v2, v3, v3 done compr vm
+    let exp = built(
+        Opcode::Exp,
+        &[
+            ("TGT", 0),
+            ("EN", 0xf),
+            ("COMPR", 1),
+            ("VSRC0", 2),
+            ("VSRC1", 3),
+            ("DONE", 1),
+            ("VM", 1),
+        ],
+    );
+    let f = build(
+        &[flat, global, exp, Instr::canonical(Opcode::SEndpgm)],
+        true,
+        256,
+    );
+    let [flat, global, exp, _] = &f.blocks[0].insts[..] else {
+        panic!("{:?}", f.blocks[0].insts)
+    };
+    assert_eq!(vgprs(&flat.reads), [2, 3]);
+    assert_eq!(sgprs(&flat.reads), [0, 1], "FLAT's SGPR base is an operand");
+    assert_eq!(vgprs(&flat.writes), [1]);
+    assert_eq!(vgprs(&flat.preserved), [1]);
+    assert_eq!(vgprs(&global.reads), [2]);
+    assert_eq!(sgprs(&global.reads), [0, 1]);
+    assert_eq!(vgprs(&global.writes), [3]);
+    assert_eq!(vgprs(&exp.reads), [2, 3]);
+    assert!(exp.writes.is_empty());
 }
 
 // ---------------------------------------------------------------------------------------------

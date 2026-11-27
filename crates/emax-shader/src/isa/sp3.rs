@@ -1,7 +1,4 @@
-// Ported from VIctory (github.com/fxceless/victory-fork, GPL-3.0-or-later),
-// crates/victory-shader/src/gfx10/sp3.rs @ 4c60466140f4. Changes: adapted to emax's
-// `Instr`/`Fields`/`Operand` against the generated AMD-XML tables, dword program counters,
-// wave64 lane-mask spelling, and a marked form where an operand has no name.
+// Ported from VIctory (github.com/fxceless/victory-fork, GPL-3.0-or-later), crates/victory-shader/src/gfx10/sp3.rs @ 4c60466140f4. Changes: adapted to emax's `Instr`/`Fields`/`Operand` against the generated AMD-XML tables, dword program counters, wave64 lane-mask spelling and a marked form where an operand has no name; the operand-width tables are crate-visible so the IR spans the same dwords, and `disassemble_at` gives a branch label in the instruction's own coordinates.
 
 //! Instruction text in AMD's SP3 assembly syntax, for diagnostics and snapshots.
 //!
@@ -545,6 +542,10 @@ pub(crate) const IMAGE_ADDRESSES: [&str; 13] = [
 ];
 
 /// FLAT, GLOBAL and SCRATCH: a VGPR address, optional VGPR data and an SGPR base.
+///
+/// FLAT's SGPR base is not printed — VIctory prints it only for GLOBAL and SCRATCH, and LLVM's
+/// GFX10 assembly omits it too (`flat_load_dword v5, v[1:2]`) — but the hardware adds
+/// `s[saddr:saddr+1]`, so the IR reads it as an operand.
 fn flat(instr: &Instr) -> String {
     let fields = &instr.fields;
     let name = instr.opcode.mnemonic();
