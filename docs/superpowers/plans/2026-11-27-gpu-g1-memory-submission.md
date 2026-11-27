@@ -13,6 +13,8 @@ A new example, `examples/g1_measure.rs`, takes the measurements the user runs on
 
 **Tech Stack:** Rust 1.85 (edition 2024), `windows` 0.62.2, `tracing` 0.1 (workspace dependency, newly used by `emax-gpu`), `serde_json` (existing dev-dependency), `cargo-nextest`.
 
+**Status:** plan approved by the user 27/11/2026.
+
 **Spec:** `docs/superpowers/specs/2026-11-27-emax-gpu-g1-memory-submission-design.md` (approved by the user 27/11/2026). Read it in full before Task 1. Also read ADR 0003 and `.claude/rules/gpu-d3d12.md`.
 
 ## Global Constraints
