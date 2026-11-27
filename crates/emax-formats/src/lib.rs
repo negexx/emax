@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod error;
+mod texture;
 mod zlib;
 
 pub use error::InflateError;
