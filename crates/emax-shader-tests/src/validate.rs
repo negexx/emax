@@ -12,6 +12,7 @@
 //! directory or Windows SDK fallback.
 
 use std::ffi::c_void;
+use std::fmt;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -25,6 +26,29 @@ use windows::Win32::System::LibraryLoader::{
 use windows::core::{PCSTR, PCWSTR};
 
 type Hresult = i32;
+
+/// Why the pinned validator could not give a verdict.
+#[derive(Debug)]
+pub enum ValidateError {
+    /// `dxil.dll` or its validator object could not be loaded.
+    Load(String),
+    /// A call failed; `call` names it and `hr` is the failing HRESULT.
+    Call { call: &'static str, hr: Hresult },
+    /// The validator rejected the container; the text is its message.
+    Rejected(String),
+}
+
+impl fmt::Display for ValidateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Load(message) => f.write_str(message),
+            Self::Call { call, hr } => write!(f, "{call} failed: {hr:#x}"),
+            Self::Rejected(text) => f.write_str(text),
+        }
+    }
+}
+
+impl std::error::Error for ValidateError {}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,7 +99,7 @@ struct Blob {
 /// IUnknown and IDxcBlob, as GUIDs.
 const IUNKNOWN: Guid = Guid(0, 0, 0, [0, 0, 0, 0, 0xc0, 0, 0, 0x46]);
 const IDXC_BLOB: Guid = Guid(
-    0x8bfb_a508,
+    0x8ba5_fb08,
     0x5195,
     0x40e2,
     [0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a, 0x01, 0x02],
@@ -130,18 +154,16 @@ struct Validator {
     object: Object,
 }
 
-// SAFETY: the validator object is free-threaded (DXC's validator has no thread affinity);
-// calls are serialised by `&mut self`.
-unsafe impl Send for Validator {}
-
 impl Validator {
     /// Loads `path`'s validator. `path` must be absolute.
-    fn load(path: &Path) -> Result<Self, String> {
-        let module = load_dll(path)?;
+    fn load(path: &Path) -> Result<Self, ValidateError> {
+        let module = load_dll(path).map_err(ValidateError::Load)?;
         // SAFETY: `module` is a live module handle (never freed) and the name is a
         // NUL-terminated byte string.
         let create = unsafe { GetProcAddress(module, PCSTR(c"DxcCreateInstance".as_ptr().cast())) }
-            .ok_or_else(|| format!("{} lacks DxcCreateInstance", path.display()))?;
+            .ok_or_else(|| {
+                ValidateError::Load(format!("{} lacks DxcCreateInstance", path.display()))
+            })?;
         // SAFETY: the export is `DxcCreateInstance` with the classic COM signature; the
         // function pointer is only called with valid GUID pointers and an out pointer.
         let create: CreateInstance = unsafe { std::mem::transmute(create) };
@@ -149,15 +171,18 @@ impl Validator {
         // SAFETY: the GUIDs are static and `object` is a writable out pointer.
         let hr = unsafe { create(&CLSID_DXC_VALIDATOR, &IID_IDXC_VALIDATOR, &mut object) };
         if hr < 0 || object.is_null() {
-            return Err(format!("DxcCreateInstance(validator) failed: {hr:#x}"));
+            return Err(ValidateError::Call {
+                call: "DxcCreateInstance(validator)",
+                hr,
+            });
         }
         Ok(Self {
             object: object.cast(),
         })
     }
 
-    /// Validates `container` and signs it in place; the error text if it is rejected.
-    fn validate(&mut self, container: &mut [u8]) -> Result<(), String> {
+    /// Validates `container` and signs it in place; the error if it is rejected.
+    fn validate(&mut self, container: &mut [u8]) -> Result<(), ValidateError> {
         let mut blob = Blob {
             vtable: &BLOB_VTABLE,
             data: container.as_mut_ptr(),
@@ -176,12 +201,22 @@ impl Validator {
             ) -> Hresult = method(self.object, 3);
             let hr = validate(self.object, &mut blob, IN_PLACE_EDIT, &mut result);
             if hr < 0 || result.is_null() {
-                return Err(format!("Validate failed: {hr:#x}"));
+                return Err(ValidateError::Call {
+                    call: "IDxcValidator::Validate",
+                    hr,
+                });
             }
             let mut status = 0;
             let get_status: unsafe extern "system" fn(Object, *mut Hresult) -> Hresult =
                 method(result, 3);
-            get_status(result, &mut status);
+            let status_hr = get_status(result, &mut status);
+            if status_hr < 0 {
+                release(result);
+                return Err(ValidateError::Call {
+                    call: "IDxcOperationResult::GetStatus",
+                    hr: status_hr,
+                });
+            }
             let mut text = String::new();
             if status < 0 {
                 let mut errors: Object = std::ptr::null_mut();
@@ -202,7 +237,11 @@ impl Validator {
                 }
             }
             release(result);
-            if status < 0 { Err(text) } else { Ok(()) }
+            if status < 0 {
+                Err(ValidateError::Rejected(text))
+            } else {
+                Ok(())
+            }
         }
     }
 }
@@ -214,14 +253,15 @@ impl Drop for Validator {
     }
 }
 
-/// Validates `container` with the pinned `dxil.dll`. A rejected container is the returned
-/// error text.
-pub fn validate(container: &[u8]) -> Result<(), String> {
-    let path = pinned_dxil()?;
+/// Validates `container` with the pinned `dxil.dll` and returns the validator-signed copy. A
+/// rejected container is the [`ValidateError::Rejected`] message.
+pub fn validate(container: &[u8]) -> Result<Vec<u8>, ValidateError> {
+    let path = pinned_dxil().map_err(ValidateError::Load)?;
     let mut validator = Validator::load(&path)?;
-    // Validate signs the container in place; the caller only wants the verdict.
+    // Validate signs the container in place; the caller keeps the signed copy.
     let mut owned = container.to_vec();
-    validator.validate(&mut owned)
+    validator.validate(&mut owned)?;
+    Ok(owned)
 }
 
 /// The `dxil.dll` the `dxc` pin in `xtask/sdk-pins.txt` names.
@@ -301,4 +341,27 @@ fn suppress_error_dialogs() {
             SEM_FAILCRITICALERRORS.0 | SEM_NOOPENFILEERRORBOX.0,
         ))
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Graphics::Direct3D::Dxc::IDxcBlob;
+    use windows::core::Interface;
+
+    use super::*;
+
+    /// The blob we hand the validator must answer the GUID the pinned `dxil.dll` asks for;
+    /// windows 0.62's binding names the canonical value.
+    #[test]
+    fn idxc_blob_guid_matches_the_windows_binding() {
+        assert_eq!(
+            Guid(IDXC_BLOB.0, IDXC_BLOB.1, IDXC_BLOB.2, IDXC_BLOB.3,),
+            Guid(
+                <IDxcBlob as Interface>::IID.data1,
+                <IDxcBlob as Interface>::IID.data2,
+                <IDxcBlob as Interface>::IID.data3,
+                <IDxcBlob as Interface>::IID.data4,
+            ),
+        );
+    }
 }

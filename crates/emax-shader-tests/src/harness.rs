@@ -171,7 +171,8 @@ impl Harness {
             )));
         }
         let translated = translate_compute(code, iface).map_err(HarnessError::Translate)?;
-        crate::validate::validate(&translated.dxil).map_err(HarnessError::Validate)?;
+        crate::validate::validate(&translated.dxil)
+            .map_err(|error| HarnessError::Validate(error.to_string()))?;
         let source = hlsl::program(
             code,
             &hlsl::ProgramInterface {

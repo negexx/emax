@@ -17,7 +17,7 @@ fn int_md(m: &mut Module, v: u32) -> Option<Md> {
 }
 
 /// The named metadata DXC's validator requires of a `cs 6.6` entry point `main`.
-fn compute_metadata(m: &mut Module, main: V) {
+fn compute_metadata(m: &mut Module, main: V, ident: &str) {
     let ops = vec![int_md(m, 1), int_md(m, 1), int_md(m, 1)];
     let threads = m.md_node(ops);
     let ops = vec![int_md(m, 4), Some(threads)];
@@ -47,7 +47,7 @@ fn compute_metadata(m: &mut Module, main: V) {
     let shader_model = m.md_node(ops);
     m.named_md("dx.shaderModel", vec![shader_model]);
 
-    let ident = m.md_str("emax");
+    let ident = m.md_str(ident);
     let ident = m.md_node(vec![Some(ident)]);
     m.named_md("llvm.ident", vec![ident]);
 }
@@ -55,6 +55,12 @@ fn compute_metadata(m: &mut Module, main: V) {
 /// A compute shader with the smallest metadata DXC's validator requires: `cs 6.6`, validator
 /// 1.6, one `numthreads` group of 1×1×1, and a body that reads `SV_DispatchThreadID.x`.
 fn minimal_compute_module() -> Module {
+    minimal_compute_module_with_ident("emax")
+}
+
+/// [`minimal_compute_module`] with a chosen `llvm.ident` string: its length changes the
+/// bitcode's dword length without changing what the shader does.
+fn minimal_compute_module_with_ident(ident: &str) -> Module {
     let mut m = Module::default();
     let void = m.void();
     let i32t = m.int(32);
@@ -82,7 +88,7 @@ fn minimal_compute_module() -> Module {
     m.terminate(entry, Term::Ret)
         .unwrap_or_else(|error| panic!("the function returns: {error}"));
 
-    compute_metadata(&mut m, main);
+    compute_metadata(&mut m, main, ident);
     m
 }
 
@@ -118,7 +124,7 @@ fn memory_ops_module() -> Module {
     m.terminate(entry, Term::Ret)
         .unwrap_or_else(|error| panic!("the function returns: {error}"));
 
-    compute_metadata(&mut m, main);
+    compute_metadata(&mut m, main, "emax");
     m
 }
 
@@ -167,5 +173,82 @@ fn shared_memory_pointer_operations_pass_the_validator() {
     let bytes = container(&bitcode, &meta).expect("the container writes");
     if let Err(error) = validate(&bytes) {
         panic!("the pinned dxil.dll rejected the module: {error}");
+    }
+}
+
+/// Which hash-tail block DXC builds for a container: `ComputeHashRetail` places the bit count
+/// in the last or second-to-last block depending on `(len - 20) % 64`.
+#[derive(Debug, Clone, Copy)]
+enum Tail {
+    /// `(len - 20) % 64 < 56`: the bit count starts the final block.
+    SingleBlock,
+    /// `(len - 20) % 64 >= 56`: the bit count starts a second tail block.
+    TwoBlocks,
+}
+
+impl Tail {
+    fn holds(self, tail: usize) -> bool {
+        match self {
+            Self::SingleBlock => tail < 56,
+            Self::TwoBlocks => tail >= 56,
+        }
+    }
+}
+
+/// [`minimal_compute_module`] plus an `llvm.ident` string of `pad` bytes. The string changes
+/// the bitcode's dword length; appending raw zero dwords instead makes `dxil.dll` reject the
+/// stream ("Unused bits in buffer"), so the length is steered with valid content.
+fn padded_module(pad: usize) -> Module {
+    minimal_compute_module_with_ident(&"x".repeat(pad))
+}
+
+/// A validateable container whose bitcode length puts `(container.len() - 20) % 64` on
+/// `tail`'s side of 56.
+fn container_in_tail(tail: Tail) -> Vec<u8> {
+    let meta = ContainerMeta {
+        stage: 5,
+        features: 0,
+        flag: false,
+        inputs: &[],
+        outputs: &[],
+        prims: &[],
+        mesh: None,
+        geometry: None,
+        bindings: &[],
+        threads: [1, 1, 1],
+        wave_size: None,
+    };
+    for pad in 0..=512usize {
+        let bitcode = write_bitcode(&padded_module(pad))
+            .unwrap_or_else(|error| panic!("the padded module writes: {error}"));
+        let bytes = container(&bitcode, &meta)
+            .unwrap_or_else(|error| panic!("the padded container writes: {error}"));
+        if tail.holds((bytes.len() - 20) % 64) {
+            return bytes;
+        }
+    }
+    panic!("no valid bitcode length reaches the {tail:?} hash branch");
+}
+
+/// The hash we put in bytes 4..20 must equal the one the pinned `dxil.dll` signs into its copy,
+/// in both paddings DXC's `ComputeHashRetail` builds.
+#[test]
+fn the_container_hash_matches_the_one_dxil_dll_signs() {
+    for tail in [Tail::SingleBlock, Tail::TwoBlocks] {
+        let ours = container_in_tail(tail);
+        let signed = validate(&ours).unwrap_or_else(|error| {
+            panic!("the pinned dxil.dll rejected the {tail:?} container: {error}")
+        });
+        assert_eq!(signed.len(), ours.len(), "{tail:?}: the signed length");
+        assert_eq!(
+            &signed[4..20],
+            &ours[4..20],
+            "{tail:?}: our digest {:02x?} is not the validator's {:02x?} \
+             (container length {}, tail {})",
+            &ours[4..20],
+            &signed[4..20],
+            ours.len(),
+            (ours.len() - 20) % 64,
+        );
     }
 }
