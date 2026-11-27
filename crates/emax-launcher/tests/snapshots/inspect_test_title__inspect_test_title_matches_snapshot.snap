@@ -16,6 +16,10 @@ expression: value
           "entries": [
             {
               "hint": 0,
+              "name": "WaitForSingleObject"
+            },
+            {
+              "hint": 0,
               "name": "CreateThread"
             },
             {

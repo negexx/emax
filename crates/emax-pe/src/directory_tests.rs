@@ -23,6 +23,7 @@ fn exercise_directories(image: &PeImage<'_>) {
     let _ = image.exports();
     let _ = image.tls();
     let _ = image.relocations();
+    let _ = image.relocation_entries();
     let _ = image.exception_summary();
 }
 
@@ -38,6 +39,7 @@ fn no_directories_means_empty_results() {
     assert_eq!(image.exports(), Ok(None));
     assert_eq!(image.tls(), Ok(None));
     assert_eq!(image.relocations(), Ok(RelocSummary::default()));
+    assert_eq!(image.relocation_entries(), Ok(Vec::new()));
     assert_eq!(
         image.exception_summary(),
         Ok(crate::ExceptionSummary::default())

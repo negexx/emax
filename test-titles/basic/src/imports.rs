@@ -27,6 +27,9 @@ unsafe extern "system" {
         flags: u32,
         thread_id: *mut u32,
     ) -> *mut c_void;
+
+    // source: public Win32 docs, WaitForSingleObject (learn.microsoft.com); INFINITE is 0xFFFF_FFFF.
+    pub fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
 }
 
 // The audit lists XGameRuntime as passed through to the PC's own library.

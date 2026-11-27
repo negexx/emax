@@ -77,11 +77,15 @@ dependencies = [
 [[package]]
 name = "emax-hle"
 version = "0.0.0"
+dependencies = [
+ "windows",
+]
 
 [[package]]
 name = "emax-launcher"
 version = "0.0.0"
 dependencies = [
+ "emax-loader",
  "emax-pe",
  "insta",
  "serde",
@@ -91,6 +95,11 @@ dependencies = [
 [[package]]
 name = "emax-loader"
 version = "0.0.0"
+dependencies = [
+ "emax-hle",
+ "emax-pe",
+ "windows",
+]
 
 [[package]]
 name = "emax-pe"
