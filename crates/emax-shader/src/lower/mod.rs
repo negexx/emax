@@ -1173,10 +1173,21 @@ mod tests {
             end(),
         ];
         let empty: Vec<Instr> = vec![end()];
+        let two_stores: Vec<Instr> = vec![
+            mov_v(0, 240),
+            mov_v(4, 128),
+            mov_v(5, 130),
+            global(Opcode::GlobalStoreDword, 4, 0),
+            mov_v(6, 128),
+            mov_v(7, 130),
+            global(Opcode::GlobalStoreDword, 6, 0),
+            end(),
+        ];
         for (name, instrs, expected) in [
             ("straight-line alu", alu, 5),
             ("global load then store", memory, 5),
             ("s_endpgm only", empty, 0),
+            ("two stores", two_stores, 4),
         ] {
             let out = translated(&instrs, &iface());
             assert_eq!(
