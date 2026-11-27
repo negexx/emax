@@ -111,6 +111,19 @@ jobs:
         shell: pwsh
         run: cargo xtask fetch-sdks
 
+      # The LLVM MC check lines and the RDNA2 XML both live under target/sdks/ after
+      # `fetch-sdks`; on a cold cache the general WARP step above runs first and the test can
+      # only take its pin-absent skip there, so run it here where the pin exists.
+      - name: Decoder vs LLVM MC
+        shell: pwsh
+        run: cargo nextest run -p emax-shader -E 'test(/llvm_mc/)' --profile ci
+
+      # The oracle modules are `#![cfg(feature = "shader-oracle")]`, so the workspace clippy
+      # step never compiles them. Lint the feature here, after the fetch that supplies DXC.
+      - name: Clippy (shader oracle)
+        shell: pwsh
+        run: cargo clippy -p emax-shader-tests --all-targets --features shader-oracle -- -D warnings
+
       - name: Generated decoder is current
         shell: pwsh
         run: cargo xtask gen-isa --check
