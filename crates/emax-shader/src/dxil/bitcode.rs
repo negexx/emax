@@ -601,7 +601,7 @@ impl Module {
     /// Which instructions are written: every body instruction, the branch conditions, and
     /// whatever they read, transitively (a phi nothing reads is dropped). A worklist visits
     /// each instruction once, so a long chain of merges costs one pass, not one pass per merge.
-    fn live(&self) -> Vec<bool> {
+    pub(crate) fn live(&self) -> Vec<bool> {
         let mut live = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
         let mark = |live: &mut [bool], work: &mut Vec<u32>, v: V| {
@@ -1029,7 +1029,7 @@ const METADATA_BLOCK: u64 = 15;
 const TYPE_BLOCK: u64 = 17;
 
 /// Calls `f` with every value `op` reads, in operand order.
-fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
+pub(crate) fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
     match op {
         Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             f(*a);
