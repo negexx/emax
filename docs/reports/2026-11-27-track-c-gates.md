@@ -1,6 +1,7 @@
 # Track C (shader compiler, slices C1-C3) — gate record
 
-Branch `feat/track-c`, head after the merge with `main` (merge-base `9b7d33e`). This page is the
+Branch `feat/track-c`, head after the merge with `main` (current merge-base with `origin/main`
+`c5143e5`; `9b7d33e` was the earlier review base). This page is the
 PR body's measured record: the decoder corpus, the IR snapshots, the C3 differential counts, the
 command results and the deviations from ADR 0005. Snapshots are pending user acceptance, not
 accepted here.
@@ -9,9 +10,9 @@ accepted here.
 
 - Pinned corpus: 16 `llvm/test/MC/AMDGPU/gfx10*` files, LLVM tag `llvmorg-23.1.6`
   (Apache-2.0 WITH LLVM-exception), 26,238 `GFX10:` encoding check lines.
-- Pinned ISA source: AMD machine-readable ISA XML, label `2026-08`, SHA-256
-  `82404f1126761b7877595b622afa7e1f311f2f41e89a3abe9aaf8ad045c082e2`
-  (`amdgpu_isa_rdna2.xml` → `rdna2.xml`).
+- Pinned ISA source: AMD machine-readable ISA XML, label `2026-08`, pinned by SHA-256 in
+  `xtask/sdk-pins.txt` (the generated decoder's header carries the digest);
+  `amdgpu_isa_rdna2.xml` → `rdna2.xml`.
 - **25,541 of 25,541 lines that name an RDNA2 instruction decoded to their mnemonic (100%)**;
   0 failures.
 - 697 lines naming 93 gfx10-only mnemonics the RDNA2 XML does not define are excluded, verified
@@ -53,7 +54,8 @@ Instruction counts of the C3 test programs, pinned by
 |---|---|
 | straight-line ALU result stored to memory | 5 |
 | global load then store | 5 |
-| `s_endpgm` only | 0 (the safe optimiser removes dead ALU) |
+| two stores | 4 |
+| `s_endpgm` only | 0 (there is nothing but the terminator; no ALU is emitted) |
 
 ## ADR 0005 — accepted test-only oracle
 
@@ -66,9 +68,10 @@ runs the oracle after `cargo xtask fetch-sdks`.
 
 1. **ADR 0005 §3's VIctory VALU ground-truth set was not reused.** The oracle's semantics are
    written from AMD's RDNA2 ISA text and the hand values are ISA-derived; no VIctory test case
-   was used as ground truth. The user may request a credited subset later (each case would need
-   the VIctory file and commit `4c60466140f4`, with hand-derived or hardware-measured values
-   only).
+   was used as ground truth, so no credit comment is owed. The controller has ruled this is a
+   scope choice, not a breach of the conditional credit instruction; it is recorded here for the
+   user's final review (a credited subset would need the VIctory file and commit
+   `4c60466140f4`, with hand-derived or hardware-measured values only).
 2. **`crates/emax-shader-tests` also depends on the optional workspace crate `emax-core`**
    (behind `shader-oracle`, for the registered `TestAdapter` switch that `emax_gpu::create_device`
    takes), beyond the two dependencies ADR 0005 names (`emax-shader`, `emax-gpu`). No shipping
@@ -79,15 +82,15 @@ runs the oracle after `cargo xtask fetch-sdks`.
 
 | Command | Result |
 |---|---|
-| `cargo check --workspace --all-targets` | `Finished` dev profile in 7.49s |
+| `cargo check --workspace --all-targets` | `Finished` dev profile in 0.72s |
 | `cargo nextest run --workspace` | 670 run: 664 passed, **6 failed**, 21 skipped — exactly the six pending snapshots below |
 | `cargo test --doc --workspace` | `test result: ok` (all crates) |
-| `cargo clippy --workspace --all-targets -- -D warnings` | `Finished` |
+| `cargo clippy --workspace --all-targets -- -D warnings` | `Finished` dev profile in 1.37s |
 | `cargo fmt --all -- --check` | exit 0 |
 | `cargo xtask policy` | `policy: 0 finding(s)` |
 | `cargo nextest run -p emax-shader-tests --features shader-oracle --profile ci` | 10 run: 10 passed, 0 skipped |
-| `cargo clippy -p emax-shader-tests --all-targets --features shader-oracle -- -D warnings` | `Finished` |
-| `cargo xtask gen-test-title` then `cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)' --no-tests=fail` | 13 run: 13 passed, 677 skipped |
+| `cargo clippy -p emax-shader-tests --all-targets --features shader-oracle -- -D warnings` | `Finished` dev profile in 0.47s |
+| `cargo xtask gen-test-title` then `cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)' --no-tests=fail` | 13 run: 13 passed, 678 skipped |
 
 ## Pending snapshots — for the user's `cargo insta review`
 
