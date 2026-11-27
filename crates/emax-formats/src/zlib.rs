@@ -56,9 +56,10 @@ impl Inflater {
 
     /// Decompress as much of `input` into `out` as both allow.
     ///
-    /// With an empty `out` the call makes no progress and reports `finished: false` unless the
-    /// stream already ended, so a caller can retry with space instead of spinning. Once
-    /// `finished` is reported it stays reported and no further work is done.
+    /// An `Err` means the stream is corrupt, and bytes this call already wrote into `out` are not
+    /// reported to the caller. With an empty `out`, or `feed(&[], out)` on an unfinished stream, the
+    /// call makes no progress and reports `{0, 0, false}`; once the stream has ended every call
+    /// reports `{0, 0, true}`.
     pub fn feed(&mut self, input: &[u8], out: &mut [u8]) -> Result<Progress, InflateError> {
         if self.finished {
             return Ok(Progress {
@@ -449,6 +450,55 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_output_buffer_makes_no_progress() {
+        let data = fixed_bytes(64 * 1024);
+        let stream = zlib_stream(&data, 6);
+        let one_shot = inflate_exact(&stream, data.len()).expect("the stream is valid");
+        let mut inflater = Inflater::new(Wrapping::Zlib);
+
+        let no_progress = Progress {
+            consumed: 0,
+            produced: 0,
+            finished: false,
+        };
+        assert_eq!(inflater.feed(&stream, &mut []), Ok(no_progress));
+
+        // `consumed: 0` tells the caller to re-pass the same input, which the loop below does; an
+        // inflater that had silently eaten header bytes would then choke on the repeated input.
+        let mut output = vec![0u8; data.len() + 64];
+        let mut fed = 0;
+        let mut produced = 0;
+        let mut calls = 0;
+        let bound = stream.len() + data.len() + 64;
+        loop {
+            calls += 1;
+            assert!(calls <= bound, "no finish after {calls} feed calls");
+
+            let progress = inflater
+                .feed(&stream[fed..], &mut output[produced..])
+                .expect("the stream is valid");
+            fed += progress.consumed;
+            produced += progress.produced;
+
+            if progress.finished {
+                break;
+            }
+        }
+        assert_eq!(fed, stream.len(), "all input must be consumed");
+        assert_eq!(&output[..produced], one_shot.as_slice());
+
+        // The sticky finish wins over the empty-out rule.
+        assert_eq!(
+            inflater.feed(&[], &mut []),
+            Ok(Progress {
+                consumed: 0,
+                produced: 0,
+                finished: true,
+            })
+        );
+    }
+
+    #[test]
     fn random_damage_never_panics_or_hangs() {
         const SIZE: usize = 64 * 1024;
         const ITERATIONS: usize = 2000;
@@ -462,7 +512,7 @@ mod tests {
             let flips = 1 + (next_random(&mut state) % 8) as usize;
             for _ in 0..flips {
                 let index = (next_random(&mut state) as usize) % damaged.len();
-                damaged[index] ^= 1u8 << (next_random(&mut state) % 8);
+                damaged[index] ^= next_random(&mut state) as u8;
             }
 
             if let Ok(output) = inflate_exact(&damaged, SIZE) {
