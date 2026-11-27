@@ -84,6 +84,15 @@ fn address(
             Some(Operand::Sgpr(code)) => code,
             _ => return Err(unsupported(inst)),
         };
+        // A 64-bit SGPR pair must start on an even register. `s105` is the highest code the
+        // decoder names, and its high half would be `s106` (VCC), which the IR lists in `reads`
+        // and the lowering would use silently as the window's high dword.
+        if base % 2 != 0 {
+            return Err(ShaderError::Malformed {
+                pc: inst.pc,
+                what: "an odd SGPR base for a global address (its high half would alias VCC)",
+            });
+        }
         let base_lo = scalar(lowerer, inst, Reg::S(base))?;
         let base_hi = scalar(lowerer, inst, Reg::S(base.wrapping_add(1)))?;
         let addend = vector(lowerer, inst, Reg::V(addr))?;
@@ -291,6 +300,40 @@ mod tests {
                 })
             ),
             "the pair must be refused, not wrapped to v0"
+        );
+    }
+
+    #[test]
+    fn an_odd_sgpr_base_is_refused() {
+        // `s105` is the last SGPR the decoder names; its high half is `s106` (VCC). The IR lists
+        // it in `reads` (`105 + 2 <= 128`), so without this refusal the lowering would take VCC
+        // as the window's high dword.
+        let instruction = with(
+            Opcode::GlobalLoadDword,
+            &[("ADDR", 2), ("VDST", 4), ("SADDR", 105), ("OFFSET", 0)],
+        );
+        let inst = crate::ir::Inst {
+            pc: 7,
+            instr: instruction,
+            reads: vec![
+                (crate::ir::Reg::V(2), crate::ir::Value(1)),
+                (crate::ir::Reg::S(105), crate::ir::Value(2)),
+                (crate::ir::Reg::S(106), crate::ir::Value(3)),
+            ],
+            writes: vec![(crate::ir::Reg::V(4), crate::ir::Value(4))],
+            exec_mask: Vec::new(),
+            preserved: Vec::new(),
+        };
+        let mut lowerer = Lowerer::new(&iface());
+        assert!(
+            matches!(
+                address(&mut lowerer, &inst, 2, 105, 0),
+                Err(ShaderError::Malformed {
+                    pc: 7,
+                    what: "an odd SGPR base for a global address (its high half would alias VCC)"
+                })
+            ),
+            "an odd base must be refused, not read VCC"
         );
     }
 }
