@@ -198,6 +198,7 @@ mod tests {
 
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use emax_hle::imports::{ImportKey, lookup};
     use emax_pe::Rva;
 
     use crate::events::test_support::RecordingSink;
@@ -274,10 +275,11 @@ mod tests {
     }
 
     /// A two-section image for the boot-order test: `.text` (read-execute) at RVA 0x1000 holds a 16-byte TLS template at
-    /// RVA 0x1100, its index slot at 0x1120, the directory at 0x1140 and one callback at 0x1020; `.data` (read-write) at
-    /// RVA 0x2000 is where `entry_rva` points, on a page of its own (a shared page would be re-protected by the later
-    /// `VirtualProtect`). One `DIR64` entry at RVA 0x1100 (the template's first pointer) lets `map` move the image. The
-    /// callback's bytes are the caller's to fill in.
+    /// RVA 0x1100, its index slot at 0x1120, the directory at 0x1140 and one callback at 0x1020; `entry_rva` is the
+    /// caller's: the malformed-entry test points it at `.data` (read-write) at RVA 0x2000, on a page of its own (a
+    /// shared page would be re-protected by the later `VirtualProtect`), and the trap-in-attach fixture at `.text`. One
+    /// `DIR64` entry at RVA 0x1100 (the template's first pointer) lets `map` move the image. The callback's bytes are
+    /// the caller's to fill in.
     fn image_with_a_callback(entry_rva: u32) -> Vec<u8> {
         let mut bytes = vec![0u8; DATA + 0x200];
         put(&mut bytes, 0, b"MZ");
@@ -345,6 +347,51 @@ mod tests {
         put(&mut bytes, TEXT + 0x160, &8u32.to_le_bytes());
         put(&mut bytes, TEXT + 0x170, &0x1_4000_1020u64.to_le_bytes());
         put(&mut bytes, TEXT + 0x178, &0u64.to_le_bytes());
+        bytes
+    }
+
+    /// `image_with_a_callback` with one import the rule table has no row for, and a callback that jumps through the
+    /// import's address-table slot. Binding writes a trap thunk's address into that slot, so calling the callback
+    /// enters the thunk. Everything this adds is file-backed in `.text`'s free tail: the import descriptor at RVA
+    /// 0x1340, its lookup table at 0x1380, the DLL name at 0x13A0, the address table at 0x13C0 and the hint/name entry
+    /// at 0x13E0; the entry (`xor eax, eax; ret`) sits at RVA 0x1040, which the trap must end the process before.
+    fn image_whose_callback_traps(dll: &str, import: &str) -> Vec<u8> {
+        const ADDRESS_SLOT: u32 = 0x13C0;
+        const DESCRIPTOR: usize = TEXT + 0x340;
+        const LOOKUP: usize = TEXT + 0x380;
+        const DLL_NAME: usize = TEXT + 0x3A0;
+        const ADDRESS_TABLE: usize = TEXT + 0x3C0;
+        const HINT_NAME: usize = TEXT + 0x3E0;
+
+        assert!(
+            dll.len() < 0x20 && import.len() < 0x1E,
+            "the fixture's names must fit between their tables"
+        );
+        let mut bytes = image_with_a_callback(0x1040);
+        // The callback, `jmp qword ptr [rip + address slot]`: a RIP-relative target moves with the image, so it needs
+        // no relocation entry and reaches the slot wherever `boot` maps the image.
+        let displacement = ADDRESS_SLOT - (0x1020 + 6);
+        put(&mut bytes, TEXT + 0x20, &[0xFF, 0x25]);
+        put(&mut bytes, TEXT + 0x22, &displacement.to_le_bytes());
+        // The entry point, in `.text` so validation passes: `xor eax, eax; ret`. The trap must run before it.
+        put(&mut bytes, TEXT + 0x40, &[0x31, 0xC0, 0xC3]);
+        // Data directory 1 names the import table: one descriptor here and its all-zero terminator after it.
+        put(&mut bytes, OPTIONAL + 112 + 8, &0x1340u32.to_le_bytes());
+        put(&mut bytes, OPTIONAL + 112 + 8 + 4, &40u32.to_le_bytes());
+        // The descriptor: its lookup table, its DLL name and its address table.
+        put(&mut bytes, DESCRIPTOR, &0x1380u32.to_le_bytes());
+        put(&mut bytes, DESCRIPTOR + 12, &0x13A0u32.to_le_bytes());
+        put(&mut bytes, DESCRIPTOR + 16, &ADDRESS_SLOT.to_le_bytes());
+        // One hint/name thunk in the lookup table and the same RVA as the address table's placeholder, each terminated.
+        put(&mut bytes, LOOKUP, &0x13E0u64.to_le_bytes());
+        put(&mut bytes, LOOKUP + 8, &0u64.to_le_bytes());
+        put(&mut bytes, ADDRESS_TABLE, &0x13E0u64.to_le_bytes());
+        put(&mut bytes, ADDRESS_TABLE + 8, &0u64.to_le_bytes());
+        // The names: the DLL at its descriptor's RVA, and a zero hint followed by the imported symbol.
+        put(&mut bytes, DLL_NAME, dll.as_bytes());
+        bytes[DLL_NAME + dll.len()] = 0;
+        put(&mut bytes, HINT_NAME + 2, import.as_bytes());
+        bytes[HINT_NAME + 2 + import.len()] = 0;
         bytes
     }
 
@@ -516,6 +563,108 @@ mod tests {
             "nothing of the title is announced for an image that never runs: {:?}",
             sink.events()
         );
+    }
+
+    /// The trap-in-attach child's full libtest name. `--exact` matches the module path, not the bare function, so the
+    /// name is spelled once here and used by both the parent and the selection.
+    const TRAP_IN_ATTACH_CHILD: &str =
+        "run::tests::trap_in_a_process_attach_callback_child_process";
+
+    /// The fixture's import: `emax_hle::imports::lookup` has no row for the pair, so binding gives the address-table
+    /// slot a trap thunk — the only way the callback can reach the trap path.
+    const TRAP_DLL: &str = "emax_unknown.dll";
+    const TRAP_IMPORT: &str = "NoSuchImport";
+
+    /// Runs this test binary again with one ignored child test, capturing both streams.
+    fn run_child(name: &str) -> std::process::Output {
+        let exe = std::env::current_exe().expect("the test binary has a path");
+        std::process::Command::new(exe)
+            .args(["--exact", name, "--ignored", "--nocapture"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .expect("the child starts")
+    }
+
+    /// One field of an event line as [`Event::to_json_line`] writes it: `"<name>":"<value>"`. A line without the field
+    /// (the harness's own output) is `None`. The event schema is this crate's own and fixed, so the quoted pair is
+    /// enough: no JSON parser, and no assertion on a substring that is not the field.
+    fn event_field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+        let marker = format!("\"{name}\":\"");
+        let rest = line.split_once(marker.as_str())?.1;
+        rest.split('"').next()
+    }
+
+    /// The `event` tag of every event line of the child's stdout, in the order the child wrote them.
+    fn event_tags(stdout: &str) -> Vec<&str> {
+        stdout
+            .lines()
+            .filter_map(|line| event_field(line, "event"))
+            .collect()
+    }
+
+    /// The child: boots [`image_whose_callback_traps`] through the real [`boot`], whose TLS process-attach callback
+    /// reaches the trap import. It cannot return.
+    #[test]
+    #[ignore = "child of a_trap_in_a_process_attach_callback_is_mapped_and_trapped: it ends the process"]
+    fn trap_in_a_process_attach_callback_child_process() {
+        let dir = scratch("trap-in-attach");
+        std::fs::create_dir_all(&dir).expect("the child's scratch directory is created");
+        let image = dir.join("trap-in-attach.exe");
+        std::fs::write(&image, image_whose_callback_traps(TRAP_DLL, TRAP_IMPORT))
+            .expect("the child's fixture is written");
+
+        let result = boot(&image, &dir, true, &crate::events::StdoutSink);
+
+        eprintln!("boot returned instead of the callback's trap ending the process: {result:?}");
+        std::process::exit(1);
+    }
+
+    #[test]
+    fn a_trap_in_a_process_attach_callback_is_mapped_and_trapped() {
+        // A fixture guard: if the rule table ever gains this import, binding writes a real address and the callback
+        // runs a stub instead of trapping.
+        assert!(
+            lookup(TRAP_DLL, ImportKey::Name(TRAP_IMPORT)).is_none(),
+            "the fixture's import must have no rule, so binding gives it a trap thunk"
+        );
+
+        let output = run_child(TRAP_IN_ATTACH_CHILD);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tags = event_tags(&stdout);
+
+        assert_eq!(
+            output.status.code().map(|code| code as u32),
+            Some(0xE0A0_0002),
+            "the callback's trap exits with the unresolved-import code; events {tags:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            !tags.contains(&"exited"),
+            "the trap ends the process before the entry point, so no exited line may follow it; events {tags:?}\nstderr:\n{stderr}"
+        );
+        assert_eq!(
+            tags,
+            ["bound", "mapped", "trap"],
+            "the process-attach callback must run after every bound line and the mapped line; events actually seen: {tags:?}\nstderr:\n{stderr}"
+        );
+        let trap = stdout
+            .lines()
+            .find(|line| event_field(line, "event") == Some("trap"))
+            .unwrap_or_else(|| {
+                panic!("no trap line in the child's output:\nstdout:\n{stdout}\nstderr:\n{stderr}")
+            });
+        for (field, expected) in [
+            ("dll", TRAP_DLL),
+            ("import", TRAP_IMPORT),
+            ("reason", "unresolved_import"),
+        ] {
+            assert_eq!(
+                event_field(trap, field),
+                Some(expected),
+                "the trap line names {field}; line: {trap}\nstderr:\n{stderr}"
+            );
+        }
     }
 
     #[test]
