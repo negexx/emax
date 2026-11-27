@@ -29,9 +29,15 @@ pub enum CliError {
 }
 
 impl CliError {
-    pub fn exit_code(&self) -> u8 {
+    /// The launcher's own process exit code.
+    ///
+    /// `2` is a usage error and `1` is a launcher-side failure (I/O, protocol, exit-code mismatch). A loader failure
+    /// is different: the host already ended with one of `emax_loader::ExitCode`'s reserved values, and the spec makes
+    /// the launcher pass that code through, so `RunError::LoaderFailed`'s code is the launcher's too.
+    pub fn exit_code(&self) -> u32 {
         match self {
             Self::Usage(_) => 2,
+            Self::Run(RunError::LoaderFailed { code, .. }) => *code,
             Self::Inspect(_)
             | Self::Run(_)
             | Self::Write { .. }
@@ -143,12 +149,15 @@ fn write_json<T: serde::Serialize>(out: &Path, value: &T) -> Result<(), CliError
     })
 }
 
-/// The scratch directory one run owns: `target/emax-run/<launcher pid>/`.
+/// The scratch directory one run owns: `<system temp>/emax-run/<launcher pid>/`.
 ///
+/// Never relative to the working directory: the launcher may be started from inside the title folder, whose tree must
+/// stay byte-identical, and a relative scratch would put the host's TLS carrier there. `run::run_title` also refuses
+/// any scratch that resolves inside the title folder, so a `TEMP` pointing there fails the run instead of writing.
 /// Per process, because the host writes its TLS carrier under a fixed name into it: two runs sharing one directory
 /// could load each other's carrier.
 fn scratch_dir() -> PathBuf {
-    PathBuf::from("target")
+    std::env::temp_dir()
         .join("emax-run")
         .join(std::process::id().to_string())
 }
@@ -543,10 +552,18 @@ mod tests {
     }
 
     #[test]
-    fn the_scratch_directory_is_this_process_own() {
+    fn the_scratch_directory_is_absolute_and_this_process_own() {
         let scratch = scratch_dir();
 
-        assert_eq!(scratch.parent(), Some(Path::new("target/emax-run")));
+        assert!(scratch.is_absolute(), "{scratch:?}");
+        assert!(
+            scratch.starts_with(std::env::temp_dir()),
+            "{scratch:?} is not under the system temp directory"
+        );
+        assert_eq!(
+            scratch.parent().and_then(Path::file_name),
+            Some(OsStr::new("emax-run"))
+        );
         assert_eq!(
             scratch.file_name(),
             Some(OsStr::new(&std::process::id().to_string()))
@@ -638,5 +655,34 @@ mod tests {
         assert!(USAGE.contains("emax-launcher run <title-dir>"), "{USAGE}");
         assert!(USAGE.contains("--exe <file>"), "{USAGE}");
         assert!(USAGE.contains("--relocate"), "{USAGE}");
+    }
+
+    #[test]
+    fn exit_codes_pass_a_loader_failure_through_and_keep_launcher_failures_at_one() {
+        let loader = CliError::Run(RunError::LoaderFailed {
+            code: 0xE0A0_0002,
+            message: "emax-host: the title called an unresolved import".to_owned(),
+        });
+        assert_eq!(
+            loader.exit_code(),
+            emax_loader::ExitCode::UnresolvedImport as u32,
+            "the launcher ends with the host's own reserved code"
+        );
+
+        for launcher in [
+            CliError::Run(RunError::Protocol {
+                line: "not an event".to_owned(),
+            }),
+            CliError::Run(RunError::Io {
+                path: PathBuf::from("emax-host.exe"),
+                source: std::io::Error::other("not found"),
+            }),
+            CliError::Inspect(InspectError::TooDeep {
+                rel: "x".to_owned(),
+            }),
+        ] {
+            assert_eq!(launcher.exit_code(), 1, "{launcher:?}");
+        }
+        assert_eq!(CliError::Usage(USAGE.to_owned()).exit_code(), 2);
     }
 }

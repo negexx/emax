@@ -48,10 +48,11 @@ pub struct MappedImage {
 
 /// Reserves, commits and fills the image, then applies its base relocations.
 ///
-/// The preferred-base reservation is the first OS call this function makes, so nothing allocated before it can take
-/// the image's preferred range. An image with no `DIR64` relocations cannot move: when its preferred base is
-/// unavailable (taken, unaligned, or in the kernel half) that is [`LoaderError::PreferredBaseUnavailable`], never a
-/// mapping that silently skips relocation.
+/// The preferred-base reservation is the first OS call this function makes, so nothing allocated inside `map` before
+/// it can take the image's preferred range. It is not the first allocation in [`crate::run::boot`], which reads and
+/// parses the file before it calls `map`; `boot`'s documentation records that A1 limitation and A5's fix. An image
+/// with no `DIR64` relocations cannot move: when its preferred base is unavailable (taken, unaligned, or in the kernel
+/// half) that is [`LoaderError::PreferredBaseUnavailable`], never a mapping that silently skips relocation.
 ///
 /// `force_relocate` means "map somewhere other than the preferred base": the preferred attempt is skipped and, while
 /// the alternative is chosen, the preferred range is held, so the image cannot land back on it. `relocated` is then

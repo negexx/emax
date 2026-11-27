@@ -596,6 +596,19 @@ mod tests {
         assert_eq!(unsafe { read_slot(&image, 0x2050) }, 0x1234);
     }
 
+    const TRAP_CHILD: &str = "bind::tests::trap_child_process";
+
+    /// Runs this test binary again with one ignored child test, capturing both streams.
+    fn run_child(name: &str) -> std::process::Output {
+        let exe = std::env::current_exe().expect("the test binary has a path");
+        std::process::Command::new(exe)
+            .args(["--exact", name, "--ignored", "--nocapture"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .expect("the child starts")
+    }
+
     #[test]
     fn a_broken_import_table_is_a_typed_error() {
         let sink = sink();
@@ -615,6 +628,61 @@ mod tests {
             "{error:?}"
         );
         assert!(sink.events().is_empty());
+    }
+
+    /// The trap child: binds an import the shipped table has no rule for, then calls the thunk binding wrote into its
+    /// address-table slot. It cannot return.
+    #[test]
+    #[ignore = "child of an_unknown_import_binds_a_trap_thunk_that_exits_with_the_reserved_code: it ends the process"]
+    fn trap_child_process() {
+        let bytes = import_image("emax_unknown.dll", "NoSuchImport", 0x2050);
+        let pe = PeImage::parse(&bytes).expect("the child's fixture parses");
+        let image = map(&pe, true).expect("the child's fixture maps elsewhere");
+
+        bind_imports(&pe, &image, &crate::events::StdoutSink)
+            .expect("an import with no rule binds to a trap");
+
+        // SAFETY: binding has just written the trap thunk's address into the checked slot at RVA 0x2050, and the
+        // thunk is an `extern "system" fn() -> u64` that ends the process instead of returning.
+        let thunk: extern "system" fn() -> u64 =
+            unsafe { std::mem::transmute(read_slot(&image, 0x2050)) };
+        thunk();
+        eprintln!("the trap thunk returned instead of exiting");
+        std::process::exit(1);
+    }
+
+    #[test]
+    fn an_unknown_import_binds_a_trap_thunk_that_exits_with_the_reserved_code() {
+        // The `None` arm of `plan` is only covered here: the thunk test builds `Action::Trap` directly, so replacing
+        // `Resolution::Trap` with any address would pass every other test.
+        let output = run_child(TRAP_CHILD);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert_eq!(
+            output.status.code().map(|code| code as u32),
+            Some(crate::ExitCode::UnresolvedImport as u32),
+            "the child exits with the unresolved-import code; stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let bound = stdout
+            .lines()
+            .find(|line| line.contains("\"event\":\"bound\""))
+            .unwrap_or_else(|| {
+                panic!("no bound line in the child's output:\nstdout:\n{stdout}\nstderr:\n{stderr}")
+            });
+        assert!(bound.contains("\"dll\":\"emax_unknown.dll\""), "{bound}");
+        assert!(bound.contains("\"import\":\"NoSuchImport\""), "{bound}");
+        assert!(bound.contains("\"rule\":\"trap\""), "{bound}");
+        let trap = stdout
+            .lines()
+            .find(|line| line.contains("\"event\":\"trap\""))
+            .unwrap_or_else(|| {
+                panic!("no trap line in the child's output:\nstdout:\n{stdout}\nstderr:\n{stderr}")
+            });
+        assert!(
+            trap.contains("\"reason\":\"unresolved_import\""),
+            "{trap}\nstderr:\n{stderr}"
+        );
     }
 
     /// `test_title` is in the *path* only, as the plan requires, so `--run-ignored only -E 'test(/test_title/)'`

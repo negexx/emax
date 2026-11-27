@@ -11,7 +11,9 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             let _ = writeln!(io::stderr(), "emax-launcher: {err}");
-            ExitCode::from(err.exit_code())
+            // `ExitCode` carries only a `u8`; a loader failure carries the host's reserved 32-bit code, so end the
+            // process with the full value (Windows reads the DWORD; the `i32` is only the same bits).
+            std::process::exit(err.exit_code() as i32)
         }
     }
 }

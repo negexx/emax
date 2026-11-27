@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde::Serialize;
@@ -56,9 +56,12 @@ pub enum RunError {
     Protocol { line: String },
     /// The `exited` event names a different code from the one the process ended with.
     ExitCodeMismatch { event: u32, process: u32 },
-    /// The host ended before mapping the title, so it never ran: `code` is the loader's own failure code (and the
-    /// host's message went to a stderr this launcher does not capture; run `emax-host` directly for it).
-    LoaderFailed { code: u32 },
+    /// The host ended before mapping the title, so it never ran: `code` is the loader's own failure code and `message`
+    /// is the one-line diagnostic the host wrote to stderr (empty when it wrote none).
+    LoaderFailed { code: u32, message: String },
+    /// The run's scratch directory is the title folder or lies inside it. The host writes its fixed-name TLS carrier
+    /// into the scratch directory, so this would change a folder that is read-only by rule.
+    ScratchInsideTitle { path: PathBuf },
 }
 
 impl fmt::Display for RunError {
@@ -74,9 +77,20 @@ impl fmt::Display for RunError {
                 f,
                 "the host reported exit code {event:#x} but the process ended with {process:#x}"
             ),
-            Self::LoaderFailed { code } => write!(
+            Self::LoaderFailed { code, message } => {
+                write!(
+                    f,
+                    "the host could not load the title (exit code {code:#010x})"
+                )?;
+                if !message.is_empty() {
+                    write!(f, ": {message}")?;
+                }
+                Ok(())
+            }
+            Self::ScratchInsideTitle { path } => write!(
                 f,
-                "the host could not load the title (exit code {code:#010x}; run emax-host directly for its message)"
+                "refusing to use {} as the run's scratch directory: it is inside the title folder",
+                path.display()
             ),
         }
     }
@@ -90,7 +104,8 @@ impl std::error::Error for RunError {
             | Self::Environment { .. }
             | Self::Protocol { .. }
             | Self::ExitCodeMismatch { .. }
-            | Self::LoaderFailed { .. } => None,
+            | Self::LoaderFailed { .. }
+            | Self::ScratchInsideTitle { .. } => None,
         }
     }
 }
@@ -99,7 +114,9 @@ impl std::error::Error for RunError {
 ///
 /// `exe` names the image to run and is required only when the folder holds more than one `.exe`. `scratch` is the
 /// directory the host writes its TLS carrier into; it belongs to this run alone (the carrier's file name is fixed) and
-/// is created here if it does not exist. `relocate` forces the image somewhere other than its preferred base.
+/// is created here if it does not exist. It must not be, or lie inside, `title_dir` — that is
+/// [`RunError::ScratchInsideTitle`], because the title folder is read-only by rule. `relocate` forces the image
+/// somewhere other than its preferred base.
 pub fn run_title(
     title_dir: &Path,
     exe: Option<&str>,
@@ -112,12 +129,13 @@ pub fn run_title(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    std::fs::create_dir_all(scratch).map_err(|source| RunError::Io {
+    check_scratch(title_dir, scratch)?;
+    let scratch = self::absolute(scratch.to_path_buf())?;
+    std::fs::create_dir_all(&scratch).map_err(|source| RunError::Io {
         path: scratch.to_path_buf(),
         source,
     })?;
     let image = self::absolute(image)?;
-    let scratch = self::absolute(scratch.to_path_buf())?;
 
     let mut command = Command::new(host);
     command
@@ -128,13 +146,14 @@ pub fn run_title(
     if relocate {
         command.arg("--relocate");
     }
-    // A run gets a fixed environment and none of the launcher's own: no inherited variables, stdin and stderr on the
-    // null device, and only stdout a pipe, which is the one handle the host needs of this process. The working
-    // directory is the scratch directory, not wherever the launcher was started.
+    // A run gets a fixed environment and none of the launcher's own: no inherited variables, stdin on the null device,
+    // and only stdout and stderr as pipes. stdout is the event stream; stderr carries the host's one-line loader
+    // diagnostic, which the launcher repeats in its own error. The working directory is the scratch directory, not
+    // wherever the launcher was started.
     //
     // `std` starts the child with `bInheritHandles = TRUE` (its `STARTUPINFO` then selects the three standard
-    // handles), so a handle is inherited only if it is inheritable, and the launcher creates none: the pipe `std`
-    // marks inheritable for exactly this purpose is the only one that crosses. A future launcher that holds an
+    // handles), so a handle is inherited only if it is inheritable, and the launcher creates none: the two pipes `std`
+    // marks inheritable for exactly this purpose are the only handles that cross. A future launcher that holds an
     // inheritable handle across a spawn would need `CreateProcessW` with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` instead.
     let system_root =
         std::env::var_os("SystemRoot").ok_or(RunError::Environment { name: "SystemRoot" })?;
@@ -148,7 +167,7 @@ pub fn run_title(
         .current_dir(&scratch)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .and_then(|child| child.wait_with_output())
         .map_err(|source| RunError::Io {
@@ -159,7 +178,7 @@ pub fn run_title(
     // `ExitStatus::code` reports the DWORD the process ended with as an `i32`; casting it back recovers the host's own
     // (possibly large) value. Windows always has a code, so `None` is a code no path here can produce.
     let code = output.status.code().map_or(u32::MAX, |code| code as u32);
-    fold_events(&output.stdout, title_exe, code)
+    fold_events(&output.stdout, &output.stderr, title_exe, code)
 }
 
 /// The image to run: `exe` when given, otherwise the folder's only `.exe`.
@@ -232,13 +251,77 @@ fn absolute(path: PathBuf) -> Result<PathBuf, RunError> {
     std::path::absolute(&path).map_err(|source| RunError::Io { path, source })
 }
 
+/// Rejects a scratch directory that is or lies inside `title_dir`, before anything is created.
+///
+/// The title folder is read-only by rule, and the host writes its fixed-name TLS carrier into the scratch directory,
+/// so a scratch under the title folder would put a file there. Both sides are canonicalised — symlinks, `..` and
+/// aliases resolved — before the prefix check. `scratch` may not exist yet, so its longest existing ancestor is
+/// canonicalised and the missing components are appended. This guard belongs to the run, not the CLI: the default
+/// scratch is under the system temp directory, but any future `--scratch` passes the same check.
+fn check_scratch(title_dir: &Path, scratch: &Path) -> Result<(), RunError> {
+    let title = std::fs::canonicalize(title_dir).map_err(|source| RunError::Io {
+        path: title_dir.to_path_buf(),
+        source,
+    })?;
+    let scratch = canonicalize_allow_missing(scratch)?;
+    if scratch.starts_with(&title) {
+        return Err(RunError::ScratchInsideTitle { path: scratch });
+    }
+    Ok(())
+}
+
+/// `path` canonicalised even when it does not exist yet: the longest existing prefix is resolved (symlinks and all)
+/// and the missing components are appended, `..` and `.` applied lexically.
+fn canonicalize_allow_missing(path: &Path) -> Result<PathBuf, RunError> {
+    let absolute = std::path::absolute(path).map_err(|source| RunError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let components: Vec<Component<'_>> = absolute.components().collect();
+    let mut last_error = None;
+    for split in (2..=components.len()).rev() {
+        let prefix: PathBuf = components[..split].iter().collect();
+        // A bare Windows prefix (`C:`) is drive-relative, not the root of anything; skip until the root is included.
+        if !prefix.is_absolute() {
+            continue;
+        }
+        match std::fs::canonicalize(&prefix) {
+            Ok(mut canonical) => {
+                for component in &components[split..] {
+                    match component {
+                        Component::Normal(name) => canonical.push(name),
+                        Component::CurDir => {}
+                        Component::ParentDir => {
+                            canonical.pop();
+                        }
+                        // A prefix and a root only occur at the start, which `prefix` already contains.
+                        Component::Prefix(_) | Component::RootDir => {}
+                    }
+                }
+                return Ok(canonical);
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(RunError::Io {
+        path: path.to_path_buf(),
+        source: last_error.unwrap_or_else(|| std::io::Error::other("no existing ancestor")),
+    })
+}
+
 /// A file name with no directory part, so the path it forms can only name a file inside the folder it is joined to.
 fn is_bare_file_name(name: &str) -> bool {
     !name.is_empty() && !name.contains(['\\', '/', ':']) && name != ".." && name != "."
 }
 
-/// Folds the host's event stream into a report. `exit_code` is the code the host process actually ended with.
-fn fold_events(stdout: &[u8], title_exe: String, exit_code: u32) -> Result<RunReport, RunError> {
+/// Folds the host's event stream into a report. `exit_code` is the code the host process actually ended with;
+/// `stderr` is its diagnostic output, carried into a loader failure.
+fn fold_events(
+    stdout: &[u8],
+    stderr: &[u8],
+    title_exe: String,
+    exit_code: u32,
+) -> Result<RunReport, RunError> {
     let mut report = RunReport {
         title_exe,
         preferred_base: 0,
@@ -314,9 +397,34 @@ fn fold_events(stdout: &[u8], title_exe: String, exit_code: u32) -> Result<RunRe
         }
     }
     if mapped.is_none() {
-        return Err(RunError::LoaderFailed { code: exit_code });
+        return Err(RunError::LoaderFailed {
+            code: exit_code,
+            message: host_message(stderr),
+        });
     }
     Ok(report)
+}
+
+/// The host's stderr as one line for a loader-failure message: the first non-empty line, at most 512 characters,
+/// on a character boundary, with an ellipsis when it was cut. An empty, whitespace-only or invalid-UTF-8 stderr yields
+/// what it can and never panics; only the first 4 KiB is decoded, so a runaway child cannot make the launcher allocate
+/// a diagnostic it will not use.
+fn host_message(stderr: &[u8]) -> String {
+    const SCAN: usize = 4096;
+    const LIMIT: usize = 512;
+
+    let bytes = &stderr[..stderr.len().min(SCAN)];
+    let text = String::from_utf8_lossy(bytes);
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    let mut message: String = line.chars().take(LIMIT).collect();
+    if line.chars().nth(LIMIT).is_some() {
+        message.push('…');
+    }
+    message
 }
 
 /// A required unsigned field of an event (`preferred_base`, `actual_base`).
@@ -385,7 +493,8 @@ mod tests {
             line(&emax_loader::Event::Exited { code: 0x45 }),
         ]);
 
-        let report = fold_events(&stdout, "basic.exe".to_owned(), 0x45).expect("the stream folds");
+        let report =
+            fold_events(&stdout, b"", "basic.exe".to_owned(), 0x45).expect("the stream folds");
 
         assert_eq!(report.title_exe, "basic.exe");
         assert_eq!(report.preferred_base, 0x1_4000_0000);
@@ -419,7 +528,7 @@ mod tests {
         ]);
 
         let report =
-            fold_events(&stdout, "basic.exe".to_owned(), 0xE0A0_0002).expect("a trap folds");
+            fold_events(&stdout, b"", "basic.exe".to_owned(), 0xE0A0_0002).expect("a trap folds");
 
         assert_eq!(
             report.traps,
@@ -431,13 +540,57 @@ mod tests {
     #[test]
     fn an_host_that_never_mapped_the_title_is_a_loader_failure() {
         // No `mapped` line: the host stopped before the title was in memory. It is not a title result.
-        let error = fold_events(b"", "basic.exe".to_owned(), 0xE0A0_0001)
+        let error = fold_events(b"", b"", "basic.exe".to_owned(), 0xE0A0_0001)
             .expect_err("a run with no mapped event never started");
 
         assert!(
-            matches!(error, RunError::LoaderFailed { code } if code == 0xE0A0_0001),
+            matches!(error, RunError::LoaderFailed { code, .. } if code == 0xE0A0_0001),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn a_loader_failure_carries_the_hosts_one_line_message() {
+        let stderr = b"emax-host: cannot parse the image: bad NT signature\n";
+
+        let error = fold_events(b"", stderr, "basic.exe".to_owned(), 0xE0A0_0001)
+            .expect_err("a run with no mapped event never started");
+
+        match error {
+            RunError::LoaderFailed { code, message } => {
+                assert_eq!(code, 0xE0A0_0001);
+                assert_eq!(
+                    message,
+                    "emax-host: cannot parse the image: bad NT signature"
+                );
+            }
+            other => panic!("expected a loader failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_loader_failure_with_no_or_huge_stderr_neither_panics_nor_floods_the_report() {
+        let empty = fold_events(b"", b"", "basic.exe".to_owned(), 0xE0A0_0001)
+            .expect_err("no mapped event is a loader failure");
+        assert!(
+            matches!(&empty, RunError::LoaderFailed { message, .. } if message.is_empty()),
+            "{empty:?}"
+        );
+        assert!(empty.to_string().contains("0xe0a00001"), "{empty}");
+
+        let huge = vec![b'x'; 1_000_000];
+        let error = fold_events(b"", &huge, "basic.exe".to_owned(), 0xE0A0_0001)
+            .expect_err("no mapped event is a loader failure");
+        match error {
+            RunError::LoaderFailed { message, .. } => {
+                assert!(
+                    message.chars().count() <= 513,
+                    "{} characters is not truncated",
+                    message.chars().count()
+                );
+            }
+            other => panic!("expected a loader failure, got {other:?}"),
+        }
     }
 
     #[test]
@@ -447,7 +600,7 @@ mod tests {
             line(&emax_loader::Event::Exited { code: 0x45 }),
         ]);
 
-        let error = fold_events(&stdout, "basic.exe".to_owned(), 0x46)
+        let error = fold_events(&stdout, b"", "basic.exe".to_owned(), 0x46)
             .expect_err("a lost line must not pass silently");
 
         assert!(
@@ -467,7 +620,7 @@ mod tests {
         let stdout = stream(&[mapped(false), "this is not json".to_owned()]);
 
         let error =
-            fold_events(&stdout, "basic.exe".to_owned(), 0).expect_err("a stray line fails");
+            fold_events(&stdout, b"", "basic.exe".to_owned(), 0).expect_err("a stray line fails");
 
         assert!(matches!(error, RunError::Protocol { .. }), "{error:?}");
     }
@@ -519,6 +672,32 @@ mod tests {
         let empty = ScratchDir::new("run-empty");
         let error = resolve_image(empty.path(), None).expect_err("an empty folder has no exe");
         assert!(matches!(error, RunError::Image { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn a_scratch_inside_the_title_folder_is_refused_before_anything_is_created() {
+        let dir = ScratchDir::new("scratch-inside");
+        dir.write("title/basic.exe", b"x");
+        let title = dir.path().join("title");
+        let host = PathBuf::from("emax-host.exe");
+
+        for scratch in [
+            title.clone(),
+            title.join("target").join("emax-run"),
+            title.join("..").join("title").join("scratch"),
+        ] {
+            let error = run_title(&title, None, &host, &scratch, false)
+                .expect_err("a scratch inside the title folder must be refused");
+
+            assert!(
+                matches!(error, RunError::ScratchInsideTitle { .. }),
+                "{scratch:?}: {error:?}"
+            );
+        }
+        assert!(
+            !title.join("target").exists() && !title.join("scratch").exists(),
+            "nothing was created inside the title folder"
+        );
     }
 
     #[test]

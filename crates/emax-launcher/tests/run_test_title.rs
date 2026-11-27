@@ -173,10 +173,80 @@ fn run_refuses_an_image_the_host_cannot_parse() {
     assert!(
         matches!(
             error,
-            emax_launcher::run::RunError::LoaderFailed { code } if code == (emax_loader::ExitCode::LoaderFailed as u32)
+            emax_launcher::run::RunError::LoaderFailed { code, .. }
+                if code == (emax_loader::ExitCode::LoaderFailed as u32)
         ),
         "{error:?}"
     );
+}
+
+#[test]
+fn cli_run_exits_with_the_loader_code_and_repeats_the_hosts_message() {
+    // The host's one-line `emax-host: {error}` goes to stderr, and the launcher must both repeat it and end with the
+    // host's reserved loader code, not a plain 1.
+    let scratch = Scratch::new("cli-loader-failed");
+    let title = scratch.path().join("title");
+    std::fs::create_dir_all(&title).expect("create the title folder");
+    std::fs::write(title.join("basic.exe"), b"not a PE image").expect("write a bad image");
+    let out = scratch.path().join("run-report.json");
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_emax-launcher"))
+        .arg("run")
+        .arg(&title)
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .expect("the launcher starts");
+
+    assert_eq!(
+        output.status.code().map(|code| code as u32),
+        Some(emax_loader::ExitCode::LoaderFailed as u32),
+        "the launcher ends with the host's reserved code; stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("emax-host: cannot parse the image"),
+        "the host's own line is repeated: {stderr}"
+    );
+    assert!(!out.exists(), "a failed run writes no report");
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn run_test_title_from_inside_its_folder_writes_nothing_into_it() {
+    // The reported reproduction: start the launcher with its working directory inside the title folder. Its scratch
+    // directory (where the host writes the TLS carrier) must still be outside, and the run must still succeed.
+    let scratch = Scratch::new("cli-inside");
+    let title = title_dir();
+    let before = tree_digest(&title);
+    assert!(
+        before.contains_key("basic.exe"),
+        "the generated title is there: {before:?}"
+    );
+    let out = scratch.path().join("run-report.json");
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_emax-launcher"))
+        .current_dir(&title)
+        .arg("run")
+        .arg(".")
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .expect("the launcher starts");
+
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        before,
+        tree_digest(&title),
+        "the title folder is byte-identical after a run started inside it"
+    );
+    assert!(out.exists(), "the report still goes where --out says");
 }
 
 #[test]

@@ -18,13 +18,18 @@
 //! by the title's `call`, so `rsp ≡ 8 (mod 16)`; `sub rsp, 40` leaves 32 bytes of shadow space plus the 8 bytes that
 //! restore 16-byte alignment before the nested `call`, and the title's stack arguments sit above the return address,
 //! untouched. `mov rcx, r10` is a 64-bit move on purpose: `mov ecx, r10d` would truncate the pointer to its low 32 bits
-//! and zero-extend it, corrupting every address in this process.
+//! and zero-extend it, corrupting every address in this process. It also overwrites the title's first argument, which
+//! A1 accepts on purpose (see the registers paragraph).
 //!
 //! Registers: the thunks and `emax_thunk_common` read and write only volatile registers (`rax`, `rcx`, `r10`), which
 //! the ABI lets any callee clobber, and never touch a nonvolatile register (`rbx`, `rbp`, `rdi`, `rsi`, `r12`–`r15`)
-//! or `rsp` beyond the balanced `sub`/`add`. None of the three is an argument register (`rcx`, `rdx`, `r8`, `r9` are),
-//! so the title's arguments reach the stub unchanged, and the entry pointer is copied out of `r10` before
-//! `emax_thunk_dispatch` (Rust code) is free to reuse it.
+//! or `rsp` beyond the balanced `sub`/`add`. `rax` and `r10` are not argument registers, but `rcx` **is**: it is the
+//! title's first integer argument and is deliberately replaced by the entry pointer, because every A1 stub and trap
+//! rule takes no arguments and reads none. A caller's `rcx` is therefore lost by design. A future argument-reading stub
+//! needs a dispatch convention that keeps the title's `rcx`, `rdx`, `r8` and `r9` — for example, carry the entry in
+//! `r10` (a non-argument register) into a handler that reads the argument registers from the title's frame, and test
+//! it with distinct values in all four. The entry pointer is copied out of `r10` before `emax_thunk_dispatch` (Rust
+//! code) is free to reuse it.
 //!
 //! The page is one `VirtualAlloc` reservation sized from the number of thunks and rounded up to the allocation
 //! granularity. There is no cap: whatever the plan holds is sized for it, and the only errors are a byte span too large

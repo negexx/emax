@@ -38,6 +38,18 @@ const MEM_EXECUTE: u32 = 0x2000_0000;
 ///
 /// `force_relocate` maps the image somewhere other than its preferred base (the test title's `--relocate`).
 ///
+/// # Preferred-base reservation ordering (A1 limitation)
+///
+/// The spec asks for the preferred range to be reserved before any allocation that could land there. A1 does not meet
+/// that: this function reads the whole file into a `Vec` and parses it before [`map`] reserves the range, so an
+/// allocation made by the read or the parse could already have taken it. That is safe for A1 because the test title's
+/// preferred base (`0x1_4000_0000`) is a placeholder, moving it is a tested path (`--relocate`), and the host image
+/// itself is linked at `0x7_0000_0000`, far from the title's range; a moved title still binds and runs. It is not safe
+/// for A5's real title, whose preferred base must be honoured: A5 must reserve before the read — open the file, read a
+/// bounded header buffer (a stack array; the host's own image at `0x7_0000_0000` cannot collide with it), take
+/// `ImageBase` and `SizeOfImage` from it, `VirtualAlloc(MEM_RESERVE)` the range, then read and parse the rest. Until
+/// A5 does that, [`map`]'s own guarantee holds only from the moment `map` is entered.
+///
 /// # Errors
 /// Every step is a [`LoaderError`] with its own variant. Nothing of the title is called before the entry, so a failure
 /// leaves an unmapped or half-bound image unexecuted.
