@@ -1149,6 +1149,44 @@ mod tests {
     }
 
     #[test]
+    fn c3_program_instruction_counts_are_pinned() {
+        // The shader-compiler rule tracks one count per program so a lowering or optimiser
+        // regression shows up in review. These are the counts the C3 shapes in this module's
+        // tests produce today; changing any of them needs a reason in the commit.
+        let alu: Vec<Instr> = vec![
+            mov_v(0, 240), // 0.5f
+            mov_v(1, 242), // 1.0f
+            vop2(Opcode::VAddF32, 2, 256, 1),
+            // The result reaches memory, so the safe optimiser keeps the add.
+            mov_v(4, 128),
+            mov_v(5, 130),
+            global(Opcode::GlobalStoreDword, 4, 2),
+            end(),
+        ];
+        let memory: Vec<Instr> = vec![
+            mov_v(2, 128),
+            mov_v(3, 130),
+            global(Opcode::GlobalLoadDword, 2, 4),
+            mov_v(2, 128),
+            mov_v(3, 130),
+            global(Opcode::GlobalStoreDword, 2, 4),
+            end(),
+        ];
+        let empty: Vec<Instr> = vec![end()];
+        for (name, instrs, expected) in [
+            ("straight-line alu", alu, 5),
+            ("global load then store", memory, 5),
+            ("s_endpgm only", empty, 0),
+        ] {
+            let out = translated(&instrs, &iface());
+            assert_eq!(
+                out.instruction_count, expected,
+                "{name}: the emitted instruction count"
+            );
+        }
+    }
+
+    #[test]
     fn sfi0_bits_follow_the_validator_flags() {
         use crate::dxil::opt::Usage;
         assert_eq!(features(&Usage::default()), 0);
