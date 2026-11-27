@@ -6,3 +6,4 @@ pub mod error;
 pub mod generated;
 pub mod ir;
 pub mod isa;
+pub mod lower;
