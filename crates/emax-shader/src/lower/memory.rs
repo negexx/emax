@@ -70,9 +70,14 @@ fn address(
     offset: i32,
 ) -> Result<(crate::dxil::bitcode::V, crate::dxil::bitcode::V), ShaderError> {
     let (mut lo, mut hi) = if saddr == 125 {
-        // No SGPR base: the address is the VGPR pair v[ADDR:ADDR+1].
+        // No SGPR base: the address is the VGPR pair v[ADDR:ADDR+1]. A pair starting at v255
+        // would run past the register file, and `addr + 1` would wrap to v0.
+        let hi_reg = addr.checked_add(1).ok_or(ShaderError::Malformed {
+            pc: inst.pc,
+            what: "the address pair starts at v255",
+        })?;
         let lo = vector(lowerer, inst, Reg::V(addr))?;
-        let hi = vector(lowerer, inst, Reg::V(addr.wrapping_add(1)))?;
+        let hi = vector(lowerer, inst, Reg::V(hi_reg))?;
         (lo, hi)
     } else {
         let base = match crate::isa::scalar_operand(saddr) {
@@ -168,9 +173,11 @@ fn sign_extend(value: u32, width: u32) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    use super::address;
+    use crate::error::ShaderError;
     use crate::generated::Opcode;
     use crate::isa::Instr;
-    use crate::lower::test_support::*;
+    use crate::lower::{Kind, Lowerer, Typed, test_support::*};
 
     /// The address's high 32 bits index the descriptor heap; its low 32 bits are the byte
     /// offset (`rawBufferLoad`/`rawBufferStore` c0).
@@ -234,6 +241,50 @@ mod tests {
             heap_index(&built.module, loads[0][1]),
             Some(4),
             "the carry moved the window"
+        );
+    }
+
+    #[test]
+    fn a_v255_address_pair_is_refused() {
+        // `v[255:256]` runs past a 256-dword register file, and `addr + 1` wraps to `v0`. With
+        // `v0` also in the instruction's reads (as the stored data), a wrap silently reads it.
+        let instruction = with(
+            Opcode::GlobalStoreDword,
+            &[("ADDR", 255), ("DATA", 0), ("SADDR", 125), ("OFFSET", 0)],
+        );
+        let inst = crate::ir::Inst {
+            pc: 2,
+            instr: instruction,
+            reads: vec![
+                (crate::ir::Reg::V(255), crate::ir::Value(1)),
+                (crate::ir::Reg::V(0), crate::ir::Value(2)),
+            ],
+            writes: Vec::new(),
+            exec_mask: Vec::new(),
+            preserved: Vec::new(),
+        };
+        let mut lowerer = Lowerer::new(&iface());
+        // Both halves have a value, so the old `wrapping_add` returned `Ok` with `v0` as the
+        // high half rather than failing on a missing register.
+        let zero = lowerer.m.i32(0);
+        for value in [1, 2] {
+            lowerer.values.insert(
+                crate::ir::Value(value),
+                Typed {
+                    v: zero,
+                    kind: Kind::I32,
+                },
+            );
+        }
+        assert!(
+            matches!(
+                address(&mut lowerer, &inst, 255, 125, 0),
+                Err(ShaderError::Malformed {
+                    pc: 2,
+                    what: "the address pair starts at v255"
+                })
+            ),
+            "the pair must be refused, not wrapped to v0"
         );
     }
 }
