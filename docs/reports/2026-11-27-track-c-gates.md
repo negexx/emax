@@ -46,7 +46,7 @@ Differential tests on WARP, run under `--profile ci` (19 run: 18 pass; the one f
   hand-computed program (33)**, `insta` snapshots pending below; the test asserts the case count
   so a dropped program cannot shrink the set silently.
 - `the_oracle_shares_no_code_with_the_lowering` — structural independence check.
-- Six validator-backed containers: `lower_validate` (4 tests: empty program, root constants and a
+- Seven validator-backed containers: `lower_validate` (4 tests: empty program, root constants and a
   store, a load and a store, every ALU instruction) and `validate` (3 tests: a minimal compute
   module, shared-memory pointer operations, the container hash against the one `dxil.dll` signs)
   all pass the pinned `dxil.dll`. The two `harness_debug_layer` tests pass too, as do the crate
