@@ -41,6 +41,9 @@ pub enum FindingKind {
     LargeFile { bytes: u64 },
     Symlink,
     ProbeShadersEnabled,
+    ShaderOracleOutsideItsCrate,
+    ShaderOracleInDefaultFeatures,
+    DependsOnShaderTests,
     UnfilteredRunIgnored,
 }
 
@@ -59,6 +62,7 @@ pub fn check_file(path: &Path, bytes: &[u8]) -> Vec<Finding> {
     let mut findings = check_name(path);
     findings.extend(check_content(path, bytes));
     findings.extend(check_probe_gate(path, bytes));
+    findings.extend(check_shader_oracle(path, bytes));
     findings.extend(check_run_ignored(path, bytes));
     findings
 }
@@ -99,7 +103,7 @@ fn check_probe_gate(path: &Path, bytes: &[u8]) -> Vec<Finding> {
         return Vec::new();
     }
     let flagged = if display_path(path) == PROBE_OWNER {
-        default_features_enable_probe(text)
+        default_features_enable(text, PROBE_FEATURE)
     } else {
         text.contains(PROBE_FEATURE)
     };
@@ -110,8 +114,48 @@ fn check_probe_gate(path: &Path, bytes: &[u8]) -> Vec<Finding> {
     }
 }
 
-/// True when the `default = [...]` list of a manifest names the probe feature.
-fn default_features_enable_probe(text: &str) -> bool {
+const SHADER_ORACLE_FEATURE: &str = "shader-oracle";
+const SHADER_TESTS_CRATE: &str = "emax-shader-tests";
+const SHADER_TESTS_OWNER: &str = "crates/emax-shader-tests/Cargo.toml";
+
+/// ADR 0005: the pinned DXC and `dxil.dll` live only in the test-only crate behind
+/// `shader-oracle`. So no other manifest names the feature or the crate, and the feature is
+/// never a default.
+fn check_shader_oracle(path: &Path, bytes: &[u8]) -> Vec<Finding> {
+    let is_manifest = path.file_name().is_some_and(|name| name == "Cargo.toml");
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    if !is_manifest {
+        return Vec::new();
+    }
+    if display_path(path) == SHADER_TESTS_OWNER {
+        return if default_features_enable(text, SHADER_ORACLE_FEATURE) {
+            vec![finding(
+                path,
+                None,
+                FindingKind::ShaderOracleInDefaultFeatures,
+            )]
+        } else {
+            Vec::new()
+        };
+    }
+    let mut findings = Vec::new();
+    if text.contains(SHADER_ORACLE_FEATURE) {
+        findings.push(finding(
+            path,
+            None,
+            FindingKind::ShaderOracleOutsideItsCrate,
+        ));
+    }
+    if text.contains(SHADER_TESTS_CRATE) {
+        findings.push(finding(path, None, FindingKind::DependsOnShaderTests));
+    }
+    findings
+}
+
+/// True when the `default = [...]` list of a manifest names the given feature.
+fn default_features_enable(text: &str, feature: &str) -> bool {
     let mut list = String::new();
     let mut collecting = false;
     for line in text.lines() {
@@ -132,7 +176,7 @@ fn default_features_enable_probe(text: &str) -> bool {
             break;
         }
     }
-    list.contains(&format!("\"{PROBE_FEATURE}\""))
+    list.contains(&format!("\"{feature}\""))
 }
 
 fn check_name(path: &Path) -> Vec<Finding> {
@@ -771,6 +815,18 @@ impl fmt::Display for FindingKind {
             Self::ProbeShadersEnabled => write!(
                 f,
                 "probe-shaders enabled outside crates/emax-gpu's feature table, or in its default features"
+            ),
+            Self::ShaderOracleOutsideItsCrate => write!(
+                f,
+                "shader-oracle named outside crates/emax-shader-tests, where the test-only oracle lives"
+            ),
+            Self::ShaderOracleInDefaultFeatures => write!(
+                f,
+                "shader-oracle in the default features of crates/emax-shader-tests"
+            ),
+            Self::DependsOnShaderTests => write!(
+                f,
+                "depends on emax-shader-tests (test-only: no workspace crate may, ADR 0005)"
             ),
             Self::UnfilteredRunIgnored => write!(
                 f,
@@ -1587,6 +1643,65 @@ mod tests {
     fn unfiltered_run_ignored_outside_workflows_is_not_flagged() {
         let text = "cargo nextest run --run-ignored only\n";
         assert!(kinds("docs/notes.md", text.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn shader_oracle_outside_its_crate_is_a_finding() {
+        assert_eq!(
+            kinds(
+                "crates/emax-shader/Cargo.toml",
+                b"[features]\nshader-oracle = []\n"
+            ),
+            vec![FindingKind::ShaderOracleOutsideItsCrate]
+        );
+    }
+
+    #[test]
+    fn flags_shader_oracle_in_emax_shader_tests_default_features() {
+        assert_eq!(
+            kinds(
+                "crates/emax-shader-tests/Cargo.toml",
+                b"[features]\ndefault = [\n    \"shader-oracle\",\n]\n"
+            ),
+            vec![FindingKind::ShaderOracleInDefaultFeatures]
+        );
+    }
+
+    #[test]
+    fn allows_shader_oracle_definition_in_emax_shader_tests_outside_default() {
+        assert!(kinds(
+            "crates/emax-shader-tests/Cargo.toml",
+            b"[features]\ndefault = []\nshader-oracle = [\"windows/Win32_Graphics_Direct3D_Dxc\"]\n"
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn depending_on_emax_shader_tests_is_a_finding() {
+        assert_eq!(
+            kinds(
+                "crates/emax-gpu/Cargo.toml",
+                b"[dev-dependencies]\nemax-shader-tests = { path = \"../emax-shader-tests\" }\n"
+            ),
+            vec![FindingKind::DependsOnShaderTests]
+        );
+    }
+
+    #[test]
+    fn allows_emax_shader_tests_manifest_to_name_itself() {
+        assert!(
+            kinds(
+                "crates/emax-shader-tests/Cargo.toml",
+                b"[package]\nname = \"emax-shader-tests\"\n"
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn emax_shader_tests_name_outside_manifests_is_not_flagged() {
+        assert!(kinds("Cargo.lock", b"name = \"emax-shader-tests\"\n").is_empty());
+        assert!(kinds("docs/notes.md", b"emax-shader-tests holds the oracle\n").is_empty());
     }
 
     #[test]

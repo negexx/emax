@@ -117,6 +117,10 @@ fn rule_name(kind: &FindingKind) -> &'static str {
         FindingKind::LargeFile { .. } => "large-file",
         FindingKind::Symlink => "symlink",
         FindingKind::ProbeShadersEnabled => "probe-shaders",
+        FindingKind::ShaderOracleOutsideItsCrate | FindingKind::ShaderOracleInDefaultFeatures => {
+            "shader-oracle"
+        }
+        FindingKind::DependsOnShaderTests => "shader-tests-dependency",
         FindingKind::UnfilteredRunIgnored => "run-ignored",
     }
 }

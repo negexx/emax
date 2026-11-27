@@ -115,6 +115,15 @@ jobs:
         shell: pwsh
         run: cargo xtask gen-isa --check
 
+      # ADR 0005: the HLSL oracle and the dxil.dll validator are test-only, behind the
+      # `shader-oracle` feature of crates/emax-shader-tests. This step follows the cache
+      # restore and `fetch-sdks` above, which put the pinned DXC in target/sdks/; the general
+      # WARP test step runs before any SDK is fetched, so the oracle cannot run there.
+      - name: Shader oracle tests (WARP)
+        shell: pwsh
+        timeout-minutes: 20
+        run: cargo nextest run -p emax-shader-tests --features shader-oracle
+
       - name: Probes (WARP, CI gate)
         shell: pwsh
         timeout-minutes: 20

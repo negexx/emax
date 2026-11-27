@@ -1,0 +1,22 @@
+[package]
+name = "emax-shader-tests"
+description = "Test-only shader oracle and dxil.dll validation (ADR 0005)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+# Test-only: no workspace crate may depend on this crate, and it is never published.
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+# The HLSL oracle and the DXIL validator (ADR 0005). Off by default: DXC is a test tool,
+# never part of the shipping path, and `cargo xtask policy` fails if another manifest names it.
+shader-oracle = ["windows/Win32_Graphics_Direct3D_Dxc"]
+
+[dependencies]
+emax-gpu = { workspace = true }
+emax-shader = { workspace = true }
+windows = { workspace = true }
