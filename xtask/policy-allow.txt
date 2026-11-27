@@ -15,3 +15,8 @@ xtask/tests-data/sha256-vectors.txt	hex-run	reviewed: published SHA-256 test vec
 crates/emax-shader/src/generated/isa.rs	hex-run	reviewed: generated header records the pinned AMD ISA zip's SHA-256 (a public download's digest, per spec decision 6)
 crates/emax-shader/src/generated/isa.rs	hex-bytes	reviewed: generated AMD ISA identifier patterns and opcode values are hex-dword tables, not key material
 xtask/tests-data/isa-mini.xml	hex-run	reviewed: encoding identifier masks are binary bit patterns, which read as hex digits
+crates/emax-formats/src/texture/patterns.rs	hex-run	reviewed: Mesa tag and addrlib header SHA-256 pins in the generated file's header (public release file digests, not key material)
+crates/emax-formats/src/texture/patterns.rs	hex-bytes	reviewed: generated GFX10 swizzle bit masks from addrlib's public header, not key material
+tools/research/gen_gfx10_patterns.py	hex-run	reviewed: Mesa tag and addrlib header SHA-256 pins (public release file digests, not key material)
+docs/superpowers/specs/2026-11-27-emax-formats-design.md	hex-run	reviewed: Mesa addrlib header SHA-256 pin in the approved spec (public release file digest, not key material)
+docs/superpowers/plans/2026-11-27-formats-f2-detiling.md	hex-run	reviewed: source commit ids and Mesa addrlib header SHA-256 pins in the approved plan (public digests, not key material)
