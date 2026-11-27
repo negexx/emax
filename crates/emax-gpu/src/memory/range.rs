@@ -38,6 +38,7 @@ pub enum WindowKind {
 ///
 /// Implementations must be cheap and non-blocking, and must not call back into `emax-gpu`.
 /// `pinned` runs on the `emax-gpu-open` worker; `unpinned` runs on the completion thread.
+/// When a pinned range fails to open, `unpinned` runs on the `emax-gpu-open` worker instead.
 pub trait TitleMemory: Send + Sync {
     /// What backs `[va, va + len)` now, or `None` if it isn't one contiguous, committed,
     /// uniformly protected range. It returns a range only if the title will not decommit,

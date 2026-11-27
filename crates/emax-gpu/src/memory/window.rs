@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::Foundation::{E_POINTER, HANDLE};
@@ -30,6 +31,9 @@ pub const MAX_WINDOW_BYTES: u64 = 4_294_901_760;
 
 /// The allocation granularity every window base and length is aligned to.
 const GRANULARITY: u64 = 65_536;
+
+/// The name of the worker every window open runs on.
+const OPEN_THREAD_NAME: &str = "emax-gpu-open";
 
 /// Which window kinds a [`WindowTable`] may open. Part windows and section views are measured
 /// shapes: they stay off until their probes clear (ADR 0003, ADR 0005).
@@ -67,11 +71,12 @@ pub struct WindowId(pub u32);
 /// so nothing can tile-map into a heap opened from an address.
 pub(crate) struct InPlaceHeap {
     heap: ManuallyDrop<ID3D12Heap>,
-    view: Option<MEMORY_MAPPED_VIEW_ADDRESS>,
+    /// G1's own view of a section, kept as a plain address so the heap can cross threads.
+    view: Option<usize>,
 }
 
 impl InPlaceHeap {
-    fn new(heap: ID3D12Heap, view: Option<MEMORY_MAPPED_VIEW_ADDRESS>) -> Self {
+    fn new(heap: ID3D12Heap, view: Option<usize>) -> Self {
         Self {
             heap: ManuallyDrop::new(heap),
             view,
@@ -91,7 +96,11 @@ impl Drop for InPlaceHeap {
         if let Some(view) = self.view.take() {
             // SAFETY: `view` was mapped by `WindowTable::open` and is unmapped only here, after
             // the heap over it is released.
-            let _ = unsafe { UnmapViewOfFile(view) };
+            let _ = unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: view as *mut c_void,
+                })
+            };
         }
     }
 }
@@ -140,9 +149,17 @@ impl Drop for Window {
     }
 }
 
+/// A range an open has claimed while its heap is being opened, so overlaps and the window
+/// count see it before the window exists.
+struct Reserved {
+    va: u64,
+    len: u64,
+}
+
 #[derive(Default)]
 struct State {
     windows: HashMap<WindowId, Window>,
+    reserved: Vec<Reserved>,
     next: u32,
 }
 
@@ -158,40 +175,60 @@ impl State {
     }
 }
 
-/// The open in-place windows over one device, and the [`TitleMemory`] they pin.
-pub struct WindowTable {
+/// What the table and its `emax-gpu-open` worker share: everything an open needs, without the
+/// table itself.
+struct Shared {
     device: ID3D12Device,
     memory: Arc<dyn TitleMemory>,
     policy: WindowPolicy,
     state: Mutex<State>,
 }
 
-impl WindowTable {
-    pub fn new(dev: &GpuDevice, memory: Arc<dyn TitleMemory>, policy: WindowPolicy) -> Self {
-        Self {
-            device: dev.device.clone(),
-            memory,
-            policy,
-            state: Mutex::new(State::default()),
-        }
+impl Shared {
+    /// Opens one window over `[va, va + len)` and returns its id.
+    ///
+    /// The range is reserved under the state lock, the lock is dropped while `describe`,
+    /// `pinned` and the heap open run, and the finished window (or the cleared reservation) is
+    /// written back under the lock. `translate`, `buffer` and `take` never wait for an open.
+    fn open_blocking(&self, va: u64, len: u64) -> Result<WindowId, GpuError> {
+        validate(va, len)?;
+        self.reserve(va, len)?;
+        let result = self.open_reserved(va, len);
+        self.release_reservation(va);
+        result
     }
 
-    /// Opens one window over `[va, va + len)` and returns its id.
-    pub fn open(&self, va: u64, len: u64) -> Result<WindowId, GpuError> {
-        validate(va, len)?;
-
+    /// Claims `[va, va + len)` against overlaps and the window count. Dropping the lock after
+    /// this is what keeps the table serving while the heap is opened.
+    fn reserve(&self, va: u64, len: u64) -> Result<(), GpuError> {
         let mut state = self.lock();
-        if let Some(open) = state
+        let overlapping = state
             .windows
             .values()
-            .find(|window| overlaps(window.range.va, window.range.len, va, len))
-        {
-            return Err(GpuError::WindowOverlap { va: open.range.va });
+            .map(|window| (window.range.va, window.range.len))
+            .chain(
+                state
+                    .reserved
+                    .iter()
+                    .map(|reserved| (reserved.va, reserved.len)),
+            )
+            .find(|(open_va, open_len)| overlaps(*open_va, *open_len, va, len));
+        if let Some((open_va, _)) = overlapping {
+            return Err(GpuError::WindowOverlap { va: open_va });
         }
-        if state.windows.len() >= MAX_WINDOWS {
+        if state.windows.len() + state.reserved.len() >= MAX_WINDOWS {
             return Err(GpuError::TooManyWindows);
         }
+        state.reserved.push(Reserved { va, len });
+        Ok(())
+    }
 
+    /// Clears the claim `reserve` made, on success and on every failure path alike.
+    fn release_reservation(&self, va: u64) {
+        self.lock().reserved.retain(|reserved| reserved.va != va);
+    }
+
+    fn open_reserved(&self, va: u64, len: u64) -> Result<WindowId, GpuError> {
         let range = self.memory.describe(va, len).ok_or(GpuError::BadRange {
             va,
             len,
@@ -217,47 +254,13 @@ impl WindowTable {
             }
         };
 
+        let mut state = self.lock();
         let id = state.next_id();
         state.windows.insert(
             id,
             Window::new(heap, buffer, range, Arc::clone(&self.memory)),
         );
         Ok(id)
-    }
-
-    /// Where `[va, va + len)` lands in a window's GPU address space, or `None` if it is not
-    /// wholly inside one window.
-    pub fn translate(&self, va: u64, len: u64) -> Option<u64> {
-        if len == 0 {
-            return None;
-        }
-        let end = va.checked_add(len)?;
-        let state = self.lock();
-        state.windows.values().find_map(|window| {
-            let window_end = window.range.va.checked_add(window.range.len)?;
-            (va >= window.range.va && end <= window_end)
-                .then(|| window.gpu_va.checked_add(va - window.range.va))
-                .flatten()
-        })
-    }
-
-    /// The buffer placed over the window's whole heap, if the window is still open.
-    pub fn buffer(&self, id: WindowId) -> Option<ID3D12Resource> {
-        self.lock()
-            .windows
-            .get(&id)
-            .map(|window| window.buffer().clone())
-    }
-
-    /// Removes a window from the table so it can be retired; Task 6 hands it to `Retirement`.
-    pub(crate) fn take(&self, id: WindowId) -> Option<Window> {
-        self.lock().windows.remove(&id)
-    }
-
-    /// Closes a window now. Until Task 6 wires `Retirement`, this drops it without waiting for
-    /// fences; callers must not close a window whose work a queue may still use.
-    pub fn close(&self, id: WindowId) {
-        drop(self.take(id));
     }
 
     fn open_window(&self, range: &TitleRange) -> Result<(InPlaceHeap, ID3D12Resource), GpuError> {
@@ -316,7 +319,7 @@ impl WindowTable {
                         .OpenExistingHeapFromAddress1(view.Value.cast_const(), range.len as usize)
                 };
                 match opened {
-                    Ok(heap) => InPlaceHeap::new(heap, Some(view)),
+                    Ok(heap) => InPlaceHeap::new(heap, Some(view.Value as usize)),
                     Err(err) => {
                         // SAFETY: `view` was mapped above and no heap was opened over it; this is
                         // its only unmap.
@@ -378,6 +381,186 @@ impl WindowTable {
             Ok(state) => state,
             Err(poisoned) => poisoned.into_inner(),
         }
+    }
+}
+
+/// The open in-place windows over one device, and the [`TitleMemory`] they pin.
+pub struct WindowTable {
+    shared: Arc<Shared>,
+    opener: Mutex<Option<Opener>>,
+}
+
+impl WindowTable {
+    pub fn new(dev: &GpuDevice, memory: Arc<dyn TitleMemory>, policy: WindowPolicy) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                device: dev.device.clone(),
+                memory,
+                policy,
+                state: Mutex::new(State::default()),
+            }),
+            opener: Mutex::new(None),
+        }
+    }
+
+    /// Opens one window over `[va, va + len)` and returns its id. The blocking form of
+    /// [`WindowTable::open_async`], for tests and boot.
+    pub fn open(&self, va: u64, len: u64) -> Result<WindowId, GpuError> {
+        self.open_async(va, len).wait()
+    }
+
+    /// Starts opening one window over `[va, va + len)` on the `emax-gpu-open` worker and
+    /// returns a ticket for its result. The worker is started lazily and joined on drop.
+    pub fn open_async(&self, va: u64, len: u64) -> Ticket {
+        let (reply, result) = mpsc::channel();
+        let mut opener = self.lock_opener();
+        if opener.is_none() {
+            *opener = self.start_opener().ok();
+        }
+        let job = Job { va, len, reply };
+        let unsent = match opener.as_ref() {
+            Some(opener) => opener.send(job),
+            None => Err(job),
+        };
+        if let Err(job) = unsent {
+            // A worker that cannot start or has died fails its open; it is never a silent no-op.
+            let _ = job.reply.send(OpenDone {
+                result: Err(GpuError::SpineThread(OPEN_THREAD_NAME)),
+                thread: None,
+            });
+        }
+        Ticket { reply: result }
+    }
+
+    /// Where `[va, va + len)` lands in a window's GPU address space, or `None` if it is not
+    /// wholly inside one window.
+    pub fn translate(&self, va: u64, len: u64) -> Option<u64> {
+        if len == 0 {
+            return None;
+        }
+        let end = va.checked_add(len)?;
+        let state = self.shared.lock();
+        state.windows.values().find_map(|window| {
+            let window_end = window.range.va.checked_add(window.range.len)?;
+            (va >= window.range.va && end <= window_end)
+                .then(|| window.gpu_va.checked_add(va - window.range.va))
+                .flatten()
+        })
+    }
+
+    /// The buffer placed over the window's whole heap, if the window is still open.
+    pub fn buffer(&self, id: WindowId) -> Option<ID3D12Resource> {
+        self.shared
+            .lock()
+            .windows
+            .get(&id)
+            .map(|window| window.buffer().clone())
+    }
+
+    /// Removes a window from the table so it can be retired; Task 6 hands it to `Retirement`.
+    pub(crate) fn take(&self, id: WindowId) -> Option<Window> {
+        self.shared.lock().windows.remove(&id)
+    }
+
+    /// Closes a window now. Until Task 6 wires `Retirement`, this drops it without waiting for
+    /// fences; callers must not close a window whose work a queue may still use.
+    pub fn close(&self, id: WindowId) {
+        drop(self.take(id));
+    }
+
+    fn start_opener(&self) -> std::io::Result<Opener> {
+        let (jobs, work) = mpsc::channel();
+        let shared = Arc::clone(&self.shared);
+        let thread = std::thread::Builder::new()
+            .name(OPEN_THREAD_NAME.to_owned())
+            .spawn(move || run_opener(shared, work))?;
+        Ok(Opener {
+            jobs: Some(jobs),
+            thread: Some(thread),
+        })
+    }
+
+    fn lock_opener(&self) -> MutexGuard<'_, Option<Opener>> {
+        match self.opener.lock() {
+            Ok(opener) => opener,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+}
+
+/// One open waiting on the worker.
+struct Job {
+    va: u64,
+    len: u64,
+    reply: mpsc::Sender<OpenDone>,
+}
+
+struct OpenDone {
+    result: Result<WindowId, GpuError>,
+    thread: Option<String>,
+}
+
+/// The `emax-gpu-open` thread and the queue feeding it. Dropping it drains the queue, closes
+/// it and joins the thread.
+struct Opener {
+    jobs: Option<mpsc::Sender<Job>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Opener {
+    fn send(&self, job: Job) -> Result<(), Job> {
+        match &self.jobs {
+            Some(jobs) => jobs.send(job).map_err(|error| error.0),
+            None => Err(job),
+        }
+    }
+}
+
+impl Drop for Opener {
+    fn drop(&mut self) {
+        // Closing the queue first lets the worker finish what it holds and exit; the join then
+        // cannot wait for a job nobody will send.
+        self.jobs.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn run_opener(shared: Arc<Shared>, work: mpsc::Receiver<Job>) {
+    let thread = std::thread::current().name().map(str::to_owned);
+    while let Ok(job) = work.recv() {
+        let result = shared.open_blocking(job.va, job.len);
+        let _ = job.reply.send(OpenDone {
+            result,
+            thread: thread.clone(),
+        });
+    }
+}
+
+/// A window open in flight on the `emax-gpu-open` worker.
+pub struct Ticket {
+    reply: mpsc::Receiver<OpenDone>,
+}
+
+impl Ticket {
+    /// Waits for the open's result.
+    pub fn wait(self) -> Result<WindowId, GpuError> {
+        self.receive().result
+    }
+
+    /// Test hook: the result together with the name of the thread that ran the open.
+    #[doc(hidden)]
+    pub fn wait_with_thread_name(self) -> (Result<WindowId, GpuError>, Option<String>) {
+        let done = self.receive();
+        (done.result, done.thread)
+    }
+
+    fn receive(self) -> OpenDone {
+        self.reply.recv().unwrap_or(OpenDone {
+            result: Err(GpuError::SpineThread(OPEN_THREAD_NAME)),
+            thread: None,
+        })
     }
 }
 

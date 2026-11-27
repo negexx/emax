@@ -13,7 +13,7 @@ use windows::Win32::System::Memory::{
 };
 use windows::core::PCWSTR;
 
-use super::{Backing, RawHandle, TitleMemory, TitleRange};
+use super::{Backing, RawHandle, Stride, TitleMemory, TitleRange};
 use crate::error::GpuError;
 
 /// A `pinned` or `unpinned` call, in the order it happened, with the range's `va`.
@@ -44,6 +44,8 @@ struct SectionAllocation {
 #[derive(Default)]
 struct State {
     whole: Vec<WholeAllocation>,
+    /// Windows of strides the test adopted; the `Stride`s own the memory and free it.
+    adopted: Vec<WholeAllocation>,
     parts: Vec<PartAllocation>,
     sections: Vec<SectionAllocation>,
     events: Vec<(Event, u64)>,
@@ -77,6 +79,15 @@ impl TestTitleMemory {
         let base = virtual_alloc(len)?;
         self.lock().whole.push(WholeAllocation { base, len });
         Ok(base)
+    }
+
+    /// Reports a stride's window as a whole allocation without owning it: the [`Stride`] frees
+    /// the memory, this double only describes it.
+    pub fn adopt_stride(&self, stride: &Stride) {
+        self.lock().adopted.push(WholeAllocation {
+            base: stride.base,
+            len: stride.window_bytes,
+        });
     }
 
     /// A private allocation of `total` bytes with the designated part at `part_offset`;
@@ -199,6 +210,7 @@ impl TitleMemory for TestTitleMemory {
         let found = state
             .whole
             .iter()
+            .chain(state.adopted.iter())
             .find(|allocation| contains(allocation.base, allocation.len, va, end))
             .map(|allocation| {
                 if va == allocation.base && len == allocation.len {
