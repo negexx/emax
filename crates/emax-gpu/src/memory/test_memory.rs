@@ -48,6 +48,8 @@ struct State {
     sections: Vec<SectionAllocation>,
     events: Vec<(Event, u64)>,
     pinned: HashSet<u64>,
+    /// A backing the next successful `describe` reports instead of what it found.
+    lie: Option<Backing>,
 }
 
 /// Real title memory for tests. Every allocation is freed on drop, which also asserts in
@@ -171,6 +173,13 @@ impl TestTitleMemory {
         self.lock().events.clone()
     }
 
+    /// Makes the next successful `describe` report `backing` instead of what it found, so a
+    /// test can drive the failure path of an open call that refuses the reported kind.
+    #[doc(hidden)]
+    pub fn lie_next(&self, backing: Backing) {
+        self.lock().lie = Some(backing);
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         match self.state.lock() {
             Ok(state) => state,
@@ -185,43 +194,38 @@ impl TitleMemory for TestTitleMemory {
             return None;
         }
         let end = va.checked_add(len)?;
-        let state = self.lock();
+        let mut state = self.lock();
 
-        if let Some(allocation) = state
+        let found = state
             .whole
             .iter()
             .find(|allocation| contains(allocation.base, allocation.len, va, end))
-        {
-            let backing = if va == allocation.base && len == allocation.len {
-                Backing::WholeAllocation
-            } else {
-                Backing::PrivatePart
-            };
-            return Some(TitleRange { va, len, backing });
-        }
-
-        if state
-            .parts
-            .iter()
-            .any(|part| contains(part.base + part.offset, part.len, va, end))
-        {
-            return Some(TitleRange {
-                va,
-                len,
-                backing: Backing::PrivatePart,
-            });
-        }
-
-        state.sections.iter().find_map(|section| {
-            contains(section.view, section.len, va, end).then(|| TitleRange {
-                va,
-                len,
-                backing: Backing::SectionView {
-                    section: RawHandle(section.section),
-                    offset: va - section.view,
-                },
+            .map(|allocation| {
+                if va == allocation.base && len == allocation.len {
+                    Backing::WholeAllocation
+                } else {
+                    Backing::PrivatePart
+                }
             })
-        })
+            .or_else(|| {
+                state
+                    .parts
+                    .iter()
+                    .any(|part| contains(part.base + part.offset, part.len, va, end))
+                    .then_some(Backing::PrivatePart)
+            })
+            .or_else(|| {
+                state.sections.iter().find_map(|section| {
+                    contains(section.view, section.len, va, end).then(|| Backing::SectionView {
+                        section: RawHandle(section.section),
+                        offset: va - section.view,
+                    })
+                })
+            });
+
+        let real = found?;
+        let backing = state.lie.take().unwrap_or(real);
+        Some(TitleRange { va, len, backing })
     }
 
     fn pinned(&self, range: &TitleRange) {

@@ -2,11 +2,13 @@
 //! slice A2's range registry implements.
 
 mod range;
+mod window;
 
 #[cfg(feature = "test-memory")]
 mod test_memory;
 
 pub use range::{Backing, RawHandle, TitleMemory, TitleRange, WindowKind};
+pub use window::{MAX_WINDOW_BYTES, MAX_WINDOWS, WindowId, WindowPolicy, WindowTable};
 
 #[cfg(feature = "test-memory")]
 #[doc(hidden)]
