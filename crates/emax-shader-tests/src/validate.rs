@@ -137,22 +137,7 @@ unsafe impl Send for Validator {}
 impl Validator {
     /// Loads `path`'s validator. `path` must be absolute.
     fn load(path: &Path) -> Result<Self, String> {
-        if !path.is_absolute() {
-            return Err(format!("{} is not an absolute path", path.display()));
-        }
-        suppress_error_dialogs();
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        // SAFETY: `wide` is a NUL-terminated wide string that outlives the call; the path is
-        // absolute, as `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR` requires, and no file handle is
-        // passed (it must be null).
-        let module: HMODULE = unsafe {
-            LoadLibraryExW(
-                PCWSTR(wide.as_ptr()),
-                None,
-                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
-            )
-        }
-        .map_err(|error| format!("cannot load {}: {error}", path.display()))?;
+        let module = load_dll(path)?;
         // SAFETY: `module` is a live module handle (never freed) and the name is a
         // NUL-terminated byte string.
         let create = unsafe { GetProcAddress(module, PCSTR(c"DxcCreateInstance".as_ptr().cast())) }
@@ -241,6 +226,18 @@ pub fn validate(container: &[u8]) -> Result<(), String> {
 
 /// The `dxil.dll` the `dxc` pin in `xtask/sdk-pins.txt` names.
 fn pinned_dxil() -> Result<PathBuf, String> {
+    let path = pinned_bin_dir()?.join("dxil.dll");
+    if !path.is_file() {
+        return Err(format!(
+            "{} is missing; run `cargo xtask fetch-sdks`",
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
+/// The directory `cargo xtask fetch-sdks` unpacks the pinned DXC into, by absolute path.
+pub(crate) fn pinned_bin_dir() -> Result<PathBuf, String> {
     let root = workspace_root()?;
     let pins = root.join("xtask/sdk-pins.txt");
     let text = std::fs::read_to_string(&pins)
@@ -254,17 +251,37 @@ fn pinned_dxil() -> Result<PathBuf, String> {
                 .flatten()
         })
         .ok_or_else(|| format!("{} has no dxc pin", pins.display()))?;
-    let path = root
+    let dir = root
         .join("target/sdks")
         .join(format!("dxc-{version}"))
-        .join("bin/x64/dxil.dll");
-    if !path.is_file() {
+        .join("bin/x64");
+    if !dir.is_dir() {
         return Err(format!(
             "{} is missing; run `cargo xtask fetch-sdks`",
-            path.display()
+            dir.display()
         ));
     }
-    Ok(path)
+    Ok(dir)
+}
+
+/// Loads `path` by absolute path with the pinned-load rules described in the module docs.
+pub(crate) fn load_dll(path: &Path) -> Result<HMODULE, String> {
+    if !path.is_absolute() {
+        return Err(format!("{} is not an absolute path", path.display()));
+    }
+    suppress_error_dialogs();
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: `wide` is a NUL-terminated wide string that outlives the call; the path is
+    // absolute, as `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR` requires, and no file handle is passed
+    // (it must be null).
+    unsafe {
+        LoadLibraryExW(
+            PCWSTR(wide.as_ptr()),
+            None,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    }
+    .map_err(|error| format!("cannot load {}: {error}", path.display()))
 }
 
 /// The workspace root, two directories above this crate's manifest.

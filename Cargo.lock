@@ -104,6 +104,7 @@ dependencies = [
 name = "emax-shader-tests"
 version = "0.0.0"
 dependencies = [
+ "emax-core",
  "emax-gpu",
  "emax-shader",
  "windows",

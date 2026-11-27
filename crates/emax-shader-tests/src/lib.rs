@@ -2,9 +2,14 @@
 //!
 //! Nothing here ships. No workspace crate depends on this crate, and the DXC-backed oracle
 //! lives behind the `shader-oracle` feature (ADR 0005). The `validate` module holds the
-//! `dxil.dll` validator; task 10 fills in the independent oracle and the differential harness.
+//! `dxil.dll` validator; `oracle` is the independently written HLSL oracle and `harness` is the
+//! WARP differential harness that runs both paths.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[cfg(feature = "shader-oracle")]
+pub mod harness;
+#[cfg(feature = "shader-oracle")]
+pub mod oracle;
 #[cfg(feature = "shader-oracle")]
 pub mod validate;
 
