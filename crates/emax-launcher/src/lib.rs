@@ -1,8 +1,9 @@
-//! Launcher library: `inspect` walks a title folder and describes its PE images.
+//! Launcher library: `inspect` walks a title folder and describes its PE images; `run` boots one through `emax-host`.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod cli;
 pub mod inspect;
 pub mod report;
+pub mod run;
 #[cfg(test)]
 mod test_support;

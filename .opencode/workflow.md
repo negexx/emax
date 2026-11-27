@@ -29,7 +29,7 @@ Never put secrets in a query. If ctx7 hits a quota error, tell the user; don't s
 
 ## The one checkpoint that leaves opencode
 
-Run all tasks through without stopping for outside review. After the last task is approved and the done gate is green, launch the `branch-reviewer` subagent (base: `main`). On REQUEST_CHANGES, launch an `implementer` with its findings, then a fresh `branch-reviewer`, until it approves. Then stop and tell the user to run the whole-branch Opus review in Claude Code before any PR, and hand over the branch-reviewer's final report, including its "closest look" list. The Opus review reads the whole branch itself and decides whether a further, specialised Opus review is needed.
+Run all tasks through without stopping for outside review. After the last task is approved and the done gate is green, launch the `branch-reviewer` subagent (base: `origin/main`, not local `main`, which can trail the PR base). On REQUEST_CHANGES, launch an `implementer` with its findings, then a fresh `branch-reviewer`, until it approves. Then stop and tell the user to run the whole-branch Opus review in Claude Code before any PR, and hand over the branch-reviewer's final report, including its "closest look" list. The Opus review reads the whole branch itself and decides whether a further, specialised Opus review is needed.
 
 To make that review effective, every task report you give the user lists: tasks that needed more than one review round, and tasks that added `unsafe`, assembly or runtime-written machine code.
 

@@ -1,0 +1,400 @@
+use std::error::Error;
+use std::fmt;
+use std::path::Path;
+
+use emax_pe::PeError;
+
+/// Why loading an image failed. Each variant names the step and the resource it failed on; `code` fields are Win32
+/// error codes, taken from the failing call.
+#[derive(Debug)]
+pub enum LoaderError {
+    /// The image file could not be read (`path` is the path as given to `boot`; `source` is the I/O error).
+    Read {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
+    /// The image is not a PE this loader accepts, or the image contradicts its own headers.
+    Parse(PeError),
+    /// A reservation or commit of `size` bytes at `base` failed (`base` is 0 when the address was left to Windows).
+    Reserve { base: u64, size: u32, code: i32 },
+    /// The image's preferred base is unusable — taken, unaligned, or in the kernel half — and the image has no
+    /// relocations to move it with.
+    PreferredBaseUnavailable { base: u64 },
+    /// A base relocation of a type other than `ABSOLUTE` or `DIR64`. Nothing of the image has been written.
+    UnsupportedRelocation { rva: u32, kind: u8 },
+    /// Setting the protection of the section at `rva` failed.
+    Protect { rva: u32, code: i32 },
+    /// Giving the title its static TLS slot through the carrier DLL failed.
+    Carrier(CarrierError),
+    /// Binding the import table failed.
+    Bind(BindError),
+}
+
+/// Why installing the TLS carrier failed. The carrier is written into the scratch directory and loaded with
+/// `LoadLibraryExW`; nothing else about it can fail, because the title's own TLS directory is `emax-pe`'s to validate.
+#[derive(Debug)]
+pub enum CarrierError {
+    /// Creating the scratch directory or writing the carrier DLL into it failed.
+    Write(std::io::Error),
+    /// `LoadLibraryExW` on the carrier failed (`code` is that call's Win32 error).
+    Load(i32),
+    /// The carrier has no TLS index: the DLL that was written has no TLS directory or no index slot, or Windows
+    /// loaded it without assigning a slot and left the writer's sentinel in the slot.
+    NoIndex,
+}
+
+/// Why binding failed. A missing passthrough DLL is not one of these: it binds a reported stub instead.
+#[derive(Debug)]
+pub enum BindError {
+    /// The import or delay-import table does not parse.
+    ImportTable(PeError),
+    /// Naming the PC's System32 directory failed while resolving a system DLL, so `dll` could not even be looked for
+    /// there (`code` is that call's Win32 error). A missing DLL or symbol is not this: it binds a reported stub, so
+    /// this is the one passthrough failure no stub can paper over.
+    SystemDll { dll: String, code: i32 },
+    /// Reserving or protecting the thunk page failed (`code` is the Win32 error). Never a size limit: the page is
+    /// sized from the thunks it must hold.
+    ThunkPage(i32),
+    /// The thunk set is so large that its byte span (or that span rounded up to the allocation granularity) is not a
+    /// representable size. A sizing failure, never an allocation that failed: the allocation is never attempted.
+    ThunkSetTooLarge { thunks: usize },
+    /// An import address table slot at `rva` is outside the mapped image — including RVA 0, which a delay descriptor
+    /// with `rvaIAT == 0` reports and which a range check alone would accept.
+    IatOutOfRange { rva: u32 },
+}
+
+impl fmt::Display for LoaderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            // Both variants whose source is repeated here: the host prints a single line on stderr, so the read or
+            // parse detail has to be in it.
+            //
+            // `Read` names only the image's file name: the host's one line is what a user sees, and the A1 spec keeps
+            // paths in messages relative. The full path stays in the value for callers. A path with no file name (a
+            // drive root, `..`) has no directory components to hide, so it is shown as given rather than omitted.
+            Self::Read { path, source } => {
+                let named = path.file_name().unwrap_or(path.as_os_str());
+                write!(f, "cannot read {}: {source}", Path::new(named).display())
+            }
+            Self::Parse(error) => write!(f, "cannot parse the image: {error}"),
+            Self::Reserve { base, size, code } => {
+                if *base == 0 {
+                    write!(f, "cannot reserve {size:#x} bytes (Win32 error {code})")
+                } else {
+                    write!(
+                        f,
+                        "cannot reserve {size:#x} bytes at {base:#x} (Win32 error {code})"
+                    )
+                }
+            }
+            Self::PreferredBaseUnavailable { base } => write!(
+                f,
+                "preferred base {base:#x} is unusable and the image has no relocations"
+            ),
+            Self::UnsupportedRelocation { rva, kind } => {
+                write!(f, "relocation type {kind} at RVA {rva:#x} is not supported")
+            }
+            Self::Protect { rva, code } => write!(
+                f,
+                "cannot set the protection of the section at RVA {rva:#x} (Win32 error {code})"
+            ),
+            Self::Carrier(error) => write!(f, "cannot install the TLS carrier: {error}"),
+            Self::Bind(error) => write!(f, "cannot bind the imports: {error}"),
+        }
+    }
+}
+
+impl fmt::Display for BindError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ImportTable(error) => write!(f, "cannot list the import table: {error}"),
+            Self::SystemDll { dll, code } => write!(
+                f,
+                "cannot name the System32 directory to look for {dll} (Win32 error {code})"
+            ),
+            Self::ThunkPage(code) => {
+                write!(f, "cannot build the thunk page (Win32 error {code})")
+            }
+            Self::ThunkSetTooLarge { thunks } => write!(
+                f,
+                "{thunks} thunks cannot be sized: their span is not a representable length"
+            ),
+            Self::IatOutOfRange { rva } => {
+                write!(
+                    f,
+                    "an import address table slot at RVA {rva:#x} is outside the image"
+                )
+            }
+        }
+    }
+}
+
+impl fmt::Display for CarrierError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Write(error) => write!(f, "cannot write the carrier DLL: {error}"),
+            Self::Load(code) => write!(f, "cannot load the carrier DLL (Win32 error {code})"),
+            Self::NoIndex => f.write_str("the loaded carrier DLL has no TLS index"),
+        }
+    }
+}
+
+impl Error for LoaderError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Read { source, .. } => Some(source),
+            Self::Parse(error) => Some(error),
+            Self::Carrier(error) => Some(error),
+            Self::Bind(error) => Some(error),
+            Self::Reserve { .. }
+            | Self::PreferredBaseUnavailable { .. }
+            | Self::UnsupportedRelocation { .. }
+            | Self::Protect { .. } => None,
+        }
+    }
+}
+
+impl Error for BindError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::ImportTable(error) => Some(error),
+            Self::SystemDll { .. }
+            | Self::ThunkPage(_)
+            | Self::ThunkSetTooLarge { .. }
+            | Self::IatOutOfRange { .. } => None,
+        }
+    }
+}
+
+impl Error for CarrierError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Write(error) => Some(error),
+            Self::Load(_) | Self::NoIndex => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn truncated() -> PeError {
+        PeError::Truncated {
+            what: "headers",
+            offset: 0,
+        }
+    }
+
+    #[test]
+    fn only_an_inner_error_variant_wraps_a_source() {
+        assert!(LoaderError::Parse(truncated()).source().is_some());
+        assert!(
+            LoaderError::Read {
+                path: std::path::PathBuf::from("basic.exe"),
+                source: std::io::Error::other("no such file"),
+            }
+            .source()
+            .is_some(),
+            "a failed read keeps the I/O detail"
+        );
+        assert!(
+            LoaderError::Bind(BindError::ImportTable(truncated()))
+                .source()
+                .is_some()
+        );
+        assert!(
+            LoaderError::Carrier(CarrierError::Write(std::io::Error::other("disk full")))
+                .source()
+                .is_some(),
+            "a carrier write failure keeps the I/O detail"
+        );
+        assert!(
+            CarrierError::Write(std::io::Error::other("disk full"))
+                .source()
+                .is_some()
+        );
+        assert!(
+            BindError::ImportTable(truncated()).source().is_some(),
+            "the import-table failure keeps the parse detail"
+        );
+        assert!(
+            BindError::ThunkPage(8).source().is_none(),
+            "a Win32 code is not an inner error"
+        );
+        assert!(
+            CarrierError::Load(126).source().is_none(),
+            "a Win32 code is not an inner error"
+        );
+        assert!(CarrierError::NoIndex.source().is_none());
+        assert!(BindError::IatOutOfRange { rva: 0 }.source().is_none());
+        assert!(
+            BindError::ThunkSetTooLarge { thunks: 1 << 60 }
+                .source()
+                .is_none()
+        );
+        assert!(
+            BindError::SystemDll {
+                dll: "xaudio2_9.dll".to_owned(),
+                code: 2,
+            }
+            .source()
+            .is_none()
+        );
+        for error in [
+            LoaderError::Reserve {
+                base: 0x1_4000_0000,
+                size: 0x1000,
+                code: 5,
+            },
+            LoaderError::PreferredBaseUnavailable {
+                base: 0x1_4000_0000,
+            },
+            LoaderError::UnsupportedRelocation {
+                rva: 0x1010,
+                kind: 3,
+            },
+            LoaderError::Protect {
+                rva: 0x1000,
+                code: 5,
+            },
+        ] {
+            assert!(error.source().is_none(), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn display_names_the_failing_resource_and_its_code() {
+        assert_eq!(
+            LoaderError::Parse(truncated()).to_string(),
+            format!("cannot parse the image: {}", truncated())
+        );
+        let anywhere = LoaderError::Reserve {
+            base: 0,
+            size: 0x1000,
+            code: 487,
+        };
+        assert!(anywhere.to_string().contains("487"), "{anywhere}");
+        assert!(!anywhere.to_string().contains(" at "), "{anywhere}");
+        let at_base = LoaderError::Reserve {
+            base: 0x1_4000_0000,
+            size: 0x1000,
+            code: 487,
+        };
+        assert!(at_base.to_string().contains("0x140000000"), "{at_base}");
+        let unavailable = LoaderError::PreferredBaseUnavailable {
+            base: 0x1_4000_0000,
+        };
+        assert!(unavailable.to_string().contains("0x140000000"));
+        let unsupported = LoaderError::UnsupportedRelocation {
+            rva: 0x1010,
+            kind: 3,
+        };
+        assert!(unsupported.to_string().contains("0x1010"), "{unsupported}");
+        assert!(unsupported.to_string().contains('3'), "{unsupported}");
+        let protect = LoaderError::Protect {
+            rva: 0x1000,
+            code: 5,
+        };
+        assert!(protect.to_string().contains("0x1000"), "{protect}");
+        assert!(protect.to_string().contains('5'), "{protect}");
+    }
+
+    #[test]
+    fn a_read_error_names_only_the_images_file_name() {
+        let full = std::path::PathBuf::from(r"C:\games\title\basic.exe");
+        let error = LoaderError::Read {
+            path: full.clone(),
+            source: std::io::Error::other("no such file"),
+        };
+
+        let message = error.to_string();
+        assert!(message.contains("basic.exe"), "{message}");
+        assert!(
+            !message.contains("games"),
+            "the message names the image, not where the user keeps it: {message}"
+        );
+        assert!(!message.contains(r"C:\"), "{message}");
+        assert!(
+            message.contains("no such file"),
+            "the read detail stays in the one line: {message}"
+        );
+        assert!(
+            matches!(&error, LoaderError::Read { path, .. } if *path == full),
+            "the value keeps the full path for callers: {error:?}"
+        );
+    }
+
+    #[test]
+    fn a_read_error_for_a_path_with_no_file_name_shows_the_path() {
+        // `C:\` is absolute, so the host's own argument check accepts it as `--image`, but a root has no file name.
+        // It also has no directory components below it, so showing the path as given hides nothing; the alternative
+        // would be a message that names no resource at all.
+        let root = LoaderError::Read {
+            path: std::path::PathBuf::from(r"C:\"),
+            source: std::io::Error::other("access denied"),
+        };
+        let message = root.to_string();
+        assert!(message.contains(r"C:\"), "{message}");
+        assert!(message.contains("access denied"), "{message}");
+
+        // A directory path does have a last component, and only that component is shown — never its parents.
+        let directory = LoaderError::Read {
+            path: std::path::PathBuf::from(r"C:\games\title"),
+            source: std::io::Error::other("access denied"),
+        };
+        let message = directory.to_string();
+        assert!(message.contains("title"), "{message}");
+        assert!(!message.contains("games"), "{message}");
+    }
+
+    #[test]
+    fn bind_errors_name_the_failing_resource() {
+        let table = BindError::ImportTable(truncated());
+        assert!(table.to_string().contains("headers"), "{table}");
+        let dll = BindError::SystemDll {
+            dll: "xaudio2_9.dll".to_owned(),
+            code: 126,
+        };
+        assert!(dll.to_string().contains("xaudio2_9.dll"), "{dll}");
+        assert!(dll.to_string().contains("126"), "{dll}");
+        assert!(
+            dll.to_string().contains("System32"),
+            "the message says what failed (naming System32), not that the DLL is missing: {dll}"
+        );
+        assert!(
+            !dll.to_string().starts_with("cannot load"),
+            "a missing DLL is a reported stub, so this message must not read as a load failure: {dll}"
+        );
+        let page = BindError::ThunkPage(8);
+        assert!(page.to_string().contains('8'), "{page}");
+        assert!(
+            !page.to_string().contains("thunks cannot be sized"),
+            "{page}"
+        );
+        let oversized = BindError::ThunkSetTooLarge { thunks: 1 << 60 };
+        assert!(
+            oversized.to_string().contains("too large")
+                || oversized.to_string().contains("cannot be sized"),
+            "{oversized}"
+        );
+        let slot = BindError::IatOutOfRange { rva: 0 };
+        assert!(slot.to_string().contains("0x0"), "{slot}");
+        let wrapped = LoaderError::Bind(slot);
+        assert!(wrapped.to_string().contains("0x0"), "{wrapped}");
+    }
+
+    #[test]
+    fn carrier_errors_name_the_failing_resource() {
+        let write = CarrierError::Write(std::io::Error::other("disk full"));
+        assert!(write.to_string().contains("disk full"), "{write}");
+        let load = CarrierError::Load(126);
+        assert!(load.to_string().contains("126"), "{load}");
+        assert!(load.to_string().contains("carrier"), "{load}");
+        let no_index = CarrierError::NoIndex;
+        assert!(no_index.to_string().contains("TLS index"), "{no_index}");
+        let wrapped = LoaderError::Carrier(load);
+        assert!(wrapped.to_string().contains("carrier"), "{wrapped}");
+        assert!(wrapped.to_string().contains("126"), "{wrapped}");
+    }
+}
