@@ -24,7 +24,7 @@
 // EXPRESS OR IMPLIED.
 
 use super::layout::{Desc, Dimension, Layout, PipeConfig, Swizzle};
-use super::patterns::CONFIGS;
+use super::patterns::{CONFIGS, PatternKey, pattern as generated_pattern};
 use crate::error::{TextureError, Unsupported};
 
 fn desc(w: u32, h: u32, mips: u32, bpe: u32, swizzle: Swizzle) -> Desc {
@@ -621,6 +621,161 @@ fn assert_block_grid(layout: &Layout, depth: u32, mode: u32, element_bytes: u32,
             == count,
         "mode {mode} {element_bytes} bank {bank:#x}: not every element slot is used"
     );
+}
+
+/// The address bits whose pattern mask names the first z-coordinate bit
+/// above a block `1 << block_log2` deep, straight from the generated table.
+fn above_z_basis(key: PatternKey, block_log2: u32) -> u32 {
+    let bits = generated_pattern(key).unwrap();
+    let mut term = 0;
+    for (address_bit, &mask) in bits.iter().enumerate() {
+        if (mask >> (32 + block_log2)) & 1 != 0 {
+            term |= 1 << address_bit;
+        }
+    }
+    term
+}
+
+fn xor_key(mode: u32, thick: bool, element_log2: u8) -> PatternKey {
+    PatternKey {
+        mode,
+        thick,
+        element_log2,
+        pipes_log2: PipeConfig::SERIES_X.pipes_log2,
+        packers_log2: PipeConfig::SERIES_X.packers_log2,
+    }
+}
+
+/// Below-block z is 0 for every thin row, so a 2D array slice or a thin 3D
+/// depth slice reaches the above-block z table through the block
+/// coordinate; a thick layout does it per depth slab. Dropping that term
+/// gives the first slice's addresses to every later one.
+#[test]
+fn array_slices_and_volume_depth_reach_the_above_z_term() {
+    // 2D array of SW_64KB_R_X, 1-byte elements.
+    let array = Layout::new(&Desc {
+        dimension: Dimension::Tex2d,
+        width: 256,
+        height: 256,
+        depth: 2,
+        mips: 1,
+        element_bytes: 1,
+        block: 1,
+        samples: 1,
+        swizzle: Swizzle::SW_64KB_R_X,
+        pipe: PipeConfig::SERIES_X,
+        pipe_bank_xor: 0,
+    })
+    .unwrap();
+    let expected = above_z_basis(xor_key(27, false, 0), 0);
+    assert_eq!(expected, 0x800, "SW_64KB_R_X above-block z bit 0");
+    assert_eq!(
+        array.offset(0, 0, 0, 1).unwrap() - array.slice_size,
+        u64::from(expected),
+        "2D array slice 1"
+    );
+
+    // Thin 3D SW_64KB_Z_X, 1-byte elements.
+    let volume = Layout::new(&Desc {
+        dimension: Dimension::Tex3d,
+        width: 256,
+        height: 256,
+        depth: 2,
+        mips: 1,
+        element_bytes: 1,
+        block: 1,
+        samples: 1,
+        swizzle: Swizzle::SW_64KB_Z_X,
+        pipe: PipeConfig::SERIES_X,
+        pipe_bank_xor: 0,
+    })
+    .unwrap();
+    let expected = above_z_basis(xor_key(24, false, 0), 0);
+    assert_eq!(expected, 0x400, "SW_64KB_Z_X above-block z bit 0");
+    assert_eq!(
+        volume.offset(0, 0, 0, 1).unwrap() - volume.slice_size,
+        u64::from(expected),
+        "thin 3D depth slice 1"
+    );
+
+    // Thick SW_4KB_S_X, 1-byte elements: a 16-slice block, so depth 16 is
+    // the second slab's first slice.
+    let thick = Layout::new(&Desc {
+        dimension: Dimension::Tex3d,
+        width: 16,
+        height: 16,
+        depth: 32,
+        mips: 1,
+        element_bytes: 1,
+        block: 1,
+        samples: 1,
+        swizzle: Swizzle::SW_4KB_S_X,
+        pipe: PipeConfig::SERIES_X,
+        pipe_bank_xor: 0,
+    })
+    .unwrap();
+    assert_eq!(thick.block, [16, 16, 16]);
+    let expected = above_z_basis(xor_key(21, true, 0), 4);
+    assert_eq!(expected, 0x800, "SW_4KB_S_X above-block z bit 0");
+    assert_eq!(
+        thick.offset(0, 0, 0, 16).unwrap() - thick.slice_size,
+        u64::from(expected),
+        "thick second slab's first slice"
+    );
+}
+
+/// A subresource range must follow the same above-block z term as
+/// `offset`, at both ends: a 2D XOR array, a thin 3D XOR volume and a thick
+/// XOR volume with more than one depth slab.
+#[test]
+fn xor_slice_ranges_are_tight() {
+    let array = Layout::new(&Desc {
+        dimension: Dimension::Tex2d,
+        width: 300,
+        height: 200,
+        depth: 4,
+        mips: 1,
+        element_bytes: 1,
+        block: 1,
+        samples: 1,
+        swizzle: Swizzle::SW_64KB_R_X,
+        pipe: PipeConfig::SERIES_X,
+        pipe_bank_xor: 0,
+    })
+    .unwrap();
+    assert_ranges_are_tight(&array);
+
+    let volume = Layout::new(&Desc {
+        dimension: Dimension::Tex3d,
+        width: 300,
+        height: 200,
+        depth: 4,
+        mips: 1,
+        element_bytes: 1,
+        block: 1,
+        samples: 1,
+        swizzle: Swizzle::SW_64KB_Z_X,
+        pipe: PipeConfig::SERIES_X,
+        pipe_bank_xor: 0,
+    })
+    .unwrap();
+    assert_ranges_are_tight(&volume);
+
+    let thick = Layout::new(&Desc {
+        dimension: Dimension::Tex3d,
+        width: 64,
+        height: 32,
+        depth: 32,
+        mips: 1,
+        element_bytes: 1,
+        block: 1,
+        samples: 1,
+        swizzle: Swizzle::SW_4KB_S_X,
+        pipe: PipeConfig::SERIES_X,
+        pipe_bank_xor: 0,
+    })
+    .unwrap();
+    assert_ranges_are_tight(&thick);
 }
 
 /// The pipe-bank XOR stays inside its block: for `SW_64KB_R_X` under Series

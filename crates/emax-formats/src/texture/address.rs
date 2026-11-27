@@ -235,6 +235,9 @@ impl Layout {
 
     /// Byte offset of element (`x`, `y`) of mip `mip` in array slice or
     /// depth slice `z`.
+    ///
+    /// The subresource is checked before MSAA, so a missing mip or slice is
+    /// `NoSuchSubresource` even for a layout this crate does not address.
     pub fn offset(&self, mip: u32, x: u32, y: u32, z: u32) -> Result<u64, TextureError> {
         let m = self
             .mips
@@ -256,13 +259,13 @@ impl Layout {
         if x >= m.width || y >= m.height {
             return Err(TextureError::OutsideMip { mip, x, y, z });
         }
-        let (slice, inner_z) = self.split(z);
+        let (slice, _) = self.split(z);
         let base = u64::from(slice) * self.slice_size + m.offset;
         if self.desc.swizzle == Swizzle::LINEAR {
             let row = u64::from(y) * u64::from(m.pitch) + u64::from(x);
             return Ok(base + row * u64::from(self.desc.element_bytes));
         }
-        let (row_base, row_term) = self.row_part(m, y, inner_z);
+        let (row_base, row_term) = self.row_part(m, y, z);
         let (column_base, column_term) = self.column_part(m, x);
         Ok(base
             + row_base
@@ -270,8 +273,10 @@ impl Layout {
             + u64::from(row_term ^ column_term ^ self.desc.pipe_bank_xor))
     }
 
-    /// The additive block base and the in-block XOR term of a row (and, for
-    /// a thick layout, the depth inside the block).
+    /// The additive block base and the in-block XOR term of a row. `z` is
+    /// the full array-slice or depth coordinate: for a thick layout its
+    /// depth slab selects the above-block z term, so it must not be reduced
+    /// to the depth inside the block first.
     pub(crate) fn row_part(&self, m: &Mip, y: u32, z: u32) -> (u64, u32) {
         if self.desc.swizzle == Swizzle::LINEAR || !self.addressable() {
             return (0, 0);
@@ -309,6 +314,9 @@ impl Layout {
 
     /// The byte range that holds every element of one subresource: mip `mip`
     /// of array slice `slice` (3D: the whole mip, `slice` 0).
+    ///
+    /// The subresource is checked before MSAA, so a missing mip or slice is
+    /// `NoSuchSubresource` even for a layout this crate does not address.
     pub fn subresource_range(&self, mip: u32, slice: u32) -> Result<Range<u64>, TextureError> {
         let m = self
             .mips
@@ -355,29 +363,36 @@ impl Layout {
         let x1 = tail_x + m.width - 1;
         let y0 = tail_y;
         let y1 = tail_y + m.height - 1;
-        let (lowest_outer, highest_outer, high_z_block, low_z_end, high_z_end) = if self.thick {
-            // Each slab holds the mip in `block[2]` depth slices.
-            let last = (m.depth - 1) / bd;
-            (
-                m.offset,
-                m.offset + u64::from(last) * self.slice_size,
-                last,
-                m.depth.min(bd) - 1,
-                (m.depth - 1) % bd,
-            )
-        } else if self.desc.dimension == Dimension::Tex3d {
-            // Thin 3D: every depth slice holds its own chain.
-            (
-                m.offset,
-                m.offset + u64::from(m.depth - 1) * self.slice_size,
-                0,
-                0,
-                0,
-            )
-        } else {
-            let outer = m.offset + u64::from(slice) * self.slice_size;
-            (outer, outer, 0, 0, 0)
-        };
+        let (lowest_outer, highest_outer, low_z_block, high_z_block, low_z_end, high_z_end) =
+            if self.thick {
+                // Each slab holds the mip in `block[2]` depth slices; the
+                // slab is the above-block z coordinate.
+                let last = (m.depth - 1) / bd;
+                (
+                    m.offset,
+                    m.offset + u64::from(last) * self.slice_size,
+                    0,
+                    last,
+                    m.depth.min(bd) - 1,
+                    (m.depth - 1) % bd,
+                )
+            } else if self.desc.dimension == Dimension::Tex3d {
+                // Thin 3D: every depth slice holds its own chain, and the
+                // depth slice itself is the above-block z coordinate.
+                (
+                    m.offset,
+                    m.offset + u64::from(m.depth - 1) * self.slice_size,
+                    0,
+                    m.depth - 1,
+                    0,
+                    0,
+                )
+            } else {
+                // 2D array: the array slice is both the outer base and the
+                // above-block z coordinate.
+                let outer = m.offset + u64::from(slice) * self.slice_size;
+                (outer, outer, slice, slice, 0, 0)
+            };
         let per_row = m.pitch / bw;
         let block_base = |bx: u32, by: u32| {
             (u64::from(bx) + u64::from(by) * u64::from(per_row)) * self.alignment
@@ -392,7 +407,7 @@ impl Layout {
             z: (0, low_z_end),
             bx: bx0,
             by: by0,
-            z_block: 0,
+            z_block: low_z_block,
         };
         let high = ExtremeBlock {
             x: (if bx0 == bx1 { x0 % bw } else { 0 }, x1 % bw),
