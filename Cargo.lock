@@ -60,6 +60,9 @@ dependencies = [
 [[package]]
 name = "emax-formats"
 version = "0.0.0"
+dependencies = [
+ "zlib-rs",
+]
 
 [[package]]
 name = "emax-gpu"
@@ -724,6 +727,12 @@ checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
 [[package]]
 name = "xtask"
 version = "0.0.0"
+
+[[package]]
+name = "zlib-rs"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
 
 [[package]]
 name = "zmij"

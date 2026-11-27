@@ -11,7 +11,7 @@ This file adapts `.claude/CLAUDE.md` for opencode sessions. Where the two differ
 Use the superpowers skills that `.claude/CLAUDE.md` names, through opencode's skill tool (their IDs may appear without the `superpowers:` prefix):
 - `subagent-driven-development` drives the plan. For its implementer role launch this project's `implementer` agent, and for its review roles launch a fresh `reviewer` agent; skip its model-selection advice. The checkpoints, done gate and never-list below still apply.
 - `test-driven-development` inside every task; `systematic-debugging` on any failure; `verification-before-completion` before any "done" claim.
-- Do **not** run `brainstorming` or `writing-plans` for slice A1: the design and plan are already approved. If a task cannot be done as written, stop and ask the user instead of re-planning.
+- Do **not** run `brainstorming` or `writing-plans` for a slice whose design and plan are already approved (the plan file names its spec). If a task cannot be done as written, stop and ask the user instead of re-planning.
 
 ## ctx7 (installed in opencode)
 

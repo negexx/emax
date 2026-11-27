@@ -28,7 +28,7 @@ emax runs an Xbox Series title's own x64 code natively on Windows. A launcher st
                                        ▼
                                  D3D12 (Agility SDK)
   emax-diag (tracing: Tracy layer, ring-buffer layer, frame log) is installed in both processes.
-  emax-formats (archives, zlib, BCPack w/ user-supplied tables, detiling) serves HLE and GPU.
+  emax-formats (zlib, BCPack w/ user-supplied tables, detiling, XMA2) serves HLE and GPU.
 ```
 
 ## Major modules
@@ -39,10 +39,10 @@ emax runs an Xbox Series title's own x64 code natively on Windows. A launcher st
 | diag | `crates/emax-diag` | `tracing` subscriber: Tracy layer, in-memory ring buffer dumped on crash, frame log, GPU timer plumbing |
 | pe | `crates/emax-pe` | PE/COFF parsing, no OS calls |
 | loader | `crates/emax-loader` | child process, mapping, import binding, TLS carrier, file hooks, overlay, AMD-only instruction fallback |
-| hle | `crates/emax-hle` | kernelx memory/threads, XGameRuntime passthrough, audio, D3D12.X front end, `PresentX`/pacing |
+| hle | `crates/emax-hle` | kernelx memory/threads, XGameRuntime passthrough, audio, DirectStorage-style request queues, D3D12.X front end, `PresentX`/pacing |
 | gpu | `crates/emax-gpu` | per-resource memory ownership, heap windows, VRAM pages, descriptors, submission threads, pipelines, capture/replay |
 | shader | `crates/emax-shader` | generated RDNA2 decoder, SSA, structuring, wave-region recognition, DXIL writer, HLSL oracle (tests only) |
-| formats | `crates/emax-formats` | archives, DirectStorage-style queues, zlib, BCPack, texture detiling |
+| formats | `crates/emax-formats` | console hardware data formats: zlib, BCPack, texture detiling, XMA2 |
 | title crates | `crates/emax-title-*` | per-title quirks only; small and visible |
 | launcher | `crates/emax-launcher` | CLI: run, `inspect`, `report.json` |
 | xtask | `xtask/` | `policy` (no game data), decoder/test-title codegen, replay runner |
