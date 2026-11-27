@@ -1,4 +1,4 @@
-//! Exact-length zlib and raw-deflate inflate over `zlib-rs`.
+//! Exact-length and streaming zlib and raw-deflate inflate over `zlib-rs`.
 
 use zlib_rs::{Inflate, InflateFlush, Status};
 
@@ -12,75 +12,146 @@ const MIN_CAPACITY: usize = 4096;
 /// produces fits. `Inflate::new` panics outside `8..=15`, so this is the only value passed.
 const WINDOW_BITS: u8 = 15;
 
+/// Which framing a deflate stream carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wrapping {
+    /// A zlib header and Adler-32 trailer.
+    Zlib,
+    /// A bare deflate stream.
+    Raw,
+}
+
+impl Wrapping {
+    fn expect_header(self) -> bool {
+        matches!(self, Self::Zlib)
+    }
+}
+
+/// The work one [`Inflater::feed`] call did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    /// Input bytes this call consumed.
+    pub consumed: usize,
+    /// Output bytes this call produced.
+    pub produced: usize,
+    /// The stream has reported its end; later `feed` calls do nothing.
+    pub finished: bool,
+}
+
+/// A streaming zlib or raw-deflate inflater, for callers that receive compressed input in
+/// chunks instead of holding the whole stream.
+pub struct Inflater {
+    inflate: Inflate,
+    finished: bool,
+}
+
+impl Inflater {
+    /// Start a new stream with the given framing.
+    pub fn new(wrapping: Wrapping) -> Self {
+        Self {
+            inflate: Inflate::new(wrapping.expect_header(), WINDOW_BITS),
+            finished: false,
+        }
+    }
+
+    /// Decompress as much of `input` into `out` as both allow.
+    ///
+    /// With an empty `out` the call makes no progress and reports `finished: false` unless the
+    /// stream already ended, so a caller can retry with space instead of spinning. Once
+    /// `finished` is reported it stays reported and no further work is done.
+    pub fn feed(&mut self, input: &[u8], out: &mut [u8]) -> Result<Progress, InflateError> {
+        if self.finished {
+            return Ok(Progress {
+                consumed: 0,
+                produced: 0,
+                finished: true,
+            });
+        }
+
+        if out.is_empty() {
+            return Ok(Progress {
+                consumed: 0,
+                produced: 0,
+                finished: false,
+            });
+        }
+
+        let consumed_before = self.inflate.total_in();
+        let produced_before = self.inflate.total_out();
+
+        let status = self
+            .inflate
+            .decompress(input, out, InflateFlush::NoFlush)
+            .map_err(|_| InflateError::Corrupt {
+                at: self.inflate.total_in(),
+            })?;
+
+        if status == Status::StreamEnd {
+            self.finished = true;
+        }
+
+        Ok(Progress {
+            consumed: (self.inflate.total_in() - consumed_before) as usize,
+            produced: (self.inflate.total_out() - produced_before) as usize,
+            finished: self.finished,
+        })
+    }
+}
+
 /// Inflate a zlib-wrapped stream that must decode to exactly `expected_len` bytes.
 ///
 /// The output buffer grows as data arrives, so a header that declares a huge length cannot
 /// force a matching allocation up front: the result is a [`InflateError::TooShort`] once the
 /// real stream ends.
 pub fn inflate_exact(stream: &[u8], expected_len: usize) -> Result<Vec<u8>, InflateError> {
-    inflate_to_exact(stream, expected_len, true)
+    inflate_to_exact(stream, expected_len, Wrapping::Zlib)
 }
 
 /// Inflate a raw-deflate stream (no zlib header) that must decode to exactly `expected_len`
 /// bytes.
 pub fn inflate_raw_exact(stream: &[u8], expected_len: usize) -> Result<Vec<u8>, InflateError> {
-    inflate_to_exact(stream, expected_len, false)
+    inflate_to_exact(stream, expected_len, Wrapping::Raw)
 }
 
 fn inflate_to_exact(
     stream: &[u8],
     expected_len: usize,
-    expect_header: bool,
+    wrapping: Wrapping,
 ) -> Result<Vec<u8>, InflateError> {
-    let mut inflate = Inflate::new(expect_header, WINDOW_BITS);
+    let mut inflater = Inflater::new(wrapping);
     let mut output = Vec::new();
     let mut capacity = 0;
+    let mut fed = 0;
 
     loop {
         if capacity == expected_len {
-            return probe_for_extra_output(&mut inflate, stream, output);
+            return probe_for_extra_output(&mut inflater, stream, fed, output);
         }
 
         capacity = next_capacity(capacity, expected_len, stream.len());
+        let produced = output.len();
         output.resize(capacity, 0);
 
-        // `total_in` never passes the input length: `zlib-rs` bounds its read pointer by the
-        // slice it was handed, so this index is always in range.
-        let produced = inflate.total_out() as usize;
-        let consumed = inflate.total_in() as usize;
-        let status = step(&mut inflate, &stream[consumed..], &mut output[produced..])?;
+        // `feed` consumes at most the input it was handed, so `fed` stays within `stream`.
+        let progress = inflater.feed(&stream[fed..], &mut output[produced..])?;
+        fed += progress.consumed;
+        output.truncate(produced + progress.produced);
 
-        match status {
-            Status::StreamEnd => return finish(&mut inflate, output, expected_len),
-            Status::Ok | Status::BufError => {
-                if (inflate.total_out() as usize) < capacity {
-                    // The decompressor stopped with room left in the buffer, so it has no
-                    // input left to make progress: the stream was cut short.
-                    return Err(InflateError::Truncated);
-                }
-            }
+        if progress.finished {
+            return finish(output, expected_len);
+        }
+
+        if output.len() < capacity {
+            // The decompressor stopped with room left in the buffer, so it has no input left
+            // to make progress: the stream was cut short.
+            return Err(InflateError::Truncated);
         }
     }
 }
 
-/// Decompress more of `input` into `output`, mapping `zlib-rs`'s error into the failing input
-/// offset.
-fn step(inflate: &mut Inflate, input: &[u8], output: &mut [u8]) -> Result<Status, InflateError> {
-    inflate
-        .decompress(input, output, InflateFlush::NoFlush)
-        .map_err(|_| InflateError::Corrupt {
-            at: inflate.total_in(),
-        })
-}
-
-fn finish(
-    inflate: &mut Inflate,
-    mut output: Vec<u8>,
-    expected_len: usize,
-) -> Result<Vec<u8>, InflateError> {
-    let produced = inflate.total_out() as usize;
+fn finish(output: Vec<u8>, expected_len: usize) -> Result<Vec<u8>, InflateError> {
+    let produced = output.len();
     if produced == expected_len {
-        output.truncate(produced);
         Ok(output)
     } else {
         Err(InflateError::TooShort {
@@ -93,25 +164,26 @@ fn finish(
 /// The output buffer is exactly `expected_len` bytes and has not ended the stream: one more
 /// byte of output means the stream is longer than declared.
 fn probe_for_extra_output(
-    inflate: &mut Inflate,
+    inflater: &mut Inflater,
     stream: &[u8],
+    fed: usize,
     output: Vec<u8>,
 ) -> Result<Vec<u8>, InflateError> {
     let expected = output.len();
-    let consumed = inflate.total_in() as usize;
     let mut probe = [0u8; 1];
 
-    let status = step(inflate, &stream[consumed..], &mut probe)?;
+    let progress = inflater.feed(&stream[fed..], &mut probe)?;
 
-    if inflate.total_out() as usize > expected {
+    if progress.produced > 0 {
         return Err(InflateError::TooLong { expected });
     }
 
-    match status {
-        Status::StreamEnd => Ok(output),
+    if progress.finished {
+        Ok(output)
+    } else {
         // Input remains but the inflater still needs more to make progress: `zlib-rs` only
         // reports this for a stream that has not ended, so the input was exhausted.
-        Status::Ok | Status::BufError => Err(InflateError::Truncated),
+        Err(InflateError::Truncated)
     }
 }
 
@@ -149,6 +221,14 @@ mod tests {
     /// Deterministic, highly compressible bytes: a 7-byte motif repeated.
     fn repeated_motif(len: usize) -> Vec<u8> {
         (0..len).map(|i| (i % 7) as u8).collect()
+    }
+
+    /// Deterministic random bits from a caller-owned xorshift seed, so a fuzz failure reproduces.
+    fn next_random(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
     }
 
     fn zlib_stream(data: &[u8], level: i32) -> Vec<u8> {
@@ -283,6 +363,172 @@ mod tests {
         assert_eq!(
             inflate_exact(&stream, data.len()),
             Err(InflateError::Corrupt { at: 2 })
+        );
+    }
+
+    #[test]
+    fn byte_at_a_time_streaming_matches_one_shot() {
+        let data = fixed_bytes(1 << 20);
+        let stream = zlib_stream(&data, 6);
+        let one_shot = inflate_exact(&stream, data.len()).expect("the stream is valid");
+
+        let mut inflater = Inflater::new(Wrapping::Zlib);
+        let mut decompressed = Vec::with_capacity(data.len());
+        let mut window = [0u8; 7];
+        let mut fed = 0;
+        let mut calls = 0;
+        let mut finished = false;
+        let bound = stream.len() + data.len() + 64;
+
+        while !finished {
+            let input = match stream.get(fed..=fed) {
+                Some(byte) => byte,
+                None => &[],
+            };
+            let progress = inflater
+                .feed(input, &mut window)
+                .expect("the stream is valid");
+            fed += progress.consumed;
+            decompressed.extend_from_slice(&window[..progress.produced]);
+            finished = progress.finished;
+
+            calls += 1;
+            assert!(calls <= bound, "no finish after {calls} feed calls");
+        }
+
+        assert_eq!(fed, stream.len(), "all input must be consumed");
+        assert_eq!(decompressed, one_shot);
+        assert_eq!(decompressed, data);
+    }
+
+    #[test]
+    fn streaming_reports_finished_exactly_once() {
+        let data = fixed_bytes(64 * 1024);
+        let stream = zlib_stream(&data, 6);
+        let mut inflater = Inflater::new(Wrapping::Zlib);
+        let mut output = vec![0u8; data.len() + 64];
+        let mut fed = 0;
+        let mut produced = 0;
+        let mut finished = None;
+        let mut calls = 0;
+        let bound = stream.len() + 64;
+
+        while finished.is_none() {
+            calls += 1;
+            assert!(calls <= bound, "no finish after {calls} feed calls");
+
+            let end = (fed + 4096).min(stream.len());
+            let progress = inflater
+                .feed(&stream[fed..end], &mut output[produced..])
+                .expect("the stream is valid");
+            fed += progress.consumed;
+            produced += progress.produced;
+
+            if progress.finished {
+                finished = Some((fed, produced));
+            } else if progress.consumed == 0 && progress.produced == 0 {
+                break;
+            }
+        }
+
+        // The call that first reports the end also drains the last of the input and output.
+        assert_eq!(finished, Some((stream.len(), data.len())));
+        assert_eq!(&output[..produced], &data[..]);
+
+        // `finished` never flips back: later calls do no work and still report it.
+        let done = Progress {
+            consumed: 0,
+            produced: 0,
+            finished: true,
+        };
+        assert_eq!(
+            inflater.feed(&stream[fed..], &mut output[produced..]),
+            Ok(done)
+        );
+        assert_eq!(inflater.feed(&stream, &mut output), Ok(done));
+    }
+
+    #[test]
+    fn random_damage_never_panics_or_hangs() {
+        const SIZE: usize = 64 * 1024;
+        const ITERATIONS: usize = 2000;
+
+        let data = fixed_bytes(SIZE);
+        let pristine = zlib_stream(&data, 6);
+        let mut state = 0x5eed_1234_9abc_def0u64;
+
+        for iteration in 0..ITERATIONS {
+            let mut damaged = pristine.clone();
+            let flips = 1 + (next_random(&mut state) % 8) as usize;
+            for _ in 0..flips {
+                let index = (next_random(&mut state) as usize) % damaged.len();
+                damaged[index] ^= 1u8 << (next_random(&mut state) % 8);
+            }
+
+            if let Ok(output) = inflate_exact(&damaged, SIZE) {
+                assert_eq!(
+                    output.len(),
+                    SIZE,
+                    "iteration {iteration} produced a bad length"
+                );
+            }
+
+            // The same damage through the streaming API must terminate: each drive may make at
+            // most `input + expected + 64` calls, and failing to finish fails this test.
+            let mut inflater = Inflater::new(Wrapping::Zlib);
+            let mut window = [0u8; 4096];
+            let mut fed = 0;
+            let mut produced = 0;
+            let mut calls = 0;
+            let bound = damaged.len() + SIZE + 64;
+
+            loop {
+                calls += 1;
+                assert!(
+                    calls <= bound,
+                    "iteration {iteration}: no progress after {calls} feed calls"
+                );
+
+                let progress = match inflater.feed(&damaged[fed..], &mut window) {
+                    Ok(progress) => progress,
+                    Err(_) => break,
+                };
+                fed += progress.consumed;
+                produced += progress.produced;
+
+                if progress.finished
+                    || (progress.consumed == 0 && progress.produced == 0)
+                    || produced > SIZE
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::print_stdout)]
+    fn throughput_is_reported() {
+        const SIZE: usize = 8 << 20;
+        const ITERATIONS: usize = 10;
+
+        let data = repeated_motif(SIZE);
+        let stream = zlib_stream(&data, 6);
+
+        let start = std::time::Instant::now();
+        let mut total = 0;
+        for _ in 0..ITERATIONS {
+            total += inflate_exact(&stream, SIZE)
+                .expect("the round-trip stream is valid")
+                .len();
+        }
+        let seconds = start.elapsed().as_secs_f64();
+
+        let mib_per_second = total as f64 / (1024.0 * 1024.0) / seconds;
+        let mb_per_second = total as f64 / 1_000_000.0 / seconds;
+        println!(
+            "inflate throughput: {mib_per_second:.1} MiB/s = {mb_per_second:.1} MB/s \
+             ({total} bytes in {seconds:.3} s, {ITERATIONS} iterations)"
         );
     }
 }
