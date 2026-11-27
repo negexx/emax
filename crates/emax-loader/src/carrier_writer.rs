@@ -6,22 +6,31 @@
 //!
 //! The carrier is a DLL that imports nothing and does nothing. It has one executable page and three data sections:
 //!
-//! - `.text`, read-execute: `mov eax, 1; ret`, named as `AddressOfEntryPoint`. The entry point is required, not
-//!   decoration: Windows writes a module's TLS index while running its DLL initialisation, and a DLL with no entry
-//!   point (`/NOENTRY`, `AddressOfEntryPoint` 0) is never initialised, so the index slot would stay unwritten. The
-//!   routine returns TRUE — the only result that lets a DLL load — and does nothing else;
+//! - `.text`, read-execute: `mov eax, 1; ret`, named as `AddressOfEntryPoint`. Windows *calls* it, and an entry point
+//!   returning 0 fails the load with `ERROR_DLL_INIT_FAILED` (1114) — reproduced — but the entry point does **not**
+//!   gate the TLS slot or the index write: patching `AddressOfEntryPoint` to 0 in this image still gets a slot and a
+//!   block holding the template, on the loading thread and on a fresh one. The routine is therefore optional for TLS;
+//!   it stays because a DLL that Windows can initialise is the ordinary shape and the hook is free;
 //! - `.rdata`, read-only: `IMAGE_TLS_DIRECTORY64`, a single null callback pointer, the relocation block, and an
 //!   **empty import directory** (one all-zero descriptor);
-//! - `.data`, read-write: the TLS index slot. It *must* be writable: Windows writes the assigned slot into it while
-//!   loading the module. Every DLL the linker produces keeps its `_tls_index` in the writable `.data` section for the
-//!   same reason, and a read-only slot leaves the loader with nowhere to store the index;
+//! - `.data`, read-write: the TLS index slot. It *must* be writable: marking it read-only makes `LoadLibraryExW` fail
+//!   outright with `ERROR_NOACCESS` (998), which is how the loader reports that it has nowhere to store the assigned
+//!   slot. Every DLL the linker produces keeps its `_tls_index` in the writable `.data` section for the same reason;
 //! - `.tls`, read-only: the template.
 //!
-//! The empty import directory is the least obvious required part. Measured on Windows 11 26100 x64: an image whose
-//! import directory is absent (RVA 0) gets **no TLS slot at all** — Windows leaves the index slot untouched and the
-//! next module loads into the slot that image would have taken — while the same image with a valid import-directory
-//! RVA and a single all-zero descriptor is assigned a slot and has its index written. The descriptor imports nothing;
-//! it only tells the loader the module has an import table to walk.
+//! The empty import directory is the one part that is genuinely required for the slot. Measured on Windows 11 x64
+//! (`10.0.26300.9974`): an image whose import directory is absent (RVA 0) gets **no TLS slot at all** — Windows
+//! leaves the index slot untouched and the next module loads into the slot that image would have taken — while the
+//! same image with a valid import-directory RVA and a single all-zero descriptor is assigned a slot and has its index
+//! written. The descriptor imports nothing; it only tells the loader the module has an import table to walk.
+//!
+//! ## Why the zero fill is folded into the template
+//!
+//! `SizeOfZeroFill` is written faithfully, but [`crate::tls::install`] passes 0 and folds the zeros into the template
+//! instead. This build sizes each thread's block from `template size + zero fill` but does not zero the tail, and does
+//! not even commit it: a carrier declaring a 64 KiB zero fill faults when that tail is read, while the folded
+//! equivalent (the same zeros inside the template) reads its whole block cleanly — verified at 64 KiB and 1 MiB. The
+//! writer still encodes whatever a caller gives it, so the parse-back test can hold it to the field's real meaning.
 //!
 //! The directory's four address fields are VAs at the carrier's own `ImageBase`, and the image is marked
 //! `DYNAMIC_BASE`, so Windows is free to load it somewhere else — relocation is the normal case for a DLL, not an
@@ -33,10 +42,9 @@
 //! The index slot starts at [`INDEX_UNASSIGNED`] and Windows overwrites it while loading the module; a slot that still
 //! holds the sentinel after the load is what [`crate::tls::install`] reports as [`crate::CarrierError::NoIndex`].
 //!
-//! `SizeOfZeroFill` is written faithfully, but [`crate::tls::install`] passes 0 and folds the zeros into the template
-//! instead: this build sizes each thread's block from `template size + zero fill` without zeroing the tail (see
-//! [`crate::tls::install`]). The writer still encodes whatever a caller gives it, so the parse-back test can hold it to
-//! the field's real meaning.
+//! A `/NOENTRY`-linked DLL loses its TLS index, but not because of `AddressOfEntryPoint`: a linker-built DLL with
+//! `DllMain` patched to entry 0 still gets its `_tls_index` written (reproduced). The `/NOENTRY` difference is some
+//! other property of that link and was not isolated here, so this writer claims nothing about it.
 
 /// `IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_LARGE_ADDRESS_AWARE | IMAGE_FILE_DLL`.
 const FILE_CHARACTERISTICS: u16 = 0x0002 | 0x0020 | 0x2000;
@@ -56,7 +64,7 @@ const SECTION_ALIGNMENT: u32 = 0x1000;
 const FILE_ALIGNMENT: u32 = 0x200;
 const SIZE_OF_HEADERS: u32 = 0x200;
 
-/// `.text`: `mov eax, 1; ret` — the entry point Windows calls, without which it never assigns the TLS index.
+/// `.text`: `mov eax, 1; ret` — the entry point Windows calls. Not required for the TLS slot; see [`write_entry_point`].
 const TEXT_RVA: u32 = 0x1000;
 const TEXT_RAW_OFFSET: u32 = SIZE_OF_HEADERS;
 const TEXT_LEN: u32 = FILE_ALIGNMENT;
@@ -71,7 +79,7 @@ const CALLBACKS_OFFSET: u32 = 0x040;
 const IMPORTS_OFFSET: u32 = 0x060;
 const RELOCS_OFFSET: u32 = 0x080;
 
-/// `.data`: the TLS index slot, which must be writable for the loader to fill it in.
+/// `.data`: the TLS index slot. Read-only here makes the load fail with `ERROR_NOACCESS` (998), so it must be writable.
 const DATA_RVA: u32 = 0x3000;
 const DATA_RAW_OFFSET: u32 = RDATA_RAW_OFFSET + RDATA_LEN;
 const DATA_LEN: u32 = FILE_ALIGNMENT;
@@ -145,8 +153,8 @@ pub fn write_carrier(template: &[u8], zero_fill: u32, alignment: u32) -> Vec<u8>
 ///
 /// This table imports nothing and is still required. Windows assigns a module's TLS slot only while walking an import
 /// table, so an image with no import directory (`RVA 0`) is loaded without a slot at all and its `AddressOfIndex` is
-/// never written. Measured on Windows 11 26100 x64: the same image without this descriptor leaves the index slot at
-/// its sentinel and the next loaded module takes the slot it would have had.
+/// never written. Measured on Windows 11 x64 (`10.0.26300.9974`): the same image without this descriptor leaves the
+/// index slot at its sentinel and the next loaded module takes the slot it would have had.
 fn write_imports(file: &mut [u8]) {
     // The descriptor is five zero words, which the fresh buffer already holds.
     let at = in_section(RDATA_RVA + IMPORTS_OFFSET, RDATA_RVA, RDATA_RAW_OFFSET);
@@ -158,11 +166,12 @@ fn write_imports(file: &mut [u8]) {
 
 /// The entry point Windows calls once while loading the carrier: `mov eax, 1; ret`, the smallest successful `DllMain`.
 ///
-/// The entry point is not optional decoration. Windows assigns a module's TLS index while running its DLL
-/// initialisation, and a DLL loaded with no entry point (`/NOENTRY`, `AddressOfEntryPoint` 0) is never initialised, so
-/// the index slot it was given would stay unwritten and the title would index the thread's TLS array with a value that
-/// belongs to no module. Measured on Windows 11 26100 x64: a linker-built DLL with `DllMain` and with `/NOENTRY`
-/// differ in exactly this, and only the first has its `_tls_index` filled in after `LoadLibraryExW`.
+/// Windows does call it, and an entry point that returns 0 fails the load with `ERROR_DLL_INIT_FAILED` (1114) —
+/// reproduced on Windows 11 x64 (`10.0.26300.9974`). The entry point does **not**, however, gate the TLS slot: patching
+/// `AddressOfEntryPoint` to 0 in this same image still gets a slot, its index written, and a block holding the template
+/// on both the loading thread and a fresh one. It is kept because a DLL Windows can initialise is the ordinary shape,
+/// and the hook is six bytes. `/NOENTRY`-linked DLLs do lose their index, but a linker-built DLL with `DllMain` patched
+/// to entry 0 keeps it — so `/NOENTRY` breaks the index for some other reason, not isolated here.
 fn write_entry_point(file: &mut [u8]) {
     // `mov eax, 1` returns TRUE, the only result that lets a DLL load; `ret` returns to the loader.
     let at = TEXT_RAW_OFFSET as usize;
@@ -188,10 +197,14 @@ fn write_headers(file: &mut [u8], size_of_image: usize, template_raw: usize) {
     put_u16(file, FILE_HEADER_AT + 18, FILE_CHARACTERISTICS);
 
     put_u16(file, OPTIONAL_AT, 0x020B);
+    // `SizeOfCode` counts the executable sections only: `.text`. `SizeOfInitializedData` below counts the rest.
+    // Windows does not validate either field, but a value that contradicts the section flags is the kind of thing a
+    // later reader would have to re-derive.
+    put_u32(file, OPTIONAL_AT + 4, TEXT_LEN);
     put_u32(
         file,
         OPTIONAL_AT + 8,
-        TEXT_LEN + RDATA_LEN + DATA_LEN + field(template_raw),
+        RDATA_LEN + DATA_LEN + field(template_raw),
     );
     put_u32(file, OPTIONAL_AT + 16, TEXT_RVA);
     put_u64(file, OPTIONAL_AT + 24, IMAGE_BASE);
@@ -397,7 +410,18 @@ mod tests {
         assert_eq!(
             image.headers().entry_rva,
             Rva(TEXT_RVA),
-            "Windows assigns the TLS index only while initialising a DLL, so the carrier needs an entry point"
+            "the carrier names its `mov eax, 1; ret` page as the entry point, so Windows can initialise it"
+        );
+        // `SizeOfCode` counts the executable section only. `Headers` does not expose it, so this reads it from the
+        // optional header directly: offset 4 of the PE32+ optional header, which starts at `OPTIONAL_AT`.
+        let size_of_code = u32::from_le_bytes(
+            bytes[OPTIONAL_AT + 4..OPTIONAL_AT + 8]
+                .try_into()
+                .expect("4 bytes"),
+        );
+        assert_eq!(
+            size_of_code, TEXT_LEN,
+            "`SizeOfCode` counts `.text` alone, not the data sections"
         );
         assert_eq!(
             image.data_directory(emax_pe::DirectoryIndex::Import),

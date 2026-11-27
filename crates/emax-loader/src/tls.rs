@@ -9,7 +9,7 @@
 //! The template is read from the **mapped** image, not the file, so a pointer inside it has already been moved by base
 //! relocation. The carrier takes the title's zero fill and alignment too, so every thread's block has the shape the
 //! title expects — with the zero fill folded into the template, because Windows sizes a thread's block from
-//! `template size + zero fill` but does not zero that tail on this build (see [`install`]).
+//! `template size + zero fill` but neither zeroes nor commits that tail on this build (see [`install`]).
 //!
 //! Rebase split, fixed here so `run` cannot double-rebase: [`install`] rebases the title's `index_va` by
 //! `image.base - image.preferred_base` itself, because only it knows the mapping's base. [`set_title_callbacks`] takes
@@ -53,11 +53,12 @@ pub type TlsCallback = unsafe extern "system" fn(*mut c_void, u32, *mut c_void);
 /// the title's `AddressOfIndex`.
 ///
 /// The template handed to the carrier is the title's template *followed by its zero fill*, and the carrier declares a
-/// zero fill of 0. That is deliberate: Windows sizes each thread's block from `template size + zero fill` but does not
-/// zero the tail (measured on Windows 11 26100 x64 — a linker-built DLL and a generated carrier both leave the tail
-/// holding whatever that heap block held). Folding the zeros into the template is what the linker itself does with
-/// initialised data, and it is the only way to guarantee that a thread's whole block is the title's template followed
-/// by zeros, not zeros that a previous allocation left there.
+/// zero fill of 0. That is deliberate: Windows sizes each thread's block from `template size + zero fill` but neither
+/// zeroes the tail nor commits it — a carrier that *declares* 64 KiB of zero fill faults when that tail is read, while
+/// the folded equivalent reads its whole block cleanly (verified at 64 KiB and 1 MiB on Windows 11 x64,
+/// `10.0.26300.9974`). Folding the zeros into the template is what the linker itself does with initialised data, and it
+/// is the only way to guarantee that a thread's whole block is the title's template followed by zeros a thread may
+/// touch.
 ///
 /// `None` when the title has no TLS directory. A title that has one must be usable: an index slot at VA 0, or one
 /// that does not lie inside the mapped image, is [`CarrierError::NoIndex`] — there is nowhere sound to write the
@@ -74,8 +75,16 @@ pub fn install(
     let Some(tls) = pe.tls().map_err(LoaderError::Parse)? else {
         return Ok(None);
     };
+    // The block each thread must get, as one span: the template and then its zero fill. `total_size` is the checked
+    // sum (a template plus a zero fill that overflows `u32` is a malformed directory).
+    let total = tls
+        .total_size()
+        .ok_or(LoaderError::Parse(PeError::Malformed {
+            what: "TLS template plus zero fill",
+            offset: tls.template_rva.0 as usize,
+        }))?;
     let mut template = mapped_template(image, tls.template_rva, tls.template_raw_size)?;
-    template.resize(template.len() + tls.zero_fill as usize, 0);
+    template.resize(total as usize, 0);
     let slot = index_slot(image, tls.index_va)?;
     let carrier =
         TlsCarrier::load(&template, 0, tls.alignment, scratch).map_err(LoaderError::Carrier)?;
@@ -91,6 +100,11 @@ impl TlsCarrier {
     ///
     /// The module is never freed: the process ends with the title, and freeing it would return the slot while threads
     /// still hold blocks allocated from it.
+    ///
+    /// The file name is fixed ([`CARRIER_FILE_NAME`]) and `scratch` is a directory the title's own account can write,
+    /// so a stale or planted file of that name sits where this writes. That is safe here because the write replaces it
+    /// before the load, and the path is absolute with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR`, so nothing else on the search
+    /// path can win. Task 6 owns the scratch directory's permissions.
     pub(crate) fn load(
         template: &[u8],
         zero_fill: u32,
@@ -436,6 +450,62 @@ mod tests {
         );
     }
 
+    /// The child test's full libtest name. `--exact` matches the module path, not the bare function, so the name is
+    /// spelled once here and by the selection in [`run_child`].
+    const NO_CALLBACKS_CHILD: &str = "tls::tests::no_callbacks_child_process";
+
+    /// Runs this test binary again with one ignored child test, capturing both streams.
+    fn run_child(name: &str) -> std::process::Output {
+        let exe = std::env::current_exe().expect("the test binary has a path");
+        std::process::Command::new(exe)
+            .args(["--exact", name, "--ignored", "--nocapture"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .expect("the child starts")
+    }
+
+    /// The child: calls the host callback with nothing registered, twice, and returns.
+    ///
+    /// It runs in its own process because `TITLE_CALLBACKS` is a process-wide `OnceLock`: once another test in the same
+    /// binary has set it, "nothing registered" cannot be reproduced. It cannot return from the callback without
+    /// reaching the line after it, so a run that reaches it proves the call was a silent no-op.
+    #[test]
+    #[ignore = "child of forward_tls_callback_returns_silently_before_any_callbacks_are_set: it needs a fresh process"]
+    fn no_callbacks_child_process() {
+        // SAFETY: as `forward_tls_callback`'s own: the loader's thread reasons, and a null module handle it never
+        // dereferences.
+        unsafe {
+            forward_tls_callback(
+                std::ptr::null_mut(),
+                DLL_THREAD_ATTACH,
+                std::ptr::null_mut(),
+            );
+            forward_tls_callback(
+                std::ptr::null_mut(),
+                DLL_THREAD_DETACH,
+                std::ptr::null_mut(),
+            );
+        }
+        eprintln!("the callback returned with nothing registered");
+    }
+
+    #[test]
+    fn forward_tls_callback_returns_silently_before_any_callbacks_are_set() {
+        let output = run_child(NO_CALLBACKS_CHILD);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "the callback returns without panicking when no callbacks are registered\nstderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("the callback returned with nothing registered"),
+            "the child reached the line after the call, so it was a no-op\nstderr:\n{stderr}"
+        );
+    }
+
     #[test]
     fn install_without_a_tls_directory_loads_no_carrier() {
         let scratch = scratch("absent");
@@ -504,6 +574,39 @@ mod tests {
         assert_eq!(
             tls.zero_fill, 0,
             "the zero fill is folded into the template, not declared: Windows sizes from the sum but does not zero it"
+        );
+    }
+
+    #[test]
+    fn install_rejects_a_template_and_zero_fill_that_cannot_be_sized() {
+        // `total_size` is the checked sum; a directory whose two fields overflow `u32` cannot describe a block, so it
+        // is a parse error rather than a wrap-around allocation. Nothing is loaded.
+        let scratch = scratch("overflow");
+        let mut bytes = image_with_tls(0x1_4000_0000);
+        // The TLS directory's zero-fill field is its ninth `u32`, at offset 32.
+        put(&mut bytes, DATA + 0x140 + 32, &u32::MAX.to_le_bytes());
+        let pe = PeImage::parse(&bytes).expect("the fixture still parses");
+        assert!(
+            pe.tls().expect("the directory parses").is_some(),
+            "`emax-pe` accepts the fields; their sum is the loader's to check"
+        );
+        let image = map(&pe, true).expect("the fixture maps");
+
+        let error = install(&pe, &image, &scratch).expect_err("an unsizable block is an error");
+
+        assert!(
+            matches!(
+                error,
+                LoaderError::Parse(PeError::Malformed {
+                    what: "TLS template plus zero fill",
+                    ..
+                })
+            ),
+            "{error:?}"
+        );
+        assert!(
+            !scratch.join(CARRIER_FILE_NAME).exists(),
+            "nothing is written when the block cannot be sized"
         );
     }
 
