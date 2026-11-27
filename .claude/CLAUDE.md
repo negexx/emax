@@ -49,7 +49,7 @@ crates/
   emax-hle       kernelx, XGameRuntime passthrough, XAudio2/Opus passthrough, D3D12.X front end
   emax-gpu       D3D12 backend: memory ownership, heaps, descriptors, submission, pipelines, replay
   emax-shader    RDNA2 decoder (generated from AMD ISA XML) → SSA → structured per-lane IR → DXIL
-  emax-formats   archives, zlib, BCPack (tables loaded from a user file), texture detiling
+  emax-formats   zlib/BCPack decompression (BCPack tables from a user file), texture detiling, XMA2
   emax-title-*   small per-title crates; the only place title-specific code may live
   emax-launcher  binary: launch, inspect, report.json
 xtask/           policy check, codegen, replay tooling
