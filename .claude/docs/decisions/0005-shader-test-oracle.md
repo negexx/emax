@@ -1,7 +1,7 @@
 # ADR 0005 — Test-only HLSL oracle and `dxil.dll` validation
 
-**Status:** Proposed — needs the user's acceptance before the rest of track C3 merges.
-**Date:** 2026-11-27
+**Status:** Accepted
+**Date:** 2026-11-27 (accepted 2026-11-27)
 
 ## Context
 
@@ -23,7 +23,7 @@ C3 still cannot be proved correct without two things it must not ship:
 The spec's builder-check decision 2 chose the shape: a test-only crate,
 `crates/emax-shader-tests`, `publish = false`, never a dependency of a shipping crate, owning the
 oracle and the validator behind a feature. This ADR records that decision and the policy and CI
-that enforce it, so the user can accept or reject it before Tasks 7–10 merge.
+that enforce it.
 
 ## Decision
 
@@ -113,7 +113,6 @@ that enforce it, so the user can accept or reject it before Tasks 7–10 merge.
 
 ## What this requires
 
-- The user accepts this ADR (Status becomes Accepted) before Tasks 7–10 merge.
 - `crates/emax-shader-tests` stays `publish = false`, test-only, and the only manifest that
   names `shader-oracle`; `cargo xtask policy` enforces all three.
 - Hosted CI keeps `cargo xtask fetch-sdks` followed by
