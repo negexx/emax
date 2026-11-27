@@ -85,8 +85,8 @@ impl TestTitleMemory {
     /// the memory, this double only describes it.
     pub fn adopt_stride(&self, stride: &Stride) {
         self.lock().adopted.push(WholeAllocation {
-            base: stride.base,
-            len: stride.window_bytes,
+            base: stride.base(),
+            len: stride.window_bytes(),
         });
     }
 

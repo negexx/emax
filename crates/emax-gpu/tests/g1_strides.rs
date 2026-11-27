@@ -264,21 +264,21 @@ fn strides_are_aligned_and_open_whole() {
     let strides = reserve_strides(2, TEST_WINDOW_BYTES).expect("two free strides");
     assert_eq!(strides.len(), 2);
     assert_eq!(
-        strides[0].base % STRIDE,
+        strides[0].base() % STRIDE,
         0,
         "a stride starts on a 4 GiB boundary"
     );
     assert!(
-        strides[0].base >= 16 << 30,
+        strides[0].base() >= 16 << 30,
         "strides start at 16 GiB or above"
     );
     assert_eq!(
-        strides[1].base,
-        strides[0].base + STRIDE,
+        strides[1].base(),
+        strides[0].base() + STRIDE,
         "strides are one 4 GiB stride apart"
     );
     for stride in &strides {
-        assert_eq!(stride.window_bytes, TEST_WINDOW_BYTES);
+        assert_eq!(stride.window_bytes(), TEST_WINDOW_BYTES);
     }
 
     let memory = Arc::new(TestTitleMemory::new());
@@ -288,11 +288,11 @@ fn strides_are_aligned_and_open_whole() {
     let table = WindowTable::new(&dev, memory.clone(), WindowPolicy::SHIPPING);
 
     let first = table
-        .open_async(strides[0].base, TEST_WINDOW_BYTES)
+        .open_async(strides[0].base(), TEST_WINDOW_BYTES)
         .wait()
         .expect("the first stride must open as a whole window");
     let second = table
-        .open_async(strides[1].base, TEST_WINDOW_BYTES)
+        .open_async(strides[1].base(), TEST_WINDOW_BYTES)
         .wait()
         .expect("the second stride must open as a whole window");
 
@@ -302,7 +302,7 @@ fn strides_are_aligned_and_open_whole() {
     let readback = gpu_copy(&dev, &buffer, COPY_OFFSET);
     assert_eq!(readback, pattern(), "the readback must hold the pattern");
     assert_eq!(
-        title_bytes(strides[1].base + COPY_OFFSET, COPY_BYTES),
+        title_bytes(strides[1].base() + COPY_OFFSET, COPY_BYTES),
         pattern(),
         "the stride's own memory must hold the pattern"
     );
