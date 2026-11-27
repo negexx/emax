@@ -96,6 +96,9 @@ version = "0.0.0"
 [[package]]
 name = "emax-shader"
 version = "0.0.0"
+dependencies = [
+ "insta",
+]
 
 [[package]]
 name = "encode_unicode"
