@@ -6,6 +6,7 @@ mod error;
 pub mod memory;
 pub mod ownership;
 pub mod probe;
+pub mod submit;
 
 pub use device::{AdapterInfo, GpuDevice, create_device, create_device_with_debug};
 pub use error::GpuError;
