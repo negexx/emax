@@ -40,6 +40,9 @@ type Outcome = Result<(ID3D12GraphicsCommandList, Allocator), GpuError>;
 pub struct Recorder {
     jobs: Mutex<Option<Sender<Request>>>,
     workers: Vec<JoinHandle<()>>,
+    /// The pools the workers take allocator and list pairs from. Kept here so a test can see a
+    /// pair return after a failed or panicking job.
+    pools: Arc<Pools>,
 }
 
 impl Recorder {
@@ -72,6 +75,7 @@ impl Recorder {
         Ok(Self {
             jobs: Mutex::new(Some(sender)),
             workers: handles,
+            pools,
         })
     }
 
@@ -93,6 +97,13 @@ impl Recorder {
                 outcome: OutcomeSlot::Failed(GpuError::SpineThread(THREAD_NAME)),
             }
         }
+    }
+
+    /// Test hook: how many allocator and list pairs wait in `kind`'s pool.
+    #[cfg(feature = "test-memory")]
+    #[doc(hidden)]
+    pub fn free_pairs(&self, kind: QueueKind) -> usize {
+        self.pools.for_kind(kind).free_len()
     }
 
     fn lock_jobs(&self) -> MutexGuard<'_, Option<Sender<Request>>> {
@@ -213,6 +224,10 @@ impl Pool {
         self.lock_free().push(pieces);
     }
 
+    fn free_len(&self) -> usize {
+        self.lock_free().len()
+    }
+
     fn create(&self) -> Result<Pieces, GpuError> {
         // SAFETY: the device is live and the list type is a plain value.
         let allocator: ID3D12CommandAllocator =
@@ -243,9 +258,10 @@ impl Pool {
 
 /// Resets a pair for reuse. Only called on a worker, for a pair no queue can still be using.
 fn reset(pieces: &Pieces) -> Result<(), GpuError> {
-    // SAFETY: the pair reaches the free list only when its `Allocator` drops, and the spine
-    // retires that through `Retirement` after every queue has passed the fence covering the
-    // pair's last list, so no command list recorded with this allocator is pending or executing.
+    // SAFETY: a pair is reset only after its `Allocator` has dropped, and the owner contract on
+    // `Allocator` is that whoever holds one drops it only once every queue has passed the fence
+    // covering its last list. So no command list recorded with this allocator is pending or
+    // executing when this runs.
     unsafe { pieces.allocator.Reset() }.map_err(|cause| {
         GpuError::Record(format!("resetting a command allocator failed: {cause}"))
     })?;
@@ -323,6 +339,7 @@ fn run(request: Request, pools: &Pools) {
                 "closing the command list failed: {cause}"
             ))),
         },
+        Ok(Err(GpuError::Record(message))) => Err(GpuError::Record(message)),
         Ok(Err(cause)) => Err(GpuError::Record(cause.to_string())),
         Err(payload) => {
             let message = panic_message(&*payload);

@@ -11,6 +11,7 @@ use emax_gpu::memory::{
     Event, STRIDE, TestTitleMemory, TitleMemory, TitleRange, WindowPolicy, WindowTable,
     reserve_strides,
 };
+use emax_gpu::submit::{Spine, SpineConfig};
 use emax_gpu::{GpuDevice, create_device};
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::{
@@ -37,6 +38,22 @@ const FENCE_WAIT_MS: u32 = 10_000;
 fn device() -> GpuDevice {
     create_device(TestAdapter::from_env().expect("EMAX_TEST_ADAPTER must be valid"))
         .expect("device creation must succeed")
+}
+
+/// Waits until the completion thread has dropped the window and run its `unpinned`.
+fn wait_for_unpinned(memory: &TestTitleMemory, va: u64) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !memory
+        .events()
+        .iter()
+        .any(|(event, at)| *event == Event::Unpinned && *at == va)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the window at {va:#x} must unpin"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 /// The copy check's pattern: byte `i` is `(i * 31 + 7) as u8`.
@@ -286,6 +303,7 @@ fn strides_are_aligned_and_open_whole() {
         memory.adopt_stride(stride);
     }
     let table = WindowTable::new(&dev, memory.clone(), WindowPolicy::SHIPPING);
+    let spine = Spine::new(&dev, SpineConfig::default()).expect("the spine must start");
 
     let first = table
         .open_async(strides[0].base(), TEST_WINDOW_BYTES)
@@ -307,8 +325,9 @@ fn strides_are_aligned_and_open_whole() {
         "the stride's own memory must hold the pattern"
     );
 
-    table.close(first);
-    table.close(second);
+    table.close(first, &spine);
+    table.close(second, &spine);
+    drop(spine);
     drop(table);
     let errors = dev
         .validation_errors()
@@ -334,6 +353,7 @@ fn open_async_never_runs_on_the_caller() {
         }),
         WindowPolicy::SHIPPING,
     );
+    let spine = Spine::new(&dev, SpineConfig::default()).expect("the spine must start");
 
     let ticket = table.open_async(va, MIB);
     entered_rx
@@ -355,13 +375,15 @@ fn open_async_never_runs_on_the_caller() {
         "the open must run on the emax-gpu-open worker"
     );
 
-    table.close(id);
+    table.close(id, &spine);
+    wait_for_unpinned(&memory, va);
     assert_eq!(
         memory.events(),
         vec![(Event::Pinned, va), (Event::Unpinned, va)],
         "the worker's open must pin and the close must unpin"
     );
 
+    drop(spine);
     drop(table);
     let errors = dev
         .validation_errors()

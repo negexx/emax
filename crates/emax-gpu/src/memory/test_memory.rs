@@ -81,6 +81,27 @@ impl TestTitleMemory {
         Ok(base)
     }
 
+    /// Frees a whole allocation made by [`TestTitleMemory::alloc_whole`]; returns whether it was
+    /// one of this double's allocations and no window was still pinning it.
+    ///
+    /// A heap opened over the range pins its pages, so the title can free them only after the
+    /// window's `unpinned` has run.
+    pub fn free_whole(&self, va: u64) -> bool {
+        let mut state = self.lock();
+        let Some(index) = state
+            .whole
+            .iter()
+            .position(|allocation| allocation.base == va)
+        else {
+            return false;
+        };
+        if state.pinned.contains(&va) {
+            return false;
+        }
+        let allocation = state.whole.remove(index);
+        free(allocation.base)
+    }
+
     /// Reports a stride's window as a whole allocation without owning it: the [`Stride`] frees
     /// the memory, this double only describes it.
     pub fn adopt_stride(&self, stride: &Stride) {
@@ -304,8 +325,8 @@ fn virtual_alloc(len: u64) -> Result<u64, GpuError> {
     Ok(base as usize as u64)
 }
 
-fn free(base: u64) {
+fn free(base: u64) -> bool {
     // SAFETY: `base` came from a successful `VirtualAlloc` of a whole allocation and is
     // released only here; `MEM_RELEASE` requires a size of 0.
-    let _ = unsafe { VirtualFree(base as usize as *mut c_void, 0, MEM_RELEASE) };
+    unsafe { VirtualFree(base as usize as *mut c_void, 0, MEM_RELEASE) }.is_ok()
 }

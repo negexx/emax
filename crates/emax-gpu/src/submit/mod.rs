@@ -1,31 +1,18 @@
 //! The submission spine: one command queue per queue kind with its own fence, the record
-//! workers that close command lists off the title's threads, and the title's own fences.
+//! workers that close command lists off the title's threads, the submit and completion threads,
+//! and the title's own fences.
 //!
-//! Task 6 builds the submit and completion threads on these pieces: a submission hands a
-//! [`Recorded`] list to a [`Queues`] queue and retires the allocator from
-//! [`record::Allocator`] only after every queue has passed the fence that covers it.
+//! A submission hands its [`Recorded`] lists to the queues and retires the allocators from the
+//! record workers' pools only after every queue has passed the fence that covers them.
 
-// The spine (G1 Task 6) is what constructs the queues, retires the allocators and waits on a
-// `Recorded`, so a build without `test-memory` has no caller for these pieces yet.
-#[cfg_attr(
-    not(feature = "test-memory"),
-    allow(
-        dead_code,
-        reason = "the spine (G1 Task 6) drives the queues and their fences"
-    )
-)]
+mod frames;
 mod queues;
-#[cfg_attr(
-    not(feature = "test-memory"),
-    allow(
-        dead_code,
-        reason = "the spine (G1 Task 6) waits on recordings and retires allocators"
-    )
-)]
 mod record;
+mod spine;
 
 pub use queues::TitleFence;
 pub use record::{Recorded, Recorder};
+pub use spine::{Item, Spine, SubmissionId, WATCHDOG};
 
 /// How many record workers a recorder starts when the profile does not say otherwise.
 const DEFAULT_RECORD_WORKERS: usize = 4;

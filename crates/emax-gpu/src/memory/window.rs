@@ -23,6 +23,7 @@ use windows::core::{Error, Interface};
 use super::{Backing, TitleMemory, TitleRange, WindowKind};
 use crate::device::GpuDevice;
 use crate::error::GpuError;
+use crate::submit::Spine;
 
 /// At most this many windows may be open at once: XCL's widest aperture.
 pub const MAX_WINDOWS: usize = 16;
@@ -70,7 +71,7 @@ pub struct WindowId(pub u32);
 /// It exposes no tile-mapping operation and has no constructor other than [`WindowTable::open`],
 /// so nothing can tile-map into a heap opened from an address.
 pub(crate) struct InPlaceHeap {
-    heap: ManuallyDrop<ID3D12Heap>,
+    heap: Option<ID3D12Heap>,
     /// G1's own view of a section, kept as a plain address so the heap can cross threads.
     view: Option<usize>,
 }
@@ -78,21 +79,23 @@ pub(crate) struct InPlaceHeap {
 impl InPlaceHeap {
     fn new(heap: ID3D12Heap, view: Option<usize>) -> Self {
         Self {
-            heap: ManuallyDrop::new(heap),
+            heap: Some(heap),
             view,
         }
     }
 
-    fn heap(&self) -> &ID3D12Heap {
-        &self.heap
+    fn heap(&self) -> Option<&ID3D12Heap> {
+        self.heap.as_ref()
     }
-}
 
-impl Drop for InPlaceHeap {
-    fn drop(&mut self) {
-        // The heap goes before G1's view: the view is what keeps a section's pages alive for it.
-        // SAFETY: `heap` is dropped exactly once, here, and nothing reads it afterwards.
-        unsafe { ManuallyDrop::drop(&mut self.heap) };
+    /// Releases the heap. [`Window`]'s teardown calls this, checks the device, then calls
+    /// [`InPlaceHeap::release_view`], so the check sits between the two as the probes do.
+    fn release_heap(&mut self) {
+        drop(self.heap.take());
+    }
+
+    /// Unmaps G1's own view, after the heap over it is released.
+    fn release_view(&mut self) {
         if let Some(view) = self.view.take() {
             // SAFETY: `view` was mapped by `WindowTable::open` and is unmapped only here, after
             // the heap over it is released.
@@ -105,10 +108,21 @@ impl Drop for InPlaceHeap {
     }
 }
 
+impl Drop for InPlaceHeap {
+    fn drop(&mut self) {
+        // On the normal path `Window::drop` releases each piece around its device check; this
+        // finishes whichever piece is still live after an earlier panic or an error path.
+        self.release_heap();
+        self.release_view();
+    }
+}
+
 /// One open window: its heap, the buffer placed over all of it, and the title range behind them.
 pub(crate) struct Window {
-    heap: ManuallyDrop<InPlaceHeap>,
+    heap: InPlaceHeap,
     buffer: ManuallyDrop<ID3D12Resource>,
+    /// A COM clone of the device, so teardown can check why it went away, as the probes do.
+    device: ID3D12Device,
     gpu_va: u64,
     range: TitleRange,
     memory: Arc<dyn TitleMemory>,
@@ -118,14 +132,16 @@ impl Window {
     fn new(
         heap: InPlaceHeap,
         buffer: ID3D12Resource,
+        device: ID3D12Device,
         range: TitleRange,
         memory: Arc<dyn TitleMemory>,
     ) -> Self {
         // SAFETY: `buffer` is live; the call only reads its GPU virtual address.
         let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
         Self {
-            heap: ManuallyDrop::new(heap),
+            heap,
             buffer: ManuallyDrop::new(buffer),
+            device,
             gpu_va,
             range,
             memory,
@@ -139,12 +155,23 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
-        // The probes' `OpenHeap` teardown order, minus the fence wait that `Retirement` adds:
-        // the buffer, then the heap, then G1's view, then `unpinned`.
-        // SAFETY: each field is dropped exactly once, here, and nothing reads it afterwards.
+        // The probes' `OpenHeap` teardown order, with the fence wait done by `Retirement`: the
+        // buffer, then the heap, then the device check, then G1's view, then `unpinned`.
+        // SAFETY: the buffer is dropped exactly once, here, and nothing reads it afterwards.
         unsafe { ManuallyDrop::drop(&mut self.buffer) };
-        // SAFETY: as above; `InPlaceHeap` releases the heap before unmapping G1's view.
-        unsafe { ManuallyDrop::drop(&mut self.heap) };
+        self.heap.release_heap();
+        // SAFETY: the device is live; the call only reads its removal reason. A failed check is
+        // logged, not acted on: teardown has no return path.
+        match unsafe { self.device.GetDeviceRemovedReason() } {
+            Ok(()) => {}
+            Err(reason) => tracing::error!(
+                va = self.range.va,
+                len = self.range.len,
+                %reason,
+                "the device was removed while a window was being torn down"
+            ),
+        }
+        self.heap.release_view();
         self.memory.unpinned(&self.range);
     }
 }
@@ -258,7 +285,13 @@ impl Shared {
         let id = state.next_id();
         state.windows.insert(
             id,
-            Window::new(heap, buffer, range, Arc::clone(&self.memory)),
+            Window::new(
+                heap,
+                buffer,
+                self.device.clone(),
+                range,
+                Arc::clone(&self.memory),
+            ),
         );
         Ok(id)
     }
@@ -348,11 +381,14 @@ impl Shared {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: `heap` is a live heap of `range.len` bytes, `desc` and the out slot outlive the
-        // call, and offset 0 is 64 KiB aligned. `heap` is released here if the call fails.
+        let heap_ref = heap
+            .heap()
+            .ok_or_else(|| GpuError::OpenHeap(Error::from_hresult(E_POINTER)))?;
+        // SAFETY: `heap_ref` is a live heap of `range.len` bytes, `desc` and the out slot outlive
+        // the call, and offset 0 is 64 KiB aligned. `heap` is released here if the call fails.
         let placed = unsafe {
             self.device.CreatePlacedResource(
-                heap.heap(),
+                heap_ref,
                 0,
                 &desc,
                 D3D12_RESOURCE_STATE_COMMON,
@@ -462,10 +498,13 @@ impl WindowTable {
         self.shared.lock().windows.remove(&id)
     }
 
-    /// Closes a window now. Until Task 6 wires `Retirement`, this drops it without waiting for
-    /// fences; callers must not close a window whose work a queue may still use.
-    pub fn close(&self, id: WindowId) {
-        drop(self.take(id));
+    /// Closes a window: it is taken out of the table at once and dropped on the completion
+    /// thread only after every queue has passed the last value it had submitted at this call.
+    /// `unpinned` follows the drop.
+    pub fn close(&self, id: WindowId, spine: &Spine) {
+        if let Some(window) = self.take(id) {
+            spine.retire(Box::new(window), spine.last_submitted());
+        }
     }
 
     fn start_opener(&self) -> std::io::Result<Opener> {

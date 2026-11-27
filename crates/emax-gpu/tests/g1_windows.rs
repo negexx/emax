@@ -10,6 +10,7 @@ use emax_gpu::memory::{
     Backing, Event, MAX_WINDOW_BYTES, MAX_WINDOWS, TestTitleMemory, WindowKind, WindowPolicy,
     WindowTable,
 };
+use emax_gpu::submit::{Spine, SpineConfig};
 use emax_gpu::{GpuDevice, GpuError, create_device};
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::{
@@ -51,6 +52,22 @@ fn title_bytes(va: u64, len: usize) -> Vec<u8> {
     // SAFETY: `va` lies inside memory the test double allocated and keeps mapped for the whole
     // test, and every call happens after the fence that covers the GPU writes to it.
     unsafe { std::slice::from_raw_parts(va as usize as *const u8, len) }.to_vec()
+}
+
+/// Waits until the completion thread has dropped the window and run its `unpinned`.
+fn wait_for_unpinned(memory: &TestTitleMemory, va: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !memory
+        .events()
+        .iter()
+        .any(|(event, at)| *event == Event::Unpinned && *at == va)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the window at {va:#x} must unpin"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
 }
 
 fn buffer_desc(bytes: u64) -> D3D12_RESOURCE_DESC {
@@ -336,6 +353,7 @@ fn part_and_section_windows_round_trip_or_report_device13() {
         .expect("the info queue must be available");
     let memory = Arc::new(TestTitleMemory::new());
     let table = WindowTable::new(&dev, memory.clone(), WindowPolicy::measuring());
+    let spine = Spine::new(&dev, SpineConfig::default()).expect("the spine must start");
 
     let (_, part) = memory
         .alloc_with_part(4 * MIB, MIB, 2 * MIB)
@@ -357,7 +375,7 @@ fn part_and_section_windows_round_trip_or_report_device13() {
                 pattern(),
                 "the title's own view of the part must hold the pattern"
             );
-            table.close(id);
+            table.close(id, &spine);
         }
         Err(GpuError::Unsupported("ID3D12Device13")) => {
             eprintln!("part window: Unsupported(ID3D12Device13)");
@@ -383,7 +401,7 @@ fn part_and_section_windows_round_trip_or_report_device13() {
                 pattern(),
                 "G1's second view must write the title's view"
             );
-            table.close(id);
+            table.close(id, &spine);
         }
         Err(GpuError::Unsupported("ID3D12Device13")) => {
             eprintln!("section window: Unsupported(ID3D12Device13)");
@@ -391,6 +409,7 @@ fn part_and_section_windows_round_trip_or_report_device13() {
         Err(err) => panic!("section window: unexpected error {err:?}"),
     }
 
+    drop(spine);
     drop(table);
     let errors = dev
         .validation_errors()
@@ -405,6 +424,7 @@ fn bad_ranges_are_refused_with_their_reason() {
         .expect("the info queue must be available");
     let memory = Arc::new(TestTitleMemory::new());
     let table = WindowTable::new(&dev, memory.clone(), WindowPolicy::SHIPPING);
+    let spine = Spine::new(&dev, SpineConfig::default()).expect("the spine must start");
     let whole = memory.alloc_whole(MIB).expect("a whole allocation");
 
     assert!(
@@ -441,7 +461,7 @@ fn bad_ranges_are_refused_with_their_reason() {
         ),
         "a range overlapping an open window must be refused"
     );
-    table.close(id);
+    table.close(id, &spine);
 
     for _ in 0..MAX_WINDOWS {
         let va = memory
@@ -459,6 +479,7 @@ fn bad_ranges_are_refused_with_their_reason() {
         "a seventeenth window must be refused"
     );
 
+    drop(spine);
     drop(table);
     let errors = dev
         .validation_errors()
@@ -532,6 +553,7 @@ fn close_unpins_the_range() {
     let memory = Arc::new(TestTitleMemory::new());
     let va = memory.alloc_whole(MIB).expect("a whole allocation");
     let table = WindowTable::new(&dev, memory.clone(), WindowPolicy::SHIPPING);
+    let spine = Spine::new(&dev, SpineConfig::default()).expect("the spine must start");
 
     let id = table.open(va, MIB).expect("a whole window must open");
     assert_eq!(
@@ -539,7 +561,8 @@ fn close_unpins_the_range() {
         vec![(Event::Pinned, va)],
         "an open window pins its range"
     );
-    table.close(id);
+    table.close(id, &spine);
+    wait_for_unpinned(&memory, va);
     assert_eq!(
         memory.events(),
         vec![(Event::Pinned, va), (Event::Unpinned, va)],
@@ -552,6 +575,7 @@ fn close_unpins_the_range() {
         "a closed window translates"
     );
 
+    drop(spine);
     drop(table);
     let errors = dev
         .validation_errors()

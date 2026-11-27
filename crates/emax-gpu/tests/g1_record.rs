@@ -340,6 +340,75 @@ fn a_failing_record_job_fails_only_its_submission() {
     assert!(errors.is_empty(), "validation errors: {errors:#?}");
 }
 
+/// Polls `cond` until it holds, failing after a generous wait.
+fn wait_until(what: &str, cond: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !cond() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn failed_and_panicked_jobs_return_their_pairs() {
+    let dev = device();
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+    let recorder = Recorder::new(&dev, 2).expect("the record workers must start");
+    assert_eq!(
+        recorder.free_pairs(QueueKind::Direct),
+        0,
+        "a fresh recorder has no free pairs"
+    );
+
+    let failing = recorder.record(
+        QueueKind::Direct,
+        Box::new(|_| Err(GpuError::Record("the job refused".to_owned()))),
+    );
+    let panicking = recorder.record(
+        QueueKind::Direct,
+        Box::new(|_| panic!("the job panicked on purpose")),
+    );
+    assert_eq!(
+        record_error(failing),
+        "the job refused",
+        "the job's own message must survive without a doubled prefix"
+    );
+    assert!(
+        record_error(panicking).contains("the job panicked on purpose"),
+        "a caught panic must become a recording error"
+    );
+
+    wait_until("both failed pairs to return to the pool", || {
+        recorder.free_pairs(QueueKind::Direct) == 2
+    });
+    assert_eq!(
+        recorder.free_pairs(QueueKind::Direct),
+        2,
+        "a failed and a panicking job must each return their allocator and list"
+    );
+
+    let after = recorder.record(QueueKind::Copy, Box::new(|_| Ok(())));
+    let recording = wait_recording(after).expect("the recorder must keep working");
+    assert_eq!(
+        recorder.free_pairs(QueueKind::Copy),
+        0,
+        "a pair in use is not in its pool"
+    );
+    drop(recording);
+    wait_until("the copy pair to return", || {
+        recorder.free_pairs(QueueKind::Copy) == 1
+    });
+
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    assert!(errors.is_empty(), "validation errors: {errors:#?}");
+}
+
 #[test]
 fn title_fence_reports_the_gpu_value() {
     let dev = device();
