@@ -6,6 +6,10 @@ mod stride;
 mod window;
 
 #[cfg(feature = "test-memory")]
+#[doc(hidden)]
+pub mod measure;
+
+#[cfg(feature = "test-memory")]
 mod test_memory;
 
 pub use range::{Backing, RawHandle, TitleMemory, TitleRange, WindowKind};
