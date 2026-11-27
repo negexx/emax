@@ -11,6 +11,7 @@ use emax_core::switches::TestAdapter;
 use emax_gpu::memory::{Event, TestTitleMemory, WindowPolicy, WindowTable};
 use emax_gpu::ownership::{Home, QueueKind};
 use emax_gpu::probe::commit_status;
+use emax_gpu::submit::test_support::raw;
 use emax_gpu::submit::{Item, Spine, SpineConfig, SubmissionId, TitleFence, WATCHDOG};
 use emax_gpu::{GpuDevice, GpuError, create_device};
 use windows::Win32::Graphics::Direct3D12::{
@@ -63,6 +64,23 @@ fn wait_for_values(spine: &Spine, ids: &[SubmissionId]) {
         ids.iter()
             .all(|id| completed[id.queue as usize] >= id.value)
     });
+}
+
+/// Each callback's lag after the release that let it run, in callback order. An `Instant` is
+/// monotonic, so a callback recorded before its release means it ran early and cannot vouch for
+/// the wake that was under test; that is a failure, not a zero-length lag.
+fn lags_after_release(callbacks: &[(u64, Instant)], released: &[Instant]) -> Vec<Duration> {
+    callbacks
+        .iter()
+        .map(|(value, at)| {
+            let release = released[(*value - 1) as usize];
+            assert!(
+                *at >= release,
+                "the callback for {value} ran before its release at {release:?}"
+            );
+            at.duration_since(release)
+        })
+        .collect()
 }
 
 /// This process's own commit charge (`PagefileUsage`), the memory the window cycles are charged
@@ -824,13 +842,7 @@ fn a_burst_tail_completes_without_waiting_for_the_slice() {
         (1..=5).collect::<Vec<u64>>(),
         "every callback must have run, in submission order"
     );
-    let lags: Vec<Duration> = callbacks
-        .iter()
-        .map(|(value, at)| {
-            at.checked_duration_since(released[(*value - 1) as usize])
-                .unwrap_or_default()
-        })
-        .collect();
+    let lags = lags_after_release(&callbacks, &released);
     eprintln!("completion lags after release: {lags:?}");
     for ((value, _), lag) in callbacks.iter().zip(&lags) {
         assert!(
@@ -839,6 +851,129 @@ fn a_burst_tail_completes_without_waiting_for_the_slice() {
              lags: {lags:?}"
         );
     }
+
+    drop(spine);
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    assert!(errors.is_empty(), "validation errors: {errors:#?}");
+}
+
+#[test]
+fn a_burst_released_without_queue_wakes_completes_promptly() {
+    let dev = device();
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+    let spine = spine(&dev);
+    let gate = TitleFence::new(&dev).expect("the gate fence must be created");
+    let callbacks = Arc::new(Mutex::new(Vec::<(u64, Instant)>::new()));
+
+    // Nothing is submitted on Compute or Copy, so no queue's own completion event can fire: the
+    // only wake source for each release below is the Direct fence's event, which makes this a
+    // deterministic guard for the arming rule.
+    for value in 1..=5u64 {
+        let callbacks = Arc::clone(&callbacks);
+        spine
+            .submit(
+                QueueKind::Direct,
+                vec![
+                    Item::Wait(gate.clone(), value),
+                    Item::OnComplete(Box::new(move || {
+                        lock(&callbacks).push((value, Instant::now()));
+                    })),
+                ],
+            )
+            .expect("the blocked submissions must be accepted");
+    }
+    std::thread::sleep(Duration::from_millis(300));
+
+    let mut released = Vec::with_capacity(5);
+    for value in 1..=5u64 {
+        released.push(Instant::now());
+        // SAFETY: the title fence is live; this only sets its value on the CPU and the Direct
+        // queue's waits on it are GPU-side, so no queue is driven that could wake the thread.
+        unsafe { raw(&gate).Signal(value) }.expect("the gate must be signalled from the CPU");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+
+    std::thread::sleep(Duration::from_millis(400));
+
+    let callbacks = lock(&callbacks).clone();
+    assert_eq!(
+        callbacks
+            .iter()
+            .map(|(value, _)| *value)
+            .collect::<Vec<_>>(),
+        (1..=5).collect::<Vec<u64>>(),
+        "every callback must have run, in submission order"
+    );
+    let lags = lags_after_release(&callbacks, &released);
+    eprintln!("completion lags without queue wakes: {lags:?}");
+    for ((value, _), lag) in callbacks.iter().zip(&lags) {
+        assert!(
+            *lag < Duration::from_millis(20),
+            "the callback for {value} ran {lag:?} after its release, more than 20 ms without a \
+             queue wake; lags: {lags:?}"
+        );
+    }
+
+    drop(spine);
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    assert!(errors.is_empty(), "validation errors: {errors:#?}");
+}
+
+#[test]
+fn a_caught_up_queue_wakes_on_the_next_submission() {
+    let dev = device();
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+    let spine = spine(&dev);
+    let first_ran = Arc::new(AtomicUsize::new(0));
+    let second_ran = Arc::new(Mutex::new(None::<Instant>));
+
+    let first = Arc::clone(&first_ran);
+    spine
+        .submit(
+            QueueKind::Direct,
+            vec![Item::OnComplete(Box::new(move || {
+                first.fetch_add(1, Ordering::SeqCst);
+            }))],
+        )
+        .expect("the first submission must be accepted");
+    wait_until("the first callback", || {
+        first_ran.load(Ordering::SeqCst) == 1
+    });
+
+    // The completion thread has now seen the queue caught up and is parked on its slice; the
+    // next submission's value must wake it through the event armed while caught up.
+    std::thread::sleep(Duration::from_millis(45));
+
+    let second = Arc::clone(&second_ran);
+    let submitted = Instant::now();
+    spine
+        .submit(
+            QueueKind::Direct,
+            vec![Item::OnComplete(Box::new(move || {
+                *lock(&second) = Some(Instant::now());
+            }))],
+        )
+        .expect("the second submission must be accepted");
+    wait_until("the second callback", || lock(&second_ran).is_some());
+
+    let ran = *lock(&second_ran);
+    let ran = ran.expect("the second callback recorded its instant");
+    assert!(
+        ran >= submitted,
+        "the second callback ran before its submission at {submitted:?}"
+    );
+    let lag = ran.duration_since(submitted);
+    eprintln!("caught-up submission lag: {lag:?}");
+    assert!(
+        lag < Duration::from_millis(20),
+        "a submission after the queue caught up waited {lag:?} for its callback, more than 20 ms"
+    );
 
     drop(spine);
     let errors = dev

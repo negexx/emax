@@ -693,15 +693,19 @@ fn run_complete(
             &mut stall_logged,
         );
 
-        // Arm each queue's event for the next value it has not completed yet, so every
-        // completion of a burst noticed before the queue moved wakes this thread. An event
-        // armed for a value that is already passed fires at once and costs one extra slice.
+        // Arm each queue's event for the next value its fence will pass, so every completion of
+        // a burst noticed before the queue moved wakes this thread. While submissions are
+        // outstanding that is the next unfinished value; once the queue is caught up it is the
+        // next submission's value, so the first submission after a quiet period still wakes the
+        // thread instead of waiting out the slice. An event armed for a value that is already
+        // passed fires at once and costs one extra slice.
         let mut arm_failed = None;
         for index in 0..QUEUES {
-            if completed[index] >= issued[index] {
-                continue;
-            }
-            let target = completed[index] + 1;
+            let target = if completed[index] < issued[index] {
+                completed[index] + 1
+            } else {
+                issued[index].saturating_add(1)
+            };
             if target == armed[index] {
                 continue;
             }
