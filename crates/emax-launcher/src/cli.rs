@@ -29,11 +29,12 @@ pub enum CliError {
 }
 
 impl CliError {
-    /// The launcher's own process exit code.
+    /// The launcher's own process exit code for a failed command.
     ///
     /// `2` is a usage error and `1` is a launcher-side failure (I/O, protocol, exit-code mismatch). A loader failure
     /// is different: the host already ended with one of `emax_loader::ExitCode`'s reserved values, and the spec makes
-    /// the launcher pass that code through, so `RunError::LoaderFailed`'s code is the launcher's too.
+    /// the launcher pass that code through, so `RunError::LoaderFailed`'s code is the launcher's too. A run that
+    /// produced a report is not an error at all: its code is [`run`]'s `Ok` value.
     pub fn exit_code(&self) -> u32 {
         match self {
             Self::Usage(_) => 2,
@@ -72,13 +73,19 @@ impl std::error::Error for CliError {
     }
 }
 
-pub fn run<W: Write>(args: &[OsString], stdout: &mut W) -> Result<(), CliError> {
+/// Runs the launcher's command line and returns the code the process must end with.
+///
+/// `inspect` and `help` return `0`; a run returns the report's own `exit_code`, so a title's `0x46` or a trap's
+/// `0xE0A0_0002` is the launcher's code too. Errors carry theirs through [`CliError::exit_code`].
+pub fn run<W: Write>(args: &[OsString], stdout: &mut W) -> Result<u32, CliError> {
     match parse_args(args)? {
         Command::Help => {
             writeln!(stdout, "{USAGE}").map_err(CliError::Stdout)?;
-            Ok(())
+            Ok(0)
         }
-        Command::Inspect(InspectArgs { title_dir, out }) => inspect_title(&title_dir, &out, stdout),
+        Command::Inspect(InspectArgs { title_dir, out }) => {
+            inspect_title(&title_dir, &out, stdout).map(|()| 0)
+        }
         Command::Run(RunArgs {
             title_dir,
             exe,
@@ -110,7 +117,7 @@ fn run_title<W: Write>(
     out: &Path,
     relocate: bool,
     stdout: &mut W,
-) -> Result<(), CliError> {
+) -> Result<u32, CliError> {
     if !title_dir.is_dir() {
         return Err(CliError::Usage(format!(
             "not a title folder: {}",
@@ -122,6 +129,18 @@ fn run_title<W: Write>(
     let host = host_path()?;
     let report =
         run::run_title(title_dir, exe, &host, &scratch, relocate).map_err(CliError::Run)?;
+    finish_run(report, out, stdout)
+}
+
+/// Writes `report` and its summary, then returns the code the launcher ends with: the run's own.
+///
+/// A produced report is not an error: whatever the title returned (or the host's reserved code when the title
+/// trapped) is the launcher's process exit code, so a caller can read the run's result from the exit status alone.
+fn finish_run<W: Write>(
+    report: run::RunReport,
+    out: &Path,
+    stdout: &mut W,
+) -> Result<u32, CliError> {
     write_json(out, &report)?;
     writeln!(
         stdout,
@@ -136,7 +155,7 @@ fn run_title<W: Write>(
     for trap in &report.traps {
         writeln!(stdout, "trap: {trap}").map_err(CliError::Stdout)?;
     }
-    Ok(())
+    Ok(report.exit_code)
 }
 
 /// Writes `value` as pretty JSON with a trailing newline, so the file ends where a reader expects.
@@ -341,10 +360,12 @@ fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
     use crate::test_support::{ScratchDir, pe32plus_with_export_dir};
 
-    fn run_args(items: &[&OsStr]) -> Result<(), CliError> {
+    fn run_args(items: &[&OsStr]) -> Result<u32, CliError> {
         let owned: Vec<OsString> = items.iter().map(|item| item.to_os_string()).collect();
         run(&owned, &mut Vec::new())
     }
@@ -479,8 +500,9 @@ mod tests {
             let owned: Vec<OsString> = args.into_iter().map(OsString::from).collect();
             let mut stdout = Vec::new();
 
-            run(&owned, &mut stdout).expect("help is not an error");
+            let code = run(&owned, &mut stdout).expect("help is not an error");
 
+            assert_eq!(code, 0, "help succeeds");
             assert!(String::from_utf8_lossy(&stdout).starts_with("usage: emax-launcher inspect"));
         }
     }
@@ -598,8 +620,12 @@ mod tests {
         ];
         let mut stdout = Vec::new();
 
-        run(&args, &mut stdout).expect("inspect succeeds");
+        let code = run(&args, &mut stdout).expect("inspect succeeds");
 
+        assert_eq!(
+            code, 0,
+            "inspect succeeds even when an image fails to parse"
+        );
         let raw = fs::read_to_string(&out).expect("report.json is written");
         assert!(
             raw.ends_with("}\n"),
@@ -684,5 +710,35 @@ mod tests {
             assert_eq!(launcher.exit_code(), 1, "{launcher:?}");
         }
         assert_eq!(CliError::Usage(USAGE.to_owned()).exit_code(), 2);
+    }
+
+    #[test]
+    fn cli_run_returns_the_run_reports_exit_code() {
+        // The tail of `cli::run`'s run path, after the host has been folded into a report: the report and its summary
+        // are written as before, and the code returned to `main` is the run's own. 0x46 is the test title's "TLS
+        // broken" code and 0xE0A0_0002 the trap's reserved code, so neither may be flattened to 0.
+        let dir = ScratchDir::new("run-exit-code");
+        for code in [0x46, 0xE0A0_0002] {
+            let out = dir.path().join(format!("run-report-{code:08x}.json"));
+            let mut stdout = Vec::new();
+            let report = run::RunReport {
+                title_exe: "basic.exe".to_owned(),
+                preferred_base: 0x1_4000_0000,
+                actual_base: 0x1_4000_0000,
+                relocated: false,
+                exit_code: code,
+                imports: Vec::new(),
+                stub_calls: BTreeMap::new(),
+                traps: Vec::new(),
+            };
+
+            let returned = finish_run(report, &out, &mut stdout)
+                .expect("the report is written and its code returned");
+
+            assert_eq!(returned, code, "the launcher returns the report's own code");
+            assert!(out.exists(), "the report is still written");
+            let summary = String::from_utf8(stdout).expect("the summary is UTF-8");
+            assert!(summary.contains(&format!("exit {code:#04x}")), "{summary}");
+        }
     }
 }

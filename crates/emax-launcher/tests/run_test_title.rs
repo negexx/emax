@@ -235,9 +235,10 @@ fn run_test_title_from_inside_its_folder_writes_nothing_into_it() {
         .output()
         .expect("the launcher starts");
 
-    assert!(
-        output.status.success(),
-        "stdout:\n{}\nstderr:\n{}",
+    assert_eq!(
+        output.status.code().map(|code| code as u32),
+        Some(0x45),
+        "the launcher's own exit code is the run's; stdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
@@ -247,6 +248,63 @@ fn run_test_title_from_inside_its_folder_writes_nothing_into_it() {
         "the title folder is byte-identical after a run started inside it"
     );
     assert!(out.exists(), "the report still goes where --out says");
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn cli_run_test_title_exits_with_the_titles_own_code() {
+    // The launcher's process exit code is the run's: the title's own 0x45, not 0, once the report is written.
+    let scratch = Scratch::new("cli-exit-code");
+    let out = scratch.path().join("run-report.json");
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_emax-launcher"))
+        .arg("run")
+        .arg(title_dir())
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .expect("the launcher starts");
+
+    assert_eq!(
+        output.status.code().map(|code| code as u32),
+        Some(0x45),
+        "the launcher's own exit code is the run's; stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        out.exists(),
+        "the report is written before the launcher exits"
+    );
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn cli_run_relocated_test_title_exits_with_the_titles_own_code() {
+    // The same contract when the image is forced to relocate: still the title's 0x45.
+    let scratch = Scratch::new("cli-exit-code-relocated");
+    let out = scratch.path().join("run-report.json");
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_emax-launcher"))
+        .arg("run")
+        .arg(title_dir())
+        .arg("--out")
+        .arg(&out)
+        .arg("--relocate")
+        .output()
+        .expect("the launcher starts");
+
+    assert_eq!(
+        output.status.code().map(|code| code as u32),
+        Some(0x45),
+        "the launcher's own exit code is the run's; stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        out.exists(),
+        "the report is written before the launcher exits"
+    );
 }
 
 #[test]
