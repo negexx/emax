@@ -1,5 +1,6 @@
-//! The harness drains the debug layer after every dispatch (ADR 0005): an error or corruption
-//! message fails the run, and a clean dispatch leaves none behind.
+//! The harness drains the debug layer around every run (ADR 0005): an error or corruption
+//! message from pipeline creation, either dispatch or a readback fails the run, and a clean run
+//! leaves none behind.
 #![cfg(feature = "shader-oracle")]
 
 use emax_shader::generated::{Encoding, Opcode};
@@ -48,24 +49,26 @@ fn program() -> Vec<u32> {
 }
 
 #[test]
-fn a_dispatch_leaves_no_debug_layer_errors() {
+fn a_run_leaves_no_debug_layer_errors() {
     let harness = Harness::new().expect("the WARP differential harness starts");
     harness
         .run(&program(), &iface(), &[])
-        .expect("a straight-line dispatch runs");
+        .expect("a straight-line program runs");
     assert_eq!(
         harness
             .debug_layer_errors()
             .expect("the info queue is available"),
         Vec::<String>::new(),
-        "a clean dispatch must leave no error or corruption message"
+        "a clean run must leave no error or corruption message"
     );
 }
 
 #[test]
 fn a_debug_layer_error_fails_the_run() {
     let harness = Harness::new().expect("the WARP differential harness starts");
-    harness.inject_debug_layer_error_on_next_dispatch();
+    // Provoked after the run's clear and before the root signature and either pipeline, so this
+    // fails only if the window covers pipeline creation.
+    harness.inject_debug_layer_error_on_next_run();
     match harness.run(&program(), &iface(), &[]) {
         Err(HarnessError::DebugLayer(messages)) => {
             assert!(

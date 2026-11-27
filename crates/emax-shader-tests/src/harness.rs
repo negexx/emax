@@ -151,6 +151,9 @@ fn call<T>(stage: &'static str, result: WinResult<T>) -> Result<T, HarnessError>
 }
 
 /// A device the differential tests reuse across programs.
+///
+/// `!Sync`: the test-only debug-layer injection flag is a `Cell<bool>`. Keep one harness on one
+/// thread; the crate's `gpu` nextest group already serialises its tests.
 pub struct Harness {
     device: GpuDevice,
     injected_error_pending: Cell<bool>,
@@ -168,10 +171,10 @@ impl Harness {
         })
     }
 
-    /// Test hook: makes the next dispatch provoke one debug-layer error, so a test can prove
-    /// the drain fails the run.
+    /// Test hook: makes the next run provoke one debug-layer error before it creates the root
+    /// signature, so a test can prove the drain covers pipeline creation.
     #[doc(hidden)]
-    pub fn inject_debug_layer_error_on_next_dispatch(&self) {
+    pub fn inject_debug_layer_error_on_next_run(&self) {
         self.injected_error_pending.set(true);
     }
 
@@ -182,6 +185,11 @@ impl Harness {
     }
 
     /// Translates `code`, validates it, compiles the oracle, and runs both once.
+    ///
+    /// The debug layer is cleared once here, before the root signature and either pipeline
+    /// exists, and checked after each dispatch and once more after both. An error or corruption
+    /// message from pipeline creation, either dispatch or a readback therefore fails the run
+    /// even when the D3D12 call that caused it returned success.
     ///
     /// The returned pair is `(translated, oracle)`, each the whole output window.
     pub fn run(
@@ -210,12 +218,20 @@ impl Harness {
         let oracle_dxil = hlsl::compile(&source).map_err(HarnessError::Oracle)?;
 
         let roots = root_values(iface.user_sgprs);
+        self.device
+            .clear_validation_messages()
+            .map_err(HarnessError::Gpu)?;
+        if self.injected_error_pending.take() {
+            self.device.provoke_validation_error();
+        }
         let root = root_signature(&self.device, roots.len() as u32)?;
         let lowered_pso = pipeline(&self.device, &root, &translated.dxil)?;
         let oracle_pso = pipeline(&self.device, &root, &oracle_dxil)?;
 
         let lowered = self.dispatch(&root, &lowered_pso, &roots, input)?;
         let oracle = self.dispatch(&root, &oracle_pso, &roots, input)?;
+        // Covers the last dispatch's readback; earlier readbacks were caught by the next check.
+        self.check_debug_layer()?;
         Ok((lowered, oracle))
     }
 
@@ -226,12 +242,6 @@ impl Harness {
         roots: &[u32],
         input: &[u32],
     ) -> Result<Vec<u32>, HarnessError> {
-        self.device
-            .clear_validation_messages()
-            .map_err(HarnessError::Gpu)?;
-        if self.injected_error_pending.take() {
-            self.device.provoke_validation_error();
-        }
         let work = build(&self.device, root, pso, roots, input)?;
         if let Err(error) = execute(&self.device, &work) {
             if let HarnessError::TimedOut
@@ -249,9 +259,10 @@ impl Harness {
         read_back(&self.device, &work)
     }
 
-    /// Fails with the debug layer's own text if the dispatch stored any error or corruption
-    /// message. Messages are stored during recording or execution and the fence has completed,
-    /// so the queue is complete when this runs.
+    /// Fails with the debug layer's own text if it stored any error or corruption message since
+    /// the run cleared the queue. Each dispatch has waited on its fence, so recording and
+    /// execution messages are complete; the call after both dispatches also covers the last
+    /// readback.
     fn check_debug_layer(&self) -> Result<(), HarnessError> {
         let errors = self.debug_layer_errors()?;
         if errors.is_empty() {
