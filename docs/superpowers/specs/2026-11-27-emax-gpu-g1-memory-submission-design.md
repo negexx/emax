@@ -141,6 +141,39 @@ Those parts are treated as XCL-derived. emax takes ideas from them, never code.
 - A VRAM mirror of everything (XCL's "sparse windows"): it brings back write tracking and upload costs on every submit, and doubled commit (28.7 GB once).
 - Submitting on the title's thread (XCL): the title waits on driver time, which kelvaroq measured at about 13 % of busy submit samples.
 
+## Where each kind of data lives (the hybrid model)
+
+Decided 27/11/2026: the user asked for the best approach for performance and stability, AMD first and NVIDIA later. GTA VI is GPU-heavy, so the GPU-hot data goes to VRAM. Data the CPU writes every frame stays in place, where it costs nothing to keep in step.
+
+| Data | Written by | Home | Slice |
+|---|---|---|---|
+| Render targets, depth, UAV textures, GPU-only buffers | GPU only | **VRAM**, 64 KiB pages with tiled resources, aliasing as on the console (the idea of XCL's `vram.rs`) | G2 |
+| Textures from disk | CPU once (after F2 detiling and F3 BCPack), then GPU | **VRAM**, uploaded on the copy queue; a slot shows a texture only after its upload ran (Belobug's fix for a device loss every 15 min) | Phase 3, on G2's pages |
+| Constants, vertex and index rings, descriptor memory, per-frame data | CPU every frame | **In place** (G1) | G1 |
+| Buffers the GPU reads heavily and the CPU rarely writes | Mostly CPU, rarely | **Moved to VRAM at a fence** when `home_bandwidth` shows the move pays; CPU writes are then found and sent up before the next use | G2 |
+| GPU-written data the CPU reads back (ocean height maps) | GPU, then CPU | **In place**, so the CPU sees it after the fence with no copy back | G1 |
+
+**Why not everything in VRAM:**
+- every CPU write would have to be found and copied, which is the wall in every fork;
+- GPU writes the CPU reads would have to come back: 58–60 ms of a 104 ms frame in VIctory;
+- a Series X title's ~13.5 GB doesn't fit an 8 GB card;
+- the CPU reads CPU-visible VRAM at about 30 MB/s (kelvaroq).
+
+**Why not everything in place:** the GPU reads system memory over the bus. One skinning list took 50.5 ms over the bus against 4.5 ms in VRAM (victory-fork).
+
+**AMD first:** the G1 `home_bandwidth` numbers on the RX 6650 XT set G2's move threshold. NVIDIA's 8–22× penalty for imported pages (XCL) is handled in phase 6 by the same ledger, with a different threshold.
+
+### G2 — VRAM homes and moves at fences (next slice, outlined)
+
+- **VRAM pages:** a `VramHeap` type (the only type that may take tile mappings), 64 KiB pages, reserved resources for GPU-owned targets.
+- **Moving a buffer to VRAM:**
+  - copy a buffer between in place and VRAM only when `Ledger::may_move` says it is idle;
+  - CPU writes to a moved range are found by write watch on that range only, and sent up as changed chunks on the copy queue;
+  - the direct queue GPU-waits on that copy, so the CPU never stalls.
+- **What moves:** a per-resource policy fed by GPU read counts and the AMD bandwidth table.
+- **Gate:** a G2 replay scene's GPU time and the submit thread's time per frame, before and after, on the RX 6650 XT.
+- G2 gets its own spec and plan after the G1 measurements are in.
+
 ## Design
 
 ### Module layout
