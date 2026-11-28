@@ -5,6 +5,7 @@
 //! path that refuses reparse points and mutable multi-link files. Session state, resolution, leases, copy-up,
 //! whiteouts and enumeration build on these primitives in later tasks.
 
+mod directory;
 mod error;
 mod lease;
 mod path;
@@ -16,6 +17,7 @@ mod test_support;
 mod winfs;
 mod write;
 
+pub use directory::DirectoryEntry;
 pub use error::{BackingFault, BaseIdentity, OverlayError, PathFault};
 pub use path::OverlayPath;
 pub use resolve::OverlayFile;

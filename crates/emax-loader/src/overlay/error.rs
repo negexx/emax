@@ -89,6 +89,8 @@ pub enum OverlayError {
     NotADirectory { path: PathBuf },
     /// The visible entry is a directory; this operation opens regular files only.
     NotAFile { path: PathBuf },
+    /// The requested capability is not part of this format version. `detail` names the refused operation.
+    Unsupported { path: PathBuf, detail: &'static str },
     /// The root record names a different base directory. `expected` is the recorded identity; `actual` is the base
     /// supplied now.
     BaseMismatch {
@@ -190,6 +192,9 @@ impl fmt::Display for OverlayError {
                 path.display()
             ),
             Self::NotAFile { path } => write!(f, "{} is a directory, not a file", path.display()),
+            Self::Unsupported { path, detail } => {
+                write!(f, "{} is not supported: {detail}", path.display())
+            }
             Self::BaseMismatch { expected, actual } => write!(
                 f,
                 "the overlay was created for base volume {:08X} file {:016X}, but the base is volume {:08X} file {:016X}",
