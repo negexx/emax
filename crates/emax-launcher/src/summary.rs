@@ -14,7 +14,9 @@
 //! text field the summary does not use, so the title image name, host diagnostic, import names, trap text and
 //! stub-call keys are discarded by that decode and never reach the output. Declared and actual counts must agree, the
 //! recorded stub total must equal the rows' stub-call sum, and every aggregate uses checked arithmetic, so a damaged
-//! report is a typed error rather than a misleading summary.
+//! report is a typed error rather than a misleading summary. A trap is confirmed only from its explicit id when the
+//! declared count and the rows' contiguous zero-based ids frame the row set; a partial one leaves the summary
+//! unverified with no bucket.
 
 use std::fmt;
 use std::io::{self, Read};
@@ -536,19 +538,17 @@ fn build(report: RunReportWire) -> Result<A5Summary, SummaryError> {
     }
 
     let outcome = SummaryOutcome::from_report(&report.outcome);
-    let trap_row = report
-        .first_trap
-        .as_ref()
-        .and_then(|trap| report.imports.iter().find(|row| row.id == trap.import));
     let first_trap_kind = report
         .first_trap
         .as_ref()
         .map(|trap| SummaryTrapKind::from_token(&trap.kind));
-    let verified = verified(&report, outcome, first_trap_kind, trap_row);
+    let import_evidence = import_evidence_complete(&report);
+    let trap_row = resolve_trap_row(&report);
+    let verified = verified(&report, outcome, first_trap_kind, trap_row, import_evidence);
     // A claimed, unverified trap must not yield a bucket that reads like a confirmed unresolved event: the bucket is
-    // reported only for the verified path.
-    let first_unresolved = match (verified, first_trap_kind) {
-        (true, Some(SummaryTrapKind::UnresolvedImport)) => {
+    // reported only for a verified trapped outcome, never from the trap token alone.
+    let first_unresolved = match (verified, outcome, first_trap_kind) {
+        (true, SummaryOutcome::Trapped, Some(SummaryTrapKind::UnresolvedImport)) => {
             trap_row.map(|row| ModuleBucket::classify(&row.dll))
         }
         _ => None,
@@ -610,12 +610,14 @@ fn build(report: RunReportWire) -> Result<A5Summary, SummaryError> {
 }
 
 /// Re-derives whether the report's own evidence confirms its outcome. The report's `outcome` token is not trusted on
-/// its own: a trap needs the row its terminal word indexes, the row's rule and the matching child status.
+/// its own: a trap needs the row its terminal word indexes, the row's rule, the matching child status, and a complete
+/// import index frame.
 fn verified(
     report: &RunReportWire,
     outcome: SummaryOutcome,
     trap_kind: Option<SummaryTrapKind>,
     trap_row: Option<&ImportWire>,
+    import_evidence: bool,
 ) -> bool {
     if !report.protocol_complete
         || report.timed_out
@@ -631,7 +633,7 @@ fn verified(
             !report.mapped && status_agrees && report.exit_code == ExitCode::LoaderFailed as u32
         }
         SummaryOutcome::Trapped => {
-            if !report.mapped || !status_agrees {
+            if !import_evidence || !report.mapped || !status_agrees {
                 return false;
             }
             let Some(row) = trap_row else {
@@ -654,6 +656,32 @@ fn verified(
         | SummaryOutcome::ProtocolDamage
         | SummaryOutcome::Unknown => false,
     }
+}
+
+/// Whether the report's import evidence is complete: it declares the count of rows it holds, and every row carries its
+/// own zero-based position as an explicit id, in order, without a gap or a repeat.
+fn import_evidence_complete(report: &RunReportWire) -> bool {
+    let rows = report.imports.len();
+    if report
+        .import_count
+        .and_then(|declared| usize::try_from(declared).ok())
+        != Some(rows)
+    {
+        return false;
+    }
+    report
+        .imports
+        .iter()
+        .enumerate()
+        .all(|(index, row)| row.id.and_then(|id| usize::try_from(id).ok()) == Some(index))
+}
+
+/// The row a trap names, resolved only through a checked index whose own explicit id agrees with that index.
+fn resolve_trap_row(report: &RunReportWire) -> Option<&ImportWire> {
+    let import = report.first_trap.as_ref()?.import?;
+    let index = usize::try_from(import).ok()?;
+    let row = report.imports.get(index)?;
+    (row.id.and_then(|id| usize::try_from(id).ok()) == Some(index)).then_some(row)
 }
 
 /// The run report's fields the summary needs. The input was materialized once for the schema check; this typed decode
@@ -698,7 +726,7 @@ struct RunReportWire {
 #[derive(Debug, Deserialize)]
 struct ImportWire {
     #[serde(default)]
-    id: u32,
+    id: Option<u32>,
     #[serde(default)]
     dll: String,
     #[serde(default)]
@@ -712,5 +740,5 @@ struct TrapWire {
     #[serde(default)]
     kind: String,
     #[serde(default)]
-    import: u32,
+    import: Option<u32>,
 }

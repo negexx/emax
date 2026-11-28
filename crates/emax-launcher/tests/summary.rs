@@ -329,6 +329,8 @@ fn summary_keeps_incomplete_and_unverified_runs_separate() {
     refused["outcome"] = json!("refused");
     refused["refusal"] = json!("preferred_base_unavailable");
     refused["mapped"] = json!(false);
+    // A refusal has no mapped frame, so it declares no import count; that absence must not gate the refusal.
+    refused["import_count"] = Value::Null;
     refused["exit_code"] = json!(0xE0A0_0001u32);
     refused["child_exit_code"] = json!(0xE0A0_0001u32);
     let summary = summarize_value(&refused).expect("the synthetic report summarizes");
@@ -375,6 +377,165 @@ fn summary_requires_the_trap_row_rule_and_gates_the_bucket() {
 }
 
 #[test]
+fn summary_requires_the_declared_import_count_to_verify_a_trap() {
+    // The count is the report's own claim about how many rows it holds; without it the trap index has no frame.
+    let mut absent = trap_report();
+    absent
+        .as_object_mut()
+        .expect("the fixture is an object")
+        .remove("import_count");
+    let summary = summarize_value(&absent).expect("the partial report still summarizes");
+    assert_eq!(summary.outcome, SummaryOutcome::Trapped);
+    assert_eq!(
+        summary.import_count, 2,
+        "the rows the report holds are still counted"
+    );
+    assert_eq!(
+        summary.first_trap_kind,
+        Some(SummaryTrapKind::UnresolvedImport)
+    );
+    assert!(
+        !summary.verified,
+        "a trap cannot be confirmed without the declared row count"
+    );
+    assert!(!summary.incomplete);
+    assert_eq!(summary.first_unresolved, None);
+
+    // The persisted report writes `null` when no mapped frame declared a count; that is the same absence.
+    let mut null_count = trap_report();
+    null_count["import_count"] = Value::Null;
+    let summary = summarize_value(&null_count).expect("the partial report still summarizes");
+    assert!(!summary.verified);
+    assert_eq!(summary.first_unresolved, None);
+}
+
+#[test]
+fn summary_requires_every_row_id_to_verify_a_trap() {
+    // A row without an explicit id is not row zero, even when the trap row matches its own index.
+    let mut missing = trap_report();
+    missing["imports"][0]
+        .as_object_mut()
+        .expect("the row is an object")
+        .remove("id");
+    let summary = summarize_value(&missing).expect("the partial report still summarizes");
+    assert_eq!(
+        summary.first_trap_kind,
+        Some(SummaryTrapKind::UnresolvedImport)
+    );
+    assert!(
+        !summary.verified,
+        "a missing row id leaves the index frame incomplete"
+    );
+    assert_eq!(summary.first_unresolved, None);
+}
+
+#[test]
+fn summary_requires_unique_row_ids_to_verify_a_trap() {
+    // Two rows claiming id zero: the trap row itself matches index zero, but the id set is not unique.
+    let mut duplicate = trap_report();
+    duplicate["imports"] = json!([
+        {"id": 0, "dll": "kernelx.dll", "import": "ExitProcess", "rule": "trap", "calls": 0},
+        {"id": 0, "dll": "kernelx.dll", "import": "VirtualAlloc", "rule": "trap", "calls": 0}
+    ]);
+    duplicate["first_trap"] = json!({"kind": "unresolved_import", "import": 0, "dll": "kernelx.dll", "name": "ExitProcess"});
+    let summary = summarize_value(&duplicate).expect("the partial report still summarizes");
+    assert_eq!(
+        summary.first_trap_kind,
+        Some(SummaryTrapKind::UnresolvedImport)
+    );
+    assert!(!summary.verified, "duplicate row ids cannot confirm a trap");
+    assert_eq!(summary.first_unresolved, None);
+}
+
+#[test]
+fn summary_requires_ordered_row_ids_to_verify_a_trap() {
+    // The trap row sits at its own index, but the rows before it are swapped: the ids must run in order.
+    let mut out_of_order = trap_report();
+    out_of_order["import_count"] = json!(3);
+    out_of_order["imports"] = json!([
+        {"id": 1, "dll": "kernelx.dll", "import": "a", "rule": "hle", "calls": 0},
+        {"id": 0, "dll": "kernelx.dll", "import": "b", "rule": "hle", "calls": 0},
+        {"id": 2, "dll": "kernelx.dll", "import": "ExitProcess", "rule": "trap", "calls": 0}
+    ]);
+    out_of_order["first_trap"] = json!({"kind": "unresolved_import", "import": 2, "dll": "kernelx.dll", "name": "ExitProcess"});
+    let summary = summarize_value(&out_of_order).expect("the partial report still summarizes");
+    assert_eq!(
+        summary.first_trap_kind,
+        Some(SummaryTrapKind::UnresolvedImport)
+    );
+    assert!(
+        !summary.verified,
+        "out-of-order row ids cannot confirm a trap"
+    );
+    assert_eq!(summary.first_unresolved, None);
+}
+
+#[test]
+fn summary_requires_an_explicit_trap_id_to_verify_a_trap() {
+    // The trap row sits at zero, so a defaulted missing id would otherwise pass as row zero.
+    let mut report = trap_report();
+    report["imports"] = json!([
+        {"id": 0, "dll": "kernelx.dll", "import": "ExitProcess", "rule": "trap", "calls": 0},
+        {"id": 1, "dll": "kernelx.dll", "import": "VirtualAlloc", "rule": "hle", "calls": 0}
+    ]);
+    report["first_trap"] =
+        json!({"kind": "unresolved_import", "dll": "kernelx.dll", "name": "ExitProcess"});
+    let summary = summarize_value(&report).expect("the partial report still summarizes");
+    assert_eq!(summary.outcome, SummaryOutcome::Trapped);
+    assert_eq!(
+        summary.first_trap_kind,
+        Some(SummaryTrapKind::UnresolvedImport)
+    );
+    assert!(
+        !summary.verified,
+        "a trap without an explicit id names no row"
+    );
+    assert!(!summary.incomplete);
+    assert_eq!(summary.first_unresolved, None);
+}
+
+#[test]
+fn summary_never_buckets_a_trap_from_a_non_trapped_outcome() {
+    // A returned report verifies from its mapped image and status; a stray first_trap must not contribute a bucket.
+    let mut returned = base_report();
+    returned["import_count"] = Value::Null;
+    returned["imports"] = json!([
+        {"id": 0, "dll": "kernelx.dll", "import": "ExitProcess", "rule": "trap", "calls": 0}
+    ]);
+    returned["first_trap"] = json!({"kind": "unresolved_import", "import": 0, "dll": "kernelx.dll", "name": "ExitProcess"});
+    let summary = summarize_value(&returned).expect("the synthetic report summarizes");
+    assert_eq!(summary.outcome, SummaryOutcome::Returned);
+    assert!(
+        summary.verified,
+        "the returned outcome confirms from its own evidence"
+    );
+    assert_eq!(
+        summary.first_trap_kind,
+        Some(SummaryTrapKind::UnresolvedImport)
+    );
+    assert_eq!(
+        summary.first_unresolved, None,
+        "a non-trapped outcome exposes no trap bucket"
+    );
+
+    // A refusal likewise confirms from its reserved status, not from a claimed trap.
+    let mut refused = base_report();
+    refused["outcome"] = json!("refused");
+    refused["mapped"] = json!(false);
+    refused["import_count"] = Value::Null;
+    refused["imports"] = json!([
+        {"id": 0, "dll": "kernelx.dll", "import": "ExitProcess", "rule": "trap", "calls": 0}
+    ]);
+    refused["first_trap"] = json!({"kind": "unresolved_import", "import": 0, "dll": "kernelx.dll", "name": "ExitProcess"});
+    refused["exit_code"] = json!(0xE0A0_0001u32);
+    refused["child_exit_code"] = json!(0xE0A0_0001u32);
+    let summary = summarize_value(&refused).expect("the synthetic report summarizes");
+    assert_eq!(summary.outcome, SummaryOutcome::Refused);
+    assert!(summary.verified, "the refusal status confirms on its own");
+    assert_eq!(summary.first_unresolved, None);
+}
+
+#[test]
 fn summary_rejects_unsupported_version_oversize_and_count_overflow() {
     let error = summarize(br#"{"schema_version":3}"#.as_slice())
         .expect_err("an unsupported schema version is refused");
@@ -409,6 +570,21 @@ fn summary_rejects_unsupported_version_oversize_and_count_overflow() {
     overflow["stub_total"] = json!(u64::MAX);
     let error = summarize_value(&overflow).expect_err("count overflow is refused");
     assert!(matches!(error, SummaryError::Overflow), "{error:?}");
+
+    // A declared count that disagrees with the rows is a contradictory report, not a partial one.
+    let mut mismatched_count = trap_report();
+    mismatched_count["import_count"] = json!(3);
+    let error = summarize_value(&mismatched_count).expect_err("a mismatched count is refused");
+    assert!(
+        matches!(
+            error,
+            SummaryError::Schema(SchemaFault::ImportCountMismatch {
+                declared: 3,
+                rows: 2
+            })
+        ),
+        "{error:?}"
+    );
 
     // The recorded stub total must match the bounded rows' own stub-call sum.
     let mut mismatched = base_report();
