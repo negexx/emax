@@ -40,6 +40,7 @@ mod error;
 pub mod events;
 pub mod exit;
 pub mod map;
+pub mod overlay;
 pub mod run;
 pub mod thunks;
 pub mod tls;
