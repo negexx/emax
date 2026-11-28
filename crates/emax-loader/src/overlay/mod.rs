@@ -9,6 +9,8 @@ mod directory;
 mod error;
 mod lease;
 mod path;
+#[cfg(test)]
+mod recovery_tests;
 mod resolve;
 mod store;
 #[cfg(test)]

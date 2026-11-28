@@ -45,6 +45,151 @@ const ERROR_GEN_FAILURE: i32 = 31;
 const ERROR_SHARING_VIOLATION: i32 = 32;
 const ERROR_LOCK_VIOLATION: i32 = 33;
 
+/// Test-observable directory enumeration probe for the overlay's backing trees.
+///
+/// In a test build the probe counts each enumeration by area, so a reopen can be checked against its work bounds and
+/// the merged listing's data/base reads are visible to tests. A release build compiles straight to `fs::read_dir`;
+/// there is no counter, state or behavior change.
+pub(crate) mod scan_probe {
+    use std::fs;
+    use std::io;
+    use std::path::Path;
+
+    #[cfg(test)]
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// The overlay area one directory enumeration belongs to.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum ScanArea {
+        Data,
+        /// No v1 code path enumerates the whiteout tree; the counter stays defined but is not presented as evidence.
+        #[allow(dead_code)]
+        Whiteouts,
+        Base,
+        Staging,
+        Root,
+    }
+
+    /// Counts one enumeration of `path` as belonging to `area`, then performs it.
+    pub(crate) fn read_dir(path: &Path, area: ScanArea) -> io::Result<fs::ReadDir> {
+        #[cfg(test)]
+        note(area);
+        #[cfg(not(test))]
+        let _ = area;
+        fs::read_dir(path)
+    }
+
+    #[cfg(test)]
+    static DATA: AtomicU64 = AtomicU64::new(0);
+    #[cfg(test)]
+    static WHITEOUTS: AtomicU64 = AtomicU64::new(0);
+    #[cfg(test)]
+    static BASE: AtomicU64 = AtomicU64::new(0);
+    #[cfg(test)]
+    static STAGING: AtomicU64 = AtomicU64::new(0);
+    #[cfg(test)]
+    static ROOT: AtomicU64 = AtomicU64::new(0);
+
+    #[cfg(test)]
+    fn note(area: ScanArea) {
+        let counter = match area {
+            ScanArea::Data => &DATA,
+            ScanArea::Whiteouts => &WHITEOUTS,
+            ScanArea::Base => &BASE,
+            ScanArea::Staging => &STAGING,
+            ScanArea::Root => &ROOT,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The directory enumerations one observed operation performed, by overlay area.
+    #[cfg(test)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct ScanCounts {
+        pub(crate) data: u64,
+        pub(crate) whiteouts: u64,
+        pub(crate) base: u64,
+        pub(crate) staging: u64,
+        pub(crate) root: u64,
+    }
+
+    #[cfg(test)]
+    impl ScanCounts {
+        fn get(&self, area: ScanArea) -> u64 {
+            match area {
+                ScanArea::Data => self.data,
+                ScanArea::Whiteouts => self.whiteouts,
+                ScanArea::Base => self.base,
+                ScanArea::Staging => self.staging,
+                ScanArea::Root => self.root,
+            }
+        }
+    }
+
+    /// Resets every per-area counter before a measured operation.
+    #[cfg(test)]
+    pub(crate) fn reset() {
+        DATA.store(0, Ordering::Relaxed);
+        WHITEOUTS.store(0, Ordering::Relaxed);
+        BASE.store(0, Ordering::Relaxed);
+        STAGING.store(0, Ordering::Relaxed);
+        ROOT.store(0, Ordering::Relaxed);
+    }
+
+    /// The directory enumerations since the last reset.
+    #[cfg(test)]
+    pub(crate) fn counts() -> ScanCounts {
+        ScanCounts {
+            data: DATA.load(Ordering::Relaxed),
+            whiteouts: WHITEOUTS.load(Ordering::Relaxed),
+            base: BASE.load(Ordering::Relaxed),
+            staging: STAGING.load(Ordering::Relaxed),
+            root: ROOT.load(Ordering::Relaxed),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use crate::overlay::test_support::TempTree;
+
+        use super::{ScanArea, counts, read_dir, reset};
+
+        const AREAS: [ScanArea; 5] = [
+            ScanArea::Data,
+            ScanArea::Whiteouts,
+            ScanArea::Base,
+            ScanArea::Staging,
+            ScanArea::Root,
+        ];
+
+        #[test]
+        fn each_scan_area_increments_its_counter() {
+            let tree = TempTree::new("scan-probe");
+            let directory = tree.dir("empty");
+            for area in AREAS {
+                reset();
+                let entries = match read_dir(&directory, area) {
+                    Ok(entries) => entries,
+                    Err(error) => panic!("reading the scan-probe fixture failed: {error}"),
+                };
+                assert_eq!(entries.count(), 0, "the probe fixture directory is empty");
+                let observed = counts();
+                assert_eq!(observed.get(area), 1, "{area:?} is counted once");
+                for other in AREAS {
+                    if other != area {
+                        assert_eq!(
+                            observed.get(other),
+                            0,
+                            "{other:?} is not counted by a {area:?} read"
+                        );
+                    }
+                }
+            }
+            reset();
+        }
+    }
+}
+
 /// A live overlay session over one base installation.
 pub struct Overlay {
     session: Arc<Session>,
@@ -259,8 +404,8 @@ impl RootContents {
 fn scan_root(roots: &CheckedRoots) -> Result<RootContents, OverlayError> {
     let root = roots.overlay();
     let mut contents = RootContents::default();
-    let entries =
-        fs::read_dir(root).map_err(|error| io_error("read the overlay root", root, &error))?;
+    let entries = scan_probe::read_dir(root, scan_probe::ScanArea::Root)
+        .map_err(|error| io_error("read the overlay root", root, &error))?;
     for entry in entries {
         let entry = entry.map_err(|error| io_error("read an overlay root entry", root, &error))?;
         let name = entry.file_name();
@@ -547,7 +692,7 @@ fn verbatim_wide_path(path: &Path) -> Vec<u16> {
 /// The published `data` and `whiteouts` trees are never enumerated here.
 fn discard_staging(staging: &Path, volume_serial: u32) -> Result<(), OverlayError> {
     let mut discard = Vec::new();
-    let entries = fs::read_dir(staging)
+    let entries = scan_probe::read_dir(staging, scan_probe::ScanArea::Staging)
         .map_err(|error| io_error("read the staging area", staging, &error))?;
     for entry in entries {
         let entry = entry.map_err(|error| io_error("read a staging entry", staging, &error))?;
@@ -663,6 +808,7 @@ mod tests {
     use crate::overlay::winfs::{CheckedRoots, RootIdentity};
 
     use super::Overlay;
+    use super::scan_probe::{self, ScanArea};
 
     const LOCK_FILE: &str = ".lock";
     const RECORD_FILE: &str = ".record";
@@ -730,7 +876,7 @@ mod tests {
     }
 
     fn staged_names(staging: &Path) -> Vec<String> {
-        let entries = match fs::read_dir(staging) {
+        let entries = match scan_probe::read_dir(staging, ScanArea::Staging) {
             Ok(entries) => entries,
             Err(error) => panic!("reading {} failed: {error}", staging.display()),
         };
