@@ -174,7 +174,6 @@ pub(crate) fn resolve(
 ///
 /// This is the lookup a deletion uses to decide whether a whiteout is needed for a base entry that a visible
 /// overlay entry still shadows.
-#[allow(dead_code)] // Consumed by the deletion task.
 pub(crate) fn resolve_base(
     session: &Session,
     path: &OverlayPath,
@@ -182,8 +181,12 @@ pub(crate) fn resolve_base(
     lookup(session.roots().base(), path.as_relative_path(), path)
 }
 
-/// Whether an exact whiteout marker exists for `path`, validating the marker's shape.
-fn whiteout_marker(session: &Session, path: &OverlayPath) -> Result<bool, OverlayError> {
+/// Whether an exact whiteout marker exists for `path`, validating a regular marker's shape.
+///
+/// A directory at the exact whiteout path is a parent container for nested markers, not a marker for this name, so
+/// it reports no whiteout and lets the base entry show (v1 has no directory whiteouts). A non-empty file or a reparse
+/// point at the exact path is not a state this format produces and is refused.
+pub(crate) fn whiteout_marker(session: &Session, path: &OverlayPath) -> Result<bool, OverlayError> {
     let marker = session.whiteouts().join(path.as_relative_path());
     match open_checked(
         session.whiteouts(),
@@ -191,11 +194,8 @@ fn whiteout_marker(session: &Session, path: &OverlayPath) -> Result<bool, Overla
         EntryAccess::Read,
     ) {
         Ok(entry) => {
-            if entry.kind() != EntryKind::File {
-                return Err(OverlayError::UnsupportedFormat {
-                    path: marker,
-                    detail: "a whiteout marker is not a regular file",
-                });
+            if entry.kind() == EntryKind::Directory {
+                return Ok(false);
             }
             let size = entry
                 .file()
@@ -227,7 +227,7 @@ fn whiteout_marker(session: &Session, path: &OverlayPath) -> Result<bool, Overla
 }
 
 /// The checked kind of `relative` under one layer root, or `None` when the layer genuinely lacks the name.
-fn lookup(
+pub(crate) fn lookup(
     root: &Path,
     relative: &Path,
     path: &OverlayPath,
@@ -280,7 +280,7 @@ fn require_file(kind: EntryKind, path: &OverlayPath) -> Result<(), OverlayError>
     Ok(())
 }
 
-fn is_absence(error: &OverlayError) -> bool {
+pub(crate) fn is_absence(error: &OverlayError) -> bool {
     matches!(
         error,
         OverlayError::Io { code, .. }
@@ -518,7 +518,6 @@ mod tests {
         }
         for (input, case) in [
             ("nonempty.bin", "a non-empty marker"),
-            ("directory-marker.bin", "a directory marker"),
             ("junction-marker.bin", "a reparse marker"),
         ] {
             match refused(&overlay, input) {
@@ -530,6 +529,23 @@ mod tests {
                 other => panic!("{case} must be unsupported, not a base fallback, got {other}"),
             }
         }
+        assert_eq!(
+            resolved(&overlay, "directory-marker.bin"),
+            ResolvedEntry::Base {
+                kind: EntryKind::File
+            },
+            "a directory at the exact whiteout path is a parent container, not a marker (R16)"
+        );
+        let mut directory_marker = match overlay.open_read(&parse("directory-marker.bin")) {
+            Ok(file) => file,
+            Err(error) => panic!("a directory marker path must not hide the base file: {error}"),
+        };
+        let mut directory_marker_bytes = Vec::new();
+        directory_marker
+            .read_to_end(&mut directory_marker_bytes)
+            .expect("reading the base file below a directory marker path succeeds");
+        assert_eq!(directory_marker_bytes, b"base directory marker");
+        drop(directory_marker);
 
         match overlay.open_read(&parse("linked.bin")) {
             Err(OverlayError::ReparseEntry { .. }) => {}
