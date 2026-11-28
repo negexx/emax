@@ -6,6 +6,8 @@ use std::error::Error;
 use std::fmt;
 use std::path::PathBuf;
 
+use crate::overlay::winfs::RootIdentity;
+
 /// Why a title-relative path is not accepted by the overlay namespace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathFault {
@@ -42,6 +44,24 @@ pub enum BackingFault {
     CaseSensitive,
 }
 
+/// The identity of a base directory: the volume serial and 64-bit file ID its root handle reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BaseIdentity {
+    /// The volume serial number of the base directory.
+    pub volume_serial: u32,
+    /// The 64-bit file ID of the base directory.
+    pub file_id: u64,
+}
+
+impl From<RootIdentity> for BaseIdentity {
+    fn from(identity: RootIdentity) -> Self {
+        Self {
+            volume_serial: identity.volume_serial,
+            file_id: identity.file_id,
+        }
+    }
+}
+
 /// A failure while validating a path, verifying a root or opening a checked entry.
 #[derive(Debug)]
 pub enum OverlayError {
@@ -57,11 +77,25 @@ pub enum OverlayError {
     RootOverlap { base: PathBuf, overlay: PathBuf },
     /// A root or backing directory is missing, is not a directory, is a reparse point or is case-sensitive.
     UnsupportedBacking { path: PathBuf, fault: BackingFault },
+    /// Another live session owns the overlay root; `path` is the session lock it holds.
+    Busy { path: PathBuf },
+    /// The root record names a different base directory. `expected` is the recorded identity; `actual` is the base
+    /// supplied now.
+    BaseMismatch {
+        expected: BaseIdentity,
+        actual: BaseIdentity,
+    },
+    /// The overlay root is not this format, or its fixed version-1 metadata is inconsistent. `detail` names the
+    /// rejected state.
+    UnsupportedFormat { path: PathBuf, detail: &'static str },
     /// A checked entry, or a directory its validated relative path traverses, is a reparse point.
     ReparseEntry { path: PathBuf },
     /// A file that was opened for mutation has more than one hard link, so writing to it would write through a
     /// second name the overlay does not own.
     MultiLink { path: PathBuf, links: u32 },
+    /// The staging area holds an object that this format cannot identify as unpublished staging work, so a reopen
+    /// discarded nothing. `detail` names the refused form.
+    StagingEntry { path: PathBuf, detail: &'static str },
     /// A Win32 call failed; `operation` names the step, `path` the resource and `code` the Win32 error.
     Io {
         operation: &'static str,
@@ -127,6 +161,19 @@ impl fmt::Display for OverlayError {
             Self::UnsupportedBacking { path, fault } => {
                 write!(f, "unsupported backing {}: {fault}", path.display())
             }
+            Self::Busy { path } => write!(f, "another overlay session owns {}", path.display()),
+            Self::BaseMismatch { expected, actual } => write!(
+                f,
+                "the overlay was created for base volume {:08X} file {:016X}, but the base is volume {:08X} file {:016X}",
+                expected.volume_serial, expected.file_id, actual.volume_serial, actual.file_id
+            ),
+            Self::UnsupportedFormat { path, detail } => {
+                write!(
+                    f,
+                    "unsupported overlay state at {}: {detail}",
+                    path.display()
+                )
+            }
             Self::ReparseEntry { path } => {
                 write!(f, "{} is a reparse point", path.display())
             }
@@ -135,6 +182,13 @@ impl fmt::Display for OverlayError {
                 "{} has {links} hard links and cannot be mutated",
                 path.display()
             ),
+            Self::StagingEntry { path, detail } => {
+                write!(
+                    f,
+                    "cannot discard staging entry {}: {detail}",
+                    path.display()
+                )
+            }
             Self::Io {
                 operation,
                 path,
