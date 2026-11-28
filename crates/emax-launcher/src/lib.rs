@@ -3,6 +3,7 @@
 
 pub mod cli;
 pub mod inspect;
+pub mod protocol;
 pub mod report;
 pub mod run;
 #[cfg(test)]
