@@ -423,16 +423,38 @@ impl Drop for Spine {
             }
         }
 
-        if drained {
-            let completed = self.queues.completed();
+        // The drain's wake is not proof of completion: device removal wakes drain events too, and
+        // the completion thread may record the fatal cause only after a drain returned. Re-read
+        // the fatal state now that the thread can no longer change it, and take the one fence
+        // snapshot retirement is collected against. A late fatal cause or a removal sentinel on
+        // any queue leaves the GPU's state unknown, as an unproven drain does.
+        let fatal = self.progress.error();
+        let completed = self.queues.completed();
+        if retirement_is_safe(drained, fatal.as_ref(), &completed) {
             self.retirement.collect(&completed);
         } else {
+            if drained {
+                error!(
+                    queue_removed = completed.contains(&u64::MAX),
+                    fatal = fatal.is_some(),
+                    "a drained teardown was rejected: the GPU's state is unknown, so retired \
+                     objects and the queues are leaked"
+                );
+            }
             self.retirement.leak_all();
             // After removal the GPU's state is unknown. Releasing a queue whose work can never
             // finish waits for that work, so the queues are leaked with the retired objects.
             std::mem::forget(Arc::clone(&self.queues));
         }
     }
+}
+
+/// Whether teardown may collect retirement against `completed`.
+///
+/// The drain is proven only when every queue passed its last submitted value, no fatal cause was
+/// recorded by the end of shutdown, and no queue fence reads the device-removal sentinel.
+fn retirement_is_safe(drained: bool, fatal: Option<&GpuError>, completed: &Values) -> bool {
+    drained && fatal.is_none() && !completed.contains(&u64::MAX)
 }
 
 /// Blocks until `fence` reaches `value`, up to the drain cap; returns whether it did.
@@ -935,5 +957,57 @@ fn queue_error(cause: windows::core::Error, device: &ID3D12Device) -> GpuError {
         GpuError::DeviceRemoved(device_reason(device))
     } else {
         GpuError::Fence(cause)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_retirement_leaks_on_a_removal_sentinel() {
+        for index in 0..QUEUES {
+            let mut completed = [3, 4, 5];
+            completed[index] = u64::MAX;
+            assert!(
+                !retirement_is_safe(true, None, &completed),
+                "a removal sentinel on queue {index} must not collect retirement"
+            );
+        }
+    }
+
+    #[test]
+    fn shutdown_retirement_leaks_on_a_late_fatal_error() {
+        let healthy = [3, 4, 5];
+        assert!(
+            !retirement_is_safe(
+                true,
+                Some(&GpuError::DeviceRemoved(DXGI_ERROR_DEVICE_REMOVED.0)),
+                &healthy,
+            ),
+            "a device removal recorded after the drain must not collect retirement"
+        );
+        assert!(
+            !retirement_is_safe(
+                true,
+                Some(&GpuError::SpineThread(COMPLETE_THREAD)),
+                &healthy
+            ),
+            "any fatal cause recorded after the drain must not collect retirement"
+        );
+    }
+
+    #[test]
+    fn shutdown_retirement_collects_a_healthy_drained_snapshot() {
+        assert!(retirement_is_safe(true, None, &[0, 0, 0]));
+        assert!(retirement_is_safe(true, None, &[u64::MAX - 1, 7, 9]));
+    }
+
+    #[test]
+    fn shutdown_retirement_requires_a_proven_drain() {
+        assert!(
+            !retirement_is_safe(false, None, &[3, 4, 5]),
+            "an unproven drain must not collect retirement even with healthy fences"
+        );
     }
 }
