@@ -250,7 +250,7 @@ The run report is `schema_version: 2`. Its fixed fields are:
 | Field | Values / use |
 |---|---|
 | `outcome` | `returned`, `trapped`, `refused`, `timed_out`, `unconfirmed_exit`, `unknown_exit`, `protocol_damage` |
-| `refusal` | `preferred_base_unavailable`, `relocation_unavailable`, `image_over_cap`, `tls_block_over_cap`, `unsupported_load_config`, `unsupported_image`, `prefix_changed`, `mapping_failed`, `binding_failed`; otherwise `null` |
+| `refusal` | `preferred_base_unavailable`, `relocation_unavailable`, `image_over_cap`, `tls_block_over_cap`, `unsupported_load_config`, `unsupported_image`, `prefix_changed`, `mapping_failed`, `binding_failed`, `manifest_over_budget`; otherwise `null` |
 | `damage` | `manifest_fault`, `missing_terminal_frame`, `missing_snapshot`, `snapshot_too_short`, `unknown_terminal_kind`, `terminal_out_of_range`, `terminal_rule_mismatch`, `return_status_mismatch`, `trap_status_mismatch`, `refusal_status_mismatch`, `refusal_with_runtime_evidence`, `inconsistent_mapping`; otherwise `null` |
 | `incomplete` | `null` for a confirmed outcome; otherwise `reason` is `missing_confirmation` or `report_budget`, with `limit` on a budget overrun |
 | `first_trap.kind` | `unresolved_import` or `stub_panic`; `first_trap.import` is the zero-based manifest id |
