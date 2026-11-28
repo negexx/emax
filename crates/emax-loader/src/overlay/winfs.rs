@@ -196,7 +196,7 @@ impl CheckedEntry {
 }
 
 /// Opens `relative` under `root`, refusing reparse points and case-sensitive directories in every traversed
-/// component.
+/// component and in the final entry.
 ///
 /// After the open, the handle's long name must equal the requested path under the Windows ordinal case-insensitive
 /// comparison. A component that resolves to a different long name — an 8.3 short alias, for example — is refused,
@@ -240,6 +240,9 @@ pub(crate) fn open_checked(
     } else {
         EntryKind::File
     };
+    if kind == EntryKind::Directory {
+        reject_case_sensitive(&file, &path)?;
+    }
     if access == EntryAccess::Mutate && kind == EntryKind::File && info.nNumberOfLinks > 1 {
         return Err(OverlayError::MultiLink {
             path,
@@ -368,6 +371,9 @@ fn path_attributes(path: &Path) -> Result<u32, OverlayError> {
 }
 
 /// Refuses case-sensitive name resolution in the root and in every directory the relative path traverses.
+///
+/// A component that is not a directory has no case mode to query; the checked open below it, or the caller's
+/// blocking-file check, reports the file collision or absence through its normal path.
 fn reject_case_sensitive_ancestors(root: &Path, relative: &Path) -> Result<(), OverlayError> {
     reject_case_sensitive_dir(root)?;
     let components: Vec<_> = relative.components().collect();
@@ -386,6 +392,10 @@ fn reject_case_sensitive_dir(path: &Path) -> Result<(), OverlayError> {
         FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0,
         "query directory case sensitivity",
     )?;
+    let info = handle_info(&handle, path, "query directory case sensitivity")?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
+        return Ok(());
+    }
     reject_case_sensitive(&handle, path)
 }
 
@@ -660,6 +670,7 @@ mod tests {
         tree.file("base/dir/plain.txt", b"plain contents");
         tree.file("base/linked.txt", b"multi link contents");
         tree.hard_link("base/linked.txt", "base/linked-hard.txt");
+        tree.file("base/copied.bin", b"base copied contents");
         tree.junction("outside", "base/linkdir");
         tree.junction("outside", "base/dir/linkdir");
         let symlink_created =
@@ -668,6 +679,8 @@ mod tests {
         tree.file("overlay/dir/plain.txt", b"overlay plain contents");
         tree.file("overlay/linked.txt", b"overlay multi link contents");
         tree.hard_link("overlay/linked.txt", "overlay/linked-hard.txt");
+        tree.dir("overlay/data");
+        tree.hard_link("base/copied.bin", "overlay/data/copied.bin");
         tree.junction("outside", "overlay/linkdir");
         tree.junction("outside", "overlay/dir/linkdir");
 
@@ -736,6 +749,16 @@ mod tests {
             OverlayError::MultiLink { links, .. } => assert_eq!(links, 2),
             other => panic!("a mutable hard link must be refused, got {other}"),
         }
+        // The writable overlay tree is `data` under the overlay root, which is the directory the production write
+        // path passes to `open_checked`; a link there shares its base link count.
+        let data = roots.overlay().join("data");
+        match refused(
+            open_checked(&data, Path::new("copied.bin"), EntryAccess::Mutate),
+            "a mutable overlay hard link to a base file",
+        ) {
+            OverlayError::MultiLink { links, .. } => assert_eq!(links, 2),
+            other => panic!("a cross-layer hard link must be refused, got {other}"),
+        }
         for (path, case) in [
             (r"linkdir", "an overlay junction as the final component"),
             (
@@ -764,6 +787,11 @@ mod tests {
             before,
             "no refused entry open may change the fixture"
         );
+        assert_eq!(
+            tree.read("base/copied.bin"),
+            b"base copied contents",
+            "the base bytes behind the cross-layer hard link are unchanged"
+        );
     }
 
     #[test]
@@ -781,6 +809,16 @@ mod tests {
             Ok(roots) => roots,
             Err(error) => panic!("the fixture roots are plain: {error}"),
         };
+        match refused(
+            roots.open_base(&parse("case-dir")),
+            "a case-sensitive directory as the final entry",
+        ) {
+            OverlayError::UnsupportedBacking {
+                fault: BackingFault::CaseSensitive,
+                ..
+            } => {}
+            other => panic!("a case-sensitive final directory must be unsupported, got {other}"),
+        }
         match refused(
             roots.open_base(&parse(r"case-dir\child.txt")),
             "an entry below a case-sensitive directory",

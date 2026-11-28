@@ -3,7 +3,8 @@
 //! Validation runs on the components as the caller wrote them, before any path normalization can hide a `.`, a
 //! repeated separator or a trailing dot. The accepted path is stored with `\` separators, and every component gets
 //! the same Windows case-insensitive uppercase mapping, so leases, whiteout markers and enumeration all key on one
-//! name identity. Equality itself uses [`CompareStringOrdinal`] with case ignored, the Windows ordinal comparison.
+//! name identity. Equality and hashing use that mapped key; [`CompareStringOrdinal`] with case ignored is the
+//! Windows ordinal comparison the key follows.
 
 use std::ffi::OsString;
 use std::hash::{Hash, Hasher};
@@ -114,8 +115,8 @@ impl Eq for OverlayPath {}
 
 impl Hash for OverlayPath {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        // Equal paths under `CompareStringOrdinal` differ only by case, and the uppercase mapping is a function of
-        // the code units, so equal paths always share this key.
+        // Equality uses this key, and the invariant uppercase mapping follows the Windows ordinal comparison, so
+        // case aliases cannot hash to different buckets.
         self.identity.hash(state);
     }
 }
@@ -440,20 +441,33 @@ mod tests {
         for (left, right) in pairs {
             let left = accepted(left);
             let right = accepted(right);
-            if left == right {
-                assert_eq!(
-                    left.identity(),
-                    right.identity(),
-                    "equality without one identity key would split the same name"
-                );
-            }
+            let ordinal = ordinal_eq(&left.wide, &right.wide);
+            assert_eq!(
+                left == right,
+                ordinal,
+                "equality must agree with the Windows ordinal comparison for {left:?} and {right:?}"
+            );
             let mut keys = HashSet::new();
             keys.insert(left.clone());
             assert_eq!(
                 keys.contains(&right),
-                left == right,
-                "hash and equality must agree for {left:?} and {right:?}"
+                ordinal,
+                "hash and equality must agree with the Windows ordinal comparison for {left:?} and {right:?}"
             );
+        }
+
+        let distinct = [
+            ("straße.bin", "strasse.bin"),
+            (r"data\file.bin", r"data\file.bin2"),
+        ];
+        for (left, right) in distinct {
+            let left = accepted(left);
+            let right = accepted(right);
+            assert!(
+                !ordinal_eq(&left.wide, &right.wide),
+                "{left:?} and {right:?} are distinct under the Windows ordinal comparison"
+            );
+            assert_ne!(left, right, "{left:?} and {right:?} must not be one name");
         }
     }
 }
