@@ -5,6 +5,12 @@
 # Rust
 target/
 
+# Local A5 evidence — private title details, never commit
+report.json
+run-report.json
+a5-summary.json
+emax-boot.json
+
 # Python research scripts
 __pycache__/
 .venv/
