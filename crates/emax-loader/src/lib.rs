@@ -43,6 +43,7 @@ pub mod map;
 pub mod run;
 pub mod thunks;
 pub mod tls;
+mod unwind;
 
 pub use carrier_writer::write_carrier;
 pub use error::{BindError, CarrierError, LoaderError};

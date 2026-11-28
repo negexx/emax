@@ -255,6 +255,8 @@ struct Runnable {
     image: MappedImage,
     entry: u64,
     callbacks: Vec<u64>,
+    /// The registration stays alive for the process's life; `run` never returns and never drops it.
+    _unwind: Option<crate::unwind::UnwindRegistration>,
 }
 
 impl Writable {
@@ -287,8 +289,17 @@ impl Bound {
 
 impl Installed {
     fn protect(self, pe: &PeImage<'_>) -> Result<Protected, LoaderError> {
-        match self.image.protect_sections(pe) {
-            Ok(()) => Ok(Protected { image: self.image }),
+        if let Err(error) = self.image.protect_sections(pe) {
+            self.image.release();
+            return Err(error);
+        }
+        // Registration is the last step before callbacks can be observed: every fixup is done and the pages are
+        // protected. A failure here releases only the mapping; no callback has been published.
+        match crate::unwind::register(pe, &self.image) {
+            Ok(unwind) => Ok(Protected {
+                image: self.image,
+                unwind,
+            }),
             Err(error) => {
                 self.image.release();
                 Err(error)
@@ -300,29 +311,34 @@ impl Installed {
 #[derive(Debug)]
 struct Protected {
     image: MappedImage,
+    unwind: Option<crate::unwind::UnwindRegistration>,
 }
 
 impl Protected {
     fn validate(self, pe: &PeImage<'_>) -> Result<Runnable, LoaderError> {
-        let callbacks = match rebased_callbacks(pe, &self.image) {
+        let Protected { image, unwind } = self;
+        let callbacks = match rebased_callbacks(pe, &image) {
             Ok(callbacks) => callbacks,
             Err(error) => {
-                self.image.release();
+                drop(unwind);
+                image.release();
                 return Err(error);
             }
         };
-        let entry = match entry_address(pe, &self.image) {
+        let entry = match entry_address(pe, &image) {
             Ok(entry) => entry,
             Err(error) => {
-                self.image.release();
+                drop(unwind);
+                image.release();
                 return Err(error);
             }
         };
         mark_callbacks_ready();
         Ok(Runnable {
-            image: self.image,
+            image,
             entry,
             callbacks,
+            _unwind: unwind,
         })
     }
 }
@@ -402,6 +418,13 @@ fn prepare_with_reader(
     }
     if pe.layout().map_err(LoaderError::Parse)? != prefix_layout {
         return Err(LoaderError::ImageChanged);
+    }
+    // A structurally valid but unsupported load config must stop preparation before the reservation is committed and
+    // before any title code, callback or entry can run.
+    if let Some(load_config) = pe.load_config().map_err(LoaderError::Parse)? {
+        load_config
+            .boot_support()
+            .map_err(LoaderError::LoadConfig)?;
     }
 
     let writable = Writable {
@@ -1484,6 +1507,56 @@ mod tests {
             state_at(free_base),
             MEM_FREE,
             "the preferred range held during the choice was released"
+        );
+    }
+
+    #[test]
+    fn guarded_image_is_refused_before_callbacks_are_ready() {
+        CALLBACKS_READY.store(false, Ordering::SeqCst);
+        let mut bytes = text_image(0x6000_0020, 0x1000);
+        // A load config directory (slot 10) inside `.text` at RVA 0x1200: Size 0x94 with CFG instrumented.
+        put(
+            &mut bytes,
+            OPTIONAL + 112 + 8 * 10,
+            &0x1200u32.to_le_bytes(),
+        );
+        put(
+            &mut bytes,
+            OPTIONAL + 112 + 8 * 10 + 4,
+            &0x94u32.to_le_bytes(),
+        );
+        put(&mut bytes, TEXT + 0x200, &0x94u32.to_le_bytes());
+        put(&mut bytes, TEXT + 0x200 + 0x90, &0x100u32.to_le_bytes());
+        let sink: &'static RecordingSink = Box::leak(Box::new(RecordingSink::new()));
+        let scratch = std::env::temp_dir();
+
+        let error = prepare_with_reader(
+            BootOptions {
+                image: std::path::Path::new("emax-guarded-test.exe"),
+                scratch: &scratch,
+                base_policy: BasePolicy::AllowRelocate,
+            },
+            &mut FakeReader::new(bytes),
+            sink,
+        )
+        .expect_err("a guarded image is refused");
+
+        assert!(
+            matches!(
+                error,
+                LoaderError::LoadConfig(emax_pe::UnsupportedLoadConfig::GuardFlags {
+                    flags: 0x100
+                })
+            ),
+            "{error:?}"
+        );
+        assert!(
+            !CALLBACKS_READY.load(Ordering::SeqCst),
+            "failed readiness must not mark callbacks ready"
+        );
+        assert!(
+            sink.events().is_empty(),
+            "failed readiness must not publish any event"
         );
     }
 
