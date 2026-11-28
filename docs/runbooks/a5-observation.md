@@ -143,6 +143,7 @@ Inspect v2 is `schema_version: 2`. `loader_readiness` is static eligibility only
 Do not run the title if `loader_readiness.state` is absent or is not `static_eligible`. The blocker categories are:
 
 - `layout`
+- `prefix` (the headers or section table do not fit boot's 64 KiB prefix)
 - `load_config`, with an optional nested `feature` object whose own `feature` token is `guard_flags` (with `flags`), `guard_table` (with `field`), `dynamic_relocations`, `hybrid_machine`, or `security_cookie_unbacked` (with `va`)
 - `relocations`
 - `imports`
