@@ -82,6 +82,9 @@ pub enum OverlayError {
     Busy { path: PathBuf },
     /// No layer of the merged view has the requested name.
     NotFound { path: PathBuf },
+    /// The name is visible in the merged view where absence was required, or publishing a staged file found its
+    /// destination already occupied.
+    AlreadyExists { path: PathBuf },
     /// A component of the requested path is a regular file, so the name cannot be followed as a directory.
     NotADirectory { path: PathBuf },
     /// The visible entry is a directory; this operation opens regular files only.
@@ -177,6 +180,9 @@ impl fmt::Display for OverlayError {
             }
             Self::NotFound { path } => {
                 write!(f, "{} is not visible in the overlay", path.display())
+            }
+            Self::AlreadyExists { path } => {
+                write!(f, "{} already exists in the overlay", path.display())
             }
             Self::NotADirectory { path } => write!(
                 f,

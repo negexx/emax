@@ -6,7 +6,7 @@
 //! overlay content.
 
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -35,7 +35,18 @@ pub(crate) enum ResolvedEntry {
     Missing,
 }
 
-/// A read handle on a visible regular file.
+/// How an opened handle may be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FileAccess {
+    /// A read-only handle.
+    Read,
+    /// A handle that reads and writes from the start of the file.
+    ReadWrite,
+    /// A handle that reads and writes, positioned at the end of the file.
+    Append,
+}
+
+/// A handle on a visible regular file.
 ///
 /// A handle owns its path lease and a session reference. Fields drop in declaration order, so the Windows file
 /// handle closes before the lease and the session lock are released.
@@ -46,21 +57,53 @@ pub struct OverlayFile {
     lease: Lease,
     #[allow(dead_code)] // Held so a live handle keeps the session lock after the `Overlay` drops.
     session: Arc<Session>,
+    access: FileAccess,
 }
 
 impl OverlayFile {
-    pub(crate) fn new(file: File, lease: Lease, session: Arc<Session>) -> Self {
+    pub(crate) fn new(file: File, lease: Lease, session: Arc<Session>, access: FileAccess) -> Self {
         Self {
             file,
             lease,
             session,
+            access,
         }
+    }
+
+    /// Flushes buffered writes to the operating system.
+    ///
+    /// A handle opened for reading does not write, so flushing it is refused rather than touching the handle.
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.require_writable()?;
+        self.file.flush()
+    }
+
+    fn require_writable(&self) -> io::Result<()> {
+        if self.access == FileAccess::Read {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the overlay handle was opened for reading",
+            ));
+        }
+        Ok(())
     }
 }
 
 impl Read for OverlayFile {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         self.file.read(buffer)
+    }
+}
+
+impl Write for OverlayFile {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.require_writable()?;
+        self.file.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.require_writable()?;
+        self.file.flush()
     }
 }
 
@@ -104,6 +147,7 @@ impl Overlay {
             entry.into_file(),
             lease,
             Arc::clone(session),
+            FileAccess::Read,
         ))
     }
 }
