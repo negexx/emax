@@ -22,8 +22,8 @@ use emax_loader::exit::{RuntimeCounters, RuntimeSnapshot, SNAPSHOT_BYTES, SNAPSH
 use emax_loader::run::ManifestSink;
 
 use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
+    CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, INVALID_HANDLE_VALUE, WAIT_EVENT,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::Storage::FileSystem::{
@@ -36,7 +36,7 @@ use windows::Win32::System::Memory::{
 use windows::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
 use windows::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, InitializeProcThreadAttributeList,
     LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
     STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
     WaitForSingleObject,
@@ -57,6 +57,10 @@ const POST_CANCEL_BYTES: usize = 64 * 1024;
 /// How often a reader checks its cancellation flag and the pipe. Small enough that a lost writer cannot delay
 /// shutdown, large enough that four idle readers stay cheap.
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
+/// How long the parent gives a child it terminated to be confirmed gone. `TerminateProcess` takes effect in
+/// milliseconds in practice; a wait that cannot confirm termination within this grace reports an unconfirmed timeout
+/// rather than blocking on an infinite wait.
+const CLEANUP_GRACE: Duration = Duration::from_secs(5);
 
 /// A handle this process owns and closes exactly once.
 #[derive(Debug)]
@@ -448,6 +452,17 @@ impl Child {
         timeout: Duration,
         rows: impl FnOnce(&ManifestDecode) -> u32,
     ) -> ChildOutcome {
+        self.wait_and_collect_with(timeout, rows, &Win32Process)
+    }
+
+    /// The body of [`Child::wait_and_collect`], with the process operations behind a seam so a test can script a
+    /// termination that is not confirmed and one that is.
+    fn wait_and_collect_with(
+        self,
+        timeout: Duration,
+        rows: impl FnOnce(&ManifestDecode) -> u32,
+        ops: &impl ProcessOps,
+    ) -> ChildOutcome {
         let Self {
             process,
             stdout,
@@ -455,7 +470,7 @@ impl Child {
             manifest,
             snapshot,
         } = self;
-        let status = wait_and_terminate(&process, timeout);
+        let status = wait_and_terminate(&process, timeout, ops);
         let manifest = manifest.finish();
         let stdout = stdout.finish();
         let stderr = stderr.finish();
@@ -641,39 +656,62 @@ fn wait_millis(timeout: Duration) -> u32 {
         .clamp(1, u32::MAX - 1)
 }
 
-/// Waits with a deadline; on timeout the child is terminated and reaped, and the timeout is the observation.
-fn wait_and_terminate(process: &OwnedHandle, timeout: Duration) -> ChildStatus {
-    let millis = wait_millis(timeout);
-    // SAFETY: `process` is the handle `CreateProcessW` returned; a wait only reads its state.
-    let waited = unsafe { WaitForSingleObject(process.raw(), millis) };
+/// The process operations a timed wait needs. [`Win32Process`] is the real one; a test scripts a failed or delayed
+/// termination so neither needs a process that ignores `TerminateProcess`.
+trait ProcessOps {
+    fn wait(&self, process: HANDLE, millis: u32) -> WAIT_EVENT;
+    fn terminate(&self, process: HANDLE, code: u32);
+    fn exit_code(&self, process: HANDLE) -> u32;
+}
+
+/// The real Win32 process operations.
+struct Win32Process;
+
+impl ProcessOps for Win32Process {
+    fn wait(&self, process: HANDLE, millis: u32) -> WAIT_EVENT {
+        // SAFETY: `process` is the handle `CreateProcessW` returned; a wait only reads its state.
+        unsafe { WaitForSingleObject(process, millis) }
+    }
+
+    fn terminate(&self, process: HANDLE, code: u32) {
+        // SAFETY: the handle carries PROCESS_TERMINATE, and the code is the launcher's reserved timeout status.
+        let _ = unsafe { TerminateProcess(process, code) };
+    }
+
+    fn exit_code(&self, process: HANDLE) -> u32 {
+        let mut code = 0u32;
+        // SAFETY: `process` is a valid handle and `code` is a valid out value.
+        unsafe { GetExitCodeProcess(process, &mut code) }.ok();
+        code
+    }
+}
+
+/// Waits with a deadline; on timeout the child is terminated and given [`CLEANUP_GRACE`] to be confirmed gone. The
+/// timeout is the observation; a cleanup wait that cannot confirm termination withholds the code, so the snapshot is
+/// not read.
+fn wait_and_terminate(
+    process: &OwnedHandle,
+    timeout: Duration,
+    ops: &impl ProcessOps,
+) -> ChildStatus {
+    let waited = ops.wait(process.raw(), wait_millis(timeout));
     if waited == WAIT_OBJECT_0 {
         return ChildStatus::Exited {
-            code: exit_code(process),
+            code: ops.exit_code(process.raw()),
         };
     }
     if waited == WAIT_TIMEOUT {
-        // SAFETY: the deadline expired and the handle carries PROCESS_TERMINATE; the code is the launcher's reserved
-        // timeout status, so the raw code and the launcher's result agree.
-        let _ = unsafe { TerminateProcess(process.raw(), TIMEOUT_EXIT_CODE) };
-        // SAFETY: the same handle; this second, unbounded wait reaps the process so the snapshot is read only after
-        // termination is confirmed.
-        let reaped = unsafe { WaitForSingleObject(process.raw(), INFINITE) };
+        ops.terminate(process.raw(), TIMEOUT_EXIT_CODE);
+        let reaped = ops.wait(process.raw(), wait_millis(CLEANUP_GRACE));
         return ChildStatus::TimedOut {
             code: if reaped == WAIT_OBJECT_0 {
-                Some(exit_code(process))
+                Some(ops.exit_code(process.raw()))
             } else {
                 None
             },
         };
     }
     ChildStatus::Unobserved
-}
-
-fn exit_code(process: &OwnedHandle) -> u32 {
-    let mut code = 0u32;
-    // SAFETY: `process` is a valid handle and `code` is a valid out value.
-    unsafe { GetExitCodeProcess(process.raw(), &mut code) }.ok();
-    code
 }
 
 /// A bounded copy of one diagnostic stream, plus how much was read in total.
@@ -1138,8 +1176,11 @@ impl std::error::Error for SpawnError {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
     use std::ffi::OsStr;
     use std::path::Path;
+
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
     use super::*;
 
@@ -1213,6 +1254,158 @@ mod tests {
             "u32::MAX milliseconds is INFINITE, not a deadline"
         );
         assert_eq!(wait_millis(Duration::MAX), u32::MAX - 1);
+    }
+
+    /// A scripted [`ProcessOps`]: each wait returns the next event, termination is only counted, and the exit code is
+    /// fixed. Termination that a real process might ignore or delay is exercised without one.
+    struct ScriptedProcess {
+        waits: RefCell<std::vec::IntoIter<WAIT_EVENT>>,
+        waited_millis: RefCell<Vec<u32>>,
+        terminate_calls: Cell<u32>,
+        exit_code: u32,
+    }
+
+    impl ScriptedProcess {
+        fn new(waits: impl IntoIterator<Item = WAIT_EVENT>, exit_code: u32) -> Self {
+            Self {
+                waits: RefCell::new(waits.into_iter().collect::<Vec<_>>().into_iter()),
+                waited_millis: RefCell::new(Vec::new()),
+                terminate_calls: Cell::new(0),
+                exit_code,
+            }
+        }
+    }
+
+    impl ProcessOps for ScriptedProcess {
+        fn wait(&self, _process: HANDLE, millis: u32) -> WAIT_EVENT {
+            self.waited_millis.borrow_mut().push(millis);
+            self.waits
+                .borrow_mut()
+                .next()
+                .expect("every wait is scripted")
+        }
+
+        fn terminate(&self, _process: HANDLE, code: u32) {
+            assert_eq!(
+                code, TIMEOUT_EXIT_CODE,
+                "the deadline ends the child with the reserved timeout status"
+            );
+            self.terminate_calls.set(self.terminate_calls.get() + 1);
+        }
+
+        fn exit_code(&self, _process: HANDLE) -> u32 {
+            self.exit_code
+        }
+    }
+
+    /// A child with a real snapshot section and real reader threads whose process handle is this test's own. Only a
+    /// scripted seam ever touches the process, so it is never waited on, terminated or queried here.
+    fn scripted_child() -> Child {
+        let stdout = anonymous_pipe().expect("a stdout pipe");
+        let stderr = anonymous_pipe().expect("a stderr pipe");
+        let manifest = anonymous_pipe().expect("a manifest pipe");
+        let AnonymousPipe {
+            reader: stdout_reader,
+            writer: stdout_writer,
+        } = stdout;
+        let AnonymousPipe {
+            reader: stderr_reader,
+            writer: stderr_writer,
+        } = stderr;
+        let AnonymousPipe {
+            reader: manifest_reader,
+            writer: manifest_writer,
+        } = manifest;
+        drop(stdout_writer);
+        drop(stderr_writer);
+        drop(manifest_writer);
+        // SAFETY: the handle names this test process; the scripted seam never waits on or terminates it, and the child
+        // value closes it exactly once.
+        let process =
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, std::process::id()) }
+                .expect("this process opens");
+        // SAFETY: `OpenProcess` just returned a fresh handle this value owns alone.
+        let process = unsafe { OwnedHandle::new(process) };
+        Child {
+            process,
+            stdout: Capture::start(stdout_reader).expect("the stdout reader starts"),
+            stderr: Capture::start(stderr_reader).expect("the stderr reader starts"),
+            manifest: ManifestCapture::start(manifest_reader).expect("the manifest reader starts"),
+            snapshot: SnapshotSection::create().expect("a snapshot section"),
+        }
+    }
+
+    #[test]
+    fn an_unconfirmed_termination_withholds_the_code_and_skips_the_snapshot() {
+        let ops = ScriptedProcess::new([WAIT_TIMEOUT, WAIT_TIMEOUT], TIMEOUT_EXIT_CODE);
+        let child = scripted_child();
+
+        let outcome = child.wait_and_collect_with(Duration::from_millis(10), |_| 0, &ops);
+
+        assert_eq!(
+            outcome.status,
+            ChildStatus::TimedOut { code: None },
+            "a cleanup wait that cannot confirm termination withholds the code"
+        );
+        assert_eq!(
+            ops.terminate_calls.get(),
+            1,
+            "the deadline still ends the child"
+        );
+        let waited = ops.waited_millis.borrow().clone();
+        assert_eq!(waited.len(), 2, "the deadline wait and one cleanup wait");
+        assert_eq!(waited[0], 10);
+        assert!(
+            waited[1] > 0 && waited[1] < u32::MAX,
+            "the cleanup wait is a finite grace, not INFINITE: {} ms",
+            waited[1]
+        );
+        assert!(
+            CLEANUP_GRACE <= Duration::from_secs(30),
+            "the cleanup grace stays a bounded wait"
+        );
+        assert!(
+            outcome.snapshot.is_none(),
+            "with no confirmed termination the counter bank is never read"
+        );
+
+        // The partial report is still produced from the existing fold and report builders.
+        let fold =
+            crate::protocol::fold_outcome(outcome.manifest, outcome.snapshot, outcome.status);
+        let report = crate::run::RunReport::from_fold(fold, "basic.exe".to_owned(), None);
+        assert_eq!(report.outcome, "timed_out");
+        assert!(report.timed_out);
+        assert_eq!(report.exit_code, TIMEOUT_EXIT_CODE);
+        assert_eq!(
+            report.child_exit_code, None,
+            "no code was confirmed for the timed-out child"
+        );
+        assert!(
+            report.incomplete.is_some(),
+            "a timeout is explicitly incomplete"
+        );
+    }
+
+    #[test]
+    fn a_cleanup_wait_that_confirms_termination_keeps_the_timeout_code() {
+        let ops = ScriptedProcess::new([WAIT_TIMEOUT, WAIT_OBJECT_0], TIMEOUT_EXIT_CODE);
+        let child = scripted_child();
+
+        let outcome = child.wait_and_collect_with(Duration::from_millis(10), |_| 0, &ops);
+
+        assert_eq!(
+            outcome.status,
+            ChildStatus::TimedOut {
+                code: Some(TIMEOUT_EXIT_CODE)
+            },
+            "a reap that completes in the grace confirms the reserved status"
+        );
+        assert_eq!(ops.terminate_calls.get(), 1);
+        assert_eq!(ops.waited_millis.borrow().len(), 2);
+        assert!(
+            outcome.snapshot.is_some(),
+            "a confirmed termination is what makes the snapshot readable"
+        );
     }
 
     #[test]
