@@ -17,9 +17,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use emax_loader::events::ManifestFrame;
+use emax_loader::events::{MAX_WIRE_BYTES, ManifestFrame};
 use emax_loader::exit::{RuntimeCounters, RuntimeSnapshot, SNAPSHOT_BYTES, SNAPSHOT_WORDS};
-use emax_loader::run::ManifestSink;
+use emax_loader::run::{ManifestSink, ManifestSinkError, WireBudget};
 
 use windows::Win32::Foundation::{
     CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, INVALID_HANDLE_VALUE, WAIT_EVENT,
@@ -970,62 +970,91 @@ fn drain(raw: usize, cancel: &AtomicBool, limit: usize) -> Captured {
 
 /// Writes the v2 startup manifest to the inherited pipe and closes it when the startup phase ends.
 pub struct PipeManifest {
-    file: Mutex<Option<std::fs::File>>,
+    pipe: Mutex<ManifestPipe>,
+}
+
+/// The write end and the stream's running wire charge under one lock, so a frame is charged and written as one step.
+struct ManifestPipe {
+    file: Option<std::fs::File>,
+    wire: WireBudget,
 }
 
 impl PipeManifest {
-    /// Takes ownership of the inherited manifest write handle. The descriptor's value names this process's handle.
+    /// Takes ownership of the manifest write handle. The launcher's descriptor names this process's inherited write end
+    /// of its manifest pipe; a test may pass any writable file it alone owns.
     ///
     /// # Safety
     ///
-    /// `handle` must be this process's inherited write end of the launcher's manifest pipe, it must not be used by any
-    /// other value, and it must be closed exactly once (when the returned value finishes or drops).
+    /// `handle` must be an open, writable handle this process owns, it must not be used by any other value, and it must
+    /// be closed exactly once (when the returned value finishes or drops).
     pub unsafe fn new(handle: u64) -> io::Result<Self> {
-        use std::os::windows::io::FromRawHandle;
-        let raw = usize::try_from(handle).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the manifest handle is not a value",
-            )
-        })?;
-        if raw == 0 || raw == usize::MAX {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the manifest handle is not an object",
-            ));
+        // SAFETY: the caller's contract above is this constructor's contract.
+        let file = unsafe { manifest_file(handle) }?;
+        Ok(Self::from_file(file, MAX_WIRE_BYTES))
+    }
+
+    /// A sink over `file` with the wire limit named: [`Self::new`] passes the production cap, and a test can put the
+    /// boundary under a small stream.
+    fn from_file(file: std::fs::File, wire_limit: u64) -> Self {
+        Self {
+            pipe: Mutex::new(ManifestPipe {
+                file: Some(file),
+                wire: WireBudget::new(wire_limit),
+            }),
         }
-        // SAFETY: the descriptor's handle is this process's inherited write end of the manifest pipe, and this File is
-        // the only owner of that value, so it is closed exactly once when the File drops.
-        let file = unsafe { std::fs::File::from_raw_handle(raw as *mut c_void) };
-        Ok(Self {
-            file: Mutex::new(Some(file)),
-        })
     }
 }
 
+/// The manifest write handle as a `File`, after checking the descriptor named a real handle value.
+///
+/// # Safety
+///
+/// `handle` must be an open, writable handle this process owns, it must not be used by any other value, and it must be
+/// closed exactly once by the returned `File`.
+unsafe fn manifest_file(handle: u64) -> io::Result<std::fs::File> {
+    use std::os::windows::io::FromRawHandle;
+    let raw = usize::try_from(handle).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the manifest handle is not a value",
+        )
+    })?;
+    if raw == 0 || raw == usize::MAX {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the manifest handle is not an object",
+        ));
+    }
+    // SAFETY: the caller guarantees the handle is this process's inherited write end of the manifest pipe and that no
+    // other value owns it, so this File is its only owner and closes it exactly once.
+    Ok(unsafe { std::fs::File::from_raw_handle(raw as *mut c_void) })
+}
+
 impl ManifestSink for PipeManifest {
-    fn frame(&self, frame: &ManifestFrame) {
-        let Ok(line) = frame.to_json_line() else {
-            return;
+    fn frame(&self, frame: &ManifestFrame) -> Result<(), ManifestSinkError> {
+        let line = frame.to_json_line().map_err(ManifestSinkError::Encode)?;
+        let mut pipe = self.pipe.lock().unwrap_or_else(PoisonError::into_inner);
+        let ManifestPipe { file, wire } = &mut *pipe;
+        let Some(writer) = file.as_mut() else {
+            return Err(ManifestSinkError::Closed);
         };
-        let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
-        let written = match file.as_mut() {
-            Some(open) => open
-                .write_all(line.as_bytes())
-                .and_then(|()| open.write_all(b"\n"))
-                .and_then(|()| open.flush()),
-            None => return,
-        };
+        wire.charge(line.len())?;
+        let written = writer
+            .write_all(line.as_bytes())
+            .and_then(|()| writer.write_all(b"\n"))
+            .and_then(|()| writer.flush());
         if written.is_err() {
             // The launcher stopped reading: the manifest is already damaged evidence, so stop writing to a closed
             // pipe instead of retrying for every row.
             *file = None;
+            return Err(ManifestSinkError::Closed);
         }
+        Ok(())
     }
 
     fn finish(&self) {
-        let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
-        *file = None;
+        let mut pipe = self.pipe.lock().unwrap_or_else(PoisonError::into_inner);
+        pipe.file = None;
     }
 }
 
@@ -1178,11 +1207,136 @@ impl std::error::Error for SpawnError {
 mod tests {
     use std::cell::{Cell, RefCell};
     use std::ffi::OsStr;
+    use std::os::windows::io::AsRawHandle;
     use std::path::Path;
 
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
+    use emax_loader::events::{
+        BindRule, ImportId, MAX_DLL_BYTES, MAX_IMPORT_NAME_BYTES, MAX_IMPORT_ROWS, MAX_WIRE_BYTES,
+    };
+
     use super::*;
+
+    #[test]
+    fn the_manifest_sink_never_publishes_past_the_wire_cap() {
+        // A manifest can be inside the row cap and inside the frame cap and still encode past the decoder's 64 MiB
+        // wire cap: one maximal row is about 8.25 KB, so roughly 8,100 rows fill it and the loop's 10,000 rows cannot
+        // all fit. The sender must stop at the cap instead of writing a stream every receiver rejects.
+        let path = std::env::temp_dir().join(format!("emax-wire-cap-{}.jsonl", std::process::id()));
+        let file = std::fs::File::create(&path).expect("the test's manifest file");
+        let handle = file.as_raw_handle() as usize as u64;
+        // The sink takes ownership of the handle; forgetting the File leaves it the only owner.
+        std::mem::forget(file);
+        // SAFETY: `handle` is this test's fresh file and the forgotten File value closed nothing, so the sink's File is
+        // its only owner.
+        let manifest =
+            unsafe { PipeManifest::new(handle) }.expect("the file opens as a manifest sink");
+        let dll = "d".repeat(MAX_DLL_BYTES);
+        let import = "i".repeat(MAX_IMPORT_NAME_BYTES);
+        let mut accepted = 0u32;
+        let mut refused = None;
+        for id in 0..10_000u32 {
+            match manifest.frame(&ManifestFrame::Bound {
+                id: ImportId::new(id),
+                dll: dll.clone(),
+                import: import.clone(),
+                rule: BindRule::Stub,
+            }) {
+                Ok(()) => accepted += 1,
+                Err(error) => {
+                    refused = Some(error);
+                    break;
+                }
+            }
+        }
+        manifest.finish();
+        let bytes = std::fs::read(&path).expect("the manifest is readable");
+        let _ = std::fs::remove_file(&path);
+
+        assert!(
+            accepted < MAX_IMPORT_ROWS as u32,
+            "the row cap alone allows this manifest"
+        );
+        assert!(
+            bytes.len() as u64 <= MAX_WIRE_BYTES,
+            "the sender wrote {} bytes, over the {MAX_WIRE_BYTES}-byte receiver cap",
+            bytes.len()
+        );
+        let refused = refused.expect("the sender stops inside 10,000 maximal rows");
+        assert!(
+            matches!(
+                refused,
+                ManifestSinkError::WireOverflow { sent, frame, .. }
+                    if sent + frame > MAX_WIRE_BYTES && sent == bytes.len() as u64
+            ),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn the_manifest_sink_refuses_the_frame_that_would_cross_and_keeps_the_prefix_decodable() {
+        // The same accounting at a small limit, so the exact boundary can be asserted and the written prefix decoded.
+        // One row is far inside every row cap; its encoded frame is what crosses the small limit.
+        let path =
+            std::env::temp_dir().join(format!("emax-wire-small-{}.jsonl", std::process::id()));
+        let file = std::fs::File::create(&path).expect("the test's manifest file");
+        let limit = 200u64;
+        let manifest = PipeManifest::from_file(file, limit);
+
+        manifest
+            .frame(&ManifestFrame::Session {
+                version: emax_loader::events::WIRE_VERSION,
+            })
+            .expect("the session fits");
+        let row = ManifestFrame::Bound {
+            id: ImportId::new(1),
+            dll: "d.dll".to_owned(),
+            import: "i".repeat(200),
+            rule: BindRule::Stub,
+        };
+        let row_bytes = row.to_json_line().expect("the row encodes").len() as u64 + 1;
+        let refused = manifest
+            .frame(&row)
+            .expect_err("the first row's frame is one frame too big for what is left");
+        let ManifestSinkError::WireOverflow {
+            sent,
+            limit: refused_limit,
+            frame,
+        } = refused
+        else {
+            panic!("the row is refused for the wire budget: {refused:?}");
+        };
+        assert_eq!(refused_limit, limit);
+        assert_eq!(frame, row_bytes, "the charge includes the newline");
+        assert!(
+            sent + frame > limit,
+            "{sent} + {frame} must cross the {limit}-byte limit"
+        );
+        manifest.finish();
+        let written = std::fs::read(&path).expect("the manifest is readable");
+        let _ = std::fs::remove_file(&path);
+
+        assert!(row_bytes < emax_loader::events::MAX_FRAME_BYTES as u64);
+        assert_eq!(
+            written.len() as u64,
+            sent,
+            "the refused frame was never written"
+        );
+        assert!(
+            written.len() as u64 <= limit,
+            "the written stream stays inside the limit"
+        );
+        let decoded = crate::protocol::decode_manifest(&written[..]);
+        assert_eq!(
+            decoded.fault(),
+            Some(&crate::protocol::ManifestFault::MissingTerminal),
+            "the prefix is well formed and simply has no terminal frame"
+        );
+        assert_eq!(decoded.rows().len(), 0, "the refused row was never written");
+        assert_eq!(decoded.wire_bytes(), written.len() as u64);
+        assert!(!decoded.is_complete());
+    }
 
     #[test]
     fn bootstrap_is_absent_from_the_curated_environment() {

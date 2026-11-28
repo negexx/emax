@@ -14,6 +14,8 @@
 //! thunk returning `E_FAIL` and is reported as `passthrough_unavailable`, never as an error — a runner without
 //! XAudio2.9 still boots the title.
 
+use std::mem::size_of;
+
 use emax_hle::imports::{E_FAIL, ImportKey, Rule, lookup};
 use emax_pe::{ImportEntry, ImportModule, PeImage};
 
@@ -26,8 +28,8 @@ use windows::core::{PCSTR, PCWSTR};
 
 use crate::BindError;
 use crate::events::{
-    BindRule, Event, EventSink, FrozenManifest, ImportId, MAX_IMPORT_ROWS, ManifestBuilder,
-    Telemetry,
+    BindRule, Event, EventSink, FrozenManifest, ImportId, MAX_BIND_RETAINED_BYTES, MAX_IMPORT_ROWS,
+    ManifestBuilder, ManifestEntry, Telemetry,
 };
 use crate::map::MappedImage;
 use crate::thunks::{Action, ThunkInput, ThunkPage, build_page};
@@ -59,30 +61,35 @@ fn bind_imports_with(
     telemetry: Telemetry,
 ) -> Result<BoundImports, BindError> {
     let (manifest, planned) = plan(pe, image, lookup)?;
-    let thunks: Vec<ThunkInput> = manifest
-        .entries()
+    let thunk_count = planned
         .iter()
-        .zip(&planned)
-        .filter_map(|(entry, planned)| {
-            let action = match planned.resolution {
-                Resolution::Stub { ret } => Action::Stub { ret },
-                Resolution::Trap => Action::Trap,
-                Resolution::Address(_) => return None,
-            };
-            debug_assert_eq!(
-                entry.id, planned.id,
-                "the manifest and the plan are built in lockstep"
-            );
-            Some(ThunkInput {
-                id: entry.id,
-                dll: entry.dll.clone(),
-                import: entry.import.clone(),
-                action,
-                sink,
-                telemetry,
-            })
-        })
-        .collect();
+        .filter(|planned| !matches!(planned.resolution, Resolution::Address(_)))
+        .count();
+    let mut thunks: Vec<ThunkInput> = Vec::new();
+    thunks
+        .try_reserve_exact(thunk_count)
+        .map_err(|_| BindError::Allocate {
+            size: thunk_count.saturating_mul(size_of::<ThunkInput>()),
+        })?;
+    for (entry, planned) in manifest.entries().iter().zip(&planned) {
+        let action = match planned.resolution {
+            Resolution::Stub { ret } => Action::Stub { ret },
+            Resolution::Trap => Action::Trap,
+            Resolution::Address(_) => continue,
+        };
+        debug_assert_eq!(
+            entry.id, planned.id,
+            "the manifest and the plan are built in lockstep"
+        );
+        thunks.push(ThunkInput {
+            id: entry.id,
+            dll: entry.dll.clone(),
+            import: entry.import.clone(),
+            action,
+            sink,
+            telemetry,
+        });
+    }
     let page = build_page(thunks)?;
 
     let mut next_thunk = 0;
@@ -133,6 +140,7 @@ impl BoundImports {
 }
 
 /// One import and what binding does with it. The names and rule live in the frozen manifest, at `id`.
+#[derive(Debug)]
 struct Planned {
     id: ImportId,
     resolution: Resolution,
@@ -158,17 +166,37 @@ fn plan(
     image: &MappedImage,
     lookup: impl Fn(&str, ImportKey<'_>) -> Option<emax_hle::imports::RuleSource>,
 ) -> Result<(FrozenManifest, Vec<Planned>), BindError> {
+    plan_with_budget(pe, image, lookup, MAX_BIND_RETAINED_BYTES)
+}
+
+/// [`plan`] with the retained-metadata budget named, so a test can put the boundary under a small plan.
+fn plan_with_budget(
+    pe: &PeImage<'_>,
+    image: &MappedImage,
+    lookup: impl Fn(&str, ImportKey<'_>) -> Option<emax_hle::imports::RuleSource>,
+    budget: usize,
+) -> Result<(FrozenManifest, Vec<Planned>), BindError> {
     let imports = pe.imports().map_err(BindError::ImportTable)?;
     let delays = pe.delay_imports().map_err(BindError::ImportTable)?;
-    check_import_rows(
-        imports.iter().map(|module| module.entries.len()).sum(),
-        delays.iter().map(|module| module.entries.len()).sum(),
-    )?;
+    let normal = imports.iter().map(|module| module.entries.len()).sum();
+    let delay = delays.iter().map(|module| module.entries.len()).sum();
+    check_import_rows(normal, delay)?;
+    // The metadata is bounded before a name is cloned or a thunk input exists: the row cap alone says nothing about
+    // how many bytes these rows retain.
+    check_manifest_budget(imports.iter().chain(delays.iter()), budget)?;
+    let rows = normal.saturating_add(delay);
+    let mut builder = ManifestBuilder::with_capacity(rows).map_err(|_| BindError::Allocate {
+        size: rows.saturating_mul(size_of::<ManifestEntry>()),
+    })?;
+    let mut planned = Vec::new();
+    planned
+        .try_reserve_exact(rows)
+        .map_err(|_| BindError::Allocate {
+            size: rows.saturating_mul(size_of::<Planned>()),
+        })?;
     let headers = u64::from(pe.headers().size_of_headers);
     let size = image.size() as u64;
 
-    let mut builder = ManifestBuilder::new();
-    let mut planned = Vec::new();
     for module in imports.iter().chain(delays.iter()) {
         check_slots(module, headers, size)?;
         for (index, entry) in module.entries.iter().enumerate() {
@@ -216,6 +244,50 @@ fn check_import_rows(normal: usize, delay: usize) -> Result<(), BindError> {
         });
     }
     Ok(())
+}
+
+/// The widest name `key_of` builds for an ordinal: `#` and the five digits of `u16::MAX`.
+const ORDINAL_NAME_BYTES: usize = 6;
+
+/// The bytes one import row retains: its frozen row and plan entry, the two name copies in them, and the input and
+/// leaked entry a stub or trap thunk would hold. The thunk copies are charged whether or not the rule table produces
+/// a thunk, because the budget is checked before any rule is looked up.
+fn row_charge(dll: usize, import: usize) -> Option<usize> {
+    size_of::<ManifestEntry>()
+        .checked_add(size_of::<Planned>())?
+        .checked_add(dll)?
+        .checked_add(import)?
+        .checked_add(crate::thunks::retained_bytes(dll, import)?)
+}
+
+/// Rejects a plan whose retained metadata would exceed `limit`, before a DLL name is cloned per row or a thunk input is
+/// allocated. The charge is accumulated with checked arithmetic; a sum that is not representable is over any limit.
+fn check_manifest_budget<'a>(
+    modules: impl Iterator<Item = &'a ImportModule>,
+    limit: usize,
+) -> Result<usize, BindError> {
+    let mut retained = 0usize;
+    for module in modules {
+        for entry in &module.entries {
+            let import = match entry {
+                ImportEntry::ByName { name, .. } => name.len(),
+                ImportEntry::ByOrdinal(_) => ORDINAL_NAME_BYTES,
+            };
+            let Some(next) = row_charge(module.dll.len(), import)
+                .and_then(|charge| retained.checked_add(charge))
+            else {
+                return Err(BindError::ManifestOverBudget {
+                    retained: usize::MAX,
+                    limit,
+                });
+            };
+            retained = next;
+        }
+    }
+    if retained > limit {
+        return Err(BindError::ManifestOverBudget { retained, limit });
+    }
+    Ok(retained)
 }
 
 /// Rejects an address table binding could not write soundly: one whose first slot is RVA 0, or one whose entries leave
@@ -336,6 +408,7 @@ mod tests {
     use emax_hle::imports::{RuleKind, RuleSource};
     use emax_pe::PeError;
 
+    use crate::events::MAX_BIND_RETAINED_BYTES;
     use crate::events::MAX_IMPORT_ROWS;
     use crate::events::test_support::RecordingSink;
     use crate::events::{BindRule, ImportId, ManifestFrame, Telemetry};
@@ -703,6 +776,117 @@ mod tests {
             check_import_rows(MAX_IMPORT_ROWS, 1),
             Err(BindError::TooManyImports { limit, .. }) if limit == MAX_IMPORT_ROWS
         ));
+    }
+
+    #[test]
+    fn a_plan_within_the_row_cap_is_refused_when_it_retains_over_budget() {
+        // Name bytes, not row count, are what the budget bounds. Three rows retain far under the 262,144-row cap, and
+        // they are refused one byte under their own charge.
+        let bytes = two_normal_one_delay_image();
+        let pe = PeImage::parse(&bytes).expect("the fixture parses");
+        let image = map(&pe, false).expect("the fixture maps at its preferred base");
+        let mut modules = pe.imports().expect("imports parse");
+        modules.extend(pe.delay_imports().expect("delay imports parse"));
+        let rows: usize = modules.iter().map(|module| module.entries.len()).sum();
+        assert!(
+            rows < MAX_IMPORT_ROWS,
+            "the row cap alone accepts this plan: {rows} rows"
+        );
+
+        let charge = check_manifest_budget(modules.iter(), MAX_BIND_RETAINED_BYTES)
+            .expect("three short names retain far under the cap");
+        assert!(charge > 0, "the rows and their names are charged");
+        let refusal = check_manifest_budget(modules.iter(), charge - 1)
+            .expect_err("the plan retains one byte past the budget");
+        assert!(
+            matches!(
+                refusal,
+                BindError::ManifestOverBudget { retained, limit }
+                    if retained == charge && limit == charge - 1
+            ),
+            "{refusal:?}"
+        );
+
+        // The planning entry point refuses at the same boundary, before it builds a row or allocates a thunk input.
+        let error = plan_with_budget(&pe, &image, sample_rules, charge - 1)
+            .expect_err("a plan over its budget never reaches its rows");
+        assert!(
+            matches!(error, BindError::ManifestOverBudget { .. }),
+            "{error:?}"
+        );
+        let (manifest, planned) = plan_with_budget(&pe, &image, sample_rules, charge)
+            .expect("the plan fits its own charge");
+        assert_eq!(manifest.import_count() as usize, rows);
+        assert_eq!(planned.len(), rows);
+    }
+
+    #[test]
+    fn the_bind_budget_charges_the_row_overhead_and_both_name_copies() {
+        // The parser charges a DLL name once per descriptor and an import name once per entry, but the binder keeps a
+        // copy of each in the frozen row and a second copy in the row's thunk. The charge must include the row and
+        // plan structs, both copies of both names, and the thunk's own input and entry. Three otherwise identical
+        // modules move one name length at a time, so a charge that omitted a copy or a term cannot match.
+        const ROWS: usize = 8;
+
+        fn module_with(dll_len: usize, import_len: usize) -> ImportModule {
+            ImportModule {
+                dll: "m".repeat(dll_len),
+                iat_rva: emax_pe::Rva(0x1000),
+                entries: (0..ROWS)
+                    .map(|_| ImportEntry::ByName {
+                        hint: 0,
+                        name: "i".repeat(import_len),
+                    })
+                    .collect(),
+            }
+        }
+
+        let short_names = [module_with(4, 10)];
+        let long_dll = [module_with(64, 10)];
+        let long_both = [module_with(64, 64)];
+        let charge = |modules: &[ImportModule]| {
+            check_manifest_budget(modules.iter(), MAX_BIND_RETAINED_BYTES)
+                .expect("eight rows retain far under the cap")
+        };
+
+        let short = charge(&short_names);
+        let dll = charge(&long_dll);
+        let both = charge(&long_both);
+
+        // A DLL name is charged twice per row: the frozen row's copy and the thunk's. A charge with one copy, or none,
+        // moves by half or not at all.
+        assert_eq!(
+            dll - short,
+            2 * ROWS * (64 - 4),
+            "the 60 extra DLL bytes are charged in both name copies of every row"
+        );
+        // The same for the import name.
+        assert_eq!(
+            both - dll,
+            2 * ROWS * (64 - 10),
+            "the 54 extra import bytes are charged in both name copies of every row"
+        );
+        // The absolute magnitude pins the terms that do not vary with a name: the frozen row, the plan entry and the
+        // thunk's input and dispatch entry.
+        let expected = ROWS
+            * (size_of::<ManifestEntry>()
+                + size_of::<Planned>()
+                + 64
+                + 64
+                + crate::thunks::retained_bytes(64, 64)
+                    .expect("the thunk charge is representable"));
+        assert_eq!(
+            both, expected,
+            "the charge is exactly the structs plus both name copies in the row and in the thunk"
+        );
+
+        // And a limit one byte under that magnitude still refuses the otherwise-identical plan.
+        let refusal = check_manifest_budget(long_both.iter(), expected - 1)
+            .expect_err("one byte less than the charge is over budget");
+        assert!(
+            matches!(refusal, BindError::ManifestOverBudget { retained, limit } if retained == expected && limit == expected - 1),
+            "{refusal:?}"
+        );
     }
 
     /// Adds a delay-load descriptor whose address table is RVA 0, after `import_image`'s normal module.

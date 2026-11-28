@@ -129,6 +129,16 @@ struct DispatchEntry {
     telemetry: Telemetry,
 }
 
+/// The bytes one thunk retains for itself: the input the binder hands over and the leaked dispatch entry it becomes,
+/// each with its own copies of the DLL and import names. Both values live while the page is written, so a plan is
+/// charged both before it allocates either.
+pub(crate) fn retained_bytes(dll: usize, import: usize) -> Option<usize> {
+    std::mem::size_of::<ThunkInput>()
+        .checked_add(std::mem::size_of::<DispatchEntry>())?
+        .checked_add(dll)?
+        .checked_add(import)
+}
+
 /// A committed, executable page of thunks, one per stub or trap import. A1 never frees it.
 #[derive(Debug)]
 pub struct ThunkPage {
@@ -1101,6 +1111,23 @@ mod tests {
                 import: "Second".to_owned(),
             }],
             "the second page's thunk reports through the second page's sink and entry"
+        );
+    }
+
+    #[test]
+    fn a_thunk_charge_covers_its_input_entry_and_both_name_copies() {
+        let structs = retained_bytes(0, 0).expect("the two structs are representable");
+        assert!(structs >= std::mem::size_of::<ThunkInput>());
+        assert!(structs >= std::mem::size_of::<DispatchEntry>());
+        assert_eq!(
+            retained_bytes(7, 11),
+            Some(structs + 18),
+            "both name copies are charged, not one"
+        );
+        assert_eq!(
+            retained_bytes(usize::MAX, 1),
+            None,
+            "an unrepresentable charge is refused, not wrapped"
         );
     }
 

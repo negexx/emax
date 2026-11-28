@@ -17,6 +17,7 @@
 
 use std::convert::Infallible;
 use std::ffi::c_void;
+use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
@@ -32,7 +33,10 @@ use windows::Win32::System::Threading::ExitProcess;
 
 use crate::LoaderError;
 use crate::bind::bind_imports_with_telemetry;
-use crate::events::{Event, EventSink, ManifestFrame, Telemetry, WIRE_VERSION, flush_stdout};
+use crate::events::{
+    Event, EventSink, FrozenManifest, ManifestFrame, RefusalReason, Telemetry, WIRE_VERSION,
+    WireError, flush_stdout,
+};
 use crate::exit::TerminalKind;
 use crate::map::{BasePolicy, MappedImage, ReservedImage, protection_length};
 use crate::tls::{TlsCallback, install, set_title_callbacks};
@@ -57,15 +61,97 @@ pub struct BootOptions<'a> {
 /// The destination of the v2 startup manifest: the host's dedicated pipe.
 ///
 /// The host writes the manifest while it prepares the title, so a frame is one bounded write under the sink's own
-/// lock. A failed write is the launcher's protocol-damage evidence, not a title failure, so [`Self::frame`] does not
-/// return an error: the launcher notices a missing or truncated manifest on its side.
+/// lock. [`Self::frame`] refuses a frame the launcher would reject — over the per-frame cap, or past the stream's
+/// cumulative wire budget — so the sender never publishes evidence the decoder must discard. A failed write is the
+/// launcher's protocol-damage evidence, not a title failure, so a closed sink reports [`ManifestSinkError::Closed`]
+/// rather than a title error.
 pub trait ManifestSink: Send + Sync {
-    /// Writes one frame and its newline.
-    fn frame(&self, frame: &ManifestFrame);
+    /// Writes one frame and its newline, accounting for the stream's cumulative wire budget before a byte is written.
+    fn frame(&self, frame: &ManifestFrame) -> Result<(), ManifestSinkError>;
 
     /// Completes and closes the manifest. It is called after the terminal frame and before any title code, so the
     /// parent never waits for the title to finish before it can decode the startup manifest.
     fn finish(&self);
+}
+
+/// Why a manifest frame was not published. The host stops the manifest at the first one and never runs the title behind
+/// evidence the launcher would reject. A [`Self::WireOverflow`] gets one bounded refusal frame when it still fits;
+/// [`Self::Encode`] and [`Self::Closed`] leave the rows that fit and the missing-terminal protocol damage instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManifestSinkError {
+    /// The frame itself is not encodable under the wire caps; nothing was written.
+    Encode(WireError),
+    /// Publishing the frame would put the stream over its wire budget, newlines included; nothing was written.
+    WireOverflow { sent: u64, limit: u64, frame: u64 },
+    /// The manifest was already finished, or its reader went away; nothing was written.
+    Closed,
+}
+
+impl fmt::Display for ManifestSinkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Encode(error) => write!(f, "the frame cannot be encoded: {error}"),
+            Self::WireOverflow { sent, limit, frame } => write!(
+                f,
+                "the manifest has written {sent} of {limit} bytes and the {frame}-byte frame would cross the limit"
+            ),
+            Self::Closed => f.write_str("the manifest is closed"),
+        }
+    }
+}
+
+impl std::error::Error for ManifestSinkError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Encode(error) => Some(error),
+            Self::WireOverflow { .. } | Self::Closed => None,
+        }
+    }
+}
+
+/// One manifest stream's cumulative wire budget, measured the way the launcher's decoder measures it: every encoded
+/// frame plus the newline the writer appends. [`crate::events::MAX_WIRE_BYTES`] is the production limit.
+#[derive(Debug, Clone, Copy)]
+pub struct WireBudget {
+    limit: u64,
+    sent: u64,
+}
+
+impl WireBudget {
+    /// A budget of `limit` encoded bytes, newlines included.
+    pub const fn new(limit: u64) -> Self {
+        Self { limit, sent: 0 }
+    }
+
+    /// The bytes charged so far.
+    pub const fn sent(&self) -> u64 {
+        self.sent
+    }
+
+    /// The limit this budget was built with.
+    pub const fn limit(&self) -> u64 {
+        self.limit
+    }
+
+    /// Charges one frame's encoded length, adding the newline the writer appends. A frame that would take the stream
+    /// past the limit is refused and leaves the charge unchanged. A sink charges before it writes, so a failed write
+    /// can leave the charge ahead of the bytes the receiver got; the sink is then closed and no later frame follows
+    /// the excess.
+    pub fn charge(&mut self, encoded_len: usize) -> Result<(), ManifestSinkError> {
+        let frame = u64::try_from(encoded_len)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        let next = self.sent.saturating_add(frame);
+        if next > self.limit {
+            return Err(ManifestSinkError::WireOverflow {
+                sent: self.sent,
+                limit: self.limit,
+                frame,
+            });
+        }
+        self.sent = next;
+        Ok(())
+    }
 }
 
 /// The optional IPC channels one boot writes through. Detached is the legacy stdout host.
@@ -173,7 +259,9 @@ pub unsafe fn boot_with_channels(
         return Err(LoaderError::AlreadyBooted);
     }
     if let Some(manifest) = channels.manifest() {
-        manifest.frame(&ManifestFrame::Session {
+        // A session frame that cannot be published (an already full or closed stream) leaves no manifest at all; every
+        // later frame would be refused too, so preparation proceeds and the launcher reports the missing evidence.
+        let _ = manifest.frame(&ManifestFrame::Session {
             version: WIRE_VERSION,
         });
     }
@@ -202,7 +290,9 @@ fn refuse_manifest(manifest: Option<&'static dyn ManifestSink>, error: &LoaderEr
         return;
     };
     if let Some(reason) = refusal_reason(error) {
-        manifest.frame(&ManifestFrame::Refused { reason });
+        // A refusal that cannot be written (a sink whose reader already went away) leaves the missing terminal frame as
+        // the evidence the launcher reports instead.
+        let _ = manifest.frame(&ManifestFrame::Refused { reason });
     }
     manifest.finish();
 }
@@ -490,21 +580,71 @@ impl Protected {
     }
 }
 
+/// Publishes the frozen `Bound` rows and the terminal `Mapped` frame, in that order.
+///
+/// The session frame and the close stay the caller's steps: a refusal can only be written into what the terminal
+/// frame leaves unused.
+fn publish_startup(
+    manifest: &'static dyn ManifestSink,
+    imports: &FrozenManifest,
+    preferred_base: u64,
+    actual_base: u64,
+) -> Result<(), ManifestSinkError> {
+    for frame in imports.frames() {
+        manifest.frame(&frame)?;
+    }
+    manifest.frame(&ManifestFrame::Mapped {
+        preferred_base,
+        actual_base,
+        relocated: preferred_base != actual_base,
+        import_count: imports.import_count(),
+    })
+}
+
+/// [`publish_startup`] with the one bounded refusal that still fits when the stream's wire budget runs out: the launch
+/// then reports a typed refusal instead of an unexplained exit. When even that frame does not fit, it is dropped and
+/// the decoder's missing-terminal fault is the fallback evidence; either way the rows that fit stay published.
+fn publish_manifest(
+    manifest: &'static dyn ManifestSink,
+    imports: &FrozenManifest,
+    preferred_base: u64,
+    actual_base: u64,
+) -> Result<(), ManifestSinkError> {
+    match publish_startup(manifest, imports, preferred_base, actual_base) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if let ManifestSinkError::WireOverflow { .. } = error {
+                let _ = manifest.frame(&ManifestFrame::Refused {
+                    reason: RefusalReason::ManifestOverBudget,
+                });
+            }
+            Err(error)
+        }
+    }
+}
+
 impl Runnable {
     fn run(self, sink: &'static dyn EventSink, channels: BootChannels) -> ! {
         // The startup manifest is finished and closed before the title's callbacks or entry can run: a title thread
         // never shares a pipe with the parent's decoder.
         if let Some(manifest) = channels.manifest() {
-            for frame in self.imports.manifest().frames() {
-                manifest.frame(&frame);
-            }
-            manifest.frame(&ManifestFrame::Mapped {
-                preferred_base: self.image.preferred_base().get(),
-                actual_base: self.image.base().get(),
-                relocated: self.image.relocated(),
-                import_count: self.imports.manifest().import_count(),
-            });
+            let published = publish_manifest(
+                manifest,
+                self.imports.manifest(),
+                self.image.preferred_base().get(),
+                self.image.base().get(),
+            );
             manifest.finish();
+            if published.is_err() {
+                // The launcher could not receive the whole startup manifest. A title must not run behind evidence the
+                // launcher would reject: the rows that fit are written, `publish_manifest` has tried the one refusal
+                // frame that still fits (dropped when even that one does not), and the host ends with the
+                // loader-failure status so the report says what was known.
+                flush_stdout();
+                // SAFETY: ExitProcess takes any code and does not return; this is the host's own startup thread, and
+                // no title code has run yet.
+                unsafe { ExitProcess(crate::ExitCode::LoaderFailed as u32) }
+            }
         }
 
         sink.emit(&Event::Mapped {
@@ -736,8 +876,10 @@ mod tests {
         VIRTUAL_ALLOCATION_TYPE, VirtualAlloc, VirtualFree, VirtualQuery,
     };
 
-    use crate::events::RefusalReason;
     use crate::events::test_support::RecordingSink;
+    use crate::events::{
+        BindRule, ImportId, MAX_FRAME_BYTES, MAX_WIRE_BYTES, ManifestBuilder, RefusalReason,
+    };
     use crate::map::BasePolicy;
     use crate::map::map;
 
@@ -1101,16 +1243,147 @@ mod tests {
     }
 
     impl ManifestSink for RecordingManifest {
-        fn frame(&self, frame: &ManifestFrame) {
+        fn frame(&self, frame: &ManifestFrame) -> Result<(), ManifestSinkError> {
             self.frames
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(frame.clone());
+            Ok(())
         }
 
         fn finish(&self) {
             self.finished.store(true, Ordering::SeqCst);
         }
+    }
+
+    /// A sink that refuses every row and terminal frame after `rows` rows, the way a full wire budget does, and still
+    /// accepts the one bounded `Refused` frame the host tries in its place.
+    #[derive(Default)]
+    struct RefusingManifest {
+        frames: Mutex<Vec<ManifestFrame>>,
+        rows: usize,
+        finished: AtomicBool,
+    }
+
+    impl RefusingManifest {
+        fn frames(&self) -> Vec<ManifestFrame> {
+            self.frames
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
+        fn finished(&self) -> bool {
+            self.finished.load(Ordering::SeqCst)
+        }
+    }
+
+    impl ManifestSink for RefusingManifest {
+        fn frame(&self, frame: &ManifestFrame) -> Result<(), ManifestSinkError> {
+            let mut frames = self.frames.lock().unwrap_or_else(PoisonError::into_inner);
+            let published = frames
+                .iter()
+                .filter(|frame| matches!(frame, ManifestFrame::Bound { .. }))
+                .count();
+            if published >= self.rows && !matches!(frame, ManifestFrame::Refused { .. }) {
+                return Err(ManifestSinkError::WireOverflow {
+                    sent: 0,
+                    limit: 0,
+                    frame: 0,
+                });
+            }
+            frames.push(frame.clone());
+            Ok(())
+        }
+
+        fn finish(&self) {
+            self.finished.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn the_wire_budget_refuses_the_frame_that_would_cross_the_cap() {
+        let mut budget = WireBudget::new(MAX_WIRE_BYTES);
+        let frame = MAX_FRAME_BYTES;
+        let charged = frame as u64 + 1;
+        let fitting = MAX_WIRE_BYTES / charged;
+        for _ in 0..fitting {
+            budget.charge(frame).expect("the frame fits");
+        }
+        assert_eq!(budget.sent(), fitting * charged);
+        assert_eq!(budget.limit(), MAX_WIRE_BYTES);
+
+        let refused = budget
+            .charge(frame)
+            .expect_err("the next frame would cross the cap");
+        assert!(
+            matches!(
+                refused,
+                ManifestSinkError::WireOverflow { sent, limit, frame: len }
+                    if sent == fitting * charged && limit == MAX_WIRE_BYTES && len == charged
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(
+            budget.sent(),
+            fitting * charged,
+            "a refused frame is not charged"
+        );
+
+        let room = MAX_WIRE_BYTES - budget.sent();
+        assert!(room < charged, "the refusal really was one frame too big");
+        let room = usize::try_from(room).expect("the remaining room is one frame");
+        budget
+            .charge(room - 1)
+            .expect("a frame exactly filling the remaining room fits");
+        assert_eq!(budget.sent(), MAX_WIRE_BYTES);
+        assert!(
+            matches!(
+                budget.charge(0),
+                Err(ManifestSinkError::WireOverflow { .. })
+            ),
+            "not even an empty frame fits once the cap is reached"
+        );
+    }
+
+    #[test]
+    fn an_over_budget_manifest_ends_with_one_typed_refusal() {
+        let mut builder = ManifestBuilder::new();
+        for (dll, import) in [("a.dll", "First"), ("a.dll", "Second"), ("b.dll", "Third")] {
+            builder.push(dll.to_owned(), import.to_owned(), BindRule::Stub);
+        }
+        let imports = builder.freeze();
+        let sink: &'static RefusingManifest = Box::leak(Box::new(RefusingManifest {
+            rows: 1,
+            ..RefusingManifest::default()
+        }));
+
+        let error = publish_manifest(sink, &imports, 0x1_4000_0000, 0x1_4000_0000)
+            .expect_err("the second row does not fit");
+
+        assert!(
+            matches!(error, ManifestSinkError::WireOverflow { .. }),
+            "{error:?}"
+        );
+        assert_eq!(
+            sink.frames(),
+            [
+                ManifestFrame::Bound {
+                    id: ImportId::new(0),
+                    dll: "a.dll".to_owned(),
+                    import: "First".to_owned(),
+                    rule: BindRule::Stub,
+                },
+                ManifestFrame::Refused {
+                    reason: RefusalReason::ManifestOverBudget,
+                },
+            ],
+            "the rows that fit stay, and one bounded refusal takes the terminal slot"
+        );
+        assert!(
+            !sink.finished(),
+            "closing the manifest stays the caller's step, so the refusal can still be written"
+        );
     }
 
     #[test]

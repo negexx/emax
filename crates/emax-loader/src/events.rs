@@ -20,7 +20,8 @@ pub const TRAP_PANIC: &str = "panic";
 pub const WIRE_VERSION: u32 = 2;
 /// The cap on one encoded manifest frame, excluding its newline.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
-/// The cap on the whole manifest stream, including newlines.
+/// The cap on the whole manifest stream, including newlines. The host's sink charges each frame against it before the
+/// bytes are written, so the decoder's own check can only ever confirm a stream the sender already kept inside.
 pub const MAX_WIRE_BYTES: u64 = 64 * 1024 * 1024;
 /// The cap on what a decoder may retain as evidence from one stream.
 pub const MAX_RETAINED_BYTES: usize = 64 * 1024 * 1024;
@@ -30,6 +31,11 @@ pub const MAX_IMPORT_ROWS: usize = 262_144;
 pub const MAX_DLL_BYTES: usize = 4096;
 /// The cap on an import name in a manifest row, matching the PE import parser's name cap.
 pub const MAX_IMPORT_NAME_BYTES: usize = 4096;
+/// The cap on what the binder retains for one manifest plan: the frozen rows, the plan entries, and the two name
+/// copies each row's stub or trap thunk would hold. [`MAX_IMPORT_ROWS`] says nothing about this: the same row count
+/// can retain far past this cap when the DLL and import names are long, which is why the binder charges the names
+/// before it clones one.
+pub const MAX_BIND_RETAINED_BYTES: usize = 64 * 1024 * 1024;
 
 /// The zero-based manifest index of one import. The counter bank and every terminal trap payload use this id, so a
 /// stub call never needs to name a DLL or an import string.
@@ -107,6 +113,9 @@ pub enum RefusalReason {
     MappingFailed,
     /// Resolving and writing the import plan failed.
     BindingFailed,
+    /// The startup manifest could not be published whole inside the wire budget, so the host refused before any title
+    /// code rather than run behind evidence the launcher would reject.
+    ManifestOverBudget,
 }
 
 impl RefusalReason {
@@ -121,6 +130,7 @@ impl RefusalReason {
             Self::PrefixChanged => "prefix_changed",
             Self::MappingFailed => "mapping_failed",
             Self::BindingFailed => "binding_failed",
+            Self::ManifestOverBudget => "manifest_over_budget",
         }
     }
 
@@ -136,6 +146,7 @@ impl RefusalReason {
             "prefix_changed" => Some(Self::PrefixChanged),
             "mapping_failed" => Some(Self::MappingFailed),
             "binding_failed" => Some(Self::BindingFailed),
+            "manifest_over_budget" => Some(Self::ManifestOverBudget),
             _ => None,
         }
     }
@@ -342,8 +353,17 @@ pub(crate) struct ManifestBuilder {
 }
 
 impl ManifestBuilder {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// A builder that reserves room for `rows` in one fallible allocation, so the plan's retained charge is the rows
+    /// it actually holds rather than a doubling vector's slack.
+    pub(crate) fn with_capacity(rows: usize) -> Result<Self, std::collections::TryReserveError> {
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(rows)?;
+        Ok(Self { entries })
     }
 
     /// Appends one row at the next zero-based index and returns that id. `None` when the combined row cap is reached,
@@ -799,6 +819,7 @@ mod tests {
             RefusalReason::PrefixChanged,
             RefusalReason::MappingFailed,
             RefusalReason::BindingFailed,
+            RefusalReason::ManifestOverBudget,
         ] {
             assert_eq!(RefusalReason::parse(reason.as_str()), Some(reason));
         }

@@ -4,7 +4,8 @@
 //! zero or more `ManifestFrame::Bound` rows, then exactly one terminal `ManifestFrame::Mapped` or
 //! `ManifestFrame::Refused`. The stream is bounded at every level — 64 KiB per frame, 64 MiB of wire, 262,144 import
 //! rows and 64 MiB of retained evidence — and the decoder keeps the evidence it saw before a fault so the report can
-//! still say what was known.
+//! still say what was known. The host's sink applies the same cumulative wire measure before it writes a frame, so a
+//! stream that reaches this decoder is one the sender already kept inside the cap.
 //!
 //! [`fold_outcome`] is pure: it joins the decoded manifest, the runtime snapshot and the process status the parent
 //! observed on its own, and labels the run as a confirmed return, a confirmed trap, a refusal, a parent timeout, an
@@ -1329,6 +1330,40 @@ mod tests {
         );
         assert_eq!(decoder.decode.rows().len(), 1);
         assert!(decoder.decode.retained_bytes() <= MAX_RETAINED_BYTES as u64);
+    }
+
+    #[test]
+    fn a_wire_budget_refusal_keeps_the_rows_that_fit() {
+        // What the host writes when its own wire budget stops the stream: the rows accepted so far, then one bounded
+        // refusal in the terminal slot. The fold must report the refusal and keep the partial import evidence.
+        let truncated = stream(&[
+            session(),
+            bound(0, "a.dll", "First", BindRule::Stub),
+            ManifestFrame::Refused {
+                reason: RefusalReason::ManifestOverBudget,
+            },
+        ]);
+
+        let decoded = decode_manifest(&truncated[..]);
+        assert!(decoded.is_complete(), "{:?}", decoded.fault());
+        let report = fold_outcome(
+            decoded,
+            Some(snapshot(None, vec![0])),
+            ChildStatus::Exited {
+                code: ExitCode::LoaderFailed as u32,
+            },
+        );
+
+        assert_eq!(
+            report.outcome,
+            RunOutcome::Refused {
+                reason: RefusalReason::ManifestOverBudget
+            }
+        );
+        assert_eq!(report.outcome.refusal(), Some("manifest_over_budget"));
+        assert_eq!(report.imports.len(), 1, "the row that fit is reported");
+        assert_eq!(report.imports[0].dll, "a.dll");
+        assert!(report.protocol_complete);
     }
 
     #[test]

@@ -85,6 +85,13 @@ pub enum BindError {
     IatOutOfRange { rva: u32 },
     /// The normal and delay-import rows together exceed the binder's cap. Nothing was written.
     TooManyImports { count: usize, limit: usize },
+    /// The metadata the plan would retain — rows, names and the copies a thunk needs — is over its cap. Nothing was
+    /// cloned or allocated for the plan.
+    ManifestOverBudget { retained: usize, limit: usize },
+    /// A fallible reservation for the plan failed. `size` is the plan's own byte estimate for that step, not a
+    /// measurement from the allocator; the metadata budget was already checked, so this is the allocator refusing, not
+    /// a size limit.
+    Allocate { size: usize },
 }
 
 impl fmt::Display for LoaderError {
@@ -178,6 +185,13 @@ impl fmt::Display for BindError {
                     "{count} normal and delay imports exceeds the limit of {limit}"
                 )
             }
+            Self::ManifestOverBudget { retained, limit } => write!(
+                f,
+                "the bind plan would retain {retained} bytes of rows and names, over the {limit}-byte limit"
+            ),
+            Self::Allocate { size } => {
+                write!(f, "cannot allocate {size:#x} bytes for the bind plan")
+            }
         }
     }
 }
@@ -227,7 +241,9 @@ impl Error for BindError {
             | Self::ThunkPage(_)
             | Self::ThunkSetTooLarge { .. }
             | Self::IatOutOfRange { .. }
-            | Self::TooManyImports { .. } => None,
+            | Self::TooManyImports { .. }
+            | Self::ManifestOverBudget { .. }
+            | Self::Allocate { .. } => None,
         }
     }
 }
@@ -321,6 +337,15 @@ mod tests {
                 .source()
                 .is_none()
         );
+        assert!(
+            BindError::ManifestOverBudget {
+                retained: 0x800_0000,
+                limit: 0x400_0000,
+            }
+            .source()
+            .is_none()
+        );
+        assert!(BindError::Allocate { size: 0x1000 }.source().is_none());
         assert!(
             BindError::SystemDll {
                 dll: "xaudio2_9.dll".to_owned(),
@@ -511,6 +536,14 @@ mod tests {
             limit: 262_144,
         };
         assert!(rows.to_string().contains("262145"), "{rows}");
+        let retained = BindError::ManifestOverBudget {
+            retained: 0x800_0000,
+            limit: 0x400_0000,
+        };
+        assert!(retained.to_string().contains("134217728"), "{retained}");
+        assert!(retained.to_string().contains("67108864"), "{retained}");
+        let plan = BindError::Allocate { size: 0x1000 };
+        assert!(plan.to_string().contains("0x1000"), "{plan}");
     }
 
     #[test]

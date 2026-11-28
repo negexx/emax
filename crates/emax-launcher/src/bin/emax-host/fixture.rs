@@ -74,12 +74,16 @@ pub(super) fn run(descriptor: BootDescriptor, args: &[OsString]) -> ! {
             code
         }
         Some("refused") => {
-            manifest.frame(&ManifestFrame::Session {
-                version: WIRE_VERSION,
-            });
-            manifest.frame(&ManifestFrame::Refused {
-                reason: RefusalReason::PreferredBaseUnavailable,
-            });
+            manifest
+                .frame(&ManifestFrame::Session {
+                    version: WIRE_VERSION,
+                })
+                .expect("the fixture manifest fits the wire budget");
+            manifest
+                .frame(&ManifestFrame::Refused {
+                    reason: RefusalReason::PreferredBaseUnavailable,
+                })
+                .expect("the fixture manifest fits the wire budget");
             manifest.finish();
             ExitCode::LoaderFailed as u32
         }
@@ -104,22 +108,28 @@ pub(super) fn run(descriptor: BootDescriptor, args: &[OsString]) -> ! {
             // A complete manifest followed by rows the decoder must reject: it stops at the first row after the
             // terminal frame while this writer keeps going, so the parent must keep draining or this blocks on a full
             // pipe until its deadline.
-            manifest.frame(&ManifestFrame::Session {
-                version: WIRE_VERSION,
-            });
-            manifest.frame(&ManifestFrame::Mapped {
-                preferred_base: PREFERRED,
-                actual_base: PREFERRED,
-                relocated: false,
-                import_count: 0,
-            });
+            manifest
+                .frame(&ManifestFrame::Session {
+                    version: WIRE_VERSION,
+                })
+                .expect("the fixture manifest fits the wire budget");
+            manifest
+                .frame(&ManifestFrame::Mapped {
+                    preferred_base: PREFERRED,
+                    actual_base: PREFERRED,
+                    relocated: false,
+                    import_count: 0,
+                })
+                .expect("the fixture manifest fits the wire budget");
             for id in 0..2000u32 {
-                manifest.frame(&ManifestFrame::Bound {
-                    id: ImportId::new(id),
-                    dll: "flood.dll".to_owned(),
-                    import: "row".to_owned(),
-                    rule: BindRule::Stub,
-                });
+                manifest
+                    .frame(&ManifestFrame::Bound {
+                        id: ImportId::new(id),
+                        dll: "flood.dll".to_owned(),
+                        import: "row".to_owned(),
+                        rule: BindRule::Stub,
+                    })
+                    .expect("the fixture manifest fits the wire budget");
             }
             counters.claim(TerminalKind::EntryReturn, 0x45);
             0x45
@@ -128,9 +138,11 @@ pub(super) fn run(descriptor: BootDescriptor, args: &[OsString]) -> ! {
             let pid_file = Path::new(args.get(1).expect("hang needs a pid file"));
             std::fs::write(pid_file, std::process::id().to_string())
                 .expect("record the hanging process id");
-            manifest.frame(&ManifestFrame::Session {
-                version: WIRE_VERSION,
-            });
+            manifest
+                .frame(&ManifestFrame::Session {
+                    version: WIRE_VERSION,
+                })
+                .expect("the fixture manifest fits the wire budget");
             std::thread::sleep(Duration::from_secs(30));
             0
         }
@@ -421,15 +433,19 @@ fn frames(manifest: &'static dyn ManifestSink, descriptor: &BootDescriptor) {
             PREFERRED
         }
     };
-    manifest.frame(&ManifestFrame::Session {
-        version: WIRE_VERSION,
-    });
-    manifest.frame(&ManifestFrame::Mapped {
-        preferred_base: PREFERRED,
-        actual_base: actual,
-        relocated: actual != PREFERRED,
-        import_count: 0,
-    });
+    manifest
+        .frame(&ManifestFrame::Session {
+            version: WIRE_VERSION,
+        })
+        .expect("the fixture manifest fits the wire budget");
+    manifest
+        .frame(&ManifestFrame::Mapped {
+            preferred_base: PREFERRED,
+            actual_base: actual,
+            relocated: actual != PREFERRED,
+            import_count: 0,
+        })
+        .expect("the fixture manifest fits the wire budget");
 }
 
 /// A decoy that would confirm a relocated run if anything folded stdout.
