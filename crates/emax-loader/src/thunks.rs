@@ -58,7 +58,10 @@ use windows::Win32::System::Threading::{ExitProcess, GetCurrentProcess};
 
 use crate::ExitCode;
 use crate::error::BindError;
-use crate::events::{Event, EventSink, StdoutSink, TRAP_PANIC, TRAP_UNRESOLVED, flush_stdout};
+use crate::events::{
+    Event, EventSink, ImportId, StdoutSink, TRAP_PANIC, TRAP_UNRESOLVED, Telemetry, flush_stdout,
+};
+use crate::exit::TerminalKind;
 
 /// Bytes one thunk occupies: `mov r10, imm64` (10) + `mov rax, imm64` (10) + `jmp rax` (2).
 const THUNK_LEN: usize = 22;
@@ -103,22 +106,27 @@ pub(crate) enum Action {
 
 /// One thunk to build: the import it stands for, what it does, and where its call is reported.
 pub(crate) struct ThunkInput {
+    /// The manifest row this thunk belongs to. A call counts against it and a trap or panic publishes it.
+    pub(crate) id: ImportId,
     pub(crate) dll: String,
     pub(crate) import: String,
     pub(crate) action: Action,
     pub(crate) sink: &'static dyn EventSink,
+    pub(crate) telemetry: Telemetry,
 }
 
 /// What a thunk carries: the import it stands for, what it does, and where its call is reported.
 ///
 /// Leaked by [`build_page`] and then only ever read through a shared reference, so every field can be a plain value;
-/// `Sync` holds because `String`, `Action` and a `&'static dyn EventSink` (whose trait is `Send + Sync`) are all
-/// `Sync`.
+/// `Sync` holds because `ImportId`, `String`, `Action`, `Telemetry` and a `&'static dyn EventSink` (whose trait is
+/// `Send + Sync`) are all `Sync`.
 struct DispatchEntry {
+    id: ImportId,
     dll: String,
     import: String,
     action: Action,
     sink: &'static dyn EventSink,
+    telemetry: Telemetry,
 }
 
 /// A committed, executable page of thunks, one per stub or trap import. A1 never frees it.
@@ -214,10 +222,12 @@ pub(crate) fn build_page(entries: Vec<ThunkInput>) -> Result<ThunkPage, BindErro
         // `Box::leak` hands back a `&'static mut`; binding it as `&'static` reborrows it shared at once, so no
         // mutable reference to the entry survives this iteration and nothing can write it after the page is RX.
         let entry: &'static DispatchEntry = Box::leak(Box::new(DispatchEntry {
+            id: entry.id,
             dll: entry.dll,
             import: entry.import,
             action: entry.action,
             sink: entry.sink,
+            telemetry: entry.telemetry,
         }));
         let pointer = entry as *const DispatchEntry as u64;
 
@@ -277,10 +287,13 @@ unsafe extern "system" fn emax_thunk_dispatch(entry: *const DispatchEntry) -> u6
         Ok(value) => value,
         Err(_payload) => {
             // The payload's message is not repeated here: the default panic hook has already written it to stderr, and
-            // this crate does not print. What the launcher needs is the import, the reason and the exit code.
+            // this crate does not print. What the launcher needs is the winning terminal word, the import and the exit
+            // code. The claim is published before the report so a panicking sink cannot lose it.
+            // SAFETY: as above: the thunk passed a valid, leaked entry pointer.
+            let status = unsafe { panic_status(entry) };
             // SAFETY: as above: the thunk passed a valid, leaked entry pointer.
             unsafe { report_panic(entry) };
-            exit_failed()
+            exit_with(status)
         }
     }
 }
@@ -294,21 +307,28 @@ unsafe fn dispatch(entry: *const DispatchEntry) -> u64 {
         // Unreachable by construction: `build_page` writes a leaked address into every thunk. End the process loudly
         // rather than return a value the title would mistake for a result.
         flush_stdout();
-        exit_unresolved()
+        exit_with(ExitCode::UnresolvedImport as u32)
     }
     // SAFETY: the caller guarantees the pointer is a leaked, immutable, process-lifetime entry.
     let entry = unsafe { &*entry };
     match entry.action {
         Action::Stub { ret } => {
-            // `clone` is `Event`'s shape: its `dll`/`import` fields own their `String`s, so this copies two short
-            // names into an owning event; the entry itself is only read.
-            entry.sink.emit(&Event::StubCalled {
-                dll: entry.dll.clone(),
-                import: entry.import.clone(),
-            });
+            // With a bank attached this is the whole report of the call: one saturating counter update, no allocation,
+            // no event and no I/O. Detached, the update is a no-op and the legacy event below is unchanged.
+            entry.telemetry.record_call(entry.id);
+            if !entry.telemetry.is_attached() {
+                // `clone` is `Event`'s shape: its `dll`/`import` fields own their `String`s, so this copies two short
+                // names into an owning event; the entry itself is only read.
+                entry.sink.emit(&Event::StubCalled {
+                    dll: entry.dll.clone(),
+                    import: entry.import.clone(),
+                });
+            }
             ret
         }
         Action::Trap => {
+            // Publish the terminal word first: the claim is the run's outcome even if the report below faults.
+            let status = trap_status(entry);
             entry.sink.emit(&Event::Trap {
                 dll: entry.dll.clone(),
                 import: entry.import.clone(),
@@ -317,9 +337,31 @@ unsafe fn dispatch(entry: *const DispatchEntry) -> u64 {
             // `ExitProcess` does not drain a buffered writer; make the ordering explicit even though `StdoutSink`
             // flushes every line it writes.
             flush_stdout();
-            exit_unresolved()
+            exit_with(status)
         }
     }
+}
+
+/// Claims the terminal word for a trap thunk and returns the status the host must exit with.
+fn trap_status(entry: &DispatchEntry) -> u32 {
+    entry
+        .telemetry
+        .publish_terminal(TerminalKind::UnresolvedImport, entry.id.get())
+}
+
+/// Claims the terminal word for a panicking stub and returns the status the host must exit with.
+///
+/// # Safety
+/// `entry` must be null or a pointer to one of this crate's leaked entries.
+unsafe fn panic_status(entry: *const DispatchEntry) -> u32 {
+    if entry.is_null() {
+        return ExitCode::LoaderFailed as u32;
+    }
+    // SAFETY: the caller guarantees the pointer is a leaked entry; the null case returned above.
+    let entry = unsafe { &*entry };
+    entry
+        .telemetry
+        .publish_terminal(TerminalKind::StubPanic, entry.id.get())
 }
 
 /// Reports a panic that unwound out of a stub call, for the caller to exit afterwards.
@@ -348,18 +390,11 @@ unsafe fn report_panic(entry: *const DispatchEntry) {
     flush_stdout();
 }
 
-/// Ends the process with the reserved code for an unresolved import, so the launcher sees why the title died.
-fn exit_unresolved() -> ! {
+/// Ends the process with `code`, which is the winning terminal path's status.
+fn exit_with(code: u32) -> ! {
     // SAFETY: ExitProcess accepts any code and does not return; it terminates every thread of this process, which is
-    // what a trap means (the title cannot be allowed to continue past a call no rule answers).
-    unsafe { ExitProcess(ExitCode::UnresolvedImport as u32) }
-}
-
-/// Ends the process with the reserved "loader failed" code, after a stub panicked.
-fn exit_failed() -> ! {
-    // SAFETY: ExitProcess accepts any code and does not return. The loader cannot continue past a stub whose call
-    // panicked, and the reserved code tells the launcher the failure was the loader's, not the title's.
-    unsafe { ExitProcess(ExitCode::LoaderFailed as u32) }
+    // what a trap or a panicking stub means (the title cannot continue past either).
+    unsafe { ExitProcess(code) }
 }
 
 /// The Win32 error code of the last failed call on this thread.
@@ -372,6 +407,7 @@ fn last_error() -> i32 {
 mod tests {
     use super::*;
 
+    use std::sync::atomic::AtomicU64;
     use std::sync::{Mutex, PoisonError};
 
     use windows::Win32::System::Diagnostics::Debug::{
@@ -379,6 +415,9 @@ mod tests {
     };
 
     use crate::events::test_support::RecordingSink;
+    use crate::exit::{
+        ExitCode, RuntimeCounters, SNAPSHOT_WORDS, TerminalKind, TerminalRecord, TerminalWord,
+    };
 
     /// `E_NOTIMPL`: the value a stub reports when it is called.
     const E_NOTIMPL: u64 = 0x8000_4001;
@@ -387,12 +426,42 @@ mod tests {
         Box::leak(Box::new(RecordingSink::new()))
     }
 
+    fn bank() -> RuntimeCounters<'static> {
+        let words: &'static [AtomicU64] = Box::leak(
+            (0..SNAPSHOT_WORDS)
+                .map(|_| AtomicU64::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        RuntimeCounters::new(words).expect("the fixed mapping")
+    }
+
     fn input(dll: &str, import: &str, action: Action, sink: &'static dyn EventSink) -> ThunkInput {
+        input_at(
+            ImportId::new(0),
+            dll,
+            import,
+            action,
+            sink,
+            Telemetry::detached(),
+        )
+    }
+
+    fn input_at(
+        id: ImportId,
+        dll: &str,
+        import: &str,
+        action: Action,
+        sink: &'static dyn EventSink,
+        telemetry: Telemetry,
+    ) -> ThunkInput {
         ThunkInput {
+            id,
             dll: dll.to_owned(),
             import: import.to_owned(),
             action,
             sink,
+            telemetry,
         }
     }
 
@@ -528,6 +597,170 @@ mod tests {
                 import: "XGameRuntimeInitialize".to_owned(),
             }]
         );
+    }
+
+    #[test]
+    fn a_stub_call_bumps_its_own_counter_and_emits_no_event() {
+        let counters = bank();
+        let sink = sink();
+        let telemetry = Telemetry::attach(counters);
+        let page = build_page(vec![
+            input_at(
+                ImportId::new(3),
+                "stub.dll",
+                "First",
+                Action::Stub { ret: 1 },
+                sink,
+                telemetry,
+            ),
+            input_at(
+                ImportId::new(5),
+                "stub.dll",
+                "Second",
+                Action::Stub { ret: 2 },
+                sink,
+                telemetry,
+            ),
+        ])
+        .expect("a two-entry page is built");
+
+        assert_eq!(call(&page, 0), 1);
+        assert_eq!(counters.count(ImportId::new(3)), Some(1));
+        assert_eq!(counters.count(ImportId::new(5)), Some(0));
+
+        assert_eq!(call(&page, 1), 2);
+        assert_eq!(counters.count(ImportId::new(5)), Some(1));
+        assert!(
+            sink.events().is_empty(),
+            "an attached bank replaces the per-call event, so a call makes no frame"
+        );
+        assert_eq!(
+            counters.terminal(),
+            TerminalRecord::Unclaimed,
+            "a stub call is not a terminal event"
+        );
+    }
+
+    #[test]
+    fn a_hundred_thousand_calls_bump_exactly_that_many() {
+        let counters = bank();
+        let sink = sink();
+        let page = build_page(vec![input_at(
+            ImportId::new(4),
+            "stub.dll",
+            "Hot",
+            Action::Stub { ret: 7 },
+            sink,
+            Telemetry::attach(counters),
+        )])
+        .expect("a one-entry page is built");
+
+        for _ in 0..100_000 {
+            assert_eq!(call(&page, 0), 7);
+        }
+
+        assert_eq!(counters.count(ImportId::new(4)), Some(100_000));
+        assert!(sink.events().is_empty(), "no frame per call");
+    }
+
+    #[test]
+    fn the_legacy_sink_still_reports_when_no_bank_is_attached() {
+        let sink = sink();
+        let page = build_page(vec![input_at(
+            ImportId::new(9),
+            "stub.dll",
+            "Legacy",
+            Action::Stub { ret: 0 },
+            sink,
+            Telemetry::detached(),
+        )])
+        .expect("a one-entry page is built");
+
+        assert_eq!(call(&page, 0), 0);
+        assert_eq!(
+            sink.events(),
+            [Event::StubCalled {
+                dll: "stub.dll".to_owned(),
+                import: "Legacy".to_owned(),
+            }],
+            "the detached host's event is unchanged"
+        );
+    }
+
+    #[test]
+    fn terminal_payloads_name_the_import_the_thunk_stands_for() {
+        // The entries are built directly, in the same shape `build_page` leaks, so a claim can be read without ending
+        // the process.
+        let trap_counters = bank();
+        let trap = Box::leak(Box::new(DispatchEntry {
+            id: ImportId::new(7),
+            dll: "kernelx.dll".to_owned(),
+            import: "ExitProcess".to_owned(),
+            action: Action::Trap,
+            sink: &StdoutSink,
+            telemetry: Telemetry::attach(trap_counters),
+        }));
+        assert_eq!(trap_status(trap), ExitCode::UnresolvedImport as u32);
+        assert_eq!(
+            trap_counters.terminal(),
+            TerminalRecord::Claimed(TerminalWord::new(TerminalKind::UnresolvedImport, 7))
+        );
+
+        let panic_counters = bank();
+        let panicking = Box::leak(Box::new(DispatchEntry {
+            id: ImportId::new(9),
+            dll: "xgameruntime.dll".to_owned(),
+            import: "XTaskQueueCreate".to_owned(),
+            action: Action::Stub { ret: 0 },
+            sink: &StdoutSink,
+            telemetry: Telemetry::attach(panic_counters),
+        }));
+        // SAFETY: `panicking` is a leaked entry, exactly the pointer contract of `panic_status`.
+        assert_eq!(
+            unsafe { panic_status(panicking as *const DispatchEntry) },
+            ExitCode::LoaderFailed as u32
+        );
+        assert_eq!(
+            panic_counters.terminal(),
+            TerminalRecord::Claimed(TerminalWord::new(TerminalKind::StubPanic, 9))
+        );
+    }
+
+    #[test]
+    fn each_thunk_carries_the_id_of_its_manifest_row() {
+        let sink = sink();
+        let telemetry = Telemetry::attach(bank());
+        let page = build_page(vec![
+            input_at(
+                ImportId::new(11),
+                "a.dll",
+                "First",
+                Action::Stub { ret: 0 },
+                sink,
+                telemetry,
+            ),
+            input_at(
+                ImportId::new(12),
+                "a.dll",
+                "Second",
+                Action::Stub { ret: 0 },
+                sink,
+                telemetry,
+            ),
+        ])
+        .expect("a two-entry page is built");
+
+        for (position, id) in [(0, 11), (1, 12)] {
+            // SAFETY: the page is readable once built, and the pointer field is the entry `build_page` leaked.
+            let thunk =
+                unsafe { std::slice::from_raw_parts(page.thunk_address(position), THUNK_LEN) };
+            let pointer = u64::from_le_bytes(thunk[2..10].try_into().expect("8 bytes"))
+                as *const DispatchEntry;
+            // SAFETY: the pointer is a leaked, process-lifetime entry this crate wrote into the thunk.
+            let entry = unsafe { &*pointer };
+            assert_eq!(entry.id, ImportId::new(id));
+            assert!(entry.telemetry.is_attached());
+        }
     }
 
     /// A sink that records the return addresses on the stack when it is called, so a test can walk out of the thunk

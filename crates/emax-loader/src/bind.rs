@@ -4,6 +4,11 @@
 //! slot, so a bad table is reported before anything is written; the second builds the thunk page, writes every slot and
 //! only then emits the `bound` events. A failed bind therefore leaves the image untouched and the event stream empty.
 //!
+//! The first pass also numbers every row of the frozen bind manifest — the normal table's rows first, then the delay
+//! table's, in binding order — and freezes it before a single address-table slot is written. The returned
+//! [`BoundImports`] is the only way to reach both the thunk page and that manifest, so the ids the thunks carry are the
+//! ids the final `Mapped` frame declares.
+//!
 //! A by-name import's slot receives the rule's address verbatim. An unknown import and a stub receive the address of a
 //! thunk ([`crate::thunks`]) that reports the call; a system DLL that is absent (or lacks the symbol) receives a stub
 //! thunk returning `E_FAIL` and is reported as `passthrough_unavailable`, never as an error — a runner without
@@ -20,19 +25,16 @@ use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::core::{PCSTR, PCWSTR};
 
 use crate::BindError;
-use crate::events::{Event, EventSink, MAX_IMPORT_ROWS};
+use crate::events::{
+    BindRule, Event, EventSink, FrozenManifest, ImportId, MAX_IMPORT_ROWS, ManifestBuilder,
+    Telemetry,
+};
 use crate::map::MappedImage;
 use crate::thunks::{Action, ThunkInput, ThunkPage, build_page};
 
-/// The rule names of the plan's event schema, in the one place that spells them.
-const RULE_HLE: &str = "hle";
-const RULE_SYSTEM_DLL: &str = "system_dll";
-const RULE_STUB: &str = "stub";
-const RULE_PASSTHROUGH_UNAVAILABLE: &str = "passthrough_unavailable";
-const RULE_TRAP: &str = "trap";
-
 /// Resolves every import of `pe`, writes each address table slot in `image`, reports each decision to `sink`, and
-/// returns the page the stub and trap thunks live in. Only the loader's staged preparation calls this.
+/// returns the executable thunk page with the frozen manifest. Only the loader's staged preparation calls this; the
+/// legacy path attaches no runtime telemetry.
 ///
 /// `image` must be the mapping prepared for `pe` and must still be writable: the protection stage runs afterwards,
 /// never before.
@@ -40,8 +42,23 @@ pub(crate) fn bind_imports(
     pe: &PeImage<'_>,
     image: &MappedImage,
     sink: &'static dyn EventSink,
-) -> Result<ThunkPage, BindError> {
-    bind_imports_with(pe, image, sink, lookup)
+) -> Result<BoundImports, BindError> {
+    bind_imports_with(pe, image, sink, lookup, Telemetry::detached())
+}
+
+/// [`bind_imports`] with the host's fixed runtime telemetry attached.
+///
+/// This is the Task 6 entry point: the caller passes the [`Telemetry`] built over the page-file mapping, keeps
+/// [`BoundImports::manifest`] for the startup writer, and publishes the final `Mapped` frame with
+/// `manifest.import_count()`.
+#[allow(dead_code)] // Called by Task 6's `run.rs` once the host attaches the fixed mapping.
+pub(crate) fn bind_imports_with_telemetry(
+    pe: &PeImage<'_>,
+    image: &MappedImage,
+    sink: &'static dyn EventSink,
+    telemetry: Telemetry,
+) -> Result<BoundImports, BindError> {
+    bind_imports_with(pe, image, sink, lookup, telemetry)
 }
 
 /// [`bind_imports`] with the rule lookup injected, so a test can bind a rule the shipped table does not hold.
@@ -50,24 +67,31 @@ fn bind_imports_with(
     image: &MappedImage,
     sink: &'static dyn EventSink,
     lookup: impl Fn(&str, ImportKey<'_>) -> Option<emax_hle::imports::RuleSource>,
-) -> Result<ThunkPage, BindError> {
-    let planned = plan(pe, image, lookup)?;
-    let thunks: Vec<ThunkInput> = planned
+    telemetry: Telemetry,
+) -> Result<BoundImports, BindError> {
+    let (manifest, planned) = plan(pe, image, lookup)?;
+    let thunks: Vec<ThunkInput> = manifest
+        .entries()
         .iter()
-        .filter_map(|import| match import.resolution {
-            Resolution::Stub { ret } => Some(ThunkInput {
-                dll: import.dll.clone(),
-                import: import.import.clone(),
-                action: Action::Stub { ret },
+        .zip(&planned)
+        .filter_map(|(entry, planned)| {
+            let action = match planned.resolution {
+                Resolution::Stub { ret } => Action::Stub { ret },
+                Resolution::Trap => Action::Trap,
+                Resolution::Address(_) => return None,
+            };
+            debug_assert_eq!(
+                entry.id, planned.id,
+                "the manifest and the plan are built in lockstep"
+            );
+            Some(ThunkInput {
+                id: entry.id,
+                dll: entry.dll.clone(),
+                import: entry.import.clone(),
+                action,
                 sink,
-            }),
-            Resolution::Trap => Some(ThunkInput {
-                dll: import.dll.clone(),
-                import: import.import.clone(),
-                action: Action::Trap,
-                sink,
-            }),
-            Resolution::Address(_) => None,
+                telemetry,
+            })
         })
         .collect();
     let page = build_page(thunks)?;
@@ -89,21 +113,39 @@ fn bind_imports_with(
         unsafe { write_slot(image, import.slot_rva, address) };
     }
 
-    for import in &planned {
+    for entry in manifest.entries() {
         sink.emit(&Event::Bound {
-            dll: import.dll.clone(),
-            import: import.import.clone(),
-            rule: import.rule,
+            dll: entry.dll.clone(),
+            import: entry.import.clone(),
+            rule: entry.rule.as_str(),
         });
     }
-    Ok(page)
+    Ok(BoundImports { page, manifest })
 }
 
-/// One import and what binding does with it.
+/// The result of a successful bind: the executable thunk page and the frozen manifest the final `Mapped` frame must
+/// declare.
+#[derive(Debug)]
+pub struct BoundImports {
+    page: ThunkPage,
+    manifest: FrozenManifest,
+}
+
+impl BoundImports {
+    /// The page every stub and trap slot points into.
+    pub fn thunks(&self) -> &ThunkPage {
+        &self.page
+    }
+
+    /// The frozen rows, their stable ids and the count the `Mapped` frame declares.
+    pub fn manifest(&self) -> &FrozenManifest {
+        &self.manifest
+    }
+}
+
+/// One import and what binding does with it. The names and rule live in the frozen manifest, at `id`.
 struct Planned {
-    dll: String,
-    import: String,
-    rule: &'static str,
+    id: ImportId,
     resolution: Resolution,
     slot_rva: u64,
 }
@@ -118,12 +160,15 @@ enum Resolution {
     Trap,
 }
 
-/// Lists every import, resolves its rule and checks its slot. Nothing is written.
+/// Lists every import, resolves its rule, numbers it in the frozen manifest and checks its slot. Nothing is written.
+///
+/// The returned manifest is already frozen: the normal table's rows first, then the delay table's, each in order, which
+/// is exactly the order the address-table writes and the legacy events follow.
 fn plan(
     pe: &PeImage<'_>,
     image: &MappedImage,
     lookup: impl Fn(&str, ImportKey<'_>) -> Option<emax_hle::imports::RuleSource>,
-) -> Result<Vec<Planned>, BindError> {
+) -> Result<(FrozenManifest, Vec<Planned>), BindError> {
     let imports = pe.imports().map_err(BindError::ImportTable)?;
     let delays = pe.delay_imports().map_err(BindError::ImportTable)?;
     check_import_rows(
@@ -133,35 +178,42 @@ fn plan(
     let headers = u64::from(pe.headers().size_of_headers);
     let size = image.size() as u64;
 
+    let mut builder = ManifestBuilder::new();
     let mut planned = Vec::new();
     for module in imports.iter().chain(delays.iter()) {
         check_slots(module, headers, size)?;
         for (index, entry) in module.entries.iter().enumerate() {
             let (import, key) = key_of(entry);
             let (resolution, rule) = match lookup(&module.dll, key) {
-                None => (Resolution::Trap, RULE_TRAP),
+                None => (Resolution::Trap, BindRule::Trap),
                 Some(source) => match source.rule {
-                    Rule::Hle(address) => (Resolution::Address(address as usize as u64), RULE_HLE),
-                    Rule::Stub { ret } => (Resolution::Stub { ret }, RULE_STUB),
+                    Rule::Hle(address) => {
+                        (Resolution::Address(address as usize as u64), BindRule::Hle)
+                    }
+                    Rule::Stub { ret } => (Resolution::Stub { ret }, BindRule::Stub),
                     Rule::SystemDll { dll, symbol } => match system_export(dll, symbol)? {
-                        Some(address) => (Resolution::Address(address), RULE_SYSTEM_DLL),
+                        Some(address) => (Resolution::Address(address), BindRule::SystemDll),
                         None => (
                             Resolution::Stub { ret: E_FAIL },
-                            RULE_PASSTHROUGH_UNAVAILABLE,
+                            BindRule::PassthroughUnavailable,
                         ),
                     },
                 },
             };
+            let id = builder.push(module.dll.clone(), import, rule).ok_or(
+                BindError::TooManyImports {
+                    count: planned.len() + 1,
+                    limit: MAX_IMPORT_ROWS,
+                },
+            )?;
             planned.push(Planned {
-                dll: module.dll.clone(),
-                import,
-                rule,
+                id,
                 resolution,
                 slot_rva: u64::from(module.iat_rva.0) + 8 * index as u64,
             });
         }
     }
-    Ok(planned)
+    Ok((builder.freeze(), planned))
 }
 
 /// The normal and delay-import rows share one cap: either table alone may sit at the parser's per-call limit, but the
@@ -290,17 +342,29 @@ fn last_error() -> i32 {
 mod tests {
     use super::*;
 
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     use emax_hle::imports::{RuleKind, RuleSource};
     use emax_pe::PeError;
 
     use crate::events::MAX_IMPORT_ROWS;
     use crate::events::test_support::RecordingSink;
+    use crate::events::{BindRule, ImportId, ManifestFrame, Telemetry};
+    use crate::exit::{RuntimeCounters, SNAPSHOT_WORDS};
     use crate::map::map;
 
     fn sink() -> &'static RecordingSink {
         Box::leak(Box::new(RecordingSink::new()))
+    }
+
+    fn bank() -> RuntimeCounters<'static> {
+        let words: &'static [AtomicU64] = Box::leak(
+            (0..SNAPSHOT_WORDS)
+                .map(|_| AtomicU64::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        RuntimeCounters::new(words).expect("the fixed mapping")
     }
 
     #[test]
@@ -412,8 +476,8 @@ mod tests {
             })
         };
 
-        let page =
-            bind_imports_with(&pe, &image, sink, rule).expect("a missing DLL is not an error");
+        let bound = bind_imports_with(&pe, &image, sink, rule, Telemetry::detached())
+            .expect("a missing DLL is not an error");
 
         assert_eq!(
             sink.events(),
@@ -435,7 +499,11 @@ mod tests {
                 import: "XAudio2Create".to_owned(),
             })
         );
-        assert_eq!(page.thunk_count(), 1, "the stub lives in a real thunk page");
+        assert_eq!(
+            bound.thunks().thunk_count(),
+            1,
+            "the stub lives in a real thunk page"
+        );
     }
 
     #[test]
@@ -463,7 +531,8 @@ mod tests {
             })
         };
 
-        let page = bind_imports_with(&pe, &image, sink, rule).expect("a present DLL binds");
+        let bound = bind_imports_with(&pe, &image, sink, rule, Telemetry::detached())
+            .expect("a present DLL binds");
 
         assert_eq!(
             sink.events(),
@@ -473,7 +542,11 @@ mod tests {
                 rule: "system_dll",
             }]
         );
-        assert_eq!(page.thunk_count(), 0, "a real export needs no thunk");
+        assert_eq!(
+            bound.thunks().thunk_count(),
+            0,
+            "a real export needs no thunk"
+        );
         // SAFETY: binding wrote the address of kernel32's own `GetCurrentProcessId` (a forwarder Windows resolved) into
         // the slot; its x64 signature takes no arguments and returns the process id, and the module stays loaded.
         let export: extern "system" fn() -> u32 =
@@ -661,20 +734,247 @@ mod tests {
         let image = map(&pe, true).expect("the fixture maps elsewhere");
         let calls = AtomicUsize::new(0);
 
-        bind_imports_with(&pe, &image, sink, |dll, key| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            assert_eq!(dll, "kernelx.dll");
-            assert_eq!(key, ImportKey::Name("VirtualAlloc"));
-            Some(RuleSource {
-                kind: RuleKind::Hle,
-                rule: Rule::Hle(0x1234 as *const ()),
-            })
-        })
+        bind_imports_with(
+            &pe,
+            &image,
+            sink,
+            |dll, key| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(dll, "kernelx.dll");
+                assert_eq!(key, ImportKey::Name("VirtualAlloc"));
+                Some(RuleSource {
+                    kind: RuleKind::Hle,
+                    rule: Rule::Hle(0x1234 as *const ()),
+                })
+            },
+            Telemetry::detached(),
+        )
         .expect("the import binds");
 
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         // SAFETY: `0x2050` is inside the mapping and binding has just written an HLE address there.
         assert_eq!(unsafe { read_slot(&image, 0x2050) }, 0x1234);
+    }
+
+    /// `a.dll` with two normal imports, then `b.dll` with one delay import, in that order.
+    ///
+    /// `.idata` layout: the normal descriptor at +0x000, its lookup table at +0x040 (two entries and the terminator at
+    /// +0x050), its address table at +0x058, its name at +0x070 and hint/name entries at +0x090/+0x0A0; the delay name
+    /// at +0x0B0, its lookup table at +0x0D0, its address table at +0x0E0, its hint/name at +0x0F0 and its descriptor
+    /// at +0x180. The fixture is mapped at its preferred base, so the relocation at RVA 0x2050 does not touch the
+    /// lookup table's terminator.
+    fn two_normal_one_delay_image() -> Vec<u8> {
+        let mut bytes = skeletal_image();
+        // Normal import directory: one descriptor at RVA 0x2000 and its terminator.
+        put(&mut bytes, OPTIONAL + 112 + 8, &0x2000u32.to_le_bytes());
+        put(&mut bytes, OPTIONAL + 112 + 12, &40u32.to_le_bytes());
+        put(&mut bytes, IDATA, &0x2040u32.to_le_bytes());
+        put(&mut bytes, IDATA + 12, &0x2070u32.to_le_bytes());
+        put(&mut bytes, IDATA + 16, &0x2058u32.to_le_bytes());
+        put(&mut bytes, IDATA + 0x40, &0x2090u64.to_le_bytes());
+        put(&mut bytes, IDATA + 0x48, &0x20A0u64.to_le_bytes());
+        put(&mut bytes, IDATA + 0x58, &0x2090u64.to_le_bytes());
+        put(&mut bytes, IDATA + 0x60, &0x20A0u64.to_le_bytes());
+        put(&mut bytes, IDATA + 0x70, b"a.dll");
+        bytes[IDATA + 0x70 + 5] = 0;
+        put(&mut bytes, IDATA + 0x92, b"First");
+        bytes[IDATA + 0x92 + 5] = 0;
+        put(&mut bytes, IDATA + 0xA2, b"Second");
+        bytes[IDATA + 0xA2 + 6] = 0;
+        // Delay import directory: one descriptor at RVA 0x2180.
+        put(
+            &mut bytes,
+            OPTIONAL + 112 + 8 * 13,
+            &0x2180u32.to_le_bytes(),
+        );
+        put(
+            &mut bytes,
+            OPTIONAL + 112 + 8 * 13 + 4,
+            &64u32.to_le_bytes(),
+        );
+        put(&mut bytes, IDATA + 0x180, &1u32.to_le_bytes());
+        put(&mut bytes, IDATA + 0x184, &0x20B0u32.to_le_bytes());
+        put(&mut bytes, IDATA + 0x18C, &0x20E0u32.to_le_bytes());
+        put(&mut bytes, IDATA + 0x190, &0x20D0u32.to_le_bytes());
+        put(&mut bytes, IDATA + 0x0B0, b"b.dll");
+        bytes[IDATA + 0x0B0 + 5] = 0;
+        put(&mut bytes, IDATA + 0x0D0, &0x20F0u64.to_le_bytes());
+        put(&mut bytes, IDATA + 0x0E0, &0x20F0u64.to_le_bytes());
+        put(&mut bytes, IDATA + 0x0F2, b"Third");
+        bytes[IDATA + 0x0F2 + 5] = 0;
+        bytes
+    }
+
+    /// Two HLE rows and a delay import with no rule (the trap).
+    fn sample_rules(dll: &str, key: ImportKey<'_>) -> Option<RuleSource> {
+        match (dll, key) {
+            ("a.dll", ImportKey::Name("First")) => Some(RuleSource {
+                kind: RuleKind::Hle,
+                rule: Rule::Hle(0x1000 as *const ()),
+            }),
+            ("a.dll", ImportKey::Name("Second")) => Some(RuleSource {
+                kind: RuleKind::Stub,
+                rule: Rule::Stub { ret: 1 },
+            }),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn an_ordinal_import_is_named_and_keyed_the_same_way() {
+        // An ordinal is an import like any other: it gets a manifest row named `#<ordinal>`, and a rule table that has
+        // no entry for it reaches the same explicit trap path as a missing by-name rule.
+        let (name, key) = key_of(&ImportEntry::ByOrdinal(7));
+
+        assert_eq!(name, "#7");
+        assert_eq!(key, ImportKey::Ordinal(7));
+    }
+
+    #[test]
+    fn manifest_ids_follow_normal_then_delay_order() {
+        let sink = sink();
+        let bytes = two_normal_one_delay_image();
+        let pe = PeImage::parse(&bytes).expect("the fixture parses");
+        let image = map(&pe, false).expect("the fixture maps at its preferred base");
+
+        let bound = bind_imports_with(&pe, &image, sink, sample_rules, Telemetry::detached())
+            .expect("the fixture binds");
+        let manifest = bound.manifest();
+
+        assert_eq!(manifest.import_count(), 3);
+        let entries = manifest.entries();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.id.get())
+                .collect::<Vec<_>>(),
+            [0, 1, 2],
+            "the ids are the wire order"
+        );
+        assert_eq!(
+            (
+                entries[0].dll.as_str(),
+                entries[0].import.as_str(),
+                entries[0].rule
+            ),
+            ("a.dll", "First", BindRule::Hle)
+        );
+        assert_eq!(
+            (
+                entries[1].dll.as_str(),
+                entries[1].import.as_str(),
+                entries[1].rule
+            ),
+            ("a.dll", "Second", BindRule::Stub)
+        );
+        assert_eq!(
+            (
+                entries[2].dll.as_str(),
+                entries[2].import.as_str(),
+                entries[2].rule
+            ),
+            ("b.dll", "Third", BindRule::Trap),
+            "the delay table follows both normal rows"
+        );
+
+        // The bound events, the frozen frames and the manifest are the same view in the same order.
+        assert_eq!(
+            sink.events(),
+            [
+                Event::Bound {
+                    dll: "a.dll".to_owned(),
+                    import: "First".to_owned(),
+                    rule: "hle",
+                },
+                Event::Bound {
+                    dll: "a.dll".to_owned(),
+                    import: "Second".to_owned(),
+                    rule: "stub",
+                },
+                Event::Bound {
+                    dll: "b.dll".to_owned(),
+                    import: "Third".to_owned(),
+                    rule: "trap",
+                },
+            ]
+        );
+        let frames: Vec<ManifestFrame> = manifest.frames().collect();
+        assert_eq!(
+            frames,
+            [
+                ManifestFrame::Bound {
+                    id: ImportId::new(0),
+                    dll: "a.dll".to_owned(),
+                    import: "First".to_owned(),
+                    rule: BindRule::Hle,
+                },
+                ManifestFrame::Bound {
+                    id: ImportId::new(1),
+                    dll: "a.dll".to_owned(),
+                    import: "Second".to_owned(),
+                    rule: BindRule::Stub,
+                },
+                ManifestFrame::Bound {
+                    id: ImportId::new(2),
+                    dll: "b.dll".to_owned(),
+                    import: "Third".to_owned(),
+                    rule: BindRule::Trap,
+                },
+            ],
+            "the frozen frames are the bound rows in the same order"
+        );
+        assert_eq!(
+            bound.thunks().thunk_count(),
+            2,
+            "only the stub and the trap need thunks"
+        );
+
+        // The frozen count is what the final `Mapped` frame declares.
+        let mapped = ManifestFrame::Mapped {
+            preferred_base: image.preferred_base().get(),
+            actual_base: image.base().get(),
+            relocated: image.relocated(),
+            import_count: manifest.import_count(),
+        };
+        assert!(mapped.to_json_line().is_ok(), "the frozen count frames");
+    }
+
+    #[test]
+    fn a_bound_stub_counts_through_the_attached_bank() {
+        let sink = sink();
+        let counters = bank();
+        let bytes = two_normal_one_delay_image();
+        let pe = PeImage::parse(&bytes).expect("the fixture parses");
+        let image = map(&pe, false).expect("the fixture maps at its preferred base");
+
+        let bound = bind_imports_with(&pe, &image, sink, sample_rules, Telemetry::attach(counters))
+            .expect("the fixture binds");
+        assert_eq!(bound.manifest().import_count(), 3);
+
+        // The second normal row (id 1) is the stub; its address-table slot holds the thunk binding wrote.
+        // SAFETY: `0x2060` is the second slot of a checked table inside the mapping, just written by binding.
+        let thunk: extern "system" fn() -> u64 =
+            unsafe { std::mem::transmute(read_slot(&image, 0x2060)) };
+        assert_eq!(thunk(), 1, "the stub returns the rule's value");
+        assert_eq!(
+            counters.count(ImportId::new(1)),
+            Some(1),
+            "the thunk counted the manifest row it was bound for"
+        );
+        assert_eq!(counters.count(ImportId::new(0)), Some(0));
+        assert!(
+            !sink
+                .events()
+                .iter()
+                .any(|event| matches!(event, Event::StubCalled { .. })),
+            "an attached bank suppresses the per-call event"
+        );
+        assert!(
+            sink.events()
+                .iter()
+                .any(|event| matches!(event, Event::Bound { .. })),
+            "the per-row startup events are still reported"
+        );
     }
 
     const TRAP_CHILD: &str = "bind::tests::trap_child_process";
@@ -790,7 +1090,7 @@ mod tests {
             let pe = PeImage::parse(&bytes).expect("the test title parses");
             let image = map(&pe, true).expect("the test title maps elsewhere");
 
-            let page = bind_imports(&pe, &image, sink).expect("the test title binds");
+            let bound = bind_imports(&pe, &image, sink).expect("the test title binds");
 
             let module = pe
                 .imports()
@@ -813,7 +1113,10 @@ mod tests {
                 emax_hle::kernelx::VirtualAlloc as *const () as usize as u64,
                 "the IAT slot holds the HLE forward itself"
             );
-            assert!(page.thunk_count() > 0, "the title's stubs need thunks");
+            assert!(
+                bound.thunks().thunk_count() > 0,
+                "the title's stubs need thunks"
+            );
             assert!(
                 sink.events().iter().any(|event| matches!(
                     event,
