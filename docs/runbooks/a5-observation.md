@@ -356,6 +356,15 @@ cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)' --no-te
 
 The filtered result was exit `100`; `22 tests run: 21 passed, 1 failed, 906 skipped`. The failure is `emax-launcher::inspect_test_title inspect_test_title_matches_snapshot`; insta wrote `crates\emax-launcher\tests\snapshots\inspect_test_title__inspect_test_title_matches_snapshot.snap.new`. Manual rehearsals with the same dev-profile binaries: `-- --emax-mode=trap-entry` produced `outcome: "trapped"`, `first_trap.kind: "unresolved_import"`, `exit_code`/`child_exit_code` `0xE0A00002`, and `$d6 = True`; a bare run produced `outcome: "returned"` and exit `0x45`.
 
+The committed Task 7 evidence records the stub-traffic measurement:
+
+| workload | startup_frames | wire_bytes | retained_bytes (capacity charge) | hot row `emax_synthetic_delay.dll!DelayProbe` | stub_total | saturation_possible |
+|---|---|---|---|---|---|---|
+| `--emax-mode=stub1` | 16 | 1379 | 229771 | 1 | 5 | false |
+| `--emax-mode=stub100k` | 16 | 1379 | 229771 | 100000 | 100004 | false |
+
+The difference between the two workloads is exactly 99,999 calls. The manifest rows, ids and rules are identical across the two workloads; startup traffic is constant at 16 frames, 1379 wire bytes and 229771 retained bytes; `saturation_possible` is false in both, so no counter saturation occurred.
+
 All synthetic results, including the manual rehearsals, use the test/dev-profile binaries; no release binary was run in this verification. The release binaries are built separately for the real attempt. Only the trap-mode fixtures satisfy D6; every negative fixture leaves D6 open.
 
 The `.snap.new` is pending owner review. It was not accepted. **The synthetic gate is not green** until the owner reviews and accepts it.
