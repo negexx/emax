@@ -120,54 +120,66 @@ fn protect_metadata(image: &MappedImage, table: &RuntimeFunctionTable) -> Result
         if end > image.size() as u64 {
             return Err(LoaderError::UnwindChanged { rva: rva.0 });
         }
-        let page_start = start & !(PAGE_SIZE - 1);
-        let page_end = (end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        let address = image.base().get() + page_start;
-        let length = usize::try_from(page_end - page_start)
-            .map_err(|_| LoaderError::UnwindChanged { rva: rva.0 })?;
-        if length == 0 {
-            continue;
-        }
-        let mut info = MEMORY_BASIC_INFORMATION::default();
-        // SAFETY: `info` is a valid out slot of the size passed; VirtualQuery only reads address-space metadata.
-        let written = unsafe {
-            VirtualQuery(
-                Some(address as usize as *const _),
-                &mut info,
-                size_of::<MEMORY_BASIC_INFORMATION>(),
-            )
-        };
-        if written == 0 {
-            return Err(LoaderError::MetadataProtect {
-                rva: rva.0,
-                code: last_error(),
-            });
-        }
-        let current = info.Protect.0;
-        if current & WRITE == 0 {
-            continue;
-        }
-        let desired = if current & EXECUTE != 0 {
-            PAGE_EXECUTE_READ
-        } else {
-            PAGE_READONLY
-        };
-        let mut previous = PAGE_PROTECTION_FLAGS(0);
-        // SAFETY: the page span lies inside the committed mapping; `desired` is one of the documented protection
-        // combinations and `previous` is a valid out slot. Only write access is removed.
-        let result = unsafe {
-            VirtualProtect(
-                address as usize as *const c_void,
-                length,
-                desired,
-                &mut previous,
-            )
-        };
-        if result.is_err() {
-            return Err(LoaderError::MetadataProtect {
-                rva: rva.0,
-                code: last_error(),
-            });
+        let base = image.base().get();
+        // Work in absolute addresses: VirtualQuery reports region bases and sizes in them.
+        let mut cursor = base + (start & !(PAGE_SIZE - 1));
+        let span_end = base + ((end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1));
+        while cursor < span_end {
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: `info` is a valid out slot of the size passed; VirtualQuery only reads address-space metadata.
+            let written = unsafe {
+                VirtualQuery(
+                    Some(cursor as usize as *const _),
+                    &mut info,
+                    size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            if written == 0 {
+                return Err(LoaderError::MetadataProtect {
+                    rva: rva.0,
+                    code: last_error(),
+                });
+            }
+            // VirtualQuery covers the queried page, so `next` is always past `cursor`; the guard keeps the loop
+            // bounded if a hostile query result ever says otherwise.
+            let region_end =
+                (info.BaseAddress as usize as u64).saturating_add(info.RegionSize as u64);
+            let next = region_end.min(span_end);
+            if next <= cursor {
+                return Err(LoaderError::MetadataProtect {
+                    rva: rva.0,
+                    code: 0,
+                });
+            }
+            let current = info.Protect.0;
+            if current & WRITE != 0 {
+                let desired = if current & EXECUTE != 0 {
+                    PAGE_EXECUTE_READ
+                } else {
+                    PAGE_READONLY
+                };
+                let length = usize::try_from(next - cursor)
+                    .map_err(|_| LoaderError::UnwindChanged { rva: rva.0 })?;
+                let mut previous = PAGE_PROTECTION_FLAGS(0);
+                // SAFETY: `[cursor, next)` is the writable region's intersection with the metadata span, which lies
+                // inside the committed mapping; `desired` is one of the documented protection combinations and
+                // `previous` is a valid out slot. Only write access is removed.
+                let result = unsafe {
+                    VirtualProtect(
+                        cursor as usize as *const c_void,
+                        length,
+                        desired,
+                        &mut previous,
+                    )
+                };
+                if result.is_err() {
+                    return Err(LoaderError::MetadataProtect {
+                        rva: rva.0,
+                        code: last_error(),
+                    });
+                }
+            }
+            cursor = next;
         }
     }
     Ok(())
@@ -182,17 +194,17 @@ fn last_error() -> i32 {
 mod tests {
     use std::ffi::c_void;
 
-    use super::register;
+    use super::{protect_metadata, register};
     use crate::LoaderError;
     use crate::map::map;
-    use emax_pe::PeImage;
+    use emax_pe::{PeImage, RuntimeFunction, RuntimeFunctionTable, Rva, UnwindInfo};
     use windows::Win32::System::Diagnostics::Debug::{
         CONTEXT, CONTEXT_CONTROL_AMD64, RtlLookupFunctionEntry, RtlVirtualUnwind, UNW_FLAG_NHANDLER,
     };
     use windows::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS,
-        PAGE_READONLY, PAGE_READWRITE, VIRTUAL_ALLOCATION_TYPE, VirtualAlloc, VirtualFree,
-        VirtualQuery,
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
+        PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+        VIRTUAL_ALLOCATION_TYPE, VirtualAlloc, VirtualFree, VirtualQuery,
     };
 
     const OPTIONAL: usize = 0x58;
@@ -458,5 +470,98 @@ mod tests {
             "the table and unwind page are read-only through registration"
         );
         drop(registration);
+    }
+
+    /// A table whose metadata spans are chosen by the test, so the protection helper can be exercised directly.
+    fn synthetic_metadata_table(
+        table_rva: u32,
+        table_len: usize,
+        unwind_rva: u32,
+        unwind_len: usize,
+    ) -> RuntimeFunctionTable {
+        RuntimeFunctionTable {
+            rva: Rva(table_rva),
+            table_bytes: vec![0; table_len],
+            entries: vec![RuntimeFunction {
+                begin: Rva(0x1000),
+                end: Rva(0x1010),
+                unwind_rva: Some(Rva(unwind_rva)),
+                unwind: Some(UnwindInfo {
+                    rva: Rva(unwind_rva),
+                    version: 1,
+                    flags: 0,
+                    size_of_prolog: 0,
+                    count_of_codes: 0,
+                    frame_register: 0,
+                    frame_offset: 0,
+                    handler: None,
+                    chain: Vec::new(),
+                    raw: vec![0; unwind_len],
+                }),
+            }],
+        }
+    }
+
+    #[test]
+    fn protect_metadata_covers_a_later_page_after_an_earlier_read_only_span() {
+        let spare = spare_range(0x4000);
+        let preferred = spare as usize as u64;
+        let mut bytes = unwind_image(preferred, 0xC000_0040, None);
+        put(&mut bytes, OPTIONAL + 56, &0x4000u32.to_le_bytes());
+        let pe = PeImage::parse(&bytes).expect("the fixture parses");
+        // Released after the fixture and parser allocations, immediately before the map.
+        release(spare);
+        let image = map(&pe, false).expect("the fixture maps");
+        let base = image.base().get();
+        assert_eq!(protection_at(base + 0x2000), PAGE_READWRITE);
+        assert_eq!(protection_at(base + 0x3000), PAGE_READWRITE);
+
+        // The table span makes page 0x2000 read-only; the unwind span starts there and reaches page 0x3000.
+        let table = synthetic_metadata_table(0x2000, 1, 0x2FF0, 0x14);
+
+        protect_metadata(&image, &table).expect("the metadata is protected");
+
+        assert_eq!(
+            protection_at(base + 0x2000),
+            PAGE_READONLY,
+            "the earlier span made its page read-only"
+        );
+        assert_eq!(
+            protection_at(base + 0x3000),
+            PAGE_READONLY,
+            "the later span's second page must be protected too"
+        );
+    }
+
+    #[test]
+    fn protect_metadata_keeps_an_executable_page_executable() {
+        let spare = spare_range(0x3000);
+        let preferred = spare as usize as u64;
+        let mut bytes = unwind_image(preferred, 0xC000_0040, None);
+        // `.text` is writable and executable here, so the helper sees a page that needs both changes.
+        put(
+            &mut bytes,
+            SECTION_TABLE + 36,
+            &0xE000_0020u32.to_le_bytes(),
+        );
+        let pe = PeImage::parse(&bytes).expect("the fixture parses");
+        // Released after the fixture and parser allocations, immediately before the map.
+        release(spare);
+        let image = map(&pe, false).expect("the fixture maps");
+        image
+            .protect_sections(&pe)
+            .expect("the section protections are applied");
+        let base = image.base().get();
+        assert_eq!(protection_at(base + 0x1000), PAGE_EXECUTE_READWRITE);
+
+        let table = synthetic_metadata_table(0x1000, 1, 0x1000, 1);
+
+        protect_metadata(&image, &table).expect("the metadata is protected");
+
+        assert_eq!(
+            protection_at(base + 0x1000),
+            PAGE_EXECUTE_READ,
+            "write access is removed without losing execute"
+        );
     }
 }

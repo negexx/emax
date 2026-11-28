@@ -1,9 +1,10 @@
 //! The exception directory: x64 `RUNTIME_FUNCTION` records and their version 1 `UNWIND_INFO` metadata.
 //!
 //! Deliberately stricter than the Windows loader: the table must be DWORD-aligned, sorted and non-overlapping; every
-//! function and handler address must be executable; every unwind header, code slot and trailer must be file-backed;
-//! and every chained record is followed with a 32-link bound and cycle detection. Each record keeps the exact bytes it
-//! was validated from, so the loader can compare the mapped metadata after all fixups.
+//! row names unwind info; every function and handler address must be executable; every unwind header, code slot and
+//! trailer must be file-backed; every chained record repeats its primary's frame register and offset; and every chain
+//! is followed with a 32-link bound and cycle detection. Each record keeps the exact bytes it was validated from, so
+//! the loader can compare the mapped metadata after all fixups.
 
 use crate::error::PeError;
 use crate::headers::{DirectoryIndex, Rva};
@@ -32,7 +33,7 @@ pub struct RuntimeFunction {
     pub begin: Rva,
     /// Exclusive end RVA. `begin < end`, and the whole span is executable.
     pub end: Rva,
-    /// The record's `UnwindData`, or `None` for a leaf function.
+    /// The record's `UnwindData`. A present row that names no unwind info is rejected, so this is always set.
     pub unwind_rva: Option<Rva>,
     pub unwind: Option<UnwindInfo>,
 }
@@ -86,6 +87,13 @@ impl RuntimeFunctionTable {
 }
 
 impl UnwindInfo {
+    /// The record at the end of a chain: the primary unwind info that owns the frame register.
+    fn primary(&self) -> &Self {
+        self.chain
+            .last()
+            .map_or(self, |chained| chained.unwind.primary())
+    }
+
     fn push_spans<'a>(&'a self, spans: &mut Vec<(Rva, &'a [u8])>) {
         spans.push((self.rva, self.raw.as_slice()));
         for chained in &self.chain {
@@ -178,19 +186,20 @@ impl PeImage<'_> {
                 });
             }
             previous = Some((begin, end));
-            let unwind = if unwind_rva == 0 {
-                None
-            } else {
-                let mut visited = Vec::new();
-                let unwind = self.parse_unwind_info(Rva(unwind_rva), 0, &mut visited)?;
-                validate_prolog(&unwind, Rva(begin), Rva(end))?;
-                Some(unwind)
-            };
+            if unwind_rva == 0 {
+                return Err(PeError::Malformed {
+                    what: "runtime function unwind info",
+                    offset: error_offset + 8,
+                });
+            }
+            let mut visited = Vec::new();
+            let unwind = self.parse_unwind_info(Rva(unwind_rva), 0, &mut visited)?;
+            validate_prolog(&unwind, Rva(begin), Rva(end))?;
             entries.push(RuntimeFunction {
                 begin: Rva(begin),
                 end: Rva(end),
-                unwind_rva: (unwind_rva != 0).then_some(Rva(unwind_rva)),
-                unwind,
+                unwind_rva: Some(Rva(unwind_rva)),
+                unwind: Some(unwind),
             });
         }
         Ok(Some(RuntimeFunctionTable {
@@ -351,7 +360,8 @@ impl PeImage<'_> {
             remaining -= consumed;
             cursor += UNWIND_CODE_LEN as usize * consumed;
         }
-        if frame_register != 0 && !has_set_fpreg {
+        // The primary record establishes the frame; a chained secondary inherits it and needs no local UWOP_SET_FPREG.
+        if flags & UNW_FLAG_CHAININFO == 0 && frame_register != 0 && !has_set_fpreg {
             return Err(PeError::Malformed {
                 what: "unwind operation",
                 offset: header_offset,
@@ -386,6 +396,13 @@ impl PeImage<'_> {
             }
             let chained = self.parse_unwind_info(Rva(unwind_rva), links + 1, visited)?;
             validate_prolog(&chained, Rva(begin), Rva(end))?;
+            let primary = chained.primary();
+            if primary.frame_register != frame_register || primary.frame_offset != frame_offset {
+                return Err(PeError::Malformed {
+                    what: "unwind chain frame fields",
+                    offset: header_offset,
+                });
+            }
             chain.push(ChainedFunction {
                 begin: Rva(begin),
                 end: Rva(end),
@@ -652,6 +669,75 @@ mod tests {
             .section(".rdata", 0x2000, &data, 0x40)
             .directory(DirectoryIndex::Exception as usize, 0x2020, 12)
             .build()
+    }
+
+    #[test]
+    fn a_table_row_with_a_zero_unwind_rva_is_rejected() {
+        let mut data = valid_unwind_data();
+        put_u32(&mut data, 0x38, 0);
+
+        assert_malformed(
+            table_error(&data, 0x2030, 36),
+            "runtime function unwind info",
+        );
+    }
+
+    #[test]
+    fn primary_frame_register_without_set_fpreg_is_rejected() {
+        // Version 1, no flags, prolog 4, no codes; FrameRegister=RBP with no UWOP_SET_FPREG.
+        let bytes = one_entry_unwind_image(&[0x01, 0x04, 0x00, 0x05], 0x1000, 0x1010, 0x40);
+
+        assert_malformed(
+            PeImage::parse(&bytes)
+                .expect("the fixture parses")
+                .exception_table()
+                .expect_err("a primary frame register needs UWOP_SET_FPREG"),
+            "unwind operation",
+        );
+    }
+
+    #[test]
+    fn chained_secondary_inherits_the_primary_frame_fields() {
+        let mut data = valid_unwind_data();
+        // C (CHAININFO) declares RBP at offset 0 without a local UWOP_SET_FPREG; its primary D does both.
+        data[0x10..0x14].copy_from_slice(&[0x21, 0x00, 0x00, 0x05]);
+        data[0x28..0x2C].copy_from_slice(&[0x01, 0x04, 0x01, 0x05]);
+        data[0x2C..0x2E].copy_from_slice(&[0x04, 0x03]);
+
+        let bytes = unwind_image(&data, 0x30, 36);
+        let table = PeImage::parse(&bytes)
+            .expect("the fixture parses")
+            .exception_table()
+            .expect("the inherited frame fields are valid")
+            .expect("the fixture has a table");
+
+        let c = table.entries[2]
+            .unwind
+            .as_ref()
+            .expect("the chained entry has unwind info");
+        assert_eq!(c.frame_register, 5);
+        assert_eq!(c.frame_offset, 0);
+        assert_eq!(c.chain[0].unwind.frame_register, 5);
+        assert_eq!(c.chain[0].unwind.frame_offset, 0);
+    }
+
+    #[test]
+    fn chained_secondary_must_match_the_primary_frame_fields() {
+        let mut mismatched_register = valid_unwind_data();
+        mismatched_register[0x10..0x14].copy_from_slice(&[0x21, 0x00, 0x00, 0x05]);
+        assert_malformed(
+            table_error(&mismatched_register, 0x2030, 36),
+            "unwind chain frame fields",
+        );
+
+        let mut mismatched_offset = valid_unwind_data();
+        mismatched_offset[0x10..0x14].copy_from_slice(&[0x21, 0x00, 0x00, 0x05]);
+        mismatched_offset[0x28..0x2C].copy_from_slice(&[0x01, 0x04, 0x01, 0x15]);
+        mismatched_offset[0x2C..0x2E].copy_from_slice(&[0x04, 0x03]);
+        assert_malformed(
+            table_error(&mismatched_offset, 0x2030, 36),
+            "unwind chain frame fields",
+        );
     }
 
     #[test]
