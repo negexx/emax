@@ -1,0 +1,23 @@
+//! Copy-on-write overlay for a title's install.
+//!
+//! The namespace is a validated relative title path with one Windows-compatible case-insensitive name identity.
+//! Roots are verified by filesystem identity before any state exists, and every entry is opened through a checked
+//! path that refuses reparse points and mutable multi-link files. Session state, resolution, leases, copy-up,
+//! whiteouts and enumeration build on these primitives in later tasks.
+
+mod error;
+mod path;
+#[cfg(test)]
+mod test_support;
+#[allow(dead_code)] // Consumed by the session, resolver, writer and directory tasks.
+mod winfs;
+
+pub use error::{BackingFault, OverlayError, PathFault};
+pub use path::OverlayPath;
+
+/// What a visible entry is: a regular file or a directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    File,
+    Directory,
+}
