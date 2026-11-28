@@ -208,11 +208,18 @@ impl<'a> RuntimeCounters<'a> {
     /// observed the process terminate, which already orders the writes it made before that.
     pub fn bump(&self, id: ImportId) -> Option<u64> {
         let counter = self.words.get(SNAPSHOT_COUNTER_OFFSET / 8 + id.index())?;
-        match counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-            count.checked_add(1)
-        }) {
-            Ok(previous) => Some(previous + 1),
-            Err(current) => Some(current),
+        // `try_update` is stable from 1.95, above this workspace's declared 1.85 MSRV; a compare-exchange loop keeps
+        // the MSRV.
+        let mut current = counter.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = current.checked_add(1) else {
+                return Some(current);
+            };
+            match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return Some(next),
+                Err(observed) => current = observed,
+            }
         }
     }
 
