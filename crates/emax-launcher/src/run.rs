@@ -101,9 +101,10 @@ pub struct RunReport {
     pub stub_calls: BTreeMap<String, u32>,
     /// A counter sat at its maximum (or the stub total overflowed), so a count may be truncated.
     pub saturation_possible: bool,
-    /// The first confirmed trap, named from the manifest row its payload indexes.
+    /// The first claimed trap, named from the manifest row its payload indexes. `outcome` and `protocol_complete`
+    /// decide whether the claim was confirmed.
     pub first_trap: Option<TrapRow>,
-    /// The first trap as `"dll!import (kind)"`. Empty when no trap was confirmed.
+    /// The first claimed trap as `"dll!import (kind)"`. Empty when no trap was claimed.
     pub traps: Vec<String>,
     /// Why this report is not a confirmed outcome, when it is not.
     pub incomplete: Option<ReportIncomplete>,
@@ -122,7 +123,7 @@ pub struct ImportRow {
     pub calls: u64,
 }
 
-/// The confirmed first trap.
+/// The first claimed trap; the report's `outcome` and `protocol_complete` decide whether it was confirmed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TrapRow {
     /// `unresolved_import` or `stub_panic`.

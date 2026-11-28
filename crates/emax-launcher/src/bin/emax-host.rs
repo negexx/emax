@@ -69,6 +69,13 @@ fn main() {
     {
         fixture::hold(&args[1..]);
     }
+    #[cfg(debug_assertions)]
+    if args
+        .first()
+        .is_some_and(|arg| arg == OsStr::new("--emax-hold-flood"))
+    {
+        fixture::hold_flood(&args[1..]);
+    }
     let configuration = match Configuration::parse(args.into_iter()) {
         Ok(configuration) => configuration,
         Err(message) => fail(&message),
@@ -124,7 +131,9 @@ fn run_bootstrap(descriptor: BootDescriptor, title_args: &[std::ffi::OsString]) 
     let _ = title_args;
     // The descriptor is in hand; the variable and the path it names are not title data and must not survive into
     // native code. This runs before any thread exists in this process.
-    scrub_bootstrap();
+    //
+    // SAFETY: the host is still its startup thread here: it has created no thread and no title code exists yet.
+    unsafe { scrub_bootstrap() };
     // The counter bank is this host's alone from here on: a descendant the title starts must not inherit the writable
     // section.
     if let Err(error) = clear_inherited(descriptor.snapshot_handle) {

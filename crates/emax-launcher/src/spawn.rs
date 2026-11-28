@@ -50,6 +50,10 @@ pub const BOOTSTRAP_VARIABLE: &str = crate::boot::BOOTSTRAP_VARIABLE;
 /// How much of a diagnostic stream a run retains: the first 4 KiB, the same bound [`crate::run`]'s `host_message`
 /// scans when it builds the one-line diagnostic for the report and the launcher's stderr.
 pub const CAPTURE_LIMIT: usize = 4096;
+/// After cancellation, a reader drains at most this many already-buffered bytes and then reports end of stream. It
+/// bounds `finish`'s join when a leaked descendant keeps writing the inherited pipe; without it the reader would never
+/// observe cancellation because bytes are always available.
+const POST_CANCEL_BYTES: usize = 64 * 1024;
 /// How often a reader checks its cancellation flag and the pipe. Small enough that a lost writer cannot delay
 /// shutdown, large enough that four idle readers stay cheap.
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
@@ -342,11 +346,15 @@ impl fmt::Display for EnvironmentError {
 
 impl std::error::Error for EnvironmentError {}
 
-/// Removes the bootstrap variable from this process before any title code can read it. The host calls this once, on
-/// its startup thread, before it creates threads or prepares native code.
-pub fn scrub_bootstrap() {
-    // SAFETY: the host calls this before any thread exists that could read or write the environment, and no other
-    // code in this process touches the environment afterwards except the title's own calls inside `boot`.
+/// Removes the bootstrap variable from this process before any title code can read it.
+///
+/// # Safety
+///
+/// `std::env::remove_var` is unsafe because the process environment is not thread-safe. The caller must guarantee
+/// that no other thread reads or writes the environment concurrently: call it once on the host's startup thread,
+/// before any thread or native title code exists.
+pub unsafe fn scrub_bootstrap() {
+    // SAFETY: the caller's contract above places this call before any thread that could touch the environment.
     unsafe { std::env::remove_var(BOOTSTRAP_VARIABLE) };
 }
 
@@ -763,10 +771,7 @@ impl ManifestCapture {
         let thread = std::thread::Builder::new()
             .name("emax-manifest".to_owned())
             .spawn(move || {
-                let mut reader = PipeReader {
-                    raw,
-                    cancel: Arc::clone(&flag),
-                };
+                let mut reader = PipeReader::new(raw, Arc::clone(&flag));
                 let decode = crate::protocol::decode_manifest(&mut reader);
                 // The decoder stops at its first fault. Keep draining the pipe afterwards: the host may still be
                 // writing a larger manifest, and a full pipe would block it until the parent's deadline. The bytes
@@ -805,34 +810,64 @@ impl Drop for ManifestCapture {
     }
 }
 
-/// `Read` over an inherited pipe. When no bytes are available it polls; a cancellation request is an end of stream,
-/// which is what lets the decoder finish with the evidence already read even while a leaked writer holds the pipe.
+/// `Read` over an inherited pipe. When no bytes are available it polls. Once cancellation is requested it drains at
+/// most [`POST_CANCEL_BYTES`] bytes that were already buffered and then reports end of stream, so a descendant that
+/// keeps writing the inherited pipe cannot keep a `finish` join alive after the host is gone.
 struct PipeReader {
     raw: usize,
     cancel: Arc<AtomicBool>,
+    /// Bytes still readable after cancellation was first observed; zero once the bound is spent.
+    post_cancel: usize,
+}
+
+impl PipeReader {
+    fn new(raw: usize, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            raw,
+            cancel,
+            post_cancel: POST_CANCEL_BYTES,
+        }
+    }
 }
 
 impl Read for PipeReader {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
         let pipe = HANDLE(self.raw as *mut c_void);
+        let mut cancelled = false;
         loop {
             let mut available = 0u32;
             // SAFETY: `PeekNamedPipe` only queries the buffer state of a handle this reader owns.
             if unsafe { PeekNamedPipe(pipe, None, 0, None, Some(&mut available), None) }.is_err() {
                 return Ok(0);
             }
+            if !cancelled && self.cancel.load(Ordering::Acquire) {
+                cancelled = true;
+            }
+            // Cancellation is honoured after the bytes already in the pipe: the final diagnostic line must still be
+            // read, but a writer that keeps refilling the pipe must not keep this reader alive.
+            if cancelled && (available == 0 || self.post_cancel == 0) {
+                return Ok(0);
+            }
             if available == 0 {
-                if self.cancel.load(Ordering::Acquire) {
-                    return Ok(0);
-                }
                 std::thread::sleep(POLL_INTERVAL);
                 continue;
             }
-            let want = (available as usize).min(out.len());
+            let mut want = (available as usize).min(out.len());
+            if cancelled {
+                want = want.min(self.post_cancel);
+            }
             let mut read = 0u32;
             // SAFETY: `out[..want]` is a valid mutable buffer and `read` a valid out value.
             match unsafe { ReadFile(pipe, Some(&mut out[..want]), Some(&mut read), None) } {
-                Ok(()) if read > 0 => return Ok(read as usize),
+                Ok(()) if read > 0 => {
+                    if cancelled {
+                        self.post_cancel = self.post_cancel.saturating_sub(read as usize);
+                    }
+                    return Ok(read as usize);
+                }
                 _ => return Ok(0),
             }
         }
@@ -853,29 +888,43 @@ fn drain_after_fault(reader: &mut PipeReader) {
 }
 
 /// Drains one diagnostic pipe until it breaks, the child exits or the reader is cancelled, keeping a bounded prefix.
-/// The cancellation check comes only after an empty peek, so bytes already in the pipe are read before shutdown.
+/// Cancellation is honoured after a bounded post-cancel drain, so bytes already in the pipe are read (the final
+/// diagnostic line survives) while a writer that keeps refilling the pipe cannot extend the join forever.
 fn drain(raw: usize, cancel: &AtomicBool, limit: usize) -> Captured {
     let pipe = HANDLE(raw as *mut c_void);
     let mut captured = Captured::default();
     let mut buffer = [0u8; 8192];
+    let mut cancelled = false;
+    let mut post_cancel = POST_CANCEL_BYTES;
     loop {
         let mut available = 0u32;
         // SAFETY: `PeekNamedPipe` only queries the buffer state of a handle this reader owns.
         if unsafe { PeekNamedPipe(pipe, None, 0, None, Some(&mut available), None) }.is_err() {
             return captured;
         }
+        if !cancelled && cancel.load(Ordering::Acquire) {
+            cancelled = true;
+        }
+        if cancelled && (available == 0 || post_cancel == 0) {
+            return captured;
+        }
         if available == 0 {
-            if cancel.load(Ordering::Acquire) {
-                return captured;
-            }
             std::thread::sleep(POLL_INTERVAL);
             continue;
         }
-        let want = (available as usize).min(buffer.len());
+        let mut want = (available as usize).min(buffer.len());
+        if cancelled {
+            want = want.min(post_cancel);
+        }
         let mut read = 0u32;
         // SAFETY: `buffer[..want]` is a valid mutable buffer and `read` a valid out value.
         match unsafe { ReadFile(pipe, Some(&mut buffer[..want]), Some(&mut read), None) } {
-            Ok(()) if read > 0 => captured.push(&buffer[..read as usize], limit),
+            Ok(()) if read > 0 => {
+                captured.push(&buffer[..read as usize], limit);
+                if cancelled {
+                    post_cancel = post_cancel.saturating_sub(read as usize);
+                }
+            }
             _ => return captured,
         }
     }
@@ -1149,7 +1198,8 @@ mod tests {
             std::env::var_os(BOOTSTRAP_VARIABLE).as_deref(),
             Some(descriptor.as_os_str())
         );
-        scrub_bootstrap();
+        // SAFETY: this test owns the process, and no other thread of it reads or writes the environment.
+        unsafe { scrub_bootstrap() };
         assert_eq!(std::env::var_os(BOOTSTRAP_VARIABLE), None);
     }
 
@@ -1222,6 +1272,112 @@ mod tests {
             }
             .is_err(),
             "the reader's end is closed"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_reader_stops_while_a_writer_keeps_the_pipe_full() {
+        let pipe = anonymous_pipe().expect("a pipe");
+        let reader_handle = pipe.reader;
+        let writer_handle = pipe.writer;
+        let writer_value = writer_handle.raw().0 as usize;
+
+        // A dedicated writer keeps the pipe non-empty. With the old check-on-empty loop this reader would keep reading
+        // one byte at a time and never observe cancellation; the bounded post-cancel drain stops at its cap instead.
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_writer = Arc::clone(&stop);
+        let filler = std::thread::spawn(move || {
+            let pipe = HANDLE(writer_value as *mut c_void);
+            let block = [b'x'; 4096];
+            while !stop_writer.load(Ordering::Acquire) {
+                // SAFETY: the writer end is kept open by the main thread until this thread is joined.
+                if unsafe {
+                    windows::Win32::Storage::FileSystem::WriteFile(pipe, Some(&block), None, None)
+                }
+                .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let read_value = reader_handle.raw().0 as usize;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut available = 0u32;
+            // SAFETY: `PeekNamedPipe` only queries this pipe's buffer state.
+            unsafe {
+                PeekNamedPipe(
+                    HANDLE(read_value as *mut c_void),
+                    None,
+                    0,
+                    None,
+                    Some(&mut available),
+                    None,
+                )
+            }
+            .expect("the pipe stays open");
+            if available > 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the filler never wrote"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let mut reader = PipeReader::new(read_value, Arc::new(AtomicBool::new(true)));
+        let mut one = [0u8; 1];
+        let mut read_bytes = 0usize;
+        let mut cancelled = false;
+        loop {
+            match reader.read(&mut one) {
+                Ok(0) => break,
+                Ok(count) => {
+                    read_bytes += count;
+                    if read_bytes % 4096 == 0 && std::time::Instant::now() >= deadline {
+                        cancelled = true;
+                        break;
+                    }
+                }
+                Err(error) => panic!("the pipe read failed: {error}"),
+            }
+        }
+        let mut available = 0u32;
+        if !cancelled {
+            // SAFETY: the read end is still open here and the filler keeps it fed.
+            unsafe {
+                PeekNamedPipe(
+                    HANDLE(read_value as *mut c_void),
+                    None,
+                    0,
+                    None,
+                    Some(&mut available),
+                    None,
+                )
+            }
+            .expect("the pipe stays open");
+        }
+
+        // Stop and close before any assertion, so a regression fails cleanly instead of leaving the filler blocked.
+        stop.store(true, Ordering::Release);
+        drop(reader_handle);
+        filler
+            .join()
+            .expect("the filler ends after the read end closes");
+
+        assert!(
+            !cancelled,
+            "a continuously fed pipe must not keep the reader alive after cancellation"
+        );
+        assert_eq!(
+            read_bytes, POST_CANCEL_BYTES,
+            "the post-cancel drain reads exactly its bound, not the whole pipe"
+        );
+        assert!(
+            available > 0,
+            "the reader stopped while the pipe still had data, so it honoured cancellation while fed"
         );
     }
 

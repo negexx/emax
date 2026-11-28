@@ -278,6 +278,46 @@ fn leaked_writer_does_not_hold_launcher_shutdown() {
 }
 
 #[test]
+fn leaked_writer_that_keeps_writing_does_not_hold_shutdown() {
+    let scratch = Scratch::new("writer-flood");
+    let holder = scratch.path().join("holder.pid");
+    let proof = holder.with_extension("held");
+    let title_args = vec![
+        OsString::from("leak-flood"),
+        holder.clone().into_os_string(),
+    ];
+
+    let started = Instant::now();
+    let report = run(
+        &scratch,
+        "run",
+        &title_args,
+        BasePolicy::AllowRelocate,
+        Duration::from_secs(30),
+    );
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "a descendant that keeps writing both inherited pipes must not hold shutdown: {elapsed:?}"
+    );
+    assert!(!report.timed_out, "{report:#?}");
+    assert_eq!(report.child_exit_code, Some(0x45));
+    assert_eq!(
+        report.outcome, "protocol_damage",
+        "the continuous writes after the terminal frame are protocol damage, not a confirmed return"
+    );
+    assert_eq!(report.exit_code, 1);
+    assert_eq!(
+        read_text(&proof),
+        "inherited",
+        "the flooding holder really inherited the manifest pipe; without that this test proves nothing"
+    );
+
+    terminate_holder(&holder);
+}
+
+#[test]
 fn timeout_records_partial_report_and_reaps_the_host() {
     let scratch = Scratch::new("timeout");
     let hanging = scratch.path().join("hanging.pid");

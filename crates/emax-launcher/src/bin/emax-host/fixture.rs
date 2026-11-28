@@ -23,8 +23,9 @@
 
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::Path;
-use std::sync::atomic::AtomicU64;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use emax_launcher::boot::BootDescriptor;
@@ -34,6 +35,7 @@ use emax_loader::exit::{ExitCode, RuntimeCounters, TerminalKind};
 use emax_loader::run::ManifestSink;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HANDLE_FLAG_INHERIT};
+use windows::Win32::Storage::FileSystem::WriteFile;
 use windows::Win32::System::Threading::{
     CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
 };
@@ -41,7 +43,9 @@ use windows::core::{PCWSTR, PWSTR};
 
 /// Runs one fixture mode against the launcher's descriptor and never returns.
 pub(super) fn run(descriptor: BootDescriptor, args: &[OsString]) -> ! {
-    scrub_bootstrap();
+    // SAFETY: the host's startup thread is the only thread in this process here; the fixture has not created any
+    // reader thread or native title code yet.
+    unsafe { scrub_bootstrap() };
     let manifest = match unsafe { PipeManifest::new(descriptor.manifest_handle) } {
         // SAFETY: the descriptor names this process's inherited manifest write end; the leaked value is its only
         // owner and closes it at process exit.
@@ -143,6 +147,30 @@ pub(super) fn run(descriptor: BootDescriptor, args: &[OsString]) -> ! {
             counters.claim(TerminalKind::EntryReturn, 0x45);
             0x45
         }
+        Some("leak-flood") => {
+            let pid_file = Path::new(args.get(1).expect("leak-flood needs a pid file"));
+            // The same leak, but the descendant keeps writing both inherited pipes after the terminal frame. The
+            // launcher must bound its post-cancel drain or this join never finishes.
+            frames(manifest, &descriptor);
+            let first_write = pid_file.with_extension("first");
+            spawn_flooding_holder(
+                descriptor.manifest_handle,
+                pid_file,
+                &pid_file.with_extension("held"),
+                &first_write,
+            );
+            // Wait deterministically for the holder's first write on both inherited pipes: from that point trailing
+            // bytes are in flight, so the protocol damage below is not a timing race.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !first_write.exists() {
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            counters.claim(TerminalKind::EntryReturn, 0x45);
+            0x45
+        }
         other => {
             writeln!(
                 std::io::stderr(),
@@ -175,6 +203,113 @@ pub(super) fn hold(args: &[OsString]) -> ! {
     }
     std::thread::sleep(Duration::from_millis(millis));
     std::process::exit(0);
+}
+
+/// The `--emax-hold-flood` dispatch: the same descendant, but one dedicated writer thread per inherited pipe keeps
+/// each pipe continuously full until the launcher closes the read end or the holder's lifetime expires. It writes a
+/// first-write marker once both pipes have accepted a write.
+pub(super) fn hold_flood(args: &[OsString]) -> ! {
+    let pid_file = Path::new(args.first().expect("hold-flood needs a pid file"));
+    let millis = args.get(1).map_or(60_000, parse_handle);
+    let manifest = args.get(2).map_or(0, parse_handle);
+    let inherited = handle_is_inherited(manifest);
+    std::fs::write(pid_file, std::process::id().to_string())
+        .expect("record the holder's process id");
+    if let Some(proof) = args.get(3) {
+        std::fs::write(
+            Path::new(proof),
+            if inherited { "inherited" } else { "absent" },
+        )
+        .expect("record whether the manifest pipe crossed");
+    }
+    let marker = args.get(4).map(PathBuf::from);
+    if !inherited {
+        std::thread::sleep(Duration::from_millis(millis));
+        std::process::exit(0);
+    }
+    let manifest = HANDLE(manifest as usize as *mut std::ffi::c_void);
+    let manifest_raw = manifest.0 as usize;
+    // SAFETY: `GetStdHandle` only reads this process's standard-output slot.
+    let stdout = unsafe {
+        windows::Win32::System::Console::GetStdHandle(
+            windows::Win32::System::Console::STD_OUTPUT_HANDLE,
+        )
+    }
+    .ok()
+    .filter(|handle| !handle.is_invalid())
+    .map(|handle| handle.0 as usize);
+
+    // One writer per pipe: a single writer would block on one full pipe and leave the other empty, which is exactly
+    // the gap the idle-reader cancellation check uses. Separate threads keep both pipes continuously non-empty.
+    let wrote_manifest = Arc::new(AtomicBool::new(false));
+    let wrote_stdout = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let finished = Arc::new(AtomicUsize::new(0));
+    std::thread::spawn({
+        let wrote = Arc::clone(&wrote_manifest);
+        let stop = Arc::clone(&stop);
+        let finished = Arc::clone(&finished);
+        move || flood_pipe(manifest_raw, wrote, stop, finished)
+    });
+    let stdout_pipe = stdout.map(|stdout| {
+        std::thread::spawn({
+            let wrote = Arc::clone(&wrote_stdout);
+            let stop = Arc::clone(&stop);
+            let finished = Arc::clone(&finished);
+            move || flood_pipe(stdout, wrote, stop, finished)
+        })
+    });
+    let writers = 1 + usize::from(stdout_pipe.is_some());
+
+    // The deterministic first-write marker: the host waits for this before it exits, so the launcher always has
+    // trailing bytes to drain rather than depending on a sleep.
+    if let Some(marker) = marker {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !(wrote_manifest.load(Ordering::Acquire)
+            && (stdout_pipe.is_none() || wrote_stdout.load(Ordering::Acquire)))
+        {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let _ = std::fs::write(marker, b"written");
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_millis(millis);
+    while std::time::Instant::now() < deadline && finished.load(Ordering::Acquire) < writers {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    stop.store(true, Ordering::Release);
+    std::process::exit(0);
+}
+
+/// Writes the same 4 KiB block to one inherited pipe until a write fails (the launcher closed the read end), the
+/// holder is asked to stop, or the process exits.
+fn flood_pipe(
+    raw: usize,
+    wrote: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    finished: Arc<AtomicUsize>,
+) {
+    let handle = HANDLE(raw as *mut std::ffi::c_void);
+    let block = [b'x'; 4096];
+    loop {
+        if stop.load(Ordering::Acquire) {
+            finished.fetch_add(1, Ordering::AcqRel);
+            return;
+        }
+        // SAFETY: the handle is this process's inherited pipe write end and `block` is a valid slice.
+        match unsafe { WriteFile(handle, Some(&block), None, None) } {
+            Ok(()) => {
+                wrote.store(true, Ordering::Release);
+            }
+            Err(_) => {
+                finished.fetch_add(1, Ordering::AcqRel);
+                return;
+            }
+        }
+    }
 }
 
 fn echo_args(
@@ -309,19 +444,35 @@ fn fake_stdout() {
     let _ = stdout.flush();
 }
 
-/// Starts the holder with this process's inheritable handles, the manifest pipe among them, and without a handle
+/// Starts the idle holder with this process's inheritable handles, the manifest pipe among them, and without a handle
 /// allowlist. It is the leaked writer a launcher shutdown must not wait for.
 fn spawn_holder(manifest: u64, pid_file: &Path, proof_file: &Path) {
-    use std::os::windows::ffi::OsStrExt;
-    let exe = std::env::current_exe().expect("the host has a path");
-    let mut command: Vec<u16> = format!(
-        "\"{}\" --emax-hold \"{}\" 60000 {manifest} \"{}\"",
-        exe.display(),
+    start_holder(&format!(
+        "--emax-hold \"{}\" 60000 {manifest} \"{}\"",
         pid_file.display(),
         proof_file.display()
-    )
-    .encode_utf16()
-    .collect();
+    ));
+}
+
+/// Starts the continuous-writing holder: the same leak, except one writer thread per inherited pipe keeps each pipe
+/// full until the launcher closes its read end. It signals a first-write marker so the host can exit deterministically.
+fn spawn_flooding_holder(manifest: u64, pid_file: &Path, proof_file: &Path, first_write: &Path) {
+    start_holder(&format!(
+        "--emax-hold-flood \"{}\" 60000 {manifest} \"{}\" \"{}\"",
+        pid_file.display(),
+        proof_file.display(),
+        first_write.display()
+    ));
+}
+
+/// Starts `--emax-<holder>` with this process's inheritable handles and without a handle allowlist: the point of
+/// these modes is that a descendant really inherits the pipes the host was given.
+fn start_holder(arguments: &str) {
+    use std::os::windows::ffi::OsStrExt;
+    let exe = std::env::current_exe().expect("the host has a path");
+    let mut command: Vec<u16> = format!("\"{}\" {arguments}", exe.display())
+        .encode_utf16()
+        .collect();
     command.push(0);
     let mut application: Vec<u16> = exe.as_os_str().encode_wide().collect();
     application.push(0);
