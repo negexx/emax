@@ -9,6 +9,7 @@ use crate::policy::{Finding, FindingKind, display_path};
 
 const ALLOWLIST: &str = "xtask/policy-allow.txt";
 // `symlink` is deliberately absent: a link into the tree is never reviewed away.
+// `a5-artifact` is absent too: a local report never belongs in the repository.
 const RULES: &[&str] = &[
     "binary",
     "extension",
@@ -123,6 +124,7 @@ fn rule_name(kind: &FindingKind) -> &'static str {
         FindingKind::DependsOnShaderTests => "shader-tests-dependency",
         FindingKind::ShaderTestsPublishEnabled => "shader-tests-publish",
         FindingKind::UnfilteredRunIgnored => "run-ignored",
+        FindingKind::LocalA5Artifact(_) => "a5-artifact",
     }
 }
 

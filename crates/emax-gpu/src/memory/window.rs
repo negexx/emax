@@ -24,6 +24,8 @@ use windows::Win32::System::Memory::{
 };
 use windows::core::{Error, Interface};
 
+use emax_core::TitleVa;
+
 use super::{Backing, TitleMemory, TitleRange, WindowKind};
 use crate::device::GpuDevice;
 use crate::error::GpuError;
@@ -73,6 +75,34 @@ impl WindowPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WindowId(pub u32);
 
+/// A GPU object an open makes over a title range.
+#[cfg(feature = "test-memory")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum GpuObject {
+    Heap,
+    View,
+}
+
+/// Whether an open created a GPU object or a teardown released it.
+#[cfg(feature = "test-memory")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum ObjectChange {
+    Created,
+    Released,
+}
+
+/// Reports the GPU objects an open creates and the teardown releases them, so a test can prove
+/// the order: a window's heap and G1's own view are gone before its range is released.
+///
+/// Only a `test-memory` build has one; a shipping build carries no probe and no call.
+#[cfg(feature = "test-memory")]
+#[doc(hidden)]
+pub trait ReleaseObserver: Send + Sync {
+    fn object_event(&self, va: TitleVa, object: GpuObject, change: ObjectChange);
+}
+
 /// An `ID3D12Heap` opened over title memory, plus G1's own view when a section backs it.
 ///
 /// It exposes no tile-mapping operation and has no constructor other than [`WindowTable::open`],
@@ -81,6 +111,9 @@ pub(crate) struct InPlaceHeap {
     heap: Option<ID3D12Heap>,
     /// G1's own view of a section, kept as a plain address so the heap can cross threads.
     view: Option<usize>,
+    /// A test's release observer and the range this heap covers, in a `test-memory` build only.
+    #[cfg(feature = "test-memory")]
+    probe: Option<(Arc<dyn ReleaseObserver>, TitleVa)>,
 }
 
 impl InPlaceHeap {
@@ -88,7 +121,26 @@ impl InPlaceHeap {
         Self {
             heap: Some(heap),
             view,
+            #[cfg(feature = "test-memory")]
+            probe: None,
         }
+    }
+
+    /// [`InPlaceHeap::new`] with a test's release observer attached; it reports the heap's
+    /// creation now, and the heap's and the view's release as they happen.
+    #[cfg(feature = "test-memory")]
+    fn watched(
+        heap: ID3D12Heap,
+        view: Option<usize>,
+        observer: Option<Arc<dyn ReleaseObserver>>,
+        va: TitleVa,
+    ) -> Self {
+        let mut in_place = Self::new(heap, view);
+        if let Some(observer) = observer {
+            observer.object_event(va, GpuObject::Heap, ObjectChange::Created);
+            in_place.probe = Some((observer, va));
+        }
+        in_place
     }
 
     fn heap(&self) -> Option<&ID3D12Heap> {
@@ -98,19 +150,31 @@ impl InPlaceHeap {
     /// Releases the heap. [`Window`]'s teardown calls this, checks the device, then calls
     /// [`InPlaceHeap::release_view`], so the check sits between the two as the probes do.
     fn release_heap(&mut self) {
-        drop(self.heap.take());
+        let Some(heap) = self.heap.take() else {
+            return;
+        };
+        drop(heap);
+        #[cfg(feature = "test-memory")]
+        if let Some((observer, va)) = &self.probe {
+            observer.object_event(*va, GpuObject::Heap, ObjectChange::Released);
+        }
     }
 
     /// Unmaps G1's own view, after the heap over it is released.
     fn release_view(&mut self) {
-        if let Some(view) = self.view.take() {
-            // SAFETY: `view` was mapped by `WindowTable::open` and is unmapped only here, after
-            // the heap over it is released.
-            let _ = unsafe {
-                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
-                    Value: view as *mut c_void,
-                })
-            };
+        let Some(view) = self.view.take() else {
+            return;
+        };
+        // SAFETY: `view` was mapped by `WindowTable::open` and is unmapped only here, after
+        // the heap over it is released.
+        let _ = unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: view as *mut c_void,
+            })
+        };
+        #[cfg(feature = "test-memory")]
+        if let Some((observer, va)) = &self.probe {
+            observer.object_event(*va, GpuObject::View, ObjectChange::Released);
         }
     }
 }
@@ -131,18 +195,47 @@ pub(crate) struct Window {
     /// A COM clone of the device, so teardown can check why it went away, as the probes do.
     device: ID3D12Device,
     gpu_va: u64,
-    range: TitleRange,
+    /// The acquired range. It is the last field so it drops last: after `Drop::drop` has
+    /// released the buffer, the heap and G1's own view, and the fields before it are gone.
+    pin: RangePin,
+}
+
+/// A title range held for as long as its window lives, plus the provider that must see exactly
+/// one release.
+///
+/// The guard is the only holder of an acquire: it is moved into the [`Window`] once, and its
+/// `Drop` issues the one release. Nothing else in a production path calls
+/// [`TitleMemory::unpin`].
+struct RangePin {
     memory: Arc<dyn TitleMemory>,
+    range: TitleRange,
+}
+
+impl RangePin {
+    /// Acquires `[va, va + len)`, or returns `None` when the provider does not hold it.
+    fn acquire(memory: Arc<dyn TitleMemory>, va: TitleVa, len: u64) -> Option<Self> {
+        let range = memory.try_pin(va, len)?;
+        Some(Self { memory, range })
+    }
+
+    fn range(&self) -> &TitleRange {
+        &self.range
+    }
+}
+
+impl Drop for RangePin {
+    fn drop(&mut self) {
+        // SAFETY: `range` came from `self.memory.try_pin` in `acquire`, and this is the only
+        // release: the pin is neither cloned nor shared, and every path that drops it (a gated
+        // or failed open, or a window's teardown) has already released the GPU objects that
+        // used the range. A window's pin is its last field, so all queues' last use has passed
+        // by the time `Retirement` drops the window and this guard.
+        unsafe { self.memory.unpin(&self.range) };
+    }
 }
 
 impl Window {
-    fn new(
-        heap: InPlaceHeap,
-        buffer: ID3D12Resource,
-        device: ID3D12Device,
-        range: TitleRange,
-        memory: Arc<dyn TitleMemory>,
-    ) -> Self {
+    fn new(heap: InPlaceHeap, buffer: ID3D12Resource, device: ID3D12Device, pin: RangePin) -> Self {
         // SAFETY: `buffer` is live; the call only reads its GPU virtual address.
         let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
         Self {
@@ -150,20 +243,24 @@ impl Window {
             buffer: ManuallyDrop::new(buffer),
             device,
             gpu_va,
-            range,
-            memory,
+            pin,
         }
     }
 
     fn buffer(&self) -> &ID3D12Resource {
         &self.buffer
     }
+
+    fn range(&self) -> &TitleRange {
+        self.pin.range()
+    }
 }
 
 impl Drop for Window {
     fn drop(&mut self) {
         // The probes' `OpenHeap` teardown order, with the fence wait done by `Retirement`: the
-        // buffer, then the heap, then the device check, then G1's view, then `unpinned`.
+        // buffer, then the heap, then the device check, then G1's view. The `pin` field drops
+        // after this body, so the range is released only once every GPU object is gone.
         // SAFETY: the buffer is dropped exactly once, here, and nothing reads it afterwards.
         unsafe { ManuallyDrop::drop(&mut self.buffer) };
         self.heap.release_heap();
@@ -172,28 +269,27 @@ impl Drop for Window {
         match unsafe { self.device.GetDeviceRemovedReason() } {
             Ok(()) => {}
             Err(reason) => tracing::error!(
-                va = self.range.va,
-                len = self.range.len,
+                va = self.pin.range().va.get(),
+                len = self.pin.range().len,
                 %reason,
                 "the device was removed while a window was being torn down"
             ),
         }
         self.heap.release_view();
-        self.memory.unpinned(&self.range);
     }
 }
 
 /// A range an open has claimed while its heap is being opened, so overlaps and the window
 /// count see it before the window exists.
 struct Reserved {
-    va: u64,
+    va: TitleVa,
     len: u64,
 }
 
 /// A range a [`WindowTable::close`] has released whose heap is still in retirement. A reopen of
-/// an overlapping range is [`GpuError::WindowOverlap`] until the old window's `unpinned` ran.
+/// an overlapping range is [`GpuError::WindowOverlap`] until the old window's release ran.
 struct ClosingRange {
-    va: u64,
+    va: TitleVa,
     len: u64,
 }
 
@@ -224,15 +320,48 @@ struct Shared {
     memory: Arc<dyn TitleMemory>,
     policy: WindowPolicy,
     state: Mutex<State>,
+    /// A test's observer of the GPU objects an open creates and a teardown releases.
+    #[cfg(feature = "test-memory")]
+    release_observer: Mutex<Option<Arc<dyn ReleaseObserver>>>,
 }
 
 impl Shared {
+    /// [`InPlaceHeap::new`], with a test's release observer attached in a `test-memory` build:
+    /// the observer then sees the heap's creation here and its and the view's release later.
+    fn in_place_heap(&self, heap: ID3D12Heap, view: Option<usize>, va: TitleVa) -> InPlaceHeap {
+        #[cfg(feature = "test-memory")]
+        {
+            InPlaceHeap::watched(heap, view, self.release_observer(), va)
+        }
+        #[cfg(not(feature = "test-memory"))]
+        {
+            let _ = va;
+            InPlaceHeap::new(heap, view)
+        }
+    }
+
+    #[cfg(feature = "test-memory")]
+    fn release_observer(&self) -> Option<Arc<dyn ReleaseObserver>> {
+        match self.release_observer.lock() {
+            Ok(observer) => observer.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Reports one GPU object event to a test's observer, if one is installed.
+    #[cfg(feature = "test-memory")]
+    fn report_object(&self, va: TitleVa, object: GpuObject, change: ObjectChange) {
+        if let Some(observer) = self.release_observer() {
+            observer.object_event(va, object, change);
+        }
+    }
+
     /// Opens one window over `[va, va + len)` and returns its id.
     ///
-    /// The range is reserved under the state lock, the lock is dropped while `describe`,
-    /// `pinned` and the heap open run, and the finished window (or the cleared reservation) is
-    /// written back under the lock. `translate`, `buffer` and `take` never wait for an open.
-    fn open_blocking(&self, va: u64, len: u64) -> Result<WindowId, GpuError> {
+    /// The range is reserved under the state lock, the lock is dropped while the acquire, the
+    /// gate check and the heap open run, and the finished window (or the cleared reservation)
+    /// is written back under the lock. `translate`, `buffer` and `take` never wait for an open.
+    fn open_blocking(&self, va: TitleVa, len: u64) -> Result<WindowId, GpuError> {
         validate(va, len)?;
         self.reserve(va, len)?;
         let result = self.open_reserved(va, len);
@@ -242,12 +371,12 @@ impl Shared {
 
     /// Claims `[va, va + len)` against overlaps and the window count. Dropping the lock after
     /// this is what keeps the table serving while the heap is opened.
-    fn reserve(&self, va: u64, len: u64) -> Result<(), GpuError> {
+    fn reserve(&self, va: TitleVa, len: u64) -> Result<(), GpuError> {
         let mut state = self.lock();
         let overlapping = state
             .windows
             .values()
-            .map(|window| (window.range.va, window.range.len))
+            .map(|window| (window.range().va, window.range().len))
             .chain(
                 state
                     .reserved
@@ -262,7 +391,7 @@ impl Shared {
             )
             .find(|(open_va, open_len)| overlaps(*open_va, *open_len, va, len));
         if let Some((open_va, _)) = overlapping {
-            return Err(GpuError::WindowOverlap { va: open_va });
+            return Err(GpuError::WindowOverlap { va: open_va.get() });
         }
         if state.windows.len() + state.reserved.len() >= MAX_WINDOWS {
             return Err(GpuError::TooManyWindows);
@@ -272,17 +401,24 @@ impl Shared {
     }
 
     /// Clears the claim `reserve` made, on success and on every failure path alike.
-    fn release_reservation(&self, va: u64) {
+    fn release_reservation(&self, va: TitleVa) {
         self.lock().reserved.retain(|reserved| reserved.va != va);
     }
 
-    fn open_reserved(&self, va: u64, len: u64) -> Result<WindowId, GpuError> {
-        let range = self.memory.describe(va, len).ok_or(GpuError::BadRange {
-            va,
-            len,
-            reason: "not one committed range",
-        })?;
-        let kind = kind_of(&range.backing);
+    /// Acquires the range, refuses a gated kind, and opens the heap: in that order.
+    ///
+    /// The acquire is made before the gate check and before any GPU object exists, and the
+    /// guard is moved into the [`Window`] only on success. A gated kind or a failed open drops
+    /// the guard after `open_window` has released every heap and view it had made, so each
+    /// successful acquire has exactly one release, and it comes after any partial GPU objects.
+    fn open_reserved(&self, va: TitleVa, len: u64) -> Result<WindowId, GpuError> {
+        let pin =
+            RangePin::acquire(Arc::clone(&self.memory), va, len).ok_or(GpuError::BadRange {
+                va: va.get(),
+                len,
+                reason: "not one committed, uniformly protected range",
+            })?;
+        let kind = kind_of(&pin.range().backing);
         let gated = match kind {
             WindowKind::Whole => false,
             WindowKind::Part => !self.policy.parts,
@@ -292,28 +428,20 @@ impl Shared {
             return Err(GpuError::WindowKindGated(kind));
         }
 
-        self.memory.pinned(&range);
-        let (heap, buffer) = match self.open_window(&range) {
+        let (heap, buffer) = match self.open_window(pin.range()) {
             Ok(opened) => opened,
             Err(err) => {
-                // Any heap and G1's view were released before the error came back.
-                self.memory.unpinned(&range);
+                // Any heap and G1's view were released before the error came back, so the
+                // guard below is the last thing to let go of the range.
                 return Err(err);
             }
         };
 
         let mut state = self.lock();
         let id = state.next_id();
-        state.windows.insert(
-            id,
-            Window::new(
-                heap,
-                buffer,
-                self.device.clone(),
-                range,
-                Arc::clone(&self.memory),
-            ),
-        );
+        state
+            .windows
+            .insert(id, Window::new(heap, buffer, self.device.clone(), pin));
         Ok(id)
     }
 
@@ -325,31 +453,32 @@ impl Shared {
                     .cast()
                     .map_err(|_| GpuError::Unsupported("ID3D12Device3"))?;
                 // SAFETY: `range.va` is the base of one whole committed allocation that the
-                // title keeps untouched while the range is pinned; the call takes no size and
+                // title keeps untouched while the range is held; the call takes no size and
                 // covers all of it.
                 let heap: ID3D12Heap = unsafe {
-                    device3.OpenExistingHeapFromAddress(range.va as usize as *const c_void)
+                    device3.OpenExistingHeapFromAddress(range.va.get() as usize as *const c_void)
                 }
                 .map_err(GpuError::OpenHeap)?;
-                InPlaceHeap::new(heap, None)
+                self.in_place_heap(heap, None, range.va)
             }
             Backing::PrivatePart => {
                 let device13 = self.device13()?;
                 // SAFETY: `range.va` is the start of one committed private range the title keeps
-                // untouched while the range is pinned, and `range.len` was validated.
+                // untouched while the range is held, and `range.len` was validated.
                 let heap: ID3D12Heap = unsafe {
                     device13.OpenExistingHeapFromAddress1(
-                        range.va as usize as *const c_void,
+                        range.va.get() as usize as *const c_void,
                         range.len as usize,
                     )
                 }
                 .map_err(GpuError::OpenHeap)?;
-                InPlaceHeap::new(heap, None)
+                self.in_place_heap(heap, None, range.va)
             }
             Backing::SectionView { section, offset } => {
                 let device13 = self.device13()?;
-                // SAFETY: `section` is the title's live section handle, kept open by A2 while the
-                // range is pinned; `offset` and `range.len` describe a validated view of it.
+                // SAFETY: `section` is the title's live section handle, kept open by the
+                // provider while the range is held; `offset` and `range.len` describe a
+                // validated view of it.
                 let view = unsafe {
                     MapViewOfFile3(
                         HANDLE(section.0 as *mut c_void),
@@ -365,6 +494,8 @@ impl Shared {
                 if view.Value.is_null() {
                     return Err(GpuError::Memory(Error::from_thread()));
                 }
+                #[cfg(feature = "test-memory")]
+                self.report_object(range.va, GpuObject::View, ObjectChange::Created);
                 // SAFETY: `view` is G1's own mapping of `range.len` bytes of the section, made
                 // just above; it stays mapped until `InPlaceHeap` drops, and the title's own view
                 // keeps the pages' contents.
@@ -373,11 +504,13 @@ impl Shared {
                         .OpenExistingHeapFromAddress1(view.Value.cast_const(), range.len as usize)
                 };
                 match opened {
-                    Ok(heap) => InPlaceHeap::new(heap, Some(view.Value as usize)),
+                    Ok(heap) => self.in_place_heap(heap, Some(view.Value as usize), range.va),
                     Err(err) => {
                         // SAFETY: `view` was mapped above and no heap was opened over it; this is
                         // its only unmap.
                         let _ = unsafe { UnmapViewOfFile(view) };
+                        #[cfg(feature = "test-memory")]
+                        self.report_object(range.va, GpuObject::View, ObjectChange::Released);
                         return Err(GpuError::OpenHeap(err));
                     }
                 }
@@ -441,7 +574,7 @@ impl Shared {
     }
 }
 
-/// The open in-place windows over one device, and the [`TitleMemory`] they pin.
+/// The open in-place windows over one device, and the [`TitleMemory`] they acquire ranges from.
 pub struct WindowTable {
     shared: Arc<Shared>,
     opener: Mutex<Option<Opener>>,
@@ -455,6 +588,8 @@ impl WindowTable {
                 memory,
                 policy,
                 state: Mutex::new(State::default()),
+                #[cfg(feature = "test-memory")]
+                release_observer: Mutex::new(None),
             }),
             opener: Mutex::new(None),
         }
@@ -462,13 +597,13 @@ impl WindowTable {
 
     /// Opens one window over `[va, va + len)` and returns its id. The blocking form of
     /// [`WindowTable::open_async`], for tests and boot.
-    pub fn open(&self, va: u64, len: u64) -> Result<WindowId, GpuError> {
+    pub fn open(&self, va: TitleVa, len: u64) -> Result<WindowId, GpuError> {
         self.open_async(va, len).wait()
     }
 
     /// Starts opening one window over `[va, va + len)` on the `emax-gpu-open` worker and
     /// returns a ticket for its result. The worker is started lazily and joined on drop.
-    pub fn open_async(&self, va: u64, len: u64) -> Ticket {
+    pub fn open_async(&self, va: TitleVa, len: u64) -> Ticket {
         let (reply, result) = mpsc::channel();
         let mut opener = self.lock_opener();
         if opener.is_none() {
@@ -491,17 +626,19 @@ impl WindowTable {
 
     /// Where `[va, va + len)` lands in a window's GPU address space, or `None` if it is not
     /// wholly inside one window.
-    pub fn translate(&self, va: u64, len: u64) -> Option<u64> {
+    pub fn translate(&self, va: TitleVa, len: u64) -> Option<u64> {
         if len == 0 {
             return None;
         }
         let end = va.checked_add(len)?;
         let state = self.shared.lock();
         state.windows.values().find_map(|window| {
-            let window_end = window.range.va.checked_add(window.range.len)?;
-            (va >= window.range.va && end <= window_end)
-                .then(|| window.gpu_va.checked_add(va - window.range.va))
-                .flatten()
+            let range = window.range();
+            let window_end = range.va.checked_add(range.len)?;
+            if va < range.va || end > window_end {
+                return None;
+            }
+            window.gpu_va.checked_add(va.checked_sub(range.va)?)
         })
     }
 
@@ -516,7 +653,8 @@ impl WindowTable {
 
     /// Closes a window: it is taken out of the table at once and dropped on the completion
     /// thread only after every queue has passed the last value it had submitted at this call.
-    /// `unpinned` follows the drop, and only then may the range be opened again.
+    /// The drop releases the heap and G1's view first and the acquired range last, and only
+    /// then may the range be opened again.
     ///
     /// Every recording that names the window's buffer must be submitted to a queue *before*
     /// `close`; the snapshot of last submitted values covers only submissions already made. A
@@ -529,12 +667,12 @@ impl WindowTable {
                 return;
             };
             state.closing.push(ClosingRange {
-                va: window.range.va,
-                len: window.range.len,
+                va: window.range().va,
+                len: window.range().len,
             });
             window
         };
-        let range_va = window.range.va;
+        let range_va = window.range().va;
         spine.retire(
             Box::new(ClosingWindow {
                 window: Some(window),
@@ -564,6 +702,19 @@ impl WindowTable {
     pub fn close_without_spine_for_test(&self, id: WindowId) {
         let window = self.shared.lock().windows.remove(&id);
         drop(window);
+    }
+
+    /// Test hook: reports every GPU object an open creates and every release a teardown
+    /// performs, in the order they happen, so a test can prove a window's heap and G1's view
+    /// are gone before its range is released. A shipping build has no observer and no calls.
+    #[cfg(feature = "test-memory")]
+    #[doc(hidden)]
+    pub fn observe_releases_for_test(&self, observer: Arc<dyn ReleaseObserver>) {
+        let mut slot = match self.shared.release_observer.lock() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *slot = Some(observer);
     }
 
     fn start_opener(&self) -> std::io::Result<Opener> {
@@ -606,13 +757,13 @@ impl Drop for WindowTable {
     }
 }
 
-/// One closed window in retirement. Its `Drop` releases the window (and so calls `unpinned`)
-/// first, and only then removes the range from the table's closing set, so a reopen cannot
-/// overlap a heap whose `unpinned` has not run.
+/// One closed window in retirement. Its `Drop` releases the window (and so the range) first,
+/// and only then removes the range from the table's closing set, so a reopen cannot overlap a
+/// heap whose release has not run.
 struct ClosingWindow {
     window: Option<Window>,
     shared: Arc<Shared>,
-    va: u64,
+    va: TitleVa,
 }
 
 impl Drop for ClosingWindow {
@@ -627,7 +778,7 @@ impl Drop for ClosingWindow {
 
 /// One open waiting on the worker.
 struct Job {
-    va: u64,
+    va: TitleVa,
     len: u64,
     reply: mpsc::Sender<OpenDone>,
 }
@@ -709,31 +860,31 @@ fn kind_of(backing: &Backing) -> WindowKind {
     }
 }
 
-fn validate(va: u64, len: u64) -> Result<(), GpuError> {
+fn validate(va: TitleVa, len: u64) -> Result<(), GpuError> {
     if len == 0 {
         return Err(GpuError::BadRange {
-            va,
+            va: va.get(),
             len,
             reason: "zero length",
         });
     }
     if va.checked_add(len).is_none() {
         return Err(GpuError::BadRange {
-            va,
+            va: va.get(),
             len,
             reason: "the range overflows the address space",
         });
     }
-    if va % GRANULARITY != 0 || len % GRANULARITY != 0 {
+    if va.get() % GRANULARITY != 0 || len % GRANULARITY != 0 {
         return Err(GpuError::BadRange {
-            va,
+            va: va.get(),
             len,
             reason: "not 64 KiB aligned",
         });
     }
     if len > MAX_WINDOW_BYTES {
         return Err(GpuError::BadRange {
-            va,
+            va: va.get(),
             len,
             reason: "larger than the maximum window",
         });
@@ -741,10 +892,10 @@ fn validate(va: u64, len: u64) -> Result<(), GpuError> {
     Ok(())
 }
 
-fn overlaps(open_va: u64, open_len: u64, va: u64, len: u64) -> bool {
-    let open_end = open_va.saturating_add(open_len);
-    let end = va.saturating_add(len);
-    va < open_end && open_va < end
+fn overlaps(open_va: TitleVa, open_len: u64, va: TitleVa, len: u64) -> bool {
+    let open_end = open_va.get().saturating_add(open_len);
+    let end = va.get().saturating_add(len);
+    va.get() < open_end && open_va.get() < end
 }
 
 #[cfg(test)]
@@ -784,31 +935,115 @@ mod tests {
     #[test]
     fn validation_reports_the_first_fault_in_order() {
         assert_eq!(
-            reason(validate(0x1001, 0)),
+            reason(validate(TitleVa::new(0x1001), 0)),
             Some("zero length"),
             "zero length wins over alignment"
         );
         assert_eq!(
-            reason(validate(u64::MAX - 1, 4)),
+            reason(validate(TitleVa::new(u64::MAX - 1), 4)),
             Some("the range overflows the address space"),
             "overflow wins over alignment"
         );
         assert_eq!(
-            reason(validate(0x1000, GRANULARITY)),
+            reason(validate(TitleVa::new(0x1000), GRANULARITY)),
             Some("not 64 KiB aligned")
         );
         assert_eq!(
-            reason(validate(GRANULARITY, MAX_WINDOW_BYTES + GRANULARITY)),
+            reason(validate(
+                TitleVa::new(GRANULARITY),
+                MAX_WINDOW_BYTES + GRANULARITY
+            )),
             Some("larger than the maximum window")
         );
-        assert!(validate(GRANULARITY, MAX_WINDOW_BYTES).is_ok());
+        assert!(validate(TitleVa::new(GRANULARITY), MAX_WINDOW_BYTES).is_ok());
     }
 
     #[test]
     fn overlap_includes_the_interior_and_excludes_the_boundaries() {
-        assert!(overlaps(0x1000, 0x1000, 0x1800, 0x100));
-        assert!(overlaps(0x1000, 0x1000, 0x0F00, 0x2000));
-        assert!(!overlaps(0x1000, 0x1000, 0x2000, 0x100));
-        assert!(!overlaps(0x1000, 0x1000, 0x0800, 0x100));
+        assert!(overlaps(
+            TitleVa::new(0x1000),
+            0x1000,
+            TitleVa::new(0x1800),
+            0x100
+        ));
+        assert!(overlaps(
+            TitleVa::new(0x1000),
+            0x1000,
+            TitleVa::new(0x0F00),
+            0x2000
+        ));
+        assert!(!overlaps(
+            TitleVa::new(0x1000),
+            0x1000,
+            TitleVa::new(0x2000),
+            0x100
+        ));
+        assert!(!overlaps(
+            TitleVa::new(0x1000),
+            0x1000,
+            TitleVa::new(0x0800),
+            0x100
+        ));
+    }
+
+    /// A [`TitleMemory`] that records its acquires and releases without any memory behind them.
+    #[derive(Default)]
+    struct CountingMemory {
+        acquires: std::sync::atomic::AtomicUsize,
+        releases: std::sync::atomic::AtomicUsize,
+        /// Whether `try_pin` reports the range.
+        holds: bool,
+    }
+
+    // SAFETY: no range it reports has any backing, and both `try_pin` and `unpin` only touch
+    // the counters; a release arms nothing and frees nothing, so the contract is vacuous.
+    unsafe impl TitleMemory for CountingMemory {
+        fn try_pin(&self, va: TitleVa, len: u64) -> Option<TitleRange> {
+            if !self.holds {
+                return None;
+            }
+            self.acquires
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(TitleRange {
+                va,
+                len,
+                backing: Backing::WholeAllocation,
+            })
+        }
+
+        unsafe fn unpin(&self, _range: &TitleRange) {
+            self.releases
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_range_pin_releases_exactly_once() {
+        let memory = Arc::new(CountingMemory {
+            holds: true,
+            ..CountingMemory::default()
+        });
+        let dynamic: Arc<dyn TitleMemory> = memory.clone();
+        let pin = RangePin::acquire(dynamic, TitleVa::new(0x1000), 0x1000)
+            .expect("the memory holds the range");
+        assert_eq!(
+            memory.releases.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a live pin must not release yet"
+        );
+        drop(pin);
+        assert_eq!(memory.acquires.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(memory.releases.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let refused = Arc::new(CountingMemory::default());
+        let dynamic: Arc<dyn TitleMemory> = refused.clone();
+        assert!(
+            RangePin::acquire(dynamic, TitleVa::new(0x1000), 0x1000).is_none(),
+            "a range the memory does not hold must not pin"
+        );
+        assert_eq!(
+            refused.releases.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
     }
 }

@@ -42,6 +42,8 @@ use windows::Win32::System::Memory::{
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::{Error, HRESULT, Interface, PCWSTR};
 
+use emax_core::TitleVa;
+
 use super::stride::{check_headroom, reserve_strides};
 use super::{TestTitleMemory, TitleMemory, WindowPolicy, WindowTable};
 use crate::device::{GpuDevice, OwnedEvent};
@@ -106,7 +108,7 @@ pub fn from_address_rules(dev: &GpuDevice) -> Result<Measurements, GpuError> {
     let whole = memory.alloc_whole(TRIAL_BYTES)?;
     let device3 = dev.device.cast::<ID3D12Device3>();
     let whole_ok = match &device3 {
-        Ok(device3) => match open_from_address(device3, whole) {
+        Ok(device3) => match open_from_address(device3, whole.get()) {
             Ok(heap) => {
                 drop(heap);
                 true
@@ -126,7 +128,7 @@ pub fn from_address_rules(dev: &GpuDevice) -> Result<Measurements, GpuError> {
     // A non-base address inside the same allocation: ADR 0003 says this is refused, and the
     // measurement is the refusal's code.
     let non_base_hresult = match &device3 {
-        Ok(device3) => match open_from_address(device3, whole + 0x1_0000) {
+        Ok(device3) => match open_from_address(device3, whole.get() + 0x1_0000) {
             Ok(heap) => {
                 drop(heap);
                 "opened (unexpected)".to_owned()
@@ -144,7 +146,7 @@ pub fn from_address_rules(dev: &GpuDevice) -> Result<Measurements, GpuError> {
     check_headroom(2 * TRIAL_BYTES, commit_headroom())?;
     let (_, part) = memory.alloc_with_part(2 * TRIAL_BYTES, TRIAL_BYTES, TRIAL_BYTES)?;
     match &device13 {
-        Ok(device13) => match open_from_address1(device13, part, TRIAL_BYTES) {
+        Ok(device13) => match open_from_address1(device13, part.get(), TRIAL_BYTES) {
             Ok(heap) => {
                 drop(heap);
                 push(&mut m, "part_ok", true);
@@ -324,7 +326,7 @@ pub fn aligned_window(dev: &GpuDevice, window_bytes: u64) -> Result<Measurements
     let memory: Arc<dyn TitleMemory> = concrete.clone();
     let table = WindowTable::new(dev, memory, WindowPolicy::measuring());
     let started = Instant::now();
-    let id = table.open(base, window_bytes)?;
+    let id = table.open(TitleVa::new(base), window_bytes)?;
     let open_ms = started.elapsed().as_secs_f64() * 1000.0;
 
     let buffer = table
@@ -391,7 +393,7 @@ pub fn home_bandwidth(dev: &GpuDevice) -> Result<Measurements, GpuError> {
         .device
         .cast::<ID3D12Device3>()
         .map_err(|_| GpuError::Unsupported("ID3D12Device3"))?;
-    let imported_heap = open_from_address(&device3, va).map_err(GpuError::OpenHeap)?;
+    let imported_heap = open_from_address(&device3, va.get()).map_err(GpuError::OpenHeap)?;
     let imported = placed_buffer(
         &dev.device,
         &imported_heap,
@@ -470,10 +472,13 @@ pub fn home_bandwidth(dev: &GpuDevice) -> Result<Measurements, GpuError> {
 }
 
 /// The spine's title-side submit latency over the G1 gate's workload.
+///
+/// A workload that cannot complete successfully propagates its typed error; a caller never
+/// receives percentiles for a run that did not finish.
 #[doc(hidden)]
 pub fn submit_latency(dev: &GpuDevice) -> Result<Measurements, GpuError> {
     let spine = Spine::new(dev, SpineConfig::default())?;
-    let report = submit_latency_workload(&spine, SUBMIT_SUBMISSIONS);
+    let report = submit_latency_workload(&spine, SUBMIT_SUBMISSIONS)?;
     spine.end_frame();
     spine.wait_frames_ahead(0)?;
     drop(spine);
@@ -485,14 +490,7 @@ pub fn submit_latency(dev: &GpuDevice) -> Result<Measurements, GpuError> {
         ("p99_us", report.p99_us),
         ("max_us", report.max_us),
     ] {
-        m.push((
-            key.to_owned(),
-            if value.is_finite() {
-                json!(value)
-            } else {
-                json!("not measured: the workload did not complete")
-            },
-        ));
+        m.push((key.to_owned(), json!(value)));
     }
     Ok(m)
 }

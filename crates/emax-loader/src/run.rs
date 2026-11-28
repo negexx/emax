@@ -1,102 +1,416 @@
-//! Booting a title: parse → map → bind → install TLS → protect → validate callbacks and entry → process-attach
-//! callbacks → entry.
+//! Booting a title: two-phase read → reserve → validate → commit → bind → install TLS → protect → validate callbacks
+//! and entry → publish callbacks → process-attach callbacks → entry.
 //!
 //! `boot` never returns on success: it calls the title's entry point as `extern "system" fn() -> u32`, emits
 //! [`Event::Exited`] with the code, and ends the process with it through `ExitProcess`, which is what a PE loader does
 //! for an executable. Every failure before the entry is a [`LoaderError`], which the caller maps to a reserved code.
 //!
-//! `boot` runs in the host process and reads the image itself: the launcher never maps the title, so this is the one
-//! place the loader touches the file system in A1.
+//! The file is opened once with write and delete sharing denied. A bounded 64 KiB prefix is parsed and validated first;
+//! the image's range is reserved under the selected [`BasePolicy`]; only then is the whole file read with a fallible,
+//! bounded allocation. The full headers and section table must still equal the validated prefix before the reservation
+//! is committed. Dropping any stage before the mapping is finalized releases its range.
 //!
 //! Two addresses the title's headers name are *not* range-checked by `emax-pe` — the entry point and the TLS callbacks
-//! — and both are called by this module. Each is required to land inside the mapped image (the callbacks inside an
-//! executable section) before anything is called: a malformed directory is a [`LoaderError::Parse`], never a jump into
-//! memory this process does not own.
+//! — and both are called by this module. Each is required to lie inside the mapped image and on a page whose actual
+//! protection is executable before anything is called: a malformed directory is a [`LoaderError::Parse`], never a jump
+//! into memory this process does not own or cannot execute.
 
 use std::convert::Infallible;
 use std::ffi::c_void;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 
-use emax_pe::{PeError, PeImage};
+use emax_pe::{DirectoryIndex, MAX_IMAGE_BYTES, MAX_PREFIX_BYTES, PeError, PeImage, PePrefix};
 
+use windows::Win32::System::Memory::{
+    MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    PAGE_EXECUTE_WRITECOPY, VirtualQuery,
+};
 use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows::Win32::System::Threading::ExitProcess;
 
 use crate::LoaderError;
 use crate::bind::bind_imports;
 use crate::events::{Event, EventSink, flush_stdout};
-use crate::map::{MappedImage, map, protection_length};
+use crate::map::{BasePolicy, MappedImage, ReservedImage, protection_length};
 use crate::tls::{TlsCallback, install, set_title_callbacks};
 
 /// `IMAGE_SCN_MEM_EXECUTE` (`winnt.h`): the section can be executed.
 const MEM_EXECUTE: u32 = 0x2000_0000;
+/// `FILE_SHARE_READ`: other readers are allowed, write and delete sharing are denied for the boot handle.
+const FILE_SHARE_READ: u32 = 1;
 
-/// Maps `image` into this process, binds its imports, gives it static TLS, protects its sections, validates its TLS
-/// callbacks and entry point, then runs its TLS process-attach callbacks, calls its entry point, and ends this process
-/// with the code the title returned.
+/// What one launch needs: the supplied image, the run's own scratch directory and where the image may be placed.
+#[derive(Debug, Clone, Copy)]
+pub struct BootOptions<'a> {
+    /// The title image to prepare and execute.
+    pub image: &'a Path,
+    /// A directory this process may write; the TLS carrier is written here under a fixed name. It must belong to this
+    /// run alone.
+    pub scratch: &'a Path,
+    /// Where the image may be placed.
+    pub base_policy: BasePolicy,
+}
+
+/// The directory entries compared between the prefix and the full parse, in the same order every time.
+const DIRECTORY_INDICES: [DirectoryIndex; 11] = [
+    DirectoryIndex::Export,
+    DirectoryIndex::Import,
+    DirectoryIndex::Resource,
+    DirectoryIndex::Exception,
+    DirectoryIndex::Security,
+    DirectoryIndex::BaseReloc,
+    DirectoryIndex::Debug,
+    DirectoryIndex::Tls,
+    DirectoryIndex::LoadConfig,
+    DirectoryIndex::Iat,
+    DirectoryIndex::DelayImport,
+];
+
+/// One boot per child: the first attempt owns the address space and callback publication for the process's life, so a
+/// second is refused before it can prepare or execute anything.
+static BOOT_ATTEMPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set by [`Protected::validate`] after both the entry and every TLS callback pass their executable-protection check.
+/// The test-only marker makes the negative cases observable: no failed or invalid preparation may set it.
+#[cfg(test)]
+static CALLBACKS_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn mark_callbacks_ready() {
+    #[cfg(test)]
+    CALLBACKS_READY.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Prepares the supplied image and transfers control to its native entry point.
 ///
-/// `scratch` must be a directory this process may write; [`install`] writes the TLS carrier there. It must belong to
-/// this run alone: the carrier's file name is fixed.
+/// Preparation is one owned operation: the file handle, the reserved range, the validated PE, the import fixups, the
+/// TLS carrier and the final protections pass through one private chain of stages. Every setup error releases the
+/// reservation or mapping and returns a typed [`LoaderError`]; a failed preparation never publishes callbacks and never
+/// returns a runnable image.
 ///
-/// `force_relocate` maps the image somewhere other than its preferred base (the test title's `--relocate`).
+/// # Safety
 ///
-/// # Preferred-base reservation ordering (A1 limitation)
-///
-/// The spec asks for the preferred range to be reserved before any allocation that could land there. A1 does not meet
-/// that: this function reads the whole file into a `Vec` and parses it before [`map`] reserves the range, so an
-/// allocation made by the read or the parse could already have taken it. That is safe for A1 because the test title's
-/// preferred base (`0x1_4000_0000`) is a placeholder, moving it is a tested path (`--relocate`), and the host image
-/// itself is linked at `0x7_0000_0000`, far from the title's range; a moved title still binds and runs. It is not safe
-/// for A5's real title, whose preferred base must be honoured: A5 must reserve before the read — open the file, read a
-/// bounded header buffer (a stack array; the host's own image at `0x7_0000_0000` cannot collide with it), take
-/// `ImageBase` and `SizeOfImage` from it, `VirtualAlloc(MEM_RESERVE)` the range, then read and parse the rest. Until
-/// A5 does that, [`map`]'s own guarantee holds only from the moment `map` is entered.
-///
-/// # Errors
-/// Every step is a [`LoaderError`] with its own variant. Every check — the callbacks' and the entry's addresses
-/// included — passes before any title code runs, and `Mapped` is emitted only for an image that will run, so a failure
-/// leaves an unmapped or half-bound image unexecuted.
-pub fn boot(
-    image: &Path,
-    scratch: &Path,
-    force_relocate: bool,
+/// `boot` transfers control to the supplied image's native entry point in this process. The caller must be the
+/// dedicated, disposable host launched for exactly this one title, and `options.image` must be a supplied, trusted,
+/// ABI-compatible x64 image. Header and RVA validation establishes structural properties only; the selected title code
+/// runs with this process's Windows privileges. Nothing may call `boot` twice in the same process.
+pub unsafe fn boot(
+    options: BootOptions<'_>,
     sink: &'static dyn EventSink,
 ) -> Result<Infallible, LoaderError> {
-    let bytes = std::fs::read(image).map_err(|source| LoaderError::Read {
-        path: image.to_path_buf(),
+    if BOOT_ATTEMPTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return Err(LoaderError::AlreadyBooted);
+    }
+    let mut reader = FileReader::open(options.image)?;
+    let runnable = prepare_with_reader(options, &mut reader, sink)?;
+    // `Runnable` is only built after preparation validated, bound, protected and checked the image; its `run` never
+    // returns.
+    runnable.run(sink)
+}
+
+/// The second read's fault, so the bounded reader can report an over-cap file without an input-sized allocation.
+#[derive(Debug)]
+enum ReadError {
+    Io(std::io::Error),
+    OverCap,
+    Allocate { size: u64 },
+}
+
+impl From<std::io::Error> for ReadError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// The two reads preparation makes from its one file handle. The trait is the test seam at which the reservation's
+/// existence is observable; production has exactly one implementation, [`FileReader`].
+trait ImageReader {
+    /// The length the handle reported when it was opened. A hint only: every read is bounded independently.
+    fn file_len(&self) -> std::io::Result<u64>;
+
+    /// Reads at most `limit` bytes from the start of the file.
+    fn read_prefix(&mut self, limit: usize) -> Result<Vec<u8>, ReadError>;
+
+    /// Reads the whole file from the start, up to `limit` bytes. A file with more is [`ReadError::OverCap`].
+    fn read_full(&mut self, limit: u64) -> Result<Vec<u8>, ReadError>;
+}
+
+/// The one boot handle: read-only, deny-write and deny-delete sharing, with its length taken at open.
+struct FileReader {
+    file: std::fs::File,
+    len: u64,
+}
+
+impl FileReader {
+    fn open(path: &Path) -> Result<Self, LoaderError> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)
+            .map_err(|source| LoaderError::Read {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let len = file
+            .metadata()
+            .map_err(|source| LoaderError::Read {
+                path: path.to_path_buf(),
+                source,
+            })?
+            .len();
+        Ok(Self { file, len })
+    }
+}
+
+impl ImageReader for FileReader {
+    fn file_len(&self) -> std::io::Result<u64> {
+        Ok(self.len)
+    }
+
+    fn read_prefix(&mut self, limit: usize) -> Result<Vec<u8>, ReadError> {
+        self.file.seek(SeekFrom::Start(0))?;
+        read_bounded(&mut self.file, limit as u64, false)
+    }
+
+    fn read_full(&mut self, limit: u64) -> Result<Vec<u8>, ReadError> {
+        self.file.seek(SeekFrom::Start(0))?;
+        read_bounded(&mut self.file, limit, true)
+    }
+}
+
+/// Reads at most `limit` bytes with a fallible reservation per chunk. With `reject_over_cap`, one extra byte is probed
+/// after the limit, so a file that grew past the cap is refused rather than silently truncated.
+fn read_bounded(
+    reader: &mut impl Read,
+    limit: u64,
+    reject_over_cap: bool,
+) -> Result<Vec<u8>, ReadError> {
+    let mut out = Vec::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut remaining = limit;
+    loop {
+        let want = usize::try_from(remaining)
+            .unwrap_or(usize::MAX)
+            .min(buffer.len());
+        if want == 0 {
+            if !reject_over_cap {
+                return Ok(out);
+            }
+            let mut extra = [0u8; 1];
+            return match reader.read(&mut extra)? {
+                0 => Ok(out),
+                _ => Err(ReadError::OverCap),
+            };
+        }
+        let read = reader.read(&mut buffer[..want])?;
+        if read == 0 {
+            return Ok(out);
+        }
+        // `try_reserve` grows amortised: exact growth would reallocate (and copy the whole prefix) for every chunk.
+        out.try_reserve(read)
+            .map_err(|_| ReadError::Allocate { size: read as u64 })?;
+        out.extend_from_slice(&buffer[..read]);
+        remaining -= read as u64;
+    }
+}
+
+fn read_error(path: &Path, error: ReadError) -> LoaderError {
+    match error {
+        ReadError::Io(source) => LoaderError::Read {
+            path: path.to_path_buf(),
+            source,
+        },
+        ReadError::OverCap => LoaderError::FileTooLarge {
+            size: MAX_IMAGE_BYTES.saturating_add(1),
+            limit: MAX_IMAGE_BYTES,
+        },
+        ReadError::Allocate { size } => LoaderError::Allocate { size },
+    }
+}
+
+/// The ordered setup chain. Each stage consumes the previous one, so a caller cannot bind after protection, protect
+/// before binding, or reach the mapping without the reservation that produced it.
+///
+/// A failure after binding releases only the mapping. The thunk page has no owner and a loaded TLS carrier is never
+/// freed: both are process-lifetime, cannot be reclaimed safely under a failing preparation, and the host exits on the
+/// returned error.
+#[derive(Debug)]
+struct Writable {
+    image: MappedImage,
+}
+
+#[derive(Debug)]
+struct Bound {
+    image: MappedImage,
+}
+
+#[derive(Debug)]
+struct Installed {
+    image: MappedImage,
+}
+
+#[derive(Debug)]
+struct Runnable {
+    image: MappedImage,
+    entry: u64,
+    callbacks: Vec<u64>,
+}
+
+impl Writable {
+    fn bind(self, pe: &PeImage<'_>, sink: &'static dyn EventSink) -> Result<Bound, LoaderError> {
+        match bind_imports(pe, &self.image, sink) {
+            // The thunk page is never freed and the process ends with the title, so it is not kept. A later failure
+            // releases only the mapping; the page is process-lifetime and the host exits on the error.
+            Ok(_thunks) => Ok(Bound { image: self.image }),
+            Err(error) => {
+                self.image.release();
+                Err(LoaderError::Bind(error))
+            }
+        }
+    }
+}
+
+impl Bound {
+    fn install_tls(self, pe: &PeImage<'_>, scratch: &Path) -> Result<Installed, LoaderError> {
+        match install(pe, &self.image, scratch) {
+            // A loaded carrier module is never freed: a failure here releases only the mapping, and the host exits
+            // on the returned error before the stale carrier could be observed again.
+            Ok(_carrier) => Ok(Installed { image: self.image }),
+            Err(error) => {
+                self.image.release();
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Installed {
+    fn protect(self, pe: &PeImage<'_>) -> Result<Protected, LoaderError> {
+        match self.image.protect_sections(pe) {
+            Ok(()) => Ok(Protected { image: self.image }),
+            Err(error) => {
+                self.image.release();
+                Err(error)
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Protected {
+    image: MappedImage,
+}
+
+impl Protected {
+    fn validate(self, pe: &PeImage<'_>) -> Result<Runnable, LoaderError> {
+        let callbacks = match rebased_callbacks(pe, &self.image) {
+            Ok(callbacks) => callbacks,
+            Err(error) => {
+                self.image.release();
+                return Err(error);
+            }
+        };
+        let entry = match entry_address(pe, &self.image) {
+            Ok(entry) => entry,
+            Err(error) => {
+                self.image.release();
+                return Err(error);
+            }
+        };
+        mark_callbacks_ready();
+        Ok(Runnable {
+            image: self.image,
+            entry,
+            callbacks,
+        })
+    }
+}
+
+impl Runnable {
+    fn run(self, sink: &'static dyn EventSink) -> ! {
+        sink.emit(&Event::Mapped {
+            preferred_base: self.image.preferred_base().get(),
+            actual_base: self.image.base().get(),
+            relocated: self.image.relocated(),
+        });
+
+        // Every address here was validated against the mapping's actual executable protection; publication is the
+        // first time any title thread can observe them, and the `OnceLock` makes it happen once per process.
+        set_title_callbacks(self.image.base().get(), self.callbacks.clone());
+        call_process_attach(&self.image, &self.callbacks);
+
+        let code = call_entry(self.entry);
+        sink.emit(&Event::Exited { code });
+        // `ExitProcess` does not drain a buffered writer; the ordering is explicit even though `StdoutSink` flushes.
+        flush_stdout();
+        // SAFETY: ExitProcess accepts any code and does not return. The title has returned from its entry point, which
+        // is what an EXE's loader does for a title whose main thread returned; a thread the title left running is ended
+        // with the process, as Windows would.
+        unsafe { ExitProcess(code) }
+    }
+}
+
+/// Reads and validates the image from the private two-phase seam, then runs the whole setup chain.
+fn prepare_with_reader(
+    options: BootOptions<'_>,
+    reader: &mut dyn ImageReader,
+    sink: &'static dyn EventSink,
+) -> Result<Runnable, LoaderError> {
+    let path = options.image;
+    let file_len = reader.file_len().map_err(|source| LoaderError::Read {
+        path: path.to_path_buf(),
         source,
     })?;
+    if file_len > MAX_IMAGE_BYTES {
+        return Err(LoaderError::FileTooLarge {
+            size: file_len,
+            limit: MAX_IMAGE_BYTES,
+        });
+    }
+
+    // Phase 1: the fixed-size prefix, parsed and validated before anything is reserved or read at the file's size.
+    let prefix_bytes = reader
+        .read_prefix(MAX_PREFIX_BYTES)
+        .map_err(|error| read_error(path, error))?;
+    let prefix = PePrefix::parse(&prefix_bytes).map_err(LoaderError::Parse)?;
+    let prefix_layout = prefix.layout().map_err(LoaderError::Parse)?;
+
+    // Reserve under the policy before the input-sized read. Nothing allocated after this can take the range.
+    let reserved = ReservedImage::reserve(&prefix_layout, options.base_policy)?;
+
+    // Phase 2: the full file. Its allocation is fallible and bounded; a file that grew past the cap is refused.
+    let bytes = reader
+        .read_full(MAX_IMAGE_BYTES)
+        .map_err(|error| read_error(path, error))?;
+    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+        return Err(LoaderError::FileTooLarge {
+            size: bytes.len() as u64,
+            limit: MAX_IMAGE_BYTES,
+        });
+    }
     let pe = PeImage::parse(&bytes).map_err(LoaderError::Parse)?;
-    let mapped = map(&pe, force_relocate)?;
-    // The thunk page is never freed and the process ends with the title, so it is not kept: every address table slot
-    // already points into it, and the page outlives this binding regardless of the handle.
-    let _thunks = bind_imports(&pe, &mapped, sink).map_err(LoaderError::Bind)?;
-    install(&pe, &mapped, scratch)?;
-    mapped.protect_sections(&pe)?;
 
-    // Both malformed-address checks run before anything of the title does, and `Mapped` is emitted only for an image
-    // that will run: a trap inside a process-attach callback is then a title outcome the launcher folds into a report,
-    // while a malformed entry is a loader failure that must not execute title code at all.
-    let callbacks = rebased_callbacks(&pe, &mapped)?;
-    let entry = entry_address(&pe, &mapped)?;
+    // Equivalence with the prefix is checked before the reservation is committed.
+    if prefix.headers() != pe.headers() || prefix.sections() != pe.sections() {
+        return Err(LoaderError::ImageChanged);
+    }
+    for index in DIRECTORY_INDICES {
+        if prefix.data_directory(index) != pe.data_directory(index) {
+            return Err(LoaderError::ImageChanged);
+        }
+    }
+    if pe.layout().map_err(LoaderError::Parse)? != prefix_layout {
+        return Err(LoaderError::ImageChanged);
+    }
 
-    sink.emit(&Event::Mapped {
-        preferred_base: mapped.preferred_base,
-        actual_base: mapped.base,
-        relocated: mapped.relocated,
-    });
-
-    set_title_callbacks(mapped.base, callbacks.clone());
-    call_process_attach(&mapped, &callbacks);
-
-    let code = call_entry(entry);
-    sink.emit(&Event::Exited { code });
-    // `ExitProcess` does not drain a buffered writer; the ordering is explicit even though `StdoutSink` flushes.
-    flush_stdout();
-    // SAFETY: ExitProcess accepts any code and does not return. The title has returned from its entry point, which is
-    // what an EXE's loader does for a title whose main thread returned; a thread the title left running is ended with
-    // the process, as Windows would.
-    unsafe { ExitProcess(code) }
+    let writable = Writable {
+        image: reserved.commit(&pe)?,
+    };
+    let bound = writable.bind(&pe, sink)?;
+    let installed = bound.install_tls(&pe, options.scratch)?;
+    let protected = installed.protect(&pe)?;
+    protected.validate(&pe)
 }
 
 /// The title's TLS callbacks, rebased for where the image was actually mapped, each required to name title code.
@@ -111,23 +425,24 @@ fn rebased_callbacks(pe: &PeImage<'_>, image: &MappedImage) -> Result<Vec<u64>, 
     for &callback in &tls.callbacks {
         // `emax-pe` guarantees the callback is at or above the preferred base, and both that base and a user mapping
         // end far below the end of the address space, so the offset is a small in-image RVA.
-        let offset = callback.wrapping_sub(image.preferred_base);
-        if !is_executable(pe, offset) {
+        let offset = callback.get().wrapping_sub(image.preferred_base().get());
+        let address = image.base().get().wrapping_add(offset);
+        if !is_executable(pe, offset) || !mapped_executable(address) {
             return Err(LoaderError::Parse(PeError::Malformed {
                 what: "TLS callback address",
-                offset: callback as usize,
+                offset: callback.get() as usize,
             }));
         }
-        callbacks.push(image.base.wrapping_add(offset));
+        callbacks.push(address);
     }
     Ok(callbacks)
 }
 
 /// Calls each of the title's `DLL_PROCESS_ATTACH` callbacks once, before the entry point.
 ///
-/// Windows only runs a module's process-attach callbacks for modules its own loader loads; the title is mapped by
-/// [`map`], so this is the call Windows would otherwise make. Thread attach and detach are forwarded from the host's
-/// own TLS callback ([`crate::tls::forward_tls_callback`]), which Windows calls for every thread.
+/// Windows only runs a module's process-attach callbacks for modules its own loader loads; the title is mapped by the
+/// staged preparation, so this is the call Windows would otherwise make. Thread attach and detach are forwarded from
+/// the host's own TLS callback ([`crate::tls::forward_tls_callback`]), which Windows calls for every thread.
 fn call_process_attach(image: &MappedImage, callbacks: &[u64]) {
     for &callback in callbacks {
         let Some(callback) = callback_address(callback) else {
@@ -138,7 +453,7 @@ fn call_process_attach(image: &MappedImage, callbacks: &[u64]) {
         // pass it: the title's base as the module handle, the loader's reason, and a null reserved value.
         unsafe {
             callback(
-                image.base as usize as *mut c_void,
+                image.base().get() as usize as *mut c_void,
                 DLL_PROCESS_ATTACH,
                 std::ptr::null_mut(),
             )
@@ -160,7 +475,8 @@ fn callback_address(address: u64) -> Option<TlsCallback> {
 /// The title's entry point as an address in this process, required to lie in an executable section.
 fn entry_address(pe: &PeImage<'_>, image: &MappedImage) -> Result<u64, LoaderError> {
     let entry = pe.headers().entry_rva.0;
-    if !is_executable(pe, u64::from(entry)) {
+    let address = image.base().get() + u64::from(entry);
+    if !is_executable(pe, u64::from(entry)) || !mapped_executable(address) {
         // `emax-pe` leaves the entry RVA unvalidated; an entry outside the image (or in data) has no code to call, and
         // jumping there would fault in this process instead of reporting which field was wrong.
         return Err(LoaderError::Parse(PeError::Malformed {
@@ -168,13 +484,34 @@ fn entry_address(pe: &PeImage<'_>, image: &MappedImage) -> Result<u64, LoaderErr
             offset: entry as usize,
         }));
     }
-    Ok(image.base + u64::from(entry))
+    Ok(address)
 }
 
-/// True when the RVA `rva` lies inside a section the image marks executable, over the same span
-/// [`MappedImage::protect_sections`] gives that protection: `VirtualSize`, or `SizeOfRawData` when the virtual size is
-/// zero. That is `map`'s `protection_length`, which both share, so the checked span can never exceed the protected
-/// one; a section's raw padding beyond `VirtualSize` is not mapped code.
+/// True when the page at `address` is committed with an executable protection. This is the mapping's actual
+/// protection, after `protect_sections`, not the section header's claim.
+fn mapped_executable(address: u64) -> bool {
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: `info` is a valid out slot of the size passed; VirtualQuery only reads address-space metadata, so any
+    // user-mode address may be queried.
+    let written = unsafe {
+        VirtualQuery(
+            Some(address as usize as *const _),
+            &mut info,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    if written == 0 {
+        return false;
+    }
+    const EXECUTE: u32 =
+        PAGE_EXECUTE.0 | PAGE_EXECUTE_READ.0 | PAGE_EXECUTE_READWRITE.0 | PAGE_EXECUTE_WRITECOPY.0;
+    info.Protect.0 & EXECUTE != 0
+}
+
+/// True when the RVA `rva` lies inside a section the image marks executable, over the same span the staged protection
+/// step protects: `VirtualSize`, or `SizeOfRawData` when the virtual size is zero. That is `map::protection_length`,
+/// which both share, so the checked span can never exceed the protected one; a section's raw padding beyond
+/// `VirtualSize` is not mapped code.
 fn is_executable(pe: &PeImage<'_>, rva: u64) -> bool {
     pe.sections().iter().any(|section| {
         let start = u64::from(section.virtual_address.0);
@@ -196,12 +533,19 @@ fn call_entry(address: u64) -> u32 {
 mod tests {
     use super::*;
 
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use emax_hle::imports::{ImportKey, lookup};
-    use emax_pe::Rva;
+    use emax_pe::{MAX_IMAGE_BYTES, MAX_TLS_BLOCK_BYTES, Rva};
+
+    use windows::Win32::System::Memory::{
+        MEM_FREE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS,
+        VIRTUAL_ALLOCATION_TYPE, VirtualAlloc, VirtualFree, VirtualQuery,
+    };
 
     use crate::events::test_support::RecordingSink;
+    use crate::map::BasePolicy;
     use crate::map::map;
 
     const OPTIONAL: usize = 0x58;
@@ -451,10 +795,13 @@ mod tests {
         let bytes = text_image(0x6000_0020, 0x1010);
         let pe = PeImage::parse(&bytes).expect("the fixture parses");
         let image = map(&pe, true).expect("the fixture maps elsewhere");
+        image
+            .protect_sections(&pe)
+            .expect("the section protections are applied");
 
         let entry = entry_address(&pe, &image).expect("the entry is in executable code");
 
-        assert_eq!(entry, image.base + 0x1010);
+        assert_eq!(entry, image.base().get() + 0x1010);
     }
 
     #[test]
@@ -468,7 +815,7 @@ mod tests {
             pe.tls()
                 .expect("the directory parses")
                 .map(|tls| tls.callbacks),
-            Some(vec![0x1_4000_9000]),
+            Some(vec![emax_pe::TitleVa::new(0x1_4000_9000)]),
             "the fixture's directory names a callback past the image"
         );
         let image = map(&pe, true).expect("the fixture maps elsewhere");
@@ -498,20 +845,23 @@ mod tests {
                 .expect("the directory parses")
                 .expect("the fixture has a directory")
                 .callbacks,
-            vec![0x1_4000_1020],
+            vec![emax_pe::TitleVa::new(0x1_4000_1020)],
             "the fixture's directory names one callback in `.text`"
         );
         let image = map(&pe, true).expect("the fixture maps elsewhere");
         assert!(
-            image.relocated,
+            image.relocated(),
             "the fixture must move for the rebase to show"
         );
+        image
+            .protect_sections(&pe)
+            .expect("the section protections are applied");
 
         let callbacks = rebased_callbacks(&pe, &image).expect("the callback is title code");
 
         assert_eq!(
             callbacks,
-            vec![image.base + 0x1020],
+            vec![image.base().get() + 0x1020],
             "the callback moved with the image"
         );
     }
@@ -521,11 +871,43 @@ mod tests {
         let sink: &'static RecordingSink = Box::leak(Box::new(RecordingSink::new()));
         let missing = std::env::temp_dir().join("emax-run-no-such-image.exe");
 
-        let error = boot(&missing, &std::env::temp_dir(), true, sink)
-            .expect_err("a missing image cannot be read");
+        let scratch = std::env::temp_dir();
+        // SAFETY: the test names a missing file, so `boot` fails while opening it and never reaches native code.
+        let error = unsafe {
+            boot(
+                BootOptions {
+                    image: &missing,
+                    scratch: &scratch,
+                    base_policy: BasePolicy::ForceRelocate,
+                },
+                sink,
+            )
+        }
+        .expect_err("a missing image cannot be read");
 
         assert!(matches!(error, LoaderError::Read { .. }), "{error:?}");
         assert!(sink.events().is_empty(), "nothing was reported");
+    }
+
+    #[test]
+    fn a_second_boot_attempt_is_rejected() {
+        let missing = std::env::temp_dir().join("emax-no-second-boot.exe");
+        let scratch = std::env::temp_dir();
+        let options = || BootOptions {
+            image: &missing,
+            scratch: &scratch,
+            base_policy: BasePolicy::AllowRelocate,
+        };
+        // SAFETY: the image is missing, so both calls fail before native code; this test only exercises the
+        // once-per-child guard.
+        let first = unsafe { boot(options(), &crate::events::StdoutSink) };
+        assert!(matches!(first, Err(LoaderError::Read { .. })), "{first:?}");
+        // SAFETY: as above; the second call is refused before it opens anything.
+        let second = unsafe { boot(options(), &crate::events::StdoutSink) };
+        assert!(
+            matches!(second, Err(LoaderError::AlreadyBooted)),
+            "{second:?}"
+        );
     }
 
     #[test]
@@ -541,7 +923,19 @@ mod tests {
         std::fs::write(&image, &bytes).expect("the fixture is written");
         let sink: &'static RecordingSink = Box::leak(Box::new(RecordingSink::new()));
 
-        let error = boot(&image, &dir, true, sink).expect_err("an entry in .data cannot be called");
+        // SAFETY: the fixture's entry is in `.data`, so `boot` rejects it before any title code runs. The test is not
+        // the production host, but it exercises exactly the preparation failure that must precede native execution.
+        let error = unsafe {
+            boot(
+                BootOptions {
+                    image: &image,
+                    scratch: &dir,
+                    base_policy: BasePolicy::ForceRelocate,
+                },
+                sink,
+            )
+        }
+        .expect_err("an entry in .data cannot be called");
 
         assert!(
             matches!(
@@ -614,7 +1008,19 @@ mod tests {
         std::fs::write(&image, image_whose_callback_traps(TRAP_DLL, TRAP_IMPORT))
             .expect("the child's fixture is written");
 
-        let result = boot(&image, &dir, true, &crate::events::StdoutSink);
+        // SAFETY: this ignored child is the disposable test harness for exactly one synthetic supplied image. Its TLS
+        // process-attach callback deliberately reaches an unresolved import, so `boot` ends this process instead of
+        // returning.
+        let result = unsafe {
+            boot(
+                BootOptions {
+                    image: &image,
+                    scratch: &dir,
+                    base_policy: BasePolicy::ForceRelocate,
+                },
+                &crate::events::StdoutSink,
+            )
+        };
 
         eprintln!("boot returned instead of the callback's trap ending the process: {result:?}");
         std::process::exit(1);
@@ -701,5 +1107,462 @@ mod tests {
         let bytes = text_image(0x4000_0040, 0x1000);
         let pe = PeImage::parse(&bytes).expect("the fixture parses");
         assert!(!is_executable(&pe, Rva(0x1000).0.into()));
+    }
+
+    // --- the two-phase preparation seam and the staged owner ------------------------------------------------
+
+    /// The test-controlled reader behind the private seam. `read_full` is the second read: by then the reservation
+    /// exists, so `on_full` observes the exact point the seam promises.
+    struct FakeReader {
+        prefix: Vec<u8>,
+        full: Vec<u8>,
+        len: u64,
+        prefix_reads: usize,
+        full_reads: usize,
+        read_error: Option<&'static str>,
+        over_cap: bool,
+        on_full: Option<Box<dyn FnMut()>>,
+    }
+
+    impl FakeReader {
+        fn new(bytes: Vec<u8>) -> Self {
+            Self {
+                prefix: bytes.clone(),
+                len: bytes.len() as u64,
+                full: bytes,
+                prefix_reads: 0,
+                full_reads: 0,
+                read_error: None,
+                over_cap: false,
+                on_full: None,
+            }
+        }
+    }
+
+    impl ImageReader for FakeReader {
+        fn file_len(&self) -> std::io::Result<u64> {
+            Ok(self.len)
+        }
+
+        fn read_prefix(&mut self, limit: usize) -> Result<Vec<u8>, ReadError> {
+            self.prefix_reads += 1;
+            let len = self.prefix.len().min(limit);
+            Ok(self.prefix[..len].to_vec())
+        }
+
+        fn read_full(&mut self, limit: u64) -> Result<Vec<u8>, ReadError> {
+            self.full_reads += 1;
+            if let Some(hook) = self.on_full.as_mut() {
+                hook();
+            }
+            if let Some(message) = self.read_error {
+                return Err(ReadError::Io(std::io::Error::other(message)));
+            }
+            if self.over_cap || self.full.len() as u64 > limit {
+                return Err(ReadError::OverCap);
+            }
+            Ok(self.full.clone())
+        }
+    }
+
+    fn prepare_with_fake(
+        reader: &mut FakeReader,
+        base_policy: BasePolicy,
+        scratch: &std::path::Path,
+    ) -> Result<Runnable, LoaderError> {
+        prepare_with_reader(
+            BootOptions {
+                image: std::path::Path::new("emax-preparation-test.exe"),
+                scratch,
+                base_policy,
+            },
+            reader,
+            &crate::events::StdoutSink,
+        )
+    }
+
+    fn text_image_at(base: u64, characteristics: u32, entry_rva: u32) -> Vec<u8> {
+        let mut bytes = text_image(characteristics, entry_rva);
+        put(&mut bytes, OPTIONAL + 24, &base.to_le_bytes());
+        bytes
+    }
+
+    fn state_at(address: u64) -> VIRTUAL_ALLOCATION_TYPE {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: `info` is a valid out slot of the size passed; VirtualQuery only reads address-space metadata.
+        let written = unsafe {
+            VirtualQuery(
+                Some(address as usize as *const _),
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        assert_ne!(written, 0, "VirtualQuery failed");
+        info.State
+    }
+
+    fn spare_range(size: usize) -> *mut std::ffi::c_void {
+        // SAFETY: a null base lets Windows choose; the caller releases the reservation.
+        let spare = unsafe { VirtualAlloc(None, size, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!spare.is_null(), "the test needs a free range");
+        spare
+    }
+
+    fn release(reservation: *mut std::ffi::c_void) {
+        // SAFETY: `reservation` is a base this test reserved and has not released; MEM_RELEASE takes size 0.
+        let _ = unsafe { VirtualFree(reservation, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn the_boot_handle_denies_write_and_delete_sharing() {
+        let dir = scratch("boot-sharing");
+        std::fs::create_dir_all(&dir).expect("the scratch directory is created");
+        let path = dir.join("image.exe");
+        std::fs::write(&path, [0u8; 1]).expect("the fixture is written");
+
+        let _reader = FileReader::open(&path).expect("the boot handle opens");
+
+        assert!(
+            std::fs::OpenOptions::new().write(true).open(&path).is_err(),
+            "the boot handle denies write sharing"
+        );
+        assert!(
+            std::fs::remove_file(&path).is_err(),
+            "the boot handle denies delete sharing"
+        );
+    }
+
+    #[test]
+    fn read_bounded_stops_at_the_limit_and_probes_past_it() {
+        // A file at the limit is accepted, including the exact-limit case.
+        let mut at_limit = std::io::Cursor::new(vec![0xABu8; 32]);
+        assert_eq!(
+            read_bounded(&mut at_limit, 32, true).expect("a file at the limit is read"),
+            vec![0xAB; 32]
+        );
+
+        // One byte past the limit is the over-cap signal the real second read depends on.
+        let mut over = std::io::Cursor::new(vec![0xABu8; 33]);
+        assert!(matches!(
+            read_bounded(&mut over, 32, true),
+            Err(ReadError::OverCap)
+        ));
+
+        // The prefix read never probes: it truncates at its own bound.
+        let mut prefix_over = std::io::Cursor::new(vec![0xABu8; 33]);
+        assert_eq!(
+            read_bounded(&mut prefix_over, 32, false)
+                .expect("the prefix read is bounded")
+                .len(),
+            32
+        );
+    }
+
+    #[test]
+    fn read_bounded_follows_short_reads_to_the_limit() {
+        struct ShortReader<'a> {
+            data: &'a [u8],
+            position: usize,
+            chunk: usize,
+            zero_first: bool,
+        }
+
+        impl std::io::Read for ShortReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.zero_first {
+                    self.zero_first = false;
+                    return Ok(0);
+                }
+                let remaining = &self.data[self.position..];
+                let len = remaining.len().min(self.chunk).min(buf.len());
+                buf[..len].copy_from_slice(&remaining[..len]);
+                self.position += len;
+                Ok(len)
+            }
+        }
+
+        let data = [1u8, 2, 3, 4, 5];
+        let mut short = ShortReader {
+            data: &data,
+            position: 0,
+            chunk: 1,
+            zero_first: false,
+        };
+        let out =
+            read_bounded(&mut short, data.len() as u64, true).expect("short reads accumulate");
+        assert_eq!(out.as_slice(), &data);
+        assert_eq!(short.position, data.len());
+
+        // `Read` defines zero as end of input: the reader's later bytes are not consumed.
+        let mut stopped = ShortReader {
+            data: &data,
+            position: 0,
+            chunk: 4,
+            zero_first: true,
+        };
+        let out =
+            read_bounded(&mut stopped, data.len() as u64, true).expect("a zero is end of input");
+        assert!(out.is_empty());
+        assert_eq!(stopped.position, 0);
+    }
+
+    #[test]
+    fn reserve_precedes_second_read() {
+        let spare = spare_range(0x2000);
+        let base = spare as usize as u64;
+        let bytes = text_image_at(base, 0x6000_0020, 0x1000);
+        let observed = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&observed);
+        let mut reader = FakeReader::new(bytes);
+        reader.on_full = Some(Box::new(move || {
+            assert_eq!(
+                state_at(base),
+                MEM_RESERVE,
+                "the preferred range is reserved at the second-read seam"
+            );
+            flag.store(true, Ordering::SeqCst);
+        }));
+        // Released only now, with the fixture and reader built: no test allocation can take the range first.
+        release(spare);
+
+        let runnable = prepare_with_fake(
+            &mut reader,
+            BasePolicy::RequirePreferred,
+            &std::env::temp_dir(),
+        )
+        .expect("the image prepares at its preferred base");
+
+        assert!(observed.load(Ordering::SeqCst), "the second read ran");
+        assert_eq!(runnable.image.base().get(), base);
+        assert_eq!(reader.full_reads, 1);
+    }
+
+    #[test]
+    fn second_read_failure_releases_reservation() {
+        let spare = spare_range(0x2000);
+        let base = spare as usize as u64;
+        let bytes = text_image_at(base, 0x6000_0020, 0x1000);
+        let mut reader = FakeReader::new(bytes);
+        reader.read_error = Some("the second read failed");
+        let observed = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&observed);
+        reader.on_full = Some(Box::new(move || {
+            assert_eq!(state_at(base), MEM_RESERVE);
+            flag.store(true, Ordering::SeqCst);
+        }));
+        // Released after the fixture and reader exist, immediately before the preparation reserves it.
+        release(spare);
+
+        let error = prepare_with_fake(
+            &mut reader,
+            BasePolicy::RequirePreferred,
+            &std::env::temp_dir(),
+        )
+        .expect_err("a failed second read is an error");
+
+        assert!(matches!(error, LoaderError::Read { .. }), "{error:?}");
+        assert!(observed.load(Ordering::SeqCst), "the second read ran");
+        assert_eq!(
+            state_at(base),
+            MEM_FREE,
+            "the failed preparation released the reservation"
+        );
+    }
+
+    #[test]
+    fn changed_prefix_is_rejected_before_commit() {
+        let spare = spare_range(0x2000);
+        let base = spare as usize as u64;
+        let bytes = text_image_at(base, 0x6000_0020, 0x1000);
+        let mut changed = bytes.clone();
+        put(&mut changed, OPTIONAL + 56, &0x4000u32.to_le_bytes());
+        let mut reader = FakeReader::new(bytes);
+        reader.full = changed;
+        // Released after the fixture and reader exist, immediately before the preparation reserves it.
+        release(spare);
+
+        let error = prepare_with_fake(
+            &mut reader,
+            BasePolicy::RequirePreferred,
+            &std::env::temp_dir(),
+        )
+        .expect_err("a changed header is rejected");
+
+        assert!(matches!(error, LoaderError::ImageChanged), "{error:?}");
+        assert_eq!(
+            state_at(base),
+            MEM_FREE,
+            "the mismatch released the reservation before commit"
+        );
+    }
+
+    #[test]
+    fn oversize_read_is_bounded() {
+        let spare = spare_range(0x2000);
+        let base = spare as usize as u64;
+        let bytes = text_image_at(base, 0x6000_0020, 0x1000);
+        let mut over_len = FakeReader::new(bytes.clone());
+        over_len.len = MAX_IMAGE_BYTES + 1;
+        // The reported length is only a hint: a file that grows past the cap is still refused by the bounded read.
+        let mut growth = FakeReader::new(bytes);
+        growth.over_cap = true;
+        // Released after both fixtures and readers exist, immediately before the preparation reserves it.
+        release(spare);
+
+        let error = prepare_with_fake(
+            &mut over_len,
+            BasePolicy::RequirePreferred,
+            &std::env::temp_dir(),
+        )
+        .expect_err("an over-cap file is refused");
+        assert!(
+            matches!(error, LoaderError::FileTooLarge { limit, .. } if limit == MAX_IMAGE_BYTES),
+            "{error:?}"
+        );
+        assert_eq!(
+            (over_len.prefix_reads, over_len.full_reads),
+            (0, 0),
+            "the reported length is checked before any read"
+        );
+
+        let error = prepare_with_fake(
+            &mut growth,
+            BasePolicy::RequirePreferred,
+            &std::env::temp_dir(),
+        )
+        .expect_err("a file that outgrew the cap is refused");
+        assert!(
+            matches!(error, LoaderError::FileTooLarge { limit, .. } if limit == MAX_IMAGE_BYTES),
+            "{error:?}"
+        );
+        assert_eq!(state_at(base), MEM_FREE);
+    }
+
+    #[test]
+    fn preferred_collision_respects_base_policy() {
+        let taken = spare_range(0x2000);
+        let base = taken as usize as u64;
+        let bytes = text_image_at(base, 0x6000_0020, 0x1000);
+
+        let mut reader = FakeReader::new(bytes.clone());
+        let error = prepare_with_fake(
+            &mut reader,
+            BasePolicy::RequirePreferred,
+            &std::env::temp_dir(),
+        )
+        .expect_err("the required base is taken");
+        assert!(
+            matches!(error, LoaderError::PreferredBaseUnavailable { base: refused } if refused == base),
+            "{error:?}"
+        );
+
+        let mut reader = FakeReader::new(bytes);
+        let runnable = prepare_with_fake(
+            &mut reader,
+            BasePolicy::AllowRelocate,
+            &std::env::temp_dir(),
+        )
+        .expect("a relocatable image moves when allowed");
+        assert!(runnable.image.relocated());
+        assert_ne!(runnable.image.base().get(), base);
+        release(taken);
+
+        let free = spare_range(0x2000);
+        let free_base = free as usize as u64;
+        let mut reader = FakeReader::new(text_image_at(free_base, 0x6000_0020, 0x1000));
+        // Released after the fixture and reader exist, immediately before the preparation reserves it.
+        release(free);
+        let runnable = prepare_with_fake(
+            &mut reader,
+            BasePolicy::ForceRelocate,
+            &std::env::temp_dir(),
+        )
+        .expect("forced relocation maps elsewhere");
+        assert!(runnable.image.relocated());
+        assert_ne!(runnable.image.base().get(), free_base);
+        assert_eq!(
+            state_at(free_base),
+            MEM_FREE,
+            "the preferred range held during the choice was released"
+        );
+    }
+
+    #[test]
+    fn carrier_rejects_tls_block_over_one_mib() {
+        let scratch = scratch("tls-over-cap");
+        let mut bytes = image_with_a_callback(0x1000);
+        // The TLS directory's zero fill: template (16) + this is over the 1 MiB block cap.
+        put(&mut bytes, TEXT + 0x160, &MAX_TLS_BLOCK_BYTES.to_le_bytes());
+
+        let error = prepare_with_fake(
+            &mut FakeReader::new(bytes),
+            BasePolicy::AllowRelocate,
+            &scratch,
+        )
+        .expect_err("a TLS block over 1 MiB is refused");
+
+        assert!(
+            matches!(
+                error,
+                LoaderError::Carrier(crate::CarrierError::TlsBlockTooLarge { .. })
+            ),
+            "{error:?}"
+        );
+        assert!(
+            !scratch.join(crate::tls::CARRIER_FILE_NAME).exists(),
+            "nothing is written for an over-cap TLS block"
+        );
+    }
+
+    #[test]
+    fn an_invalid_entry_or_callback_never_marks_callbacks_ready() {
+        CALLBACKS_READY.store(false, Ordering::SeqCst);
+
+        let error = prepare_with_fake(
+            &mut FakeReader::new(image_with_a_callback(0x2000)),
+            BasePolicy::AllowRelocate,
+            &scratch("callback-ready-entry"),
+        )
+        .expect_err("an entry in .data is refused");
+        assert!(
+            matches!(
+                error,
+                LoaderError::Parse(PeError::Malformed {
+                    what: "entry point",
+                    ..
+                })
+            ),
+            "{error:?}"
+        );
+        assert!(!CALLBACKS_READY.load(Ordering::SeqCst));
+
+        let mut bytes = text_image(0x6000_0020, 0x1000);
+        with_tls_callbacks(&mut bytes, 0x1_4000_9000);
+        let error = prepare_with_fake(
+            &mut FakeReader::new(bytes),
+            BasePolicy::AllowRelocate,
+            &scratch("callback-ready-callback"),
+        )
+        .expect_err("a callback outside the image is refused");
+        assert!(
+            matches!(
+                error,
+                LoaderError::Parse(PeError::Malformed {
+                    what: "TLS callback address",
+                    ..
+                })
+            ),
+            "{error:?}"
+        );
+        assert!(!CALLBACKS_READY.load(Ordering::SeqCst));
+
+        // The marker is not permanently false: a valid image reaches it.
+        let _runnable = prepare_with_fake(
+            &mut FakeReader::new(image_with_a_callback(0x1000)),
+            BasePolicy::AllowRelocate,
+            &scratch("callback-ready-valid"),
+        )
+        .expect("the valid fixture prepares");
+        assert!(CALLBACKS_READY.load(Ordering::SeqCst));
     }
 }

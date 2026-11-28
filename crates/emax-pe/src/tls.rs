@@ -7,6 +7,8 @@
 //!
 //! `index_va` and the callback VAs are not range-checked against `SizeOfImage`.
 
+use emax_core::TitleVa;
+
 use crate::error::PeError;
 use crate::headers::{DirectoryIndex, Rva};
 use crate::image::PeImage;
@@ -14,6 +16,9 @@ use crate::read::{u32_at, u64_at};
 
 const TLS_DIRECTORY_LEN: u32 = 40;
 const MAX_CALLBACKS: usize = 1024;
+
+/// The largest static TLS block a title may need: its template plus its zero fill.
+pub const MAX_TLS_BLOCK_BYTES: u32 = 1 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlsInfo {
@@ -23,10 +28,10 @@ pub struct TlsInfo {
     /// Per-thread block alignment in bytes, decoded from `Characteristics` bits 20..=23. 0 means unspecified;
     /// otherwise `1 << (n - 1)` for the 4-bit value `n`.
     pub alignment: u32,
-    /// Absolute VA of the TLS index slot. Not range-checked against `SizeOfImage`.
-    pub index_va: u64,
+    /// Absolute VA of the TLS index slot; 0 means the directory names none. Not range-checked against `SizeOfImage`.
+    pub index_va: TitleVa,
     /// Absolute VAs, in the order the loader calls them. Not range-checked against `SizeOfImage`.
-    pub callbacks: Vec<u64>,
+    pub callbacks: Vec<TitleVa>,
 }
 
 impl TlsInfo {
@@ -55,10 +60,10 @@ impl PeImage<'_> {
             return Ok(None);
         };
         let (at, raw) = self.range_at_rva(directory.rva, TLS_DIRECTORY_LEN, "TLS directory")?;
-        let image_base = self.headers().image_base;
+        let image_base = self.headers().preferred_base.get();
         let start = u64_at(raw, 0, "TLS template start")?;
         let end = u64_at(raw, 8, "TLS template end")?;
-        let index_va = u64_at(raw, 16, "TLS index address")?;
+        let index_va = TitleVa::new(u64_at(raw, 16, "TLS index address")?);
         let callbacks_va = u64_at(raw, 24, "TLS callbacks address")?;
         let zero_fill = u32_at(raw, 32, "TLS zero fill")?;
         let alignment = decode_alignment(u32_at(raw, 36, "TLS characteristics")?);
@@ -85,8 +90,8 @@ impl PeImage<'_> {
             }
             (rva, size)
         };
-        if index_va != 0 {
-            to_rva(index_va, "TLS index address")?;
+        if index_va.get() != 0 {
+            to_rva(index_va.get(), "TLS index address")?;
         }
         let callbacks = if callbacks_va == 0 {
             Vec::new()
@@ -104,7 +109,7 @@ impl PeImage<'_> {
         }))
     }
 
-    fn read_callbacks(&self, rva: Rva, image_base: u64) -> Result<Vec<u64>, PeError> {
+    fn read_callbacks(&self, rva: Rva, image_base: u64) -> Result<Vec<TitleVa>, PeError> {
         let (base, table) = self.table_at(rva)?;
         let mut callbacks = Vec::new();
         for (index, chunk) in table.chunks_exact(8).enumerate() {
@@ -124,7 +129,7 @@ impl PeImage<'_> {
                     offset: base + 8 * index,
                 });
             }
-            callbacks.push(callback);
+            callbacks.push(TitleVa::new(callback));
         }
         Err(PeError::Truncated {
             what: "TLS callbacks",
@@ -140,7 +145,7 @@ mod tests {
         IMAGE_BASE, TLS_CALLBACKS, TLS_DIR, TLS_TEMPLATE, data_rva, data_va,
         full_directory_fixture, patch,
     };
-    use crate::{PeError, PeImage, Rva};
+    use crate::{PeError, PeImage, Rva, TitleVa};
 
     /// The full fixture with `bytes` written at `offset` inside its data section.
     fn fixture_with(offset: usize, bytes: &[u8]) -> Vec<u8> {
@@ -162,8 +167,11 @@ mod tests {
                 template_raw_size: 16,
                 zero_fill: 8,
                 alignment: 0,
-                index_va: data_va(crate::test_builder::TLS_INDEX),
-                callbacks: vec![IMAGE_BASE + 0x1000, IMAGE_BASE + 0x1008],
+                index_va: TitleVa::new(data_va(crate::test_builder::TLS_INDEX)),
+                callbacks: vec![
+                    TitleVa::new(IMAGE_BASE + 0x1000),
+                    TitleVa::new(IMAGE_BASE + 0x1008),
+                ],
             })
         );
     }
@@ -282,7 +290,7 @@ mod tests {
                 template_raw_size: 0,
                 zero_fill: 0,
                 alignment: 0,
-                index_va: data_va(0x20),
+                index_va: TitleVa::new(data_va(0x20)),
                 callbacks: Vec::new(),
             })
         );
@@ -339,7 +347,7 @@ mod tests {
             template_raw_size: u32::MAX,
             zero_fill: 1,
             alignment: 0,
-            index_va: 0,
+            index_va: TitleVa::new(0),
             callbacks: Vec::new(),
         };
 

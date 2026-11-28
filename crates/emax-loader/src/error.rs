@@ -15,6 +15,17 @@ pub enum LoaderError {
     },
     /// The image is not a PE this loader accepts, or the image contradicts its own headers.
     Parse(PeError),
+    /// A second boot was attempted in the same child. The first attempt owns the process's callback publication and
+    /// address space for the rest of its life.
+    AlreadyBooted,
+    /// The file is larger than the loader reads, before any input-sized allocation was made. `size` is the length the
+    /// handle reported, or at least `limit + 1` when the file grew past the cap after that report.
+    FileTooLarge { size: u64, limit: u64 },
+    /// A fallible reservation for the file bytes failed (`size` is the chunk the read was extending by).
+    Allocate { size: u64 },
+    /// The file's headers, section table or layout changed between the validated prefix and the full read, so
+    /// nothing was committed.
+    ImageChanged,
     /// A reservation or commit of `size` bytes at `base` failed (`base` is 0 when the address was left to Windows).
     Reserve { base: u64, size: u32, code: i32 },
     /// The image's preferred base is unusable — taken, unaligned, or in the kernel half — and the image has no
@@ -41,6 +52,8 @@ pub enum CarrierError {
     /// The carrier has no TLS index: the DLL that was written has no TLS directory or no index slot, or Windows
     /// loaded it without assigning a slot and left the writer's sentinel in the slot.
     NoIndex,
+    /// The title's template plus zero fill is over the per-thread TLS block cap. Nothing was written or loaded.
+    TlsBlockTooLarge { size: u32, limit: u32 },
 }
 
 /// Why binding failed. A missing passthrough DLL is not one of these: it binds a reported stub instead.
@@ -61,6 +74,8 @@ pub enum BindError {
     /// An import address table slot at `rva` is outside the mapped image — including RVA 0, which a delay descriptor
     /// with `rvaIAT == 0` reports and which a range check alone would accept.
     IatOutOfRange { rva: u32 },
+    /// The normal and delay-import rows together exceed the binder's cap. Nothing was written.
+    TooManyImports { count: usize, limit: usize },
 }
 
 impl fmt::Display for LoaderError {
@@ -77,6 +92,15 @@ impl fmt::Display for LoaderError {
                 write!(f, "cannot read {}: {source}", Path::new(named).display())
             }
             Self::Parse(error) => write!(f, "cannot parse the image: {error}"),
+            Self::AlreadyBooted => f.write_str("the title host has already attempted a boot"),
+            Self::FileTooLarge { size, limit } => write!(
+                f,
+                "the image file is at least {size:#x} bytes, over the {limit:#x}-byte limit"
+            ),
+            Self::Allocate { size } => {
+                write!(f, "cannot allocate {size:#x} bytes for the image")
+            }
+            Self::ImageChanged => f.write_str("the image changed after its prefix was validated"),
             Self::Reserve { base, size, code } => {
                 if *base == 0 {
                     write!(f, "cannot reserve {size:#x} bytes (Win32 error {code})")
@@ -125,6 +149,12 @@ impl fmt::Display for BindError {
                     "an import address table slot at RVA {rva:#x} is outside the image"
                 )
             }
+            Self::TooManyImports { count, limit } => {
+                write!(
+                    f,
+                    "{count} normal and delay imports exceeds the limit of {limit}"
+                )
+            }
         }
     }
 }
@@ -135,6 +165,10 @@ impl fmt::Display for CarrierError {
             Self::Write(error) => write!(f, "cannot write the carrier DLL: {error}"),
             Self::Load(code) => write!(f, "cannot load the carrier DLL (Win32 error {code})"),
             Self::NoIndex => f.write_str("the loaded carrier DLL has no TLS index"),
+            Self::TlsBlockTooLarge { size, limit } => write!(
+                f,
+                "the TLS template plus zero fill is {size:#x} bytes, over the {limit:#x}-byte limit"
+            ),
         }
     }
 }
@@ -146,7 +180,11 @@ impl Error for LoaderError {
             Self::Parse(error) => Some(error),
             Self::Carrier(error) => Some(error),
             Self::Bind(error) => Some(error),
-            Self::Reserve { .. }
+            Self::AlreadyBooted
+            | Self::FileTooLarge { .. }
+            | Self::Allocate { .. }
+            | Self::ImageChanged
+            | Self::Reserve { .. }
             | Self::PreferredBaseUnavailable { .. }
             | Self::UnsupportedRelocation { .. }
             | Self::Protect { .. } => None,
@@ -161,7 +199,8 @@ impl Error for BindError {
             Self::SystemDll { .. }
             | Self::ThunkPage(_)
             | Self::ThunkSetTooLarge { .. }
-            | Self::IatOutOfRange { .. } => None,
+            | Self::IatOutOfRange { .. }
+            | Self::TooManyImports { .. } => None,
         }
     }
 }
@@ -170,7 +209,7 @@ impl Error for CarrierError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Write(error) => Some(error),
-            Self::Load(_) | Self::NoIndex => None,
+            Self::Load(_) | Self::NoIndex | Self::TlsBlockTooLarge { .. } => None,
         }
     }
 }
@@ -227,7 +266,23 @@ mod tests {
             "a Win32 code is not an inner error"
         );
         assert!(CarrierError::NoIndex.source().is_none());
+        assert!(
+            CarrierError::TlsBlockTooLarge {
+                size: 0x10_0000,
+                limit: 0x10_0000,
+            }
+            .source()
+            .is_none()
+        );
         assert!(BindError::IatOutOfRange { rva: 0 }.source().is_none());
+        assert!(
+            BindError::TooManyImports {
+                count: 262_145,
+                limit: 262_144,
+            }
+            .source()
+            .is_none()
+        );
         assert!(
             BindError::ThunkSetTooLarge { thunks: 1 << 60 }
                 .source()
@@ -242,6 +297,13 @@ mod tests {
             .is_none()
         );
         for error in [
+            LoaderError::AlreadyBooted,
+            LoaderError::FileTooLarge {
+                size: 0x8000_0001,
+                limit: 0x8000_0000,
+            },
+            LoaderError::Allocate { size: 0x8000_0000 },
+            LoaderError::ImageChanged,
             LoaderError::Reserve {
                 base: 0x1_4000_0000,
                 size: 0x1000,
@@ -298,6 +360,13 @@ mod tests {
         };
         assert!(protect.to_string().contains("0x1000"), "{protect}");
         assert!(protect.to_string().contains('5'), "{protect}");
+        let file = LoaderError::FileTooLarge {
+            size: 0x8000_0001,
+            limit: 0x8000_0000,
+        };
+        assert!(file.to_string().contains("0x80000001"), "{file}");
+        let changed = LoaderError::ImageChanged;
+        assert!(changed.to_string().contains("changed"), "{changed}");
     }
 
     #[test]
@@ -382,6 +451,11 @@ mod tests {
         assert!(slot.to_string().contains("0x0"), "{slot}");
         let wrapped = LoaderError::Bind(slot);
         assert!(wrapped.to_string().contains("0x0"), "{wrapped}");
+        let rows = BindError::TooManyImports {
+            count: 262_145,
+            limit: 262_144,
+        };
+        assert!(rows.to_string().contains("262145"), "{rows}");
     }
 
     #[test]
@@ -396,5 +470,10 @@ mod tests {
         let wrapped = LoaderError::Carrier(load);
         assert!(wrapped.to_string().contains("carrier"), "{wrapped}");
         assert!(wrapped.to_string().contains("126"), "{wrapped}");
+        let too_large = CarrierError::TlsBlockTooLarge {
+            size: 0x10_0010,
+            limit: 0x10_0000,
+        };
+        assert!(too_large.to_string().contains("0x100010"), "{too_large}");
     }
 }

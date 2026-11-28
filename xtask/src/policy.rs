@@ -21,6 +21,14 @@ const HEX_GROUPS_MIN_DIGITS: usize = 32;
 const GUID_GROUPS: [usize; 5] = [8, 4, 4, 4, 12];
 const BASE64_RUN_MIN: usize = 64;
 const MAX_READ_BYTES: u64 = 2 * 1024 * 1024;
+/// Inspect and run reports, summaries and the A5a boot descriptor carry private title details.
+/// The names are the launcher's defaults, matched case-insensitively by file name at any depth.
+const A5_ARTIFACT_NAMES: &[&str] = &[
+    "report.json",
+    "run-report.json",
+    "a5-summary.json",
+    "emax-boot.json",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
@@ -46,6 +54,7 @@ pub enum FindingKind {
     DependsOnShaderTests,
     ShaderTestsPublishEnabled,
     UnfilteredRunIgnored,
+    LocalA5Artifact(String),
 }
 
 /// A hex literal that may sit in a table: `0x`/`0X` with 1-16 digits, `\x` with 2,
@@ -229,7 +238,22 @@ fn check_name(path: &Path) -> Vec<Finding> {
     if names_bcpack && !is_source {
         findings.push(finding(path, None, FindingKind::BcpackTable));
     }
+    if let Some(artifact) = a5_artifact_name(path) {
+        findings.push(finding(
+            path,
+            None,
+            FindingKind::LocalA5Artifact(artifact.to_owned()),
+        ));
+    }
     findings
+}
+
+fn a5_artifact_name(path: &Path) -> Option<&'static str> {
+    let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+    A5_ARTIFACT_NAMES
+        .iter()
+        .copied()
+        .find(|artifact| *artifact == name)
 }
 
 pub fn check_content(path: &Path, bytes: &[u8]) -> Vec<Finding> {
@@ -858,6 +882,10 @@ impl fmt::Display for FindingKind {
             Self::UnfilteredRunIgnored => write!(
                 f,
                 "--run-ignored without an -E filter (ignored tests leak commit or need game data)"
+            ),
+            Self::LocalA5Artifact(name) => write!(
+                f,
+                "local A5 evidence artifact {name} (reports and the boot descriptor stay outside the repository)"
             ),
         }
     }
@@ -1489,6 +1517,115 @@ mod tests {
         )
         .expect("write allowlist");
         assert_eq!(scan(&dir).expect("scan"), Vec::new());
+    }
+
+    #[test]
+    fn local_a5_artifact_names_are_rejected_at_any_depth() {
+        let artifacts = [
+            "report.json",
+            "run-report.json",
+            "a5-summary.json",
+            "emax-boot.json",
+        ];
+        for name in artifacts {
+            assert_eq!(
+                kinds(name, b"{}"),
+                vec![FindingKind::LocalA5Artifact(name.to_owned())],
+                "{name} at the repository root is a local A5 evidence artifact"
+            );
+            let nested = format!("evidence/2026-11-28/{name}");
+            assert_eq!(
+                kinds(&nested, b"{}"),
+                vec![FindingKind::LocalA5Artifact(name.to_owned())],
+                "{nested} is a local A5 evidence artifact"
+            );
+        }
+        assert_eq!(
+            kinds("Evidence/Nested/REPORT.JSON", b"{}"),
+            vec![FindingKind::LocalA5Artifact("report.json".to_owned())],
+            "file names match case-insensitively on Windows"
+        );
+        for benign in [
+            "my-report.json",
+            "report.json.bak",
+            "summary.json",
+            "a5-summary.jsonl",
+            "emax-boot.json.txt",
+            "notes/report.json.md",
+        ] {
+            assert!(
+                kinds(benign, b"{}").is_empty(),
+                "{benign} is not an A5 evidence artifact name"
+            );
+        }
+
+        let dir = TempDir::new("a5-artifacts");
+        git(&dir, &["init", "-q"]);
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        fs::copy(root.join(".gitignore"), dir.join(".gitignore")).expect("copy .gitignore");
+        let forced = [
+            "evidence/2026-11-28/report.json",
+            "evidence/run-report.json",
+            "evidence/a5-summary.json",
+            "evidence/Nested/EMAX-BOOT.JSON",
+        ];
+        for path in forced {
+            let absolute = dir.join(path);
+            fs::create_dir_all(absolute.parent().expect("artifact parent"))
+                .expect("create evidence directory");
+            fs::write(&absolute, b"{}").expect("write artifact");
+            git(&dir, &["add", "-f", path]);
+        }
+        fs::create_dir_all(dir.join("evidence").join("ignored")).expect("create ignored directory");
+        fs::write(
+            dir.join("evidence").join("ignored").join("run-report.json"),
+            b"{}",
+        )
+        .expect("write ignored artifact");
+        fs::create_dir_all(dir.join("target").join("a5")).expect("create target directory");
+        fs::write(dir.join("target").join("a5").join("a5-summary.json"), b"{}")
+            .expect("write synthetic artifact under target");
+
+        let listed = files::tracked_files(&dir).expect("list policy candidates");
+        assert!(
+            listed.contains(&PathBuf::from("evidence/2026-11-28/report.json")),
+            "a force-added artifact stays visible to the policy listing"
+        );
+        assert!(
+            !listed.contains(&PathBuf::from("evidence/ignored/run-report.json")),
+            "the ignore rules keep untracked artifacts out of the listing"
+        );
+        assert!(
+            !listed.contains(&PathBuf::from("target/a5/a5-summary.json")),
+            "the target exclusion covers synthetic artifacts"
+        );
+
+        let findings = scan(&dir).expect("scan the synthetic repository");
+        let flagged: Vec<(PathBuf, FindingKind)> = findings
+            .iter()
+            .map(|finding| (finding.path.clone(), finding.kind.clone()))
+            .collect();
+        assert_eq!(
+            flagged,
+            vec![
+                (
+                    PathBuf::from("evidence/2026-11-28/report.json"),
+                    FindingKind::LocalA5Artifact("report.json".to_owned()),
+                ),
+                (
+                    PathBuf::from("evidence/Nested/EMAX-BOOT.JSON"),
+                    FindingKind::LocalA5Artifact("emax-boot.json".to_owned()),
+                ),
+                (
+                    PathBuf::from("evidence/a5-summary.json"),
+                    FindingKind::LocalA5Artifact("a5-summary.json".to_owned()),
+                ),
+                (
+                    PathBuf::from("evidence/run-report.json"),
+                    FindingKind::LocalA5Artifact("run-report.json".to_owned()),
+                ),
+            ]
+        );
     }
 
     #[test]

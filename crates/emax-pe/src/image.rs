@@ -1,5 +1,7 @@
 use std::fmt;
 
+use emax_core::TitleVa;
+
 use crate::error::PeError;
 use crate::headers::{self, DataDirectory, DirectoryIndex, Headers, Rva};
 use crate::read::{NameBudget, slice_at};
@@ -8,12 +10,255 @@ use crate::sections::{self, Section};
 /// Longest name any directory parser accepts, not counting the NUL.
 const MAX_NAME_LEN: usize = 4096;
 
+/// Longest prefix [`PePrefix::parse`] accepts. The loader reads at most this much before it reserves the image, so
+/// every header and the complete section table must fit.
+pub const MAX_PREFIX_BYTES: usize = 64 << 10;
+
+/// Largest file and, independently, largest mapped image the loader accepts.
+pub const MAX_IMAGE_BYTES: u64 = 2 << 30;
+
+/// One section's span in the mapped image, rounded out to the protection page on both ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageSpan {
+    /// The first page the section occupies.
+    pub start: Rva,
+    /// One past the last page the section occupies.
+    pub end: Rva,
+}
+
+/// The validated virtual layout of an image, shared by the bounded prefix and the complete file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageLayout {
+    /// `ImageBase`: the preferred address the section spans below are relative to.
+    pub preferred_base: TitleVa,
+    /// `SizeOfImage`: non-zero, section-aligned and no larger than [`MAX_IMAGE_BYTES`].
+    pub image_len: u32,
+    /// `SizeOfHeaders`: inside the image and covering the whole section table.
+    pub headers_len: u32,
+    pub stack_reserve: u64,
+    pub stack_commit: u64,
+    pub heap_reserve: u64,
+    pub heap_commit: u64,
+    /// Every section's page-rounded span, in section-table order. No two non-empty spans overlap.
+    pub sections: Vec<PageSpan>,
+}
+
+/// `IMAGE_OPTIONAL_HEADER64` fields named by a layout error, relative to the optional header. `SizeOfImage`,
+/// `SizeOfHeaders` and `SectionAlignment` respectively.
+const SIZE_OF_IMAGE_FROM_OPTIONAL: usize = 56;
+const SIZE_OF_HEADERS_FROM_OPTIONAL: usize = 60;
+const SECTION_ALIGNMENT_FROM_OPTIONAL: usize = 32;
+/// Section-header fields named by a layout error, relative to that header.
+const VIRTUAL_SIZE_FROM_SECTION: usize = 8;
+const VIRTUAL_ADDRESS_FROM_SECTION: usize = 12;
+/// The protection granularity: `VirtualProtect` rounds every span out to whole pages of this size.
+const PAGE_SIZE: u64 = 0x1000;
+const SECTION_HEADER_LEN: usize = 40;
+
+/// A bounded prefix of a PE32+ file: its headers and complete section table, without any section's raw data.
+///
+/// This is the parser the complete image also uses, so the validated headers and section table can be compared against
+/// the full file before it is committed.
+#[derive(Debug, Clone)]
+pub struct PePrefix {
+    headers: Headers,
+    directories: Vec<DataDirectory>,
+    sections: Vec<Section>,
+    optional_at: usize,
+    section_table: usize,
+}
+
+impl PePrefix {
+    /// Parses at most [`MAX_PREFIX_BYTES`] of a PE32+ x64 image. The headers and the whole section table must fit; raw
+    /// section data is not read and its file bounds are validated by [`PeImage::parse`].
+    pub fn parse(bytes: &[u8]) -> Result<Self, PeError> {
+        if bytes.len() as u64 > MAX_PREFIX_BYTES as u64 {
+            return Err(PeError::PrefixTooLarge {
+                size: bytes.len() as u64,
+                limit: MAX_PREFIX_BYTES,
+            });
+        }
+        Self::parse_unbounded(bytes)
+    }
+
+    /// The prefix parser without the prefix cap, so the complete parse can share it on any file the image cap allows.
+    fn parse_unbounded(bytes: &[u8]) -> Result<Self, PeError> {
+        let parsed = headers::parse(bytes)?;
+        let sections = sections::parse_table(bytes, parsed.section_table, parsed.section_count)?;
+        Ok(Self {
+            headers: parsed.headers,
+            directories: parsed.directories,
+            sections,
+            optional_at: parsed.optional_at,
+            section_table: parsed.section_table,
+        })
+    }
+
+    pub fn headers(&self) -> &Headers {
+        &self.headers
+    }
+
+    pub fn sections(&self) -> &[Section] {
+        &self.sections
+    }
+
+    /// Returns the directory at `index`, or `None` when it is not declared or is empty.
+    pub fn data_directory(&self, index: DirectoryIndex) -> Option<DataDirectory> {
+        self.directories
+            .get(index as usize)
+            .copied()
+            .filter(|directory| directory.rva.0 != 0 || directory.size != 0)
+    }
+
+    /// Validates the shared image extent and section layout.
+    pub fn layout(&self) -> Result<ImageLayout, PeError> {
+        layout_of(
+            &self.headers,
+            &self.sections,
+            self.optional_at,
+            self.section_table,
+        )
+    }
+}
+
+/// Validates and describes the virtual layout every consumer must agree on.
+fn layout_of(
+    headers: &Headers,
+    sections: &[Section],
+    optional_at: usize,
+    section_table: usize,
+) -> Result<ImageLayout, PeError> {
+    let alignment = headers.section_alignment;
+    if !alignment.is_power_of_two() || alignment < PAGE_SIZE as u32 {
+        return Err(PeError::Malformed {
+            what: "section alignment",
+            offset: optional_at + SECTION_ALIGNMENT_FROM_OPTIONAL,
+        });
+    }
+    let image_len = headers.size_of_image;
+    if image_len == 0 {
+        return Err(PeError::Malformed {
+            what: "size of image",
+            offset: optional_at + SIZE_OF_IMAGE_FROM_OPTIONAL,
+        });
+    }
+    if u64::from(image_len) > MAX_IMAGE_BYTES {
+        return Err(PeError::ImageTooLarge {
+            size: u64::from(image_len),
+            limit: MAX_IMAGE_BYTES,
+        });
+    }
+    if image_len % alignment != 0 {
+        return Err(PeError::Malformed {
+            what: "size of image alignment",
+            offset: optional_at + SIZE_OF_IMAGE_FROM_OPTIONAL,
+        });
+    }
+    let headers_len = headers.size_of_headers;
+    if headers_len > image_len {
+        return Err(PeError::Malformed {
+            what: "size of image below headers",
+            offset: optional_at + SIZE_OF_HEADERS_FROM_OPTIONAL,
+        });
+    }
+    let table_end = section_table
+        .checked_add(SECTION_HEADER_LEN * sections.len())
+        .ok_or(PeError::Malformed {
+            what: "size of headers",
+            offset: optional_at + SIZE_OF_HEADERS_FROM_OPTIONAL,
+        })?;
+    if usize::try_from(headers_len).map_or(true, |headers_len| headers_len < table_end) {
+        return Err(PeError::Malformed {
+            what: "size of headers below the section table",
+            offset: optional_at + SIZE_OF_HEADERS_FROM_OPTIONAL,
+        });
+    }
+
+    let mut spans = Vec::with_capacity(sections.len());
+    for (index, section) in sections.iter().enumerate() {
+        let header_at = section_table + SECTION_HEADER_LEN * index;
+        if section.virtual_address.0 % alignment != 0 {
+            return Err(PeError::Malformed {
+                what: "section virtual address",
+                offset: header_at + VIRTUAL_ADDRESS_FROM_SECTION,
+            });
+        }
+        let start = u64::from(section.virtual_address.0);
+        let span = u64::from(section.virtual_span());
+        let end = start.checked_add(span).ok_or(PeError::Malformed {
+            what: "section virtual span",
+            offset: header_at + VIRTUAL_SIZE_FROM_SECTION,
+        })?;
+        if end > u64::from(image_len) {
+            return Err(PeError::Malformed {
+                what: "size of image below section",
+                offset: header_at + VIRTUAL_SIZE_FROM_SECTION,
+            });
+        }
+        if span > 0 && start < u64::from(headers_len) {
+            return Err(PeError::Malformed {
+                what: "section below headers",
+                offset: header_at + VIRTUAL_ADDRESS_FROM_SECTION,
+            });
+        }
+        spans.push(PageSpan {
+            start: Rva(page_start(start)),
+            end: Rva(page_end(end)),
+        });
+    }
+
+    // Protection applies per section over whole pages, so a page shared by two sections makes the later protection
+    // win over the earlier: reject that conflict before it can invalidate an executable check. Empty spans are
+    // filtered out: a loader skips them too, so an empty section can neither own a page nor stand between two spans
+    // that do. The sweep tracks the farthest end of every span seen, so a short span nested inside a long earlier one
+    // is still caught.
+    let mut order: Vec<usize> = (0..spans.len())
+        .filter(|&index| spans[index].start < spans[index].end)
+        .collect();
+    order.sort_by_key(|&index| spans[index].start);
+    let mut farthest_end: Option<Rva> = None;
+    for &index in &order {
+        let span = spans[index];
+        if farthest_end.is_some_and(|end| end > span.start) {
+            return Err(PeError::Malformed {
+                what: "overlapping section virtual spans",
+                offset: section_table + SECTION_HEADER_LEN * index + VIRTUAL_ADDRESS_FROM_SECTION,
+            });
+        }
+        farthest_end = Some(farthest_end.map_or(span.end, |end| end.max(span.end)));
+    }
+
+    Ok(ImageLayout {
+        preferred_base: headers.preferred_base,
+        image_len,
+        headers_len,
+        stack_reserve: headers.size_of_stack_reserve,
+        stack_commit: headers.size_of_stack_commit,
+        heap_reserve: headers.size_of_heap_reserve,
+        heap_commit: headers.size_of_heap_commit,
+        sections: spans,
+    })
+}
+
+/// `address` rounded down to the page containing it.
+fn page_start(address: u64) -> u32 {
+    address as u32 & !(PAGE_SIZE as u32 - 1)
+}
+
+/// One past the last page containing a byte below `end`, rounded up.
+fn page_end(end: u64) -> u32 {
+    let page = (end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+    page as u32
+}
+
 /// A parsed PE32+ image borrowing its bytes. Parsing validates the headers, the section table and the raw-data bounds; directory contents are parsed on demand.
 pub struct PeImage<'a> {
     bytes: &'a [u8],
     headers: Headers,
     directories: Vec<DataDirectory>,
     sections: Vec<Section>,
+    optional_at: usize,
+    section_table: usize,
     /// End of the RVA range that maps to the headers: `SizeOfHeaders`, capped by the file and by the lowest section.
     header_end: u64,
 }
@@ -26,14 +271,20 @@ impl<'a> PeImage<'a> {
     /// assert!(emax_pe::PeImage::parse(bytes).is_err());
     /// ```
     pub fn parse(bytes: &'a [u8]) -> Result<Self, PeError> {
-        let parsed = headers::parse(bytes)?;
-        let sections = sections::parse_table(bytes, parsed.section_table, parsed.section_count)?;
-        let header_end = mapped_header_end(bytes.len(), parsed.headers.size_of_headers, &sections);
+        let prefix = PePrefix::parse_unbounded(bytes)?;
+        sections::validate_file_backing(bytes, &prefix.sections)?;
+        let header_end = mapped_header_end(
+            bytes.len(),
+            prefix.headers.size_of_headers,
+            &prefix.sections,
+        );
         Ok(Self {
             bytes,
-            headers: parsed.headers,
-            directories: parsed.directories,
-            sections,
+            headers: prefix.headers,
+            directories: prefix.directories,
+            sections: prefix.sections,
+            optional_at: prefix.optional_at,
+            section_table: prefix.section_table,
             header_end,
         })
     }
@@ -48,6 +299,16 @@ impl<'a> PeImage<'a> {
 
     pub fn sections(&self) -> &[Section] {
         &self.sections
+    }
+
+    /// Validates the image's extent and section layout, from the same shared check [`PePrefix::layout`] runs.
+    pub fn layout(&self) -> Result<ImageLayout, PeError> {
+        layout_of(
+            &self.headers,
+            &self.sections,
+            self.optional_at,
+            self.section_table,
+        )
     }
 
     /// Maps `[rva, rva + len)` to a file offset.
@@ -208,11 +469,13 @@ fn section_maps(section: &Section, start: u64, end: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::PeImage;
+    use super::{PageSpan, PeImage, PePrefix};
     use crate::test_builder::{
-        NT_OFFSET, PeBuilder, SECTION_TABLE_OFFSET, SIZE_OF_HEADERS_AT, header_field_spans, patch,
+        HEAP_COMMIT_AT, HEAP_RESERVE_AT, NT_OFFSET, PeBuilder, SECTION_TABLE_OFFSET,
+        SIZE_OF_HEADERS_AT, SIZE_OF_IMAGE_AT, STACK_COMMIT_AT, STACK_RESERVE_AT,
+        header_field_spans, patch,
     };
-    use crate::{DataDirectory, DirectoryIndex, PeError, Rva};
+    use crate::{DataDirectory, DirectoryIndex, MAX_IMAGE_BYTES, PeError, Rva, TitleVa};
 
     const ALL_DIRECTORIES: [DirectoryIndex; 11] = [
         DirectoryIndex::Export,
@@ -278,7 +541,7 @@ mod tests {
         let image = PeImage::parse(&bytes).expect("minimal PE32+ image parses");
 
         assert_eq!(image.headers().machine, 0x8664);
-        assert_eq!(image.headers().image_base, 0x1_4000_0000);
+        assert_eq!(image.headers().preferred_base, TitleVa::new(0x1_4000_0000));
         assert_eq!(image.headers().entry_rva, Rva(0x1000));
         let names: Vec<&str> = image.sections().iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, [".text", ".data"]);
@@ -724,6 +987,189 @@ mod tests {
                 rva: Rva(0x2040),
                 size: 0x28,
             })
+        );
+    }
+
+    #[test]
+    fn prefix_and_full_image_share_layout() {
+        let mut bytes = PeBuilder::new()
+            .image_base(0x1_4000_0000)
+            .section(".text", 0x1000, &[0xC3; 0x30], 0x40)
+            .section(".data", 0x2000, &[0x11; 0x10], 0x100)
+            .build();
+        for (at, value) in [
+            (STACK_RESERVE_AT, 0x10_0000u64),
+            (STACK_COMMIT_AT, 0x1_0000),
+            (HEAP_RESERVE_AT, 0x20_0000),
+            (HEAP_COMMIT_AT, 0x2_0000),
+        ] {
+            patch(&mut bytes, at, &value.to_le_bytes());
+        }
+        // The prefix holds the headers and the whole section table. The first section's raw data starts at file offset
+        // 0x200, past the prefix's content.
+        let prefix_len = SECTION_TABLE_OFFSET + 2 * 40;
+        let prefix =
+            PePrefix::parse(&bytes[..prefix_len]).expect("the prefix holds the header table");
+
+        let image = PeImage::parse(&bytes).expect("the complete image parses");
+        let from_prefix = prefix.layout().expect("the prefix layout validates");
+        let from_image = image.layout().expect("the complete layout validates");
+
+        assert_eq!(prefix.headers(), image.headers());
+        assert_eq!(prefix.sections(), image.sections());
+        assert_eq!(from_prefix, from_image);
+        assert_eq!(from_prefix.preferred_base, TitleVa::new(0x1_4000_0000));
+        assert_eq!(from_prefix.image_len, 0x3000);
+        assert_eq!(from_prefix.headers_len, 0x200);
+        assert_eq!(
+            (
+                from_prefix.stack_reserve,
+                from_prefix.stack_commit,
+                from_prefix.heap_reserve,
+                from_prefix.heap_commit,
+            ),
+            (0x10_0000, 0x1_0000, 0x20_0000, 0x2_0000),
+            "the optional header's stack and heap sizing is part of the shared layout"
+        );
+        assert_eq!(
+            from_prefix.sections,
+            [
+                PageSpan {
+                    start: Rva(0x1000),
+                    end: Rva(0x2000),
+                },
+                PageSpan {
+                    start: Rva(0x2000),
+                    end: Rva(0x3000),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn prefix_over_the_prefix_cap_is_rejected() {
+        let bytes = vec![0u8; super::MAX_PREFIX_BYTES + 1];
+
+        assert_eq!(
+            PePrefix::parse(&bytes).err(),
+            Some(PeError::PrefixTooLarge {
+                size: super::MAX_PREFIX_BYTES as u64 + 1,
+                limit: super::MAX_PREFIX_BYTES,
+            })
+        );
+    }
+
+    #[test]
+    fn invalid_image_extents_are_typed_errors() {
+        fn one_section() -> Vec<u8> {
+            PeBuilder::new()
+                .section(".text", 0x1000, &[0xC3; 0x10], 0x100)
+                .build()
+        }
+
+        fn layout_error(bytes: &[u8]) -> PeError {
+            PeImage::parse(bytes)
+                .expect("the fixture parses")
+                .layout()
+                .expect_err("the layout must be rejected")
+        }
+
+        let mut zero = one_section();
+        patch(&mut zero, SIZE_OF_IMAGE_AT, &0u32.to_le_bytes());
+        assert_eq!(
+            layout_error(&zero),
+            PeError::Malformed {
+                what: "size of image",
+                offset: SIZE_OF_IMAGE_AT,
+            }
+        );
+
+        let mut unaligned = one_section();
+        patch(&mut unaligned, SIZE_OF_IMAGE_AT, &0x1800u32.to_le_bytes());
+        assert_eq!(
+            layout_error(&unaligned),
+            PeError::Malformed {
+                what: "size of image alignment",
+                offset: SIZE_OF_IMAGE_AT,
+            }
+        );
+
+        let mut below_headers = one_section();
+        patch(
+            &mut below_headers,
+            SIZE_OF_HEADERS_AT,
+            &0x4000u32.to_le_bytes(),
+        );
+        assert_eq!(
+            layout_error(&below_headers),
+            PeError::Malformed {
+                what: "size of image below headers",
+                offset: SIZE_OF_HEADERS_AT,
+            }
+        );
+
+        let mut below_section = one_section();
+        patch(
+            &mut below_section,
+            SIZE_OF_IMAGE_AT,
+            &0x1000u32.to_le_bytes(),
+        );
+        assert_eq!(
+            layout_error(&below_section),
+            PeError::Malformed {
+                what: "size of image below section",
+                offset: SECTION_TABLE_OFFSET + 8,
+            }
+        );
+
+        // `.a`'s virtual size reaches into `.b`'s page even though both starts are aligned: protection of `.a` would
+        // cover `.b`'s first page.
+        let rounded_overlap = PeBuilder::new()
+            .section(".a", 0x1000, &[0x11; 0x10], 0x1800)
+            .section(".b", 0x2000, &[0x22; 0x10], 0x100)
+            .build();
+        assert_eq!(
+            layout_error(&rounded_overlap),
+            PeError::Malformed {
+                what: "overlapping section virtual spans",
+                offset: SECTION_TABLE_OFFSET + 40 + 12,
+            }
+        );
+
+        let mut over_cap = one_section();
+        let image_len = (MAX_IMAGE_BYTES + 0x1000) as u32;
+        patch(&mut over_cap, SIZE_OF_IMAGE_AT, &image_len.to_le_bytes());
+        assert_eq!(
+            layout_error(&over_cap),
+            PeError::ImageTooLarge {
+                size: u64::from(image_len),
+                limit: MAX_IMAGE_BYTES,
+            }
+        );
+    }
+
+    #[test]
+    fn empty_section_does_not_mask_overlapping_page_spans() {
+        // `.empty` shares `.b`'s start and is earlier in the table, so a stable sort by start places it between `.a`
+        // and `.b`. It must not stand between the two non-empty spans the overlap check has to compare.
+        let bytes = PeBuilder::new()
+            .section(".a", 0x1000, &[0x11; 0x10], 0x1800)
+            .section(".empty", 0x2000, &[], 0)
+            .section(".b", 0x2000, &[0x22; 0x10], 0x100)
+            .build();
+
+        let error = PeImage::parse(&bytes)
+            .expect("the fixture parses")
+            .layout()
+            .expect_err("an empty section must not hide the protected spans' overlap");
+
+        assert_eq!(
+            error,
+            PeError::Malformed {
+                what: "overlapping section virtual spans",
+                offset: SECTION_TABLE_OFFSET + 2 * 40 + 12,
+            },
+            "the error names `.b`, the later section whose protection would win"
         );
     }
 }

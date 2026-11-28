@@ -1,6 +1,8 @@
 //! DOS, NT, file and PE32+ optional headers, and the data directory table.
 //! Offsets follow the Microsoft PE format specification.
 
+use emax_core::TitleVa;
+
 use crate::error::PeError;
 use crate::read::{offset_add, slice_at, u16_at, u32_at, u64_at};
 
@@ -8,13 +10,14 @@ use crate::read::{offset_add, slice_at, u16_at, u32_at, u64_at};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Rva(pub u32);
 
-/// Header fields as stored in the file. `file_alignment`, `section_alignment` and `size_of_image` are read but not
-/// validated, so a loader must not trust them.
+/// Header fields as stored in the file. Parsing does not validate the sizing and alignment fields against each other;
+/// `PeImage::layout` does, so a loader must not trust them before that check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Headers {
     pub machine: u16,
     pub characteristics: u16,
-    pub image_base: u64,
+    /// The image's preferred base, `ImageBase`.
+    pub preferred_base: TitleVa,
     pub entry_rva: Rva,
     pub subsystem: u16,
     pub dll_characteristics: u16,
@@ -22,6 +25,10 @@ pub struct Headers {
     pub size_of_headers: u32,
     pub section_alignment: u32,
     pub file_alignment: u32,
+    pub size_of_stack_reserve: u64,
+    pub size_of_stack_commit: u64,
+    pub size_of_heap_reserve: u64,
+    pub size_of_heap_commit: u64,
     pub timestamp: u32,
 }
 
@@ -54,6 +61,8 @@ pub(crate) const MAX_DIRECTORIES: u32 = 16;
 pub(crate) struct ParsedHeaders {
     pub headers: Headers,
     pub directories: Vec<DataDirectory>,
+    /// File offset of the PE32+ optional header, for errors that name one of its fields.
+    pub optional_at: usize,
     pub section_table: usize,
     pub section_count: usize,
 }
@@ -122,7 +131,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<ParsedHeaders, PeError> {
     }
     let optional = slice_at(bytes, optional_at, optional_len, "optional header")?;
 
-    let image_base = u64_at(optional, 24, "image base")?;
+    let preferred_base = TitleVa::new(u64_at(optional, 24, "image base")?);
     let entry_rva = Rva(u32_at(optional, 16, "entry point")?);
     let section_alignment = u32_at(optional, 32, "section alignment")?;
     let file_alignment = u32_at(optional, 36, "file alignment")?;
@@ -130,6 +139,10 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<ParsedHeaders, PeError> {
     let size_of_headers = u32_at(optional, 60, "size of headers")?;
     let subsystem = u16_at(optional, 68, "subsystem")?;
     let dll_characteristics = u16_at(optional, 70, "DLL characteristics")?;
+    let size_of_stack_reserve = u64_at(optional, 72, "stack reserve")?;
+    let size_of_stack_commit = u64_at(optional, 80, "stack commit")?;
+    let size_of_heap_reserve = u64_at(optional, 88, "heap reserve")?;
+    let size_of_heap_commit = u64_at(optional, 96, "heap commit")?;
 
     // A trimmed optional header keeps only the directories it has room for. The rest are absent, not an error.
     let room = optional_len.saturating_sub(OPTIONAL_FIXED_LEN) / DIRECTORY_LEN;
@@ -154,7 +167,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<ParsedHeaders, PeError> {
         headers: Headers {
             machine,
             characteristics,
-            image_base,
+            preferred_base,
             entry_rva,
             subsystem,
             dll_characteristics,
@@ -162,9 +175,14 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<ParsedHeaders, PeError> {
             size_of_headers,
             section_alignment,
             file_alignment,
+            size_of_stack_reserve,
+            size_of_stack_commit,
+            size_of_heap_reserve,
+            size_of_heap_commit,
             timestamp,
         },
         directories,
+        optional_at,
         section_table,
         section_count: usize::from(section_count),
     })

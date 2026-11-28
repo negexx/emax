@@ -92,12 +92,11 @@ impl Recorder {
             .is_some_and(|jobs| jobs.send(request).is_ok());
         if sent {
             Recorded {
+                queue,
                 outcome: OutcomeSlot::Pending(outcome),
             }
         } else {
-            Recorded {
-                outcome: OutcomeSlot::Failed(GpuError::SpineThread(THREAD_NAME)),
-            }
+            failed(queue, GpuError::SpineThread(THREAD_NAME))
         }
     }
 
@@ -132,6 +131,7 @@ impl Drop for Recorder {
 
 /// One recording in flight: the closed list and its allocator, or the error that replaced them.
 pub struct Recorded {
+    queue: QueueKind,
     outcome: OutcomeSlot,
 }
 
@@ -140,7 +140,22 @@ enum OutcomeSlot {
     Failed(GpuError),
 }
 
+/// The `Recorded` for a request that never reached a worker. It keeps the caller's queue, so a
+/// later queue check can still name the intended queue.
+fn failed(queue: QueueKind, error: GpuError) -> Recorded {
+    Recorded {
+        queue,
+        outcome: OutcomeSlot::Failed(error),
+    }
+}
+
 impl Recorded {
+    /// The queue this recording was made for. Fixed at record time and readable without waiting
+    /// for the worker.
+    pub(crate) fn queue_kind(&self) -> QueueKind {
+        self.queue
+    }
+
     /// Waits for the job to close its list. A job that returns `Err` or panics becomes
     /// [`GpuError::Record`] with the job's own message, and its allocator goes back to its pool
     /// unused.
@@ -360,5 +375,33 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
         message.clone()
     } else {
         "the job panicked with a non-string payload".to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recorded_queue_kind() {
+        for queue in [QueueKind::Direct, QueueKind::Compute, QueueKind::Copy] {
+            let (_reply, outcome) = mpsc::channel();
+            let pending = Recorded {
+                queue,
+                outcome: OutcomeSlot::Pending(outcome),
+            };
+            assert_eq!(
+                pending.queue_kind(),
+                queue,
+                "a pending recording must report the queue it was recorded for"
+            );
+
+            let failure = failed(queue, GpuError::SpineThread(THREAD_NAME));
+            assert_eq!(
+                failure.queue_kind(),
+                queue,
+                "an already-failed recording must keep its queue, never a default kind"
+            );
+        }
     }
 }

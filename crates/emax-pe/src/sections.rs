@@ -1,4 +1,5 @@
-//! Section table: names, raw-data bounds and raw-range overlap.
+//! Section table: names and virtual spans. The complete file is also checked for raw-data bounds and raw-range overlap;
+//! a bounded prefix skips those, because they need the file's full length.
 
 use crate::error::PeError;
 use crate::headers::Rva;
@@ -24,17 +25,28 @@ impl Section {
             self.raw_size.min(self.virtual_size)
         }
     }
+
+    /// The section's span in the mapped image: `VirtualSize`, or `SizeOfRawData` when the virtual size is zero. This is
+    /// the span a loader copies, protects and validates addresses against; `ImageLayout` rounds it out to whole pages.
+    pub fn virtual_span(&self) -> u32 {
+        if self.virtual_size == 0 {
+            self.raw_size
+        } else {
+            self.virtual_size
+        }
+    }
 }
 
 const SECTION_HEADER_LEN: usize = 40;
 const NAME_LEN: usize = 8;
 
+/// Reads the section table's headers. The table must be inside `bytes`; raw-data bounds are the complete file's to
+/// validate, so a bounded prefix can carry the whole section table before any section's raw data is read.
 pub(crate) fn parse_table(
     bytes: &[u8],
     table: usize,
     count: usize,
 ) -> Result<Vec<Section>, PeError> {
-    let file_len = bytes.len() as u64;
     let mut sections = Vec::with_capacity(count);
     for index in 0..count {
         let at = index
@@ -45,26 +57,33 @@ pub(crate) fn parse_table(
                 offset: table,
             })?;
         let header = slice_at(bytes, at, SECTION_HEADER_LEN, "section header")?;
-        let section = Section {
+        sections.push(Section {
             name: decode_name(slice_at(header, 0, NAME_LEN, "section name")?),
             virtual_size: u32_at(header, 8, "section virtual size")?,
             virtual_address: Rva(u32_at(header, 12, "section virtual address")?),
             raw_size: u32_at(header, 16, "section raw size")?,
             raw_offset: u32_at(header, 20, "section raw offset")?,
             characteristics: u32_at(header, 36, "section characteristics")?,
-        };
-        // Stricter than the Windows loader, which can map a section whose raw bytes run past EOF. Rejecting it
-        // here keeps every `rva_to_offset` result inside the file.
-        if section.raw_size > 0 && raw_end(&section).is_none_or(|end| end > file_len) {
+        });
+    }
+    Ok(sections)
+}
+
+/// Checks the parts of the section table that need the complete file: each raw span must be inside `bytes`, and two raw
+/// spans must not share bytes.
+pub(crate) fn validate_file_backing(bytes: &[u8], sections: &[Section]) -> Result<(), PeError> {
+    let file_len = bytes.len() as u64;
+    for section in sections {
+        // Stricter than the Windows loader, which can map a section whose raw bytes run past EOF. Rejecting it here
+        // keeps every `rva_to_offset` result inside the file.
+        if section.raw_size > 0 && raw_end(section).is_none_or(|end| end > file_len) {
             return Err(PeError::Truncated {
                 what: "section raw data",
                 offset: section.raw_offset as usize,
             });
         }
-        sections.push(section);
     }
-    reject_raw_overlap(&sections)?;
-    Ok(sections)
+    reject_raw_overlap(sections)
 }
 
 /// Names are 8 bytes, NUL-padded. The name ends at the first NUL. Non-UTF-8 bytes become U+FFFD.
@@ -84,8 +103,8 @@ fn raw_span(section: &Section) -> Option<(u64, u64)> {
     Some((u64::from(section.raw_offset), raw_end(section)?))
 }
 
-/// Virtual-range overlap is not checked: mapping rounds `VirtualSize` up to `SectionAlignment`, so raw ranges are the
-/// only spans that must be disjoint.
+/// Virtual-range overlap is not checked here: it needs the page-rounded spans of [`crate::ImageLayout`], which the
+/// prefix can validate too. Raw file ranges are the only spans this file-length check must keep disjoint.
 fn reject_raw_overlap(sections: &[Section]) -> Result<(), PeError> {
     for (index, first) in sections.iter().enumerate() {
         let Some((first_start, first_end)) = raw_span(first) else {

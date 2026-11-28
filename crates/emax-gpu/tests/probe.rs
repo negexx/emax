@@ -573,7 +573,7 @@ fn agility_example_sdk_path_points_at_the_d3d12_subdirectory() {
             .expect("eight bytes"),
     );
     let text_rva = pointer
-        .checked_sub(image.headers().image_base)
+        .checked_sub(image.headers().preferred_base.get())
         .and_then(|rva| u32::try_from(rva).ok())
         .unwrap_or_else(|| panic!("pointer {pointer:#x} is not inside the image"));
     let text_at = image

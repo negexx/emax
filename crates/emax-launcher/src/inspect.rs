@@ -8,12 +8,11 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+pub use emax_pe::MAX_IMAGE_BYTES;
 use emax_pe::PeImage;
 
 use crate::report::{self, ImageError, ImageReport, Report, SCHEMA_VERSION};
 
-/// Largest image the walker reads; a bigger file becomes an error entry.
-pub const MAX_IMAGE_BYTES: u64 = 2 << 30;
 const MAX_DEPTH: usize = 64;
 const OVERSIZE_MESSAGE: &str = "file larger than 2 GiB";
 

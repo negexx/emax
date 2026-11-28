@@ -164,7 +164,7 @@ pub fn describe(path: String, image: &PeImage<'_>) -> ImageOk {
     ImageOk {
         path,
         machine: format!("{:#06x}", headers.machine),
-        image_base: format!("{:#018x}", headers.image_base),
+        image_base: format!("{:#018x}", headers.preferred_base.get()),
         entry_rva: hex_rva(headers.entry_rva),
         subsystem: format!("{:#06x}", headers.subsystem),
         sections: image.sections().iter().map(section_report).collect(),

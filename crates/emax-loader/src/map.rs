@@ -1,13 +1,14 @@
 //! Mapping a parsed PE image into this process: reserve, commit, copy, relocate, protect.
 //!
-//! `map` leaves every section writable because import binding writes the import address tables afterwards;
-//! `protect_sections` sets the per-section protections once binding has finished. A failed `map` releases the range it
-//! reserved, so no error path leaks one; a successful mapping is never released, because the host's process ends with
-//! the title and a mapping that outlives its `MappedImage` is the point.
+//! A reservation is owned by [`ReservedImage`] until the full image has been validated and committed, so a failed
+//! setup releases the range. The commit leaves every section writable because import binding writes the import address
+//! tables afterwards; the loader's staged preparation sets the per-section protections once binding has finished. A
+//! successful mapping is never released in production, because the host's process ends with the title; a stage that
+//! fails after the commit releases it explicitly.
 
 use std::ffi::c_void;
 
-use emax_pe::{PeError, PeImage, Relocation};
+use emax_pe::{ImageLayout, PeError, PeImage, Relocation, TitleVa};
 
 use windows::Win32::Foundation::GetLastError;
 use windows::Win32::System::Memory::{
@@ -33,103 +34,207 @@ const ALLOCATION_GRANULARITY: u64 = 0x1_0000;
 /// The kernel half of the address space starts here; no image may be mapped at or above it.
 const USER_SPACE_END: u128 = 0x8000_0000_0000;
 
-/// An image in this process's address space.
-#[derive(Debug)]
-pub struct MappedImage {
-    /// Where the image actually is.
-    pub base: u64,
-    /// The base the image was linked for (`Headers::image_base`).
-    pub preferred_base: u64,
-    /// `SizeOfImage`: the span that was reserved and committed.
-    pub size: usize,
-    /// True when `base != preferred_base`, so base relocations have been applied.
-    pub relocated: bool,
+/// Where the loader may place the image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BasePolicy {
+    /// Use the preferred base when it is available; move the image when its relocations allow it.
+    AllowRelocate,
+    /// Refuse the launch unless the image can be placed at its preferred base.
+    RequirePreferred,
+    /// Place the image somewhere other than its preferred base, holding the preferred range during the choice.
+    ForceRelocate,
 }
 
-/// Reserves, commits and fills the image, then applies its base relocations.
-///
-/// The preferred-base reservation is the first OS call this function makes, so nothing allocated inside `map` before
-/// it can take the image's preferred range. It is not the first allocation in [`crate::run::boot`], which reads and
-/// parses the file before it calls `map`; `boot`'s documentation records that A1 limitation and A5's fix. An image
-/// with no `DIR64` relocations cannot move: when its preferred base is unavailable (taken, unaligned, or in the kernel
-/// half) that is [`LoaderError::PreferredBaseUnavailable`], never a mapping that silently skips relocation.
-///
-/// `force_relocate` means "map somewhere other than the preferred base": the preferred attempt is skipped and, while
-/// the alternative is chosen, the preferred range is held, so the image cannot land back on it. `relocated` is then
-/// guaranteed true.
-///
-/// Every section stays writable for the import binding that follows; call [`MappedImage::protect_sections`] after it.
-pub fn map(pe: &PeImage<'_>, force_relocate: bool) -> Result<MappedImage, LoaderError> {
-    let preferred = pe.headers().image_base;
-    let size = pe.headers().size_of_image;
-    let usable = preferred_is_usable(preferred, size);
+/// An image in this process's address space. Its fields are read-only: the mapping is created, filled and protected
+/// only by the loader's staged preparation, and nothing outside the crate can mutate or fabricate one.
+#[derive(Debug)]
+pub struct MappedImage {
+    base: TitleVa,
+    preferred_base: TitleVa,
+    size: usize,
+    relocated: bool,
+}
 
-    // With `force_relocate`, hold the preferred range across the free-range allocation: released before the commit,
-    // so nothing but the base choice depends on it.
-    let held = if force_relocate && usable {
-        Reservation::reserve(Some(preferred), size)
-    } else {
-        None
-    };
-
-    let at_preferred = if !force_relocate && usable {
-        Reservation::reserve(Some(preferred), size)
-    } else {
-        None
-    };
-
-    // Parsing allocates, so it comes after the preferred-base attempt: an allocation made before it could take the
-    // range. Once the reservation has succeeded the range is ours, and once it has failed the image is moving anyway.
-    // A parse error drops whichever reservation was taken, so a failed `map` releases everything it reserved.
-    let entries = pe.relocation_entries().map_err(LoaderError::Parse)?;
-
-    let reserved = match at_preferred {
-        Some(reserved) => reserved,
-        None => {
-            if !entries.iter().any(|entry| entry.kind != KIND_ABSOLUTE) {
-                return Err(LoaderError::PreferredBaseUnavailable { base: preferred });
-            }
-            Reservation::reserve(None, size).ok_or_else(|| LoaderError::Reserve {
-                base: 0,
-                size,
-                code: last_error(),
-            })?
-        }
-    };
-    drop(held);
-    let base = reserved.base();
-
-    // SAFETY: `reserved` is the region reserved above; committing all of it read-write is what lets the headers and
-    // sections be copied in. A null return is the failure case; `reserved` is released on return.
-    let committed = unsafe {
-        VirtualAlloc(
-            Some(base as usize as *const _),
-            size as usize,
-            MEM_COMMIT,
-            PAGE_READWRITE,
-        )
-    };
-    if committed.is_null() {
-        return Err(LoaderError::Reserve {
-            base,
-            size,
-            code: last_error(),
-        });
+impl MappedImage {
+    /// Where the image actually is.
+    pub fn base(&self) -> TitleVa {
+        self.base
     }
 
-    // SAFETY: the whole `size` span is committed read-write and owned by this call; nothing else references it.
-    let image = unsafe { std::slice::from_raw_parts_mut(committed.cast::<u8>(), size as usize) };
-    copy_image(pe, image)?;
-    apply_relocations(image, &entries, base.wrapping_sub(preferred) as i64)?;
+    /// The base the image was linked for (`Headers::preferred_base`).
+    pub fn preferred_base(&self) -> TitleVa {
+        self.preferred_base
+    }
 
-    // The mapping is the image now: it outlives this call.
-    reserved.disarm();
-    Ok(MappedImage {
-        base,
-        preferred_base: preferred,
-        size: size as usize,
-        relocated: base != preferred,
-    })
+    /// `SizeOfImage`: the span that was reserved and committed.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// True when the image was placed somewhere other than its preferred base, so base relocations were applied.
+    pub fn relocated(&self) -> bool {
+        self.relocated
+    }
+
+    /// Releases a committed mapping that failed preparation after the commit. Never called for an image that may have
+    /// received title callbacks.
+    pub(crate) fn release(self) {
+        // SAFETY: `self.base` is the base of a committed allocation this value owns and has not released; MEM_RELEASE
+        // takes the base of the reservation and a size of 0.
+        let _ = unsafe { VirtualFree(self.base.get() as usize as *mut c_void, 0, MEM_RELEASE) };
+    }
+}
+
+/// A range reserved for the image, owned until the image is committed or preparation fails.
+///
+/// Reservation is deliberately separate from commit: `boot` reserves here, before it reads the rest of the file, then
+/// validates the full image and only then commits. Dropping an uncommitted or committed-but-unfinished range releases
+/// it, so every setup error returns the address space.
+pub(crate) struct ReservedImage {
+    reservation: Reservation,
+    base: TitleVa,
+    preferred: TitleVa,
+    size: u32,
+}
+
+impl ReservedImage {
+    /// Reserves the image's range under `policy`. No allocation larger than the fixed prefix happens before this.
+    pub(crate) fn reserve(layout: &ImageLayout, policy: BasePolicy) -> Result<Self, LoaderError> {
+        let preferred = layout.preferred_base;
+        let size = layout.image_len;
+        let usable = preferred_is_usable(preferred.get(), size);
+        let reservation = match policy {
+            BasePolicy::RequirePreferred => {
+                if !usable {
+                    return Err(LoaderError::PreferredBaseUnavailable {
+                        base: preferred.get(),
+                    });
+                }
+                Reservation::reserve(Some(preferred.get()), size).ok_or(
+                    LoaderError::PreferredBaseUnavailable {
+                        base: preferred.get(),
+                    },
+                )?
+            }
+            BasePolicy::AllowRelocate => {
+                let at_preferred = usable
+                    .then(|| Reservation::reserve(Some(preferred.get()), size))
+                    .flatten();
+                match at_preferred {
+                    Some(reserved) => reserved,
+                    None => {
+                        Reservation::reserve(None, size).ok_or_else(|| LoaderError::Reserve {
+                            base: 0,
+                            size,
+                            code: last_error(),
+                        })?
+                    }
+                }
+            }
+            BasePolicy::ForceRelocate => {
+                let held = if usable {
+                    Reservation::reserve(Some(preferred.get()), size)
+                } else {
+                    None
+                };
+                let reserved =
+                    Reservation::reserve(None, size).ok_or_else(|| LoaderError::Reserve {
+                        base: 0,
+                        size,
+                        code: last_error(),
+                    })?;
+                // Released before the commit, so only the base choice depended on the held range.
+                drop(held);
+                reserved
+            }
+        };
+        let base = TitleVa::new(reservation.base());
+        Ok(Self {
+            reservation,
+            base,
+            preferred,
+            size,
+        })
+    }
+
+    /// Commits, fills and relocates the image. Every error before the mapping is disarmed releases the range.
+    pub(crate) fn commit(self, pe: &PeImage<'_>) -> Result<MappedImage, LoaderError> {
+        let entries = pe.relocation_entries().map_err(LoaderError::Parse)?;
+        let relocated = self.base != self.preferred;
+        if relocated && !entries.iter().any(|entry| entry.kind != KIND_ABSOLUTE) {
+            return Err(LoaderError::PreferredBaseUnavailable {
+                base: self.preferred.get(),
+            });
+        }
+        let Self {
+            reservation,
+            base,
+            preferred,
+            size,
+        } = self;
+        let base_value = base.get();
+
+        // SAFETY: `reservation` is the region reserved above; committing all of it read-write is what lets the headers
+        // and sections be copied in. A null return is the failure case; `reservation` is released on return.
+        let committed = unsafe {
+            VirtualAlloc(
+                Some(base_value as usize as *const _),
+                size as usize,
+                MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        if committed.is_null() {
+            return Err(LoaderError::Reserve {
+                base: base_value,
+                size,
+                code: last_error(),
+            });
+        }
+
+        // SAFETY: the whole `size` span is committed read-write and owned by this call; nothing else references it.
+        let image =
+            unsafe { std::slice::from_raw_parts_mut(committed.cast::<u8>(), size as usize) };
+        copy_image(pe, image)?;
+        apply_relocations(
+            image,
+            &entries,
+            base_value.wrapping_sub(preferred.get()) as i64,
+        )?;
+
+        // The mapping is the image now: it outlives this call, and the stages above own the transition to protected.
+        reservation.disarm();
+        Ok(MappedImage {
+            base,
+            preferred_base: preferred,
+            size: size as usize,
+            relocated,
+        })
+    }
+}
+
+/// The mapping entry point for the loader's colocated tests. Production reaches the mapping only through `boot`.
+///
+/// It deliberately skips `PeImage::layout`: these tests exercise mapping, binding and TLS against fixtures that are
+/// hostile by construction, and `boot` is what refuses a hostile layout.
+#[cfg(test)]
+pub(crate) fn map(pe: &PeImage<'_>, force_relocate: bool) -> Result<MappedImage, LoaderError> {
+    let layout = ImageLayout {
+        preferred_base: pe.headers().preferred_base,
+        image_len: pe.headers().size_of_image,
+        headers_len: pe.headers().size_of_headers,
+        stack_reserve: pe.headers().size_of_stack_reserve,
+        stack_commit: pe.headers().size_of_stack_commit,
+        heap_reserve: pe.headers().size_of_heap_reserve,
+        heap_commit: pe.headers().size_of_heap_commit,
+        sections: Vec::new(),
+    };
+    let policy = if force_relocate {
+        BasePolicy::ForceRelocate
+    } else {
+        BasePolicy::AllowRelocate
+    };
+    ReservedImage::reserve(&layout, policy)?.commit(pe)
 }
 
 /// Applies base relocations to a mapped image: every `DIR64` entry at `rva` becomes `value + delta`, and `ABSOLUTE`
@@ -178,8 +283,8 @@ pub fn apply_relocations(
 impl MappedImage {
     /// Sets each section's protection from its characteristics (`R`, `RW`, `RX`, `RWX`), covering the section's
     /// virtual span so its zero-filled tail is protected like its file bytes. Called after binding, once nothing
-    /// writes the image any more.
-    pub fn protect_sections(&self, pe: &PeImage<'_>) -> Result<(), LoaderError> {
+    /// writes the image any more; only the loader's staged preparation may call it.
+    pub(crate) fn protect_sections(&self, pe: &PeImage<'_>) -> Result<(), LoaderError> {
         for section in pe.sections() {
             let length = protection_length(section.virtual_size, section.raw_size) as usize;
             if length == 0 {
@@ -190,7 +295,7 @@ impl MappedImage {
             if offset.checked_add(length).is_none_or(|end| end > self.size) {
                 return Err(LoaderError::Parse(PeError::RvaOutOfBounds { rva }));
             }
-            let address = self.base + u64::from(rva);
+            let address = self.base.get() + u64::from(rva);
             let mut previous = PAGE_PROTECTION_FLAGS(0);
             // SAFETY: `[address, address + length)` lies inside the mapping, whose whole span is committed;
             // `previous` is a valid out slot.
@@ -221,8 +326,8 @@ fn preferred_is_usable(base: u64, size: u32) -> bool {
         && u128::from(base) + u128::from(size) <= USER_SPACE_END
 }
 
-/// A reserved range that is released when dropped unless it is armed into a mapping. Every reservation `map` makes
-/// goes through it, so no `?` or early return can leak one.
+/// A reserved range that is released when dropped unless it is armed into a mapping. Every reservation
+/// [`ReservedImage`] makes goes through it, so no `?` or early return can leak one.
 struct Reservation(*mut c_void);
 
 impl Reservation {
@@ -363,7 +468,9 @@ mod tests {
     fn mapped_bytes(mapped: &MappedImage) -> &[u8] {
         // SAFETY: `base` is the start of `size` committed bytes that are never released; the returned borrow is tied
         // to `mapped`, and the tests that read a section's bytes do not call `protect_sections` first.
-        unsafe { std::slice::from_raw_parts(mapped.base as usize as *const u8, mapped.size) }
+        unsafe {
+            std::slice::from_raw_parts(mapped.base().get() as usize as *const u8, mapped.size())
+        }
     }
 
     #[test]
@@ -674,9 +781,12 @@ mod tests {
 
         let mapped = map(&pe, true).expect("the image maps elsewhere");
 
-        assert!(mapped.relocated, "force_relocate means the preferred base");
-        assert_ne!(mapped.base, image_base);
-        let delta = mapped.base as i128 - image_base as i128;
+        assert!(
+            mapped.relocated(),
+            "force_relocate means the preferred base"
+        );
+        assert_ne!(mapped.base().get(), image_base);
+        let delta = mapped.base().get() as i128 - image_base as i128;
         assert_eq!(
             u64_at(mapped_bytes(&mapped), 0x1008) as i128,
             image_base as i128 + 0x30 + delta,
@@ -776,22 +886,22 @@ mod tests {
 
         let mapped = map(&pe, false).expect("the test title maps at its preferred base");
 
-        assert!(!mapped.relocated, "the preferred base was free");
-        assert_eq!(mapped.base, mapped.preferred_base);
-        assert_eq!(mapped.base, pe.headers().image_base);
-        assert_eq!(mapped.size, pe.headers().size_of_image as usize);
+        assert!(!mapped.relocated(), "the preferred base was free");
+        assert_eq!(mapped.base(), mapped.preferred_base());
+        assert_eq!(mapped.base(), pe.headers().preferred_base);
+        assert_eq!(mapped.size(), pe.headers().size_of_image as usize);
         assert_file_bytes_are_mapped(&mapped, &pe);
 
         mapped
             .protect_sections(&pe)
             .expect("the section protections are set");
         assert_eq!(
-            protection_at(mapped.base + 0x1000),
+            protection_at(mapped.base().get() + 0x1000),
             PAGE_EXECUTE_READ,
             ".text is executable and read-only"
         );
         assert_eq!(
-            protection_at(mapped.base + 0x2000),
+            protection_at(mapped.base().get() + 0x2000),
             PAGE_READONLY,
             ".rdata is read-only"
         );
@@ -807,11 +917,11 @@ mod tests {
 
         // `map` reports a different base by construction, not by ASLR luck: with the preferred range held during the
         // free-range allocation, the image cannot land back on it.
-        assert!(mapped.relocated, "force_relocate maps elsewhere");
-        assert_ne!(mapped.base, mapped.preferred_base);
-        assert_eq!(mapped.base % ALLOCATION_GRANULARITY, 0);
+        assert!(mapped.relocated(), "force_relocate maps elsewhere");
+        assert_ne!(mapped.base(), mapped.preferred_base());
+        assert_eq!(mapped.base().get() % ALLOCATION_GRANULARITY, 0);
         assert_file_bytes_are_mapped(&mapped, &pe);
-        let delta = mapped.base as i128 - mapped.preferred_base as i128;
+        let delta = mapped.base().get() as i128 - mapped.preferred_base().get() as i128;
         for entry in pe
             .relocation_entries()
             .expect("relocations parse")

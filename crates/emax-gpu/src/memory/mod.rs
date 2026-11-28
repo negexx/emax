@@ -18,4 +18,8 @@ pub use window::{MAX_WINDOW_BYTES, MAX_WINDOWS, Ticket, WindowId, WindowPolicy, 
 
 #[cfg(feature = "test-memory")]
 #[doc(hidden)]
+pub use window::{GpuObject, ObjectChange, ReleaseObserver};
+
+#[cfg(feature = "test-memory")]
+#[doc(hidden)]
 pub use test_memory::{Event, TestTitleMemory};

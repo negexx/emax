@@ -450,8 +450,8 @@ mod tests {
             "the callback array must be a single null so Windows calls nothing"
         );
         assert_eq!(
-            tls.index_va,
-            image.headers().image_base + u64::from(INDEX_SLOT_RVA),
+            tls.index_va.get(),
+            image.headers().preferred_base.get() + u64::from(INDEX_SLOT_RVA),
             "the directory names the slot at the RVA `install` reads"
         );
         let template = image
