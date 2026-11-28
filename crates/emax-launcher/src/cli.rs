@@ -1,5 +1,6 @@
-//! Command-line front end: `emax-launcher inspect <title-dir> [--out <path>]` and
-//! `emax-launcher run <title-dir> [--exe <file>] [--out <path>] [--require-preferred] [--timeout <seconds>] [--relocate] [-- <title args...>]`.
+//! Command-line front end: `emax-launcher inspect <title-dir> [--out <path>]`,
+//! `emax-launcher run <title-dir> [--exe <file>] [--out <path>] [--require-preferred] [--timeout <seconds>] [--relocate] [-- <title args...>]`
+//! and `emax-launcher summarize <run-report.json> [--out <path>]`.
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -14,11 +15,14 @@ use serde::Serialize;
 
 use crate::inspect::{self, InspectError};
 use crate::run::{self, DEFAULT_TIMEOUT, RunError, RunReport};
+use crate::summary::{self, SummaryError};
 
 const USAGE: &str = "usage: emax-launcher inspect <title-dir> [--out <path>]\n       \
-emax-launcher run <title-dir> [--exe <file>] [--out <path>] [--require-preferred] [--timeout <seconds>] [--relocate] [-- <title args...>]";
+emax-launcher run <title-dir> [--exe <file>] [--out <path>] [--require-preferred] [--timeout <seconds>] [--relocate] [-- <title args...>]\n       \
+emax-launcher summarize <run-report.json> [--out <path>]";
 const DEFAULT_INSPECT_OUT: &str = "report.json";
 const DEFAULT_RUN_OUT: &str = "run-report.json";
+const DEFAULT_SUMMARY_OUT: &str = "a5-summary.json";
 /// The cap on a persisted run report: the same 64 MiB the summarizer reads.
 pub const RUN_REPORT_LIMIT: u64 = 64 * 1024 * 1024;
 
@@ -27,6 +31,7 @@ pub enum CliError {
     Usage(String),
     Inspect(InspectError),
     Run(RunError),
+    Summarize(SummaryError),
     Write {
         path: PathBuf,
         source: std::io::Error,
@@ -45,6 +50,7 @@ impl CliError {
             Self::Usage(_) => 2,
             Self::Inspect(_)
             | Self::Run(_)
+            | Self::Summarize(_)
             | Self::Write { .. }
             | Self::Stdout(_)
             | Self::Serialize(_) => 1,
@@ -58,6 +64,7 @@ impl fmt::Display for CliError {
             Self::Usage(message) => f.write_str(message),
             Self::Inspect(err) => write!(f, "{err}"),
             Self::Run(err) => write!(f, "{err}"),
+            Self::Summarize(err) => write!(f, "{err}"),
             Self::Write { path, source } => write!(f, "cannot write {}: {source}", path.display()),
             Self::Stdout(source) => write!(f, "cannot write output: {source}"),
             Self::Serialize(err) => write!(f, "cannot serialise report: {err}"),
@@ -71,6 +78,7 @@ impl std::error::Error for CliError {
             Self::Usage(_) => None,
             Self::Inspect(err) => Some(err),
             Self::Run(err) => Some(err),
+            Self::Summarize(err) => Some(err),
             Self::Write { source, .. } | Self::Stdout(source) => Some(source),
             Self::Serialize(err) => Some(err),
         }
@@ -121,6 +129,83 @@ pub fn run_with<W: Write, E: Write>(
             stdout,
             stderr,
         ),
+        Command::Summarize(SummarizeArgs { input, out }) => {
+            summarize_report(&input, out.as_deref(), stdout).map(|()| 0)
+        }
+    }
+}
+
+/// Reads one persisted run report and writes its bounded, sanitized summary.
+fn summarize_report<W: Write>(
+    input: &Path,
+    out: Option<&Path>,
+    stdout: &mut W,
+) -> Result<(), CliError> {
+    let out = out.map_or_else(|| default_summary_out(input), Path::to_path_buf);
+    // The alias check runs before the report is read or anything is written, so a summary can never replace the
+    // evidence it summarizes.
+    check_summary_alias(input, &out)?;
+    let file =
+        fs::File::open(input).map_err(|source| CliError::Summarize(SummaryError::Read(source)))?;
+    let summary = summary::summarize(file).map_err(CliError::Summarize)?;
+    summary::write_summary(&out, &summary).map_err(CliError::Summarize)?;
+    writeln!(stdout, "{}", summary.line()).map_err(CliError::Stdout)?;
+    Ok(())
+}
+
+/// The default summary path: `a5-summary.json` beside the input report, never in the working directory.
+fn default_summary_out(input: &Path) -> PathBuf {
+    let parent = match input.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    parent.join(DEFAULT_SUMMARY_OUT)
+}
+
+/// Refuses an output path that is the input report. Both sides are canonicalised — symlinks and `..` resolved — and
+/// the comparison is case-insensitive on Windows, where the file system is.
+fn check_summary_alias(input: &Path, out: &Path) -> Result<(), CliError> {
+    let input = fs::canonicalize(input)
+        .map_err(|source| CliError::Summarize(SummaryError::Read(source)))?;
+    let out = canonical_allow_missing(out).map_err(|source| {
+        CliError::Summarize(SummaryError::Output {
+            path: out.to_path_buf(),
+            source,
+        })
+    })?;
+    if same_path(&input, &out) {
+        return Err(CliError::Usage(format!(
+            "refusing to overwrite the input report: {}",
+            out.display()
+        )));
+    }
+    Ok(())
+}
+
+/// `path` canonicalised even when it does not exist yet: the parent is resolved and the missing final name appended.
+fn canonical_allow_missing(path: &Path) -> std::io::Result<PathBuf> {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return Ok(canonical);
+    }
+    let absolute = std::path::absolute(path)?;
+    let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) else {
+        return Ok(absolute);
+    };
+    Ok(fs::canonicalize(parent)?.join(name))
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        false
     }
 }
 
@@ -217,7 +302,7 @@ fn finish_run_with_budget<W: Write, E: Write>(
 }
 
 /// Writes `value` as pretty JSON with a trailing newline, so the file ends where a reader expects.
-fn write_json<T: serde::Serialize>(out: &Path, value: &T) -> Result<(), CliError> {
+pub(crate) fn write_json<T: serde::Serialize>(out: &Path, value: &T) -> Result<(), CliError> {
     let mut json = serde_json::to_string_pretty(value).map_err(CliError::Serialize)?;
     json.push('\n');
     fs::write(out, json).map_err(|source| CliError::Write {
@@ -422,6 +507,7 @@ enum Command {
     Help,
     Inspect(InspectArgs),
     Run(RunArgs),
+    Summarize(SummarizeArgs),
 }
 
 #[derive(Debug)]
@@ -440,6 +526,12 @@ struct RunArgs {
     title_args: Vec<OsString>,
 }
 
+#[derive(Debug)]
+struct SummarizeArgs {
+    input: PathBuf,
+    out: Option<PathBuf>,
+}
+
 fn parse_args(args: &[OsString]) -> Result<Command, CliError> {
     let usage = || CliError::Usage(USAGE.to_string());
     let first = args.first().map(OsString::as_os_str);
@@ -449,6 +541,7 @@ fn parse_args(args: &[OsString]) -> Result<Command, CliError> {
     match first {
         Some(command) if command == OsStr::new("inspect") => parse_inspect(&args[1..]),
         Some(command) if command == OsStr::new("run") => parse_run(&args[1..]),
+        Some(command) if command == OsStr::new("summarize") => parse_summarize(&args[1..]),
         _ => Err(usage()),
     }
 }
@@ -568,6 +661,42 @@ fn parse_run(args: &[OsString]) -> Result<Command, CliError> {
         base_policy,
         timeout,
         title_args,
+    }))
+}
+
+fn parse_summarize(args: &[OsString]) -> Result<Command, CliError> {
+    let usage = || CliError::Usage(USAGE.to_string());
+    let mut input = None;
+    let mut out = None;
+    let mut positional_only = false;
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if !positional_only {
+            if arg == "--" {
+                positional_only = true;
+                continue;
+            }
+            if arg == "-h" || arg == "--help" {
+                return Ok(Command::Help);
+            }
+            if arg == "--out" {
+                let value = rest.next().ok_or_else(usage)?;
+                if out.replace(PathBuf::from(value)).is_some() {
+                    return Err(usage());
+                }
+                continue;
+            }
+            if arg.to_string_lossy().starts_with('-') {
+                return Err(usage());
+            }
+        }
+        if input.replace(PathBuf::from(arg)).is_some() {
+            return Err(usage());
+        }
+    }
+    Ok(Command::Summarize(SummarizeArgs {
+        input: input.ok_or_else(usage)?,
+        out,
     }))
 }
 
@@ -1005,6 +1134,21 @@ mod tests {
 
         assert!(matches!(err, CliError::Usage(_)));
         assert_eq!(err.exit_code(), 2);
+    }
+
+    #[test]
+    fn summarize_help_and_usage_name_the_summarize_command() {
+        assert!(
+            USAGE.contains("emax-launcher summarize <run-report.json> [--out <path>]"),
+            "{USAGE}"
+        );
+        let owned = [OsString::from("summarize"), OsString::from("--help")];
+        let mut stdout = Vec::new();
+
+        let code = run(&owned, &mut stdout).expect("summarize help succeeds");
+
+        assert_eq!(code, 0);
+        assert!(String::from_utf8_lossy(&stdout).starts_with("usage: emax-launcher inspect"));
     }
 
     #[test]
