@@ -14,11 +14,13 @@ mod store;
 mod test_support;
 #[allow(dead_code)] // Consumed by the session, resolver, writer and directory tasks.
 mod winfs;
+mod write;
 
 pub use error::{BackingFault, BaseIdentity, OverlayError, PathFault};
 pub use path::OverlayPath;
 pub use resolve::OverlayFile;
 pub use store::Overlay;
+pub use write::{WriteAccess, WriteDisposition};
 
 /// What a visible entry is: a regular file or a directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
