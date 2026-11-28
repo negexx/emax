@@ -24,6 +24,7 @@ use windows::Win32::Storage::FileSystem::{
 use windows::core::{Error as WindowsError, PCWSTR};
 
 use crate::overlay::error::{BackingFault, OverlayError};
+use crate::overlay::lease::LeaseTable;
 use crate::overlay::path::ordinal_eq;
 use crate::overlay::winfs::{CheckedRoots, RootIdentity};
 
@@ -145,6 +146,7 @@ pub(crate) struct Session {
     data: PathBuf,
     whiteouts: PathBuf,
     staging: PathBuf,
+    leases: Arc<LeaseTable>,
 }
 
 impl Session {
@@ -158,6 +160,7 @@ impl Session {
             data,
             whiteouts,
             staging,
+            leases: LeaseTable::new(),
         }
     }
 }
@@ -182,6 +185,11 @@ impl Session {
     /// Where copy-up and publication work in progress lives.
     pub(crate) fn staging(&self) -> &Path {
         &self.staging
+    }
+
+    /// The logical path leases shared with every handle opened from this session.
+    pub(crate) fn leases(&self) -> &Arc<LeaseTable> {
+        &self.leases
     }
 }
 
