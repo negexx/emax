@@ -6,9 +6,10 @@
 #![allow(dead_code)] // Later overlay tasks reuse these helpers.
 
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Debug;
 use std::fs;
+use std::io::Write;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -241,4 +242,17 @@ fn fixture<T, E: Debug>(result: Result<T, E>, what: &str) -> T {
         Ok(value) => value,
         Err(error) => panic!("{what}: {error:?}"),
     }
+}
+
+/// Stops the process when the test-only crash phase names `phase`.
+///
+/// R9: this is a fixture, not a production switch. It exists only in a test build and is never read by a release
+/// build. The marker line is flushed before the abort so the parent can prove the child reached the intended boundary
+/// rather than failing its test normally.
+pub(crate) fn crash_point(phase: &str) {
+    if env::var_os("EMAX_TEST_A3_CRASH_PHASE").as_deref() != Some(OsStr::new(phase)) {
+        return;
+    }
+    let _ = writeln!(std::io::stderr(), "EMAX_A3_CRASH_POINT={phase}");
+    std::process::abort();
 }

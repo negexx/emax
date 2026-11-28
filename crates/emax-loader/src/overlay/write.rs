@@ -263,6 +263,7 @@ fn stream_base(
         let read = read as u64;
         streamed += read;
         note_streamed(read);
+        crash_point("staged_copy");
         if let Some(error) = injected_failure(streamed, staged_path) {
             return Err(error);
         }
@@ -557,6 +558,25 @@ mod seams {
 
 #[cfg(test)]
 use seams::{injected_failure, note_copy_up, note_streamed, stall_after_chunk};
+
+#[cfg(test)]
+use crate::overlay::test_support::crash_point;
+
+/// The deterministic copy-up counters, visible to the overlay recovery tests only.
+#[cfg(test)]
+pub(crate) fn copy_up_stats() -> (u64, u64) {
+    seams::stats()
+}
+
+/// Resets the deterministic copy-up counters between measured operations.
+#[cfg(test)]
+pub(crate) fn reset_copy_up_stats() {
+    seams::reset();
+}
+
+#[cfg(not(test))]
+#[inline]
+fn crash_point(_phase: &str) {}
 
 #[cfg(not(test))]
 #[inline]

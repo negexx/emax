@@ -23,6 +23,7 @@ use crate::overlay::path::OverlayPath;
 use crate::overlay::resolve::{
     ResolvedEntry, is_absence, lookup, resolve, resolve_base, whiteout_marker,
 };
+use crate::overlay::store::scan_probe::{self, ScanArea};
 use crate::overlay::store::{Overlay, Session};
 use crate::overlay::winfs::{EntryAccess, open_checked};
 
@@ -63,6 +64,7 @@ impl Overlay {
                 validate_overlay_file(session, path)?;
                 if resolve_base(session, path)? == Some(EntryKind::File) {
                     publish_whiteout(session, path)?;
+                    crash_point("after_shadow_whiteout");
                     let data_file = session.data().join(path.as_relative_path());
                     if let Some(error) = injected_removal_failure(&data_file) {
                         return Err(error);
@@ -168,7 +170,7 @@ impl Overlay {
 
         let relative = path.as_relative_path();
         let mut merged: BTreeMap<String, DirectoryEntry> = BTreeMap::new();
-        for name in immediate_names(session.data(), relative)? {
+        for name in immediate_names(session.data(), relative, ScanArea::Data)? {
             let child = child_path(path, &name)?;
             if let Some(kind) = lookup(session.data(), child.as_relative_path(), &child)? {
                 merged
@@ -179,7 +181,7 @@ impl Overlay {
                     });
             }
         }
-        for name in immediate_names(session.roots().base(), relative)? {
+        for name in immediate_names(session.roots().base(), relative, ScanArea::Base)? {
             let child = child_path(path, &name)?;
             let identity = child.identity().to_owned();
             if merged.contains_key(&identity) {
@@ -237,8 +239,10 @@ fn publish_whiteout(session: &Session, path: &OverlayPath) -> Result<(), Overlay
     materialize_parents(session.whiteouts(), path, "create a whiteout directory")?;
     let staged = create_staged(session)?;
     let guard = StagedFile::new(staged);
+    crash_point("before_whiteout");
     publish_staged(guard.path(), &marker)?;
     guard.disarm();
+    crash_point("after_whiteout");
     Ok(())
 }
 
@@ -353,7 +357,11 @@ impl Drop for StagedFile {
 /// The layer directory is opened through the checked namespace first, so a reparse point at the path is a typed error
 /// instead of a junction `read_dir` would follow. This matters for the base layer when a visible overlay directory
 /// shadows it: resolution checks only the winning layer.
-fn immediate_names(root: &Path, relative: &Path) -> Result<Vec<OsString>, OverlayError> {
+fn immediate_names(
+    root: &Path,
+    relative: &Path,
+    area: ScanArea,
+) -> Result<Vec<OsString>, OverlayError> {
     let entry = match open_checked(root, relative, EntryAccess::Read) {
         Ok(entry) => entry,
         Err(error) if is_absence(&error) => return Ok(Vec::new()),
@@ -365,7 +373,7 @@ fn immediate_names(root: &Path, relative: &Path) -> Result<Vec<OsString>, Overla
     drop(entry);
 
     let directory = root.join(relative);
-    match fs::read_dir(&directory) {
+    match scan_probe::read_dir(&directory, area) {
         Ok(entries) => {
             let mut names = Vec::new();
             for entry in entries {
@@ -495,6 +503,13 @@ mod seams {
 #[cfg(test)]
 use seams::injected_removal_failure;
 
+#[cfg(test)]
+use crate::overlay::test_support::crash_point;
+
+#[cfg(not(test))]
+#[inline]
+fn crash_point(_phase: &str) {}
+
 #[cfg(not(test))]
 fn injected_removal_failure(_data_file: &std::path::Path) -> Option<OverlayError> {
     None
@@ -509,6 +524,7 @@ mod tests {
     use crate::overlay::error::OverlayError;
     use crate::overlay::path::OverlayPath;
     use crate::overlay::store::Overlay;
+    use crate::overlay::store::scan_probe;
     use crate::overlay::test_support::TempTree;
     use crate::overlay::write::{WriteAccess, WriteDisposition};
 
@@ -913,6 +929,41 @@ mod tests {
     }
 
     #[test]
+    fn merged_listing_enumerates_data_and_base_once_each() {
+        let tree = TempTree::new("directory-scan-probe");
+        let base = tree.dir("base");
+        tree.file("base/child.bin", b"base child");
+        let overlay_dir = tree.dir("overlay");
+        let overlay = open(&base, &overlay_dir);
+
+        scan_probe::reset();
+        assert_eq!(
+            listing(&overlay, ""),
+            vec![entry("child.bin", EntryKind::File)],
+            "the merged root lists the base child"
+        );
+        let scans = scan_probe::counts();
+        assert_eq!(
+            scans.data, 1,
+            "a merged listing enumerates the data tree once"
+        );
+        assert_eq!(
+            scans.base, 1,
+            "a merged listing enumerates the base tree once"
+        );
+        assert_eq!(
+            scans.whiteouts, 0,
+            "listing checks exact markers instead of enumerating the whiteout tree"
+        );
+        assert_eq!(scans.staging, 0, "a listing never enumerates staging");
+        assert_eq!(
+            scans.root, 0,
+            "a listing never re-enumerates the overlay root"
+        );
+        scan_probe::reset();
+    }
+
+    #[test]
     fn list_dir_never_shows_staging_or_walks_descendants() {
         let tree = TempTree::new("directory-list-scope");
         let base = tree.dir("base");
@@ -1188,9 +1239,7 @@ mod tests {
         for input in ["file.bin", "absent-delete.bin"] {
             match delete(&overlay, input) {
                 Err(OverlayError::NotFound { .. }) => {}
-                other => panic!(
-                    "deleting the absent {input:?} must be NotFound, got {other:?}"
-                ),
+                other => panic!("deleting the absent {input:?} must be NotFound, got {other:?}"),
             }
         }
         assert_eq!(
