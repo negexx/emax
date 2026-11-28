@@ -6,7 +6,9 @@
 //! whiteouts and enumeration build on these primitives in later tasks.
 
 mod error;
+mod lease;
 mod path;
+mod resolve;
 mod store;
 #[cfg(test)]
 mod test_support;
@@ -15,6 +17,7 @@ mod winfs;
 
 pub use error::{BackingFault, BaseIdentity, OverlayError, PathFault};
 pub use path::OverlayPath;
+pub use resolve::OverlayFile;
 pub use store::Overlay;
 
 /// What a visible entry is: a regular file or a directory.

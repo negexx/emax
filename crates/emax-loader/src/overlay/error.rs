@@ -77,8 +77,15 @@ pub enum OverlayError {
     RootOverlap { base: PathBuf, overlay: PathBuf },
     /// A root or backing directory is missing, is not a directory, is a reparse point or is case-sensitive.
     UnsupportedBacking { path: PathBuf, fault: BackingFault },
-    /// Another live session owns the overlay root; `path` is the session lock it holds.
+    /// Another live holder owns the resource: a second session over the same overlay root, named by its session
+    /// lock, or a conflicting live path lease, named by its title-relative path.
     Busy { path: PathBuf },
+    /// No layer of the merged view has the requested name.
+    NotFound { path: PathBuf },
+    /// A component of the requested path is a regular file, so the name cannot be followed as a directory.
+    NotADirectory { path: PathBuf },
+    /// The visible entry is a directory; this operation opens regular files only.
+    NotAFile { path: PathBuf },
     /// The root record names a different base directory. `expected` is the recorded identity; `actual` is the base
     /// supplied now.
     BaseMismatch {
@@ -161,7 +168,22 @@ impl fmt::Display for OverlayError {
             Self::UnsupportedBacking { path, fault } => {
                 write!(f, "unsupported backing {}: {fault}", path.display())
             }
-            Self::Busy { path } => write!(f, "another overlay session owns {}", path.display()),
+            Self::Busy { path } => {
+                write!(
+                    f,
+                    "{} is busy: another session or path lease holds it",
+                    path.display()
+                )
+            }
+            Self::NotFound { path } => {
+                write!(f, "{} is not visible in the overlay", path.display())
+            }
+            Self::NotADirectory { path } => write!(
+                f,
+                "{} names a path through a component that is a regular file",
+                path.display()
+            ),
+            Self::NotAFile { path } => write!(f, "{} is a directory, not a file", path.display()),
             Self::BaseMismatch { expected, actual } => write!(
                 f,
                 "the overlay was created for base volume {:08X} file {:016X}, but the base is volume {:08X} file {:016X}",
