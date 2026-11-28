@@ -20,7 +20,7 @@ use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::core::{PCSTR, PCWSTR};
 
 use crate::BindError;
-use crate::events::{Event, EventSink};
+use crate::events::{Event, EventSink, MAX_IMPORT_ROWS};
 use crate::map::MappedImage;
 use crate::thunks::{Action, ThunkInput, ThunkPage, build_page};
 
@@ -32,11 +32,11 @@ const RULE_PASSTHROUGH_UNAVAILABLE: &str = "passthrough_unavailable";
 const RULE_TRAP: &str = "trap";
 
 /// Resolves every import of `pe`, writes each address table slot in `image`, reports each decision to `sink`, and
-/// returns the page the stub and trap thunks live in.
+/// returns the page the stub and trap thunks live in. Only the loader's staged preparation calls this.
 ///
-/// `image` must come from [`crate::map::map`] for `pe` and must still be writable: call
-/// [`MappedImage::protect_sections`] afterwards, never before.
-pub fn bind_imports(
+/// `image` must be the mapping prepared for `pe` and must still be writable: the protection stage runs afterwards,
+/// never before.
+pub(crate) fn bind_imports(
     pe: &PeImage<'_>,
     image: &MappedImage,
     sink: &'static dyn EventSink,
@@ -126,8 +126,12 @@ fn plan(
 ) -> Result<Vec<Planned>, BindError> {
     let imports = pe.imports().map_err(BindError::ImportTable)?;
     let delays = pe.delay_imports().map_err(BindError::ImportTable)?;
+    check_import_rows(
+        imports.iter().map(|module| module.entries.len()).sum(),
+        delays.iter().map(|module| module.entries.len()).sum(),
+    )?;
     let headers = u64::from(pe.headers().size_of_headers);
-    let size = image.size as u64;
+    let size = image.size() as u64;
 
     let mut planned = Vec::new();
     for module in imports.iter().chain(delays.iter()) {
@@ -158,6 +162,19 @@ fn plan(
         }
     }
     Ok(planned)
+}
+
+/// The normal and delay-import rows share one cap: either table alone may sit at the parser's per-call limit, but the
+/// combined plan may not exceed it.
+fn check_import_rows(normal: usize, delay: usize) -> Result<(), BindError> {
+    let count = normal.saturating_add(delay);
+    if count > MAX_IMPORT_ROWS {
+        return Err(BindError::TooManyImports {
+            count,
+            limit: MAX_IMPORT_ROWS,
+        });
+    }
+    Ok(())
 }
 
 /// Rejects an address table binding could not write soundly: one whose first slot is RVA 0, or one whose entries leave
@@ -196,7 +213,7 @@ fn key_of(entry: &ImportEntry) -> (String, ImportKey<'_>) {
 /// `check_slots` accepts `rva` only when it is non-zero and the 8 bytes at `rva` end inside `image`, whose whole span
 /// `map` committed read-write; `image`'s pages must still be writable when this runs.
 unsafe fn write_slot(image: &MappedImage, rva: u64, address: u64) {
-    let slot = (image.base.get() + rva) as *mut u64;
+    let slot = (image.base().get() + rva) as *mut u64;
     // SAFETY: the caller guarantees the slot is inside the committed mapping; `write_unaligned` accepts a slot the
     // image does not align to 8 bytes.
     unsafe { slot.write_unaligned(address) };
@@ -278,6 +295,7 @@ mod tests {
     use emax_hle::imports::{RuleKind, RuleSource};
     use emax_pe::PeError;
 
+    use crate::events::MAX_IMPORT_ROWS;
     use crate::events::test_support::RecordingSink;
     use crate::map::map;
 
@@ -310,7 +328,7 @@ mod tests {
         // The DOS header is unchanged: nothing was written over it.
         // SAFETY: `image.base` is the start of the mapped image, never released; the first two bytes are the DOS magic.
         let magic =
-            unsafe { std::slice::from_raw_parts(image.base.get() as usize as *const u8, 2) };
+            unsafe { std::slice::from_raw_parts(image.base().get() as usize as *const u8, 2) };
         assert_eq!(magic, b"MZ");
     }
 
@@ -338,7 +356,7 @@ mod tests {
         // With `SizeOfHeaders` zero `map` copies no header bytes, so the mapping starts with the zero fill rather than
         // `MZ`; what has to hold is that binding writes nothing there. Snapshot the first eight bytes after `map`.
         // SAFETY: `image.base` is the start of a mapping that is never released, and eight bytes of it are committed.
-        let before = unsafe { std::ptr::read_unaligned(image.base.get() as *const [u8; 8]) };
+        let before = unsafe { std::ptr::read_unaligned(image.base().get() as *const [u8; 8]) };
 
         let error = bind_imports(&pe, &image, sink)
             .expect_err("an address table at RVA 0 cannot be written");
@@ -349,7 +367,7 @@ mod tests {
         );
         assert!(sink.events().is_empty(), "nothing was bound");
         // SAFETY: as above; the failed bind must have left the mapping exactly as `map` did.
-        let after = unsafe { std::ptr::read_unaligned(image.base.get() as *const [u8; 8]) };
+        let after = unsafe { std::ptr::read_unaligned(image.base().get() as *const [u8; 8]) };
         assert_eq!(after, before, "the DOS header region is untouched");
         assert_ne!(
             u64::from_le_bytes(after),
@@ -574,6 +592,68 @@ mod tests {
     }
 
     #[test]
+    fn cross_boundary_iat_slot_is_rejected_by_full_width() {
+        let sink = sink();
+        // The table's single 8-byte slot starts three bytes before SizeOfImage, so it crosses the committed span.
+        let bytes = import_image("kernelx.dll", "VirtualAlloc", 0x2FF9);
+        let pe = PeImage::parse(&bytes).expect("the fixture parses");
+        let image = map(&pe, true).expect("the fixture maps elsewhere");
+
+        let error =
+            bind_imports(&pe, &image, sink).expect_err("a slot crossing the image end is refused");
+
+        assert!(
+            matches!(error, BindError::IatOutOfRange { rva: 0x2FF9 }),
+            "{error:?}"
+        );
+        assert!(sink.events().is_empty(), "nothing was bound");
+    }
+
+    #[test]
+    fn a_failed_bind_leaves_every_slot_unchanged() {
+        let sink = sink();
+        // The normal module is writable; the delay descriptor's address table is RVA 0, which is rejected after the
+        // normal module's slot has been checked. Nothing may be written for the whole plan.
+        let mut bytes = import_image("kernelx.dll", "VirtualAlloc", 0x2050);
+        add_bad_delay_import(&mut bytes);
+        let pe = PeImage::parse(&bytes).expect("the fixture parses");
+        let image = map(&pe, true).expect("the fixture maps elsewhere");
+        // SAFETY: 0x2050 is the normal module's address-table slot inside the mapping.
+        let before = unsafe { read_slot(&image, 0x2050) };
+
+        let error = bind_imports(&pe, &image, sink).expect_err("the delay IAT at RVA 0 is refused");
+
+        assert!(
+            matches!(error, BindError::IatOutOfRange { rva: 0 }),
+            "{error:?}"
+        );
+        // SAFETY: as above; the failed plan must leave the slot exactly as the file placed it.
+        assert_eq!(unsafe { read_slot(&image, 0x2050) }, before);
+        assert!(sink.events().is_empty(), "nothing was bound");
+    }
+
+    #[test]
+    fn combined_import_rows_share_the_cap() {
+        assert!(check_import_rows(MAX_IMPORT_ROWS, 0).is_ok());
+        assert!(check_import_rows(MAX_IMPORT_ROWS - 1, 1).is_ok());
+        assert!(matches!(
+            check_import_rows(MAX_IMPORT_ROWS, 1),
+            Err(BindError::TooManyImports { limit, .. }) if limit == MAX_IMPORT_ROWS
+        ));
+    }
+
+    /// Adds a delay-load descriptor whose address table is RVA 0, after `import_image`'s normal module.
+    fn add_bad_delay_import(bytes: &mut [u8]) {
+        const DELAY: usize = 0x180;
+        put(bytes, OPTIONAL + 112 + 8 * 13, &0x2180u32.to_le_bytes());
+        put(bytes, OPTIONAL + 112 + 8 * 13 + 4, &64u32.to_le_bytes());
+        put(bytes, IDATA + DELAY, &1u32.to_le_bytes());
+        put(bytes, IDATA + DELAY + 4, &0x2060u32.to_le_bytes());
+        put(bytes, IDATA + DELAY + 12, &0u32.to_le_bytes());
+        put(bytes, IDATA + DELAY + 16, &0x2040u32.to_le_bytes());
+    }
+
+    #[test]
     fn lookups_run_once_per_import_in_table_order() {
         let sink = sink();
         let bytes = import_image("kernelx.dll", "VirtualAlloc", 0x2050);
@@ -751,7 +831,7 @@ mod tests {
     unsafe fn read_slot(image: &MappedImage, rva: u64) -> u64 {
         // SAFETY: the caller guarantees the slot is inside the mapping; the read is unaligned because the image does
         // not promise the alignment.
-        unsafe { std::ptr::read_unaligned((image.base.get() + rva) as *const u64) }
+        unsafe { std::ptr::read_unaligned((image.base().get() + rva) as *const u64) }
     }
 
     // --- hand-built PE32+ fixtures -------------------------------------------------------------------------------

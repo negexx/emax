@@ -1,10 +1,10 @@
 //! Giving a mapped title its static TLS slot.
 //!
 //! Windows allocates a static TLS slot only for modules its own loader loads, and the slot it writes is what generated
-//! `__declspec(thread)` access reads back through `TEB->ThreadLocalStoragePointer`. A title mapped by
-//! [`crate::map::map`] is not one of those modules, so the loader loads a carrier DLL ([`crate::carrier_writer`]) that
-//! carries the title's own template, then copies the slot Windows assigned to the carrier into the title's
-//! `AddressOfIndex` — the value the title's own access expects to find there.
+//! `__declspec(thread)` access reads back through `TEB->ThreadLocalStoragePointer`. A title mapped by the loader is not
+//! one of those modules, so the loader loads a carrier DLL ([`crate::carrier_writer`]) that carries the title's own
+//! template, then copies the slot Windows assigned to the carrier into the title's `AddressOfIndex` — the value the
+//! title's own access expects to find there.
 //!
 //! The template is read from the **mapped** image, not the file, so a pointer inside it has already been moved by base
 //! relocation. The carrier takes the title's zero fill and alignment too, so every thread's block has the shape the
@@ -12,8 +12,9 @@
 //! `template size + zero fill` but neither zeroes nor commits that tail on this build (see [`install`]).
 //!
 //! Rebase split, fixed here so `run` cannot double-rebase: [`install`] rebases the title's `index_va` by
-//! `image.base - image.preferred_base` itself, because only it knows the mapping's base. [`set_title_callbacks`] takes
-//! callback addresses that are already rebased — the caller derives them — and forwards them verbatim.
+//! `image.base - image.preferred_base` itself, because only it knows the mapping's base. `set_title_callbacks` takes
+//! callback addresses that are already rebased and validated by the preparation — the caller derives them — and
+//! forwards them verbatim.
 //!
 //! The host's own TLS callback ([`forward_tls_callback`]) is called by Windows for every thread, the title's pool
 //! threads included; it forwards `DLL_THREAD_ATTACH`/`DLL_THREAD_DETACH` to the title's callbacks with the title's
@@ -24,7 +25,7 @@ use std::ffi::c_void;
 use std::path::Path;
 use std::sync::OnceLock;
 
-use emax_pe::{PeError, PeImage, Rva, TitleVa};
+use emax_pe::{MAX_TLS_BLOCK_BYTES, PeError, PeImage, Rva, TitleVa};
 
 use windows::Win32::Foundation::GetLastError;
 use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LoadLibraryExW};
@@ -41,8 +42,8 @@ pub const CARRIER_FILE_NAME: &str = "emax-tls-carrier.dll";
 
 /// The TLS slot Windows assigned to the carrier, which is the title's TLS index from now on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TlsCarrier {
-    pub index: u32,
+pub(crate) struct TlsCarrier {
+    pub(crate) index: u32,
 }
 
 /// A title's TLS callback (`PIMAGE_TLS_CALLBACK`): module handle, a `DLL_*` reason, and the loader's reserved value.
@@ -65,9 +66,9 @@ pub type TlsCallback = unsafe extern "system" fn(*mut c_void, u32, *mut c_void);
 /// index, and the title's own TLS access would fault. `emax-pe` deliberately leaves `index_va` unrange-checked, so
 /// this is where it becomes an address this process may write.
 ///
-/// `image` must come from [`crate::map::map`] for `pe` and its pages must still be writable; this runs before
-/// [`MappedImage::protect_sections`], which could make the title's index slot read-only.
-pub fn install(
+/// `image` must come from the loader's staged preparation for `pe` and its pages must still be writable; this runs
+/// before the protection stage, which could make the title's index slot read-only.
+pub(crate) fn install(
     pe: &PeImage<'_>,
     image: &MappedImage,
     scratch: &Path,
@@ -83,6 +84,12 @@ pub fn install(
             what: "TLS template plus zero fill",
             offset: tls.template_rva.0 as usize,
         }))?;
+    if total > MAX_TLS_BLOCK_BYTES {
+        return Err(LoaderError::Carrier(CarrierError::TlsBlockTooLarge {
+            size: total,
+            limit: MAX_TLS_BLOCK_BYTES,
+        }));
+    }
     let mut template = mapped_template(image, tls.template_rva, tls.template_raw_size)?;
     template.resize(total as usize, 0);
     let slot = index_slot(image, tls.index_va)?;
@@ -156,7 +163,7 @@ fn mapped_template(image: &MappedImage, rva: Rva, len: u32) -> Result<Vec<u8>, L
     let start = u64::from(rva.0);
     if start
         .checked_add(u64::from(len))
-        .is_none_or(|end| end > image.size as u64)
+        .is_none_or(|end| end > image.size() as u64)
     {
         return Err(LoaderError::Parse(PeError::RvaOutOfBounds { rva: rva.0 }));
     }
@@ -164,7 +171,7 @@ fn mapped_template(image: &MappedImage, rva: Rva, len: u32) -> Result<Vec<u8>, L
     // committed for the life of the process and never releases; this only reads it.
     let bytes = unsafe {
         std::slice::from_raw_parts(
-            (image.base.get() as usize as *const u8).add(start as usize),
+            (image.base().get() as usize as *const u8).add(start as usize),
             len as usize,
         )
     };
@@ -179,16 +186,16 @@ fn index_slot(image: &MappedImage, index_va: TitleVa) -> Result<u64, LoaderError
     }
     let offset = index_va
         .get()
-        .checked_sub(image.preferred_base.get())
+        .checked_sub(image.preferred_base().get())
         .ok_or_else(no_index)?;
     if offset
         .checked_add(4)
-        .is_none_or(|end| end > image.size as u64)
+        .is_none_or(|end| end > image.size() as u64)
     {
         return Err(no_index());
     }
     image
-        .base
+        .base()
         .checked_add(offset)
         .map(TitleVa::get)
         .ok_or_else(no_index)
@@ -209,7 +216,7 @@ static TITLE_CALLBACKS: OnceLock<TitleCallbacks> = OnceLock::new();
 ///
 /// `run` calls this once per process, before the entry point. A later call is ignored, because the first set is what
 /// every thread's attach and detach has already been reading.
-pub fn set_title_callbacks(base: u64, callbacks: Vec<u64>) {
+pub(crate) fn set_title_callbacks(base: u64, callbacks: Vec<u64>) {
     let _ = TITLE_CALLBACKS.set(TitleCallbacks { base, callbacks });
 }
 
@@ -536,10 +543,10 @@ mod tests {
         let pe = PeImage::parse(&bytes).expect("the fixture parses");
         let image = map(&pe, true).expect("the fixture maps elsewhere");
         assert!(
-            image.relocated,
+            image.relocated(),
             "the fixture must move for the rebase to show"
         );
-        let delta = image.base.get() as i128 - image.preferred_base.get() as i128;
+        let delta = image.base().get() as i128 - image.preferred_base().get() as i128;
 
         let carrier = install(&pe, &image, &scratch)
             .expect("the carrier installs")
@@ -548,14 +555,14 @@ mod tests {
         assert!(carrier.index < TLS_SLOT_LIMIT, "a real TLS slot");
         // SAFETY: 0x1120 is inside the fixture's only section, and `image` spans `size` bytes that `map` committed for
         // the life of the process; `install` has just written the index there.
-        let written = unsafe { ((image.base.get() + 0x1120) as *const u32).read_unaligned() };
+        let written = unsafe { ((image.base().get() + 0x1120) as *const u32).read_unaligned() };
         assert_eq!(
             written, carrier.index,
             "the index slot holds the carrier's slot, at the rebased address"
         );
         // SAFETY: as above; this reads the template the fixture put at RVA 0x1100.
         let mapped =
-            unsafe { std::slice::from_raw_parts((image.base.get() + 0x1100) as *const u8, 16) };
+            unsafe { std::slice::from_raw_parts((image.base().get() + 0x1100) as *const u8, 16) };
         assert_eq!(
             u64::from_le_bytes(mapped[..8].try_into().expect("8 bytes")) as i128,
             i128::from(pe.headers().preferred_base.get()) + 0x1000 + delta,
@@ -646,6 +653,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cross_boundary_tls_index_slot_is_rejected_by_full_width() {
+        // The index slot starts three bytes before SizeOfImage (0x2000), so a four-byte write would leave the mapping.
+        let scratch = scratch("cross-boundary-index");
+        let mut bytes = image_with_tls(0x1_4000_0000);
+        let index_va: u64 = 0x1_4000_0000 + 0x2000 - 3;
+        put(&mut bytes, DATA + 0x150, &index_va.to_le_bytes());
+        let pe = PeImage::parse(&bytes).expect("the fixture still parses");
+        assert!(
+            pe.tls().expect("the TLS directory parses").is_some(),
+            "`emax-pe` accepts the index address; its width is the loader's to check"
+        );
+        let image = map(&pe, true).expect("the fixture maps");
+
+        let error = install(&pe, &image, &scratch).expect_err("a crossing index slot is refused");
+
+        assert!(
+            matches!(error, LoaderError::Carrier(CarrierError::NoIndex)),
+            "{error:?}"
+        );
+        assert!(
+            !scratch.join(CARRIER_FILE_NAME).exists(),
+            "nothing is written when the index cannot hold four bytes"
+        );
+    }
+
     /// The `test_title` module name puts a `test_title` marker in the path, so
     /// `--run-ignored only -E 'test(/test_title/)'` selects this test.
     mod test_title {
@@ -688,7 +721,7 @@ mod tests {
             );
             // SAFETY: `install` validated the slot as inside the mapping, and the mapping is never released.
             let written = unsafe {
-                ((image.base.get() + (tls.index_va.get() - image.preferred_base.get()))
+                ((image.base().get() + (tls.index_va.get() - image.preferred_base().get()))
                     as *const u32)
                     .read_unaligned()
             };

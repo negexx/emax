@@ -11,9 +11,8 @@ use std::ffi::{OsString, c_void};
 use std::io::Write;
 use std::path::PathBuf;
 
-use emax_loader::run::boot;
 use emax_loader::tls::{TlsCallback, forward_tls_callback};
-use emax_loader::{ExitCode, StdoutSink};
+use emax_loader::{BasePolicy, BootOptions, ExitCode, StdoutSink, boot};
 
 const USAGE: &str = "usage: emax-host --image <abs path> --scratch <abs dir> [--relocate]";
 
@@ -51,8 +50,21 @@ fn main() {
             std::process::exit(ExitCode::BadArguments as u32 as i32);
         }
     };
-    // `boot` only returns on failure: on success it calls the title's entry and ends the process with the title's code.
-    match boot(&args.image, &args.scratch, args.relocate, &StdoutSink) {
+    let base_policy = if args.relocate {
+        BasePolicy::ForceRelocate
+    } else {
+        BasePolicy::AllowRelocate
+    };
+    let options = BootOptions {
+        image: &args.image,
+        scratch: &args.scratch,
+        base_policy,
+    };
+    // SAFETY: this is the production call site for exactly the case `boot` documents. This process is the dedicated,
+    // disposable host the launcher started for one supplied title; its command line names the image and scratch
+    // directory, and it does nothing else with native code. `boot` only returns on failure: on success it calls the
+    // title's entry and ends the process with the title's code.
+    match unsafe { boot(options, &StdoutSink) } {
         Ok(never) => match never {},
         Err(error) => {
             let _ = writeln!(std::io::stderr(), "emax-host: {error}");
