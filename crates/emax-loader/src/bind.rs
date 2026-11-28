@@ -196,7 +196,7 @@ fn key_of(entry: &ImportEntry) -> (String, ImportKey<'_>) {
 /// `check_slots` accepts `rva` only when it is non-zero and the 8 bytes at `rva` end inside `image`, whose whole span
 /// `map` committed read-write; `image`'s pages must still be writable when this runs.
 unsafe fn write_slot(image: &MappedImage, rva: u64, address: u64) {
-    let slot = (image.base + rva) as *mut u64;
+    let slot = (image.base.get() + rva) as *mut u64;
     // SAFETY: the caller guarantees the slot is inside the committed mapping; `write_unaligned` accepts a slot the
     // image does not align to 8 bytes.
     unsafe { slot.write_unaligned(address) };
@@ -309,7 +309,8 @@ mod tests {
         assert!(sink.events().is_empty(), "nothing was bound");
         // The DOS header is unchanged: nothing was written over it.
         // SAFETY: `image.base` is the start of the mapped image, never released; the first two bytes are the DOS magic.
-        let magic = unsafe { std::slice::from_raw_parts(image.base as usize as *const u8, 2) };
+        let magic =
+            unsafe { std::slice::from_raw_parts(image.base.get() as usize as *const u8, 2) };
         assert_eq!(magic, b"MZ");
     }
 
@@ -337,7 +338,7 @@ mod tests {
         // With `SizeOfHeaders` zero `map` copies no header bytes, so the mapping starts with the zero fill rather than
         // `MZ`; what has to hold is that binding writes nothing there. Snapshot the first eight bytes after `map`.
         // SAFETY: `image.base` is the start of a mapping that is never released, and eight bytes of it are committed.
-        let before = unsafe { std::ptr::read_unaligned(image.base as *const [u8; 8]) };
+        let before = unsafe { std::ptr::read_unaligned(image.base.get() as *const [u8; 8]) };
 
         let error = bind_imports(&pe, &image, sink)
             .expect_err("an address table at RVA 0 cannot be written");
@@ -348,7 +349,7 @@ mod tests {
         );
         assert!(sink.events().is_empty(), "nothing was bound");
         // SAFETY: as above; the failed bind must have left the mapping exactly as `map` did.
-        let after = unsafe { std::ptr::read_unaligned(image.base as *const [u8; 8]) };
+        let after = unsafe { std::ptr::read_unaligned(image.base.get() as *const [u8; 8]) };
         assert_eq!(after, before, "the DOS header region is untouched");
         assert_ne!(
             u64::from_le_bytes(after),
@@ -750,7 +751,7 @@ mod tests {
     unsafe fn read_slot(image: &MappedImage, rva: u64) -> u64 {
         // SAFETY: the caller guarantees the slot is inside the mapping; the read is unaligned because the image does
         // not promise the alignment.
-        unsafe { std::ptr::read_unaligned((image.base + rva) as *const u64) }
+        unsafe { std::ptr::read_unaligned((image.base.get() + rva) as *const u64) }
     }
 
     // --- hand-built PE32+ fixtures -------------------------------------------------------------------------------

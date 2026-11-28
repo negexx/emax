@@ -17,12 +17,13 @@ mod sections;
 mod test_builder;
 mod tls;
 
+pub use emax_core::TitleVa;
 pub use error::PeError;
 pub use exceptions::ExceptionSummary;
 pub use exports::Exports;
 pub use headers::{DataDirectory, DirectoryIndex, Headers, Rva};
-pub use image::PeImage;
+pub use image::{ImageLayout, MAX_IMAGE_BYTES, MAX_PREFIX_BYTES, PageSpan, PeImage, PePrefix};
 pub use imports::{ImportEntry, ImportModule};
-pub use relocs::{RelocSummary, Relocation};
+pub use relocs::{MAX_RELOCATION_ENTRIES, RelocSummary, Relocation};
 pub use sections::Section;
-pub use tls::TlsInfo;
+pub use tls::{MAX_TLS_BLOCK_BYTES, TlsInfo};

@@ -40,7 +40,7 @@ fn parses_generated_test_title() {
     assert_eq!(tls.template_raw_size, 16);
     assert_eq!(tls.zero_fill, 0);
     assert_eq!(tls.total_size(), Some(16));
-    assert_ne!(tls.index_va, 0);
+    assert_ne!(tls.index_va.get(), 0);
 
     assert!(image.relocations().expect("relocations parse").dir64 > 0);
     image.delay_imports().expect("delay imports parse");

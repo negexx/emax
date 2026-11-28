@@ -18,6 +18,10 @@ pub enum PeError {
     NotPe32Plus(u16),
     /// The section count exceeds the parser's cap.
     TooManySections(u16),
+    /// The input is longer than the bounded prefix parser accepts.
+    PrefixTooLarge { size: u64, limit: usize },
+    /// `SizeOfImage` exceeds the mapped-image cap.
+    ImageTooLarge { size: u64, limit: u64 },
     /// An RVA does not fall inside any mapped range.
     RvaOutOfBounds { rva: u32 },
     /// A table has more entries than the parser accepts.
@@ -48,6 +52,18 @@ impl fmt::Display for PeError {
             }
             Self::TooManySections(count) => {
                 write!(f, "{count} sections exceeds the limit of {MAX_SECTIONS}")
+            }
+            Self::PrefixTooLarge { size, limit } => {
+                write!(
+                    f,
+                    "a {size:#x}-byte prefix exceeds the {limit:#x}-byte limit"
+                )
+            }
+            Self::ImageTooLarge { size, limit } => {
+                write!(
+                    f,
+                    "a {size:#x}-byte image exceeds the {limit:#x}-byte limit"
+                )
             }
             Self::RvaOutOfBounds { rva } => {
                 write!(f, "RVA {rva:#x} is not mapped by any section or header")

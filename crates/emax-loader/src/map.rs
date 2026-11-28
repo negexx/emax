@@ -7,7 +7,7 @@
 
 use std::ffi::c_void;
 
-use emax_pe::{PeError, PeImage, Relocation};
+use emax_pe::{PeError, PeImage, Relocation, TitleVa};
 
 use windows::Win32::Foundation::GetLastError;
 use windows::Win32::System::Memory::{
@@ -37,9 +37,9 @@ const USER_SPACE_END: u128 = 0x8000_0000_0000;
 #[derive(Debug)]
 pub struct MappedImage {
     /// Where the image actually is.
-    pub base: u64,
-    /// The base the image was linked for (`Headers::image_base`).
-    pub preferred_base: u64,
+    pub base: TitleVa,
+    /// The base the image was linked for (`Headers::preferred_base`).
+    pub preferred_base: TitleVa,
     /// `SizeOfImage`: the span that was reserved and committed.
     pub size: usize,
     /// True when `base != preferred_base`, so base relocations have been applied.
@@ -60,20 +60,20 @@ pub struct MappedImage {
 ///
 /// Every section stays writable for the import binding that follows; call [`MappedImage::protect_sections`] after it.
 pub fn map(pe: &PeImage<'_>, force_relocate: bool) -> Result<MappedImage, LoaderError> {
-    let preferred = pe.headers().image_base;
+    let preferred = pe.headers().preferred_base;
     let size = pe.headers().size_of_image;
-    let usable = preferred_is_usable(preferred, size);
+    let usable = preferred_is_usable(preferred.get(), size);
 
     // With `force_relocate`, hold the preferred range across the free-range allocation: released before the commit,
     // so nothing but the base choice depends on it.
     let held = if force_relocate && usable {
-        Reservation::reserve(Some(preferred), size)
+        Reservation::reserve(Some(preferred.get()), size)
     } else {
         None
     };
 
     let at_preferred = if !force_relocate && usable {
-        Reservation::reserve(Some(preferred), size)
+        Reservation::reserve(Some(preferred.get()), size)
     } else {
         None
     };
@@ -87,7 +87,9 @@ pub fn map(pe: &PeImage<'_>, force_relocate: bool) -> Result<MappedImage, Loader
         Some(reserved) => reserved,
         None => {
             if !entries.iter().any(|entry| entry.kind != KIND_ABSOLUTE) {
-                return Err(LoaderError::PreferredBaseUnavailable { base: preferred });
+                return Err(LoaderError::PreferredBaseUnavailable {
+                    base: preferred.get(),
+                });
             }
             Reservation::reserve(None, size).ok_or_else(|| LoaderError::Reserve {
                 base: 0,
@@ -120,15 +122,15 @@ pub fn map(pe: &PeImage<'_>, force_relocate: bool) -> Result<MappedImage, Loader
     // SAFETY: the whole `size` span is committed read-write and owned by this call; nothing else references it.
     let image = unsafe { std::slice::from_raw_parts_mut(committed.cast::<u8>(), size as usize) };
     copy_image(pe, image)?;
-    apply_relocations(image, &entries, base.wrapping_sub(preferred) as i64)?;
+    apply_relocations(image, &entries, base.wrapping_sub(preferred.get()) as i64)?;
 
     // The mapping is the image now: it outlives this call.
     reserved.disarm();
     Ok(MappedImage {
-        base,
+        base: TitleVa::new(base),
         preferred_base: preferred,
         size: size as usize,
-        relocated: base != preferred,
+        relocated: base != preferred.get(),
     })
 }
 
@@ -190,7 +192,7 @@ impl MappedImage {
             if offset.checked_add(length).is_none_or(|end| end > self.size) {
                 return Err(LoaderError::Parse(PeError::RvaOutOfBounds { rva }));
             }
-            let address = self.base + u64::from(rva);
+            let address = self.base.get() + u64::from(rva);
             let mut previous = PAGE_PROTECTION_FLAGS(0);
             // SAFETY: `[address, address + length)` lies inside the mapping, whose whole span is committed;
             // `previous` is a valid out slot.
@@ -363,7 +365,7 @@ mod tests {
     fn mapped_bytes(mapped: &MappedImage) -> &[u8] {
         // SAFETY: `base` is the start of `size` committed bytes that are never released; the returned borrow is tied
         // to `mapped`, and the tests that read a section's bytes do not call `protect_sections` first.
-        unsafe { std::slice::from_raw_parts(mapped.base as usize as *const u8, mapped.size) }
+        unsafe { std::slice::from_raw_parts(mapped.base.get() as usize as *const u8, mapped.size) }
     }
 
     #[test]
@@ -675,8 +677,8 @@ mod tests {
         let mapped = map(&pe, true).expect("the image maps elsewhere");
 
         assert!(mapped.relocated, "force_relocate means the preferred base");
-        assert_ne!(mapped.base, image_base);
-        let delta = mapped.base as i128 - image_base as i128;
+        assert_ne!(mapped.base.get(), image_base);
+        let delta = mapped.base.get() as i128 - image_base as i128;
         assert_eq!(
             u64_at(mapped_bytes(&mapped), 0x1008) as i128,
             image_base as i128 + 0x30 + delta,
@@ -778,7 +780,7 @@ mod tests {
 
         assert!(!mapped.relocated, "the preferred base was free");
         assert_eq!(mapped.base, mapped.preferred_base);
-        assert_eq!(mapped.base, pe.headers().image_base);
+        assert_eq!(mapped.base, pe.headers().preferred_base);
         assert_eq!(mapped.size, pe.headers().size_of_image as usize);
         assert_file_bytes_are_mapped(&mapped, &pe);
 
@@ -786,12 +788,12 @@ mod tests {
             .protect_sections(&pe)
             .expect("the section protections are set");
         assert_eq!(
-            protection_at(mapped.base + 0x1000),
+            protection_at(mapped.base.get() + 0x1000),
             PAGE_EXECUTE_READ,
             ".text is executable and read-only"
         );
         assert_eq!(
-            protection_at(mapped.base + 0x2000),
+            protection_at(mapped.base.get() + 0x2000),
             PAGE_READONLY,
             ".rdata is read-only"
         );
@@ -809,9 +811,9 @@ mod tests {
         // free-range allocation, the image cannot land back on it.
         assert!(mapped.relocated, "force_relocate maps elsewhere");
         assert_ne!(mapped.base, mapped.preferred_base);
-        assert_eq!(mapped.base % ALLOCATION_GRANULARITY, 0);
+        assert_eq!(mapped.base.get() % ALLOCATION_GRANULARITY, 0);
         assert_file_bytes_are_mapped(&mapped, &pe);
-        let delta = mapped.base as i128 - mapped.preferred_base as i128;
+        let delta = mapped.base.get() as i128 - mapped.preferred_base.get() as i128;
         for entry in pe
             .relocation_entries()
             .expect("relocations parse")

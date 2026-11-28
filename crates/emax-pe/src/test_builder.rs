@@ -10,6 +10,13 @@ pub(crate) const OPTIONAL_LEN: usize = 240;
 pub(crate) const SECTION_TABLE_OFFSET: usize = NT_OFFSET + 24 + OPTIONAL_LEN;
 /// File offset of `SizeOfHeaders` in the default layout.
 pub(crate) const SIZE_OF_HEADERS_AT: usize = NT_OFFSET + 24 + 60;
+/// File offset of `SizeOfImage` in the default layout.
+pub(crate) const SIZE_OF_IMAGE_AT: usize = NT_OFFSET + 24 + 56;
+/// File offsets of the PE32+ optional header's stack and heap sizing fields in the default layout.
+pub(crate) const STACK_RESERVE_AT: usize = NT_OFFSET + 24 + 72;
+pub(crate) const STACK_COMMIT_AT: usize = NT_OFFSET + 24 + 80;
+pub(crate) const HEAP_RESERVE_AT: usize = NT_OFFSET + 24 + 88;
+pub(crate) const HEAP_COMMIT_AT: usize = NT_OFFSET + 24 + 96;
 
 const FILE_ALIGNMENT: usize = 0x200;
 const SECTION_ALIGNMENT: u32 = 0x1000;
@@ -88,6 +95,10 @@ pub(crate) fn header_field_spans(section_count: usize) -> Vec<FieldSpan> {
         span(optional + 60, 4),
         span(optional + 68, 2),
         span(optional + 70, 2),
+        span(optional + 72, 8),
+        span(optional + 80, 8),
+        span(optional + 88, 8),
+        span(optional + 96, 8),
         span(optional + 108, 4),
     ];
     for index in 0..16 {

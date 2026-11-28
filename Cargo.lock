@@ -108,6 +108,9 @@ dependencies = [
 [[package]]
 name = "emax-pe"
 version = "0.0.0"
+dependencies = [
+ "emax-core",
+]
 
 [[package]]
 name = "emax-shader"

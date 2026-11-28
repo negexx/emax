@@ -24,7 +24,7 @@ use std::ffi::c_void;
 use std::path::Path;
 use std::sync::OnceLock;
 
-use emax_pe::{PeError, PeImage, Rva};
+use emax_pe::{PeError, PeImage, Rva, TitleVa};
 
 use windows::Win32::Foundation::GetLastError;
 use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LoadLibraryExW};
@@ -164,7 +164,7 @@ fn mapped_template(image: &MappedImage, rva: Rva, len: u32) -> Result<Vec<u8>, L
     // committed for the life of the process and never releases; this only reads it.
     let bytes = unsafe {
         std::slice::from_raw_parts(
-            (image.base as usize as *const u8).add(start as usize),
+            (image.base.get() as usize as *const u8).add(start as usize),
             len as usize,
         )
     };
@@ -172,13 +172,14 @@ fn mapped_template(image: &MappedImage, rva: Rva, len: u32) -> Result<Vec<u8>, L
 }
 
 /// The address of the title's TLS index slot in this process: `index_va` rebased by the mapping's relocation delta.
-fn index_slot(image: &MappedImage, index_va: u64) -> Result<u64, LoaderError> {
+fn index_slot(image: &MappedImage, index_va: TitleVa) -> Result<u64, LoaderError> {
     let no_index = || LoaderError::Carrier(CarrierError::NoIndex);
-    if index_va == 0 {
+    if index_va.get() == 0 {
         return Err(no_index());
     }
     let offset = index_va
-        .checked_sub(image.preferred_base)
+        .get()
+        .checked_sub(image.preferred_base.get())
         .ok_or_else(no_index)?;
     if offset
         .checked_add(4)
@@ -186,7 +187,11 @@ fn index_slot(image: &MappedImage, index_va: u64) -> Result<u64, LoaderError> {
     {
         return Err(no_index());
     }
-    image.base.checked_add(offset).ok_or_else(no_index)
+    image
+        .base
+        .checked_add(offset)
+        .map(TitleVa::get)
+        .ok_or_else(no_index)
 }
 
 /// The title's TLS callbacks, and the base they receive as their module handle.
@@ -534,7 +539,7 @@ mod tests {
             image.relocated,
             "the fixture must move for the rebase to show"
         );
-        let delta = image.base as i128 - image.preferred_base as i128;
+        let delta = image.base.get() as i128 - image.preferred_base.get() as i128;
 
         let carrier = install(&pe, &image, &scratch)
             .expect("the carrier installs")
@@ -543,16 +548,17 @@ mod tests {
         assert!(carrier.index < TLS_SLOT_LIMIT, "a real TLS slot");
         // SAFETY: 0x1120 is inside the fixture's only section, and `image` spans `size` bytes that `map` committed for
         // the life of the process; `install` has just written the index there.
-        let written = unsafe { ((image.base + 0x1120) as *const u32).read_unaligned() };
+        let written = unsafe { ((image.base.get() + 0x1120) as *const u32).read_unaligned() };
         assert_eq!(
             written, carrier.index,
             "the index slot holds the carrier's slot, at the rebased address"
         );
         // SAFETY: as above; this reads the template the fixture put at RVA 0x1100.
-        let mapped = unsafe { std::slice::from_raw_parts((image.base + 0x1100) as *const u8, 16) };
+        let mapped =
+            unsafe { std::slice::from_raw_parts((image.base.get() + 0x1100) as *const u8, 16) };
         assert_eq!(
             u64::from_le_bytes(mapped[..8].try_into().expect("8 bytes")) as i128,
-            i128::from(pe.headers().image_base) + 0x1000 + delta,
+            i128::from(pe.headers().preferred_base.get()) + 0x1000 + delta,
             "the template's pointer moved with the image, so `install` must read the mapped copy"
         );
 
@@ -682,7 +688,8 @@ mod tests {
             );
             // SAFETY: `install` validated the slot as inside the mapping, and the mapping is never released.
             let written = unsafe {
-                ((image.base + (tls.index_va - image.preferred_base)) as *const u32)
+                ((image.base.get() + (tls.index_va.get() - image.preferred_base.get()))
+                    as *const u32)
                     .read_unaligned()
             };
             assert_eq!(

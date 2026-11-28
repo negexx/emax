@@ -2,7 +2,8 @@
 //!
 //! Deliberately stricter than the Windows loader: a block smaller than its 8-byte header, with an odd size, or running
 //! past the directory's declared size is `Malformed`, and the directory must lie inside file-backed section bytes.
-//! The walk is bounded by the directory size and by 2^20 blocks.
+//! The walk is bounded by the directory size, by 2^20 blocks and by [`MAX_RELOCATION_ENTRIES`] entries, padding
+//! included.
 
 use crate::error::PeError;
 use crate::headers::{DirectoryIndex, Rva};
@@ -12,6 +13,9 @@ use crate::read::{u16_at, u32_at};
 const BLOCK_HEADER_LEN: usize = 8;
 /// One block per 4 KiB page of a 4 GiB image.
 const MAX_BLOCKS: usize = 1 << 20;
+/// Total relocation entries, `ABSOLUTE` padding included. Both the summary walk and the collection walk enforce it, so
+/// neither view can accept a directory the other rejects.
+pub const MAX_RELOCATION_ENTRIES: usize = 4_194_304;
 const TYPE_ABSOLUTE: u16 = 0;
 const TYPE_DIR64: u16 = 10;
 /// An entry's low 12 bits are the offset inside its block's page; its high 4 bits are the relocation type.
@@ -48,6 +52,7 @@ struct RelocationBlocks<'a> {
     base: usize,
     position: usize,
     blocks: usize,
+    entries: usize,
     failed: bool,
 }
 
@@ -58,6 +63,7 @@ impl<'a> RelocationBlocks<'a> {
             base,
             position: 0,
             blocks: 0,
+            entries: 0,
             failed: false,
         }
     }
@@ -77,11 +83,22 @@ impl<'a> RelocationBlocks<'a> {
                 offset: self.base + self.position,
             });
         }
+        // Counted before the entries are yielded, so a block that would cross the cap is rejected before either view
+        // can process any of it, padding included.
+        let entries = self
+            .entries
+            .checked_add((size - BLOCK_HEADER_LEN) / 2)
+            .filter(|&entries| entries <= MAX_RELOCATION_ENTRIES)
+            .ok_or(PeError::TooManyEntries {
+                what: "relocation entries",
+                limit: MAX_RELOCATION_ENTRIES,
+            })?;
         let block = RelocationBlock {
             page: u32_at(remaining, 0, "relocation block page RVA")?,
             entries_at: self.base + self.position + BLOCK_HEADER_LEN,
             entries: remaining.get(BLOCK_HEADER_LEN..size).unwrap_or_default(),
         };
+        self.entries = entries;
         self.blocks += 1;
         self.position += size;
         Ok(block)
@@ -105,7 +122,8 @@ impl<'a> Iterator for RelocationBlocks<'a> {
 
 impl PeImage<'_> {
     /// Counts the relocation blocks inside the directory's declared size. A block that is smaller than its header,
-    /// has an odd entry area, or runs past the directory is `Malformed`.
+    /// has an odd entry area, or runs past the directory is `Malformed`, and the directory's total entry count, padding
+    /// included, must stay within [`MAX_RELOCATION_ENTRIES`].
     pub fn relocations(&self) -> Result<RelocSummary, PeError> {
         self.relocation_blocks()?
             .try_fold(RelocSummary::default(), |mut summary, block| {
@@ -127,7 +145,8 @@ impl PeImage<'_> {
 
     /// Lists every relocation entry, type-0 padding included, in block order. Each entry's `rva` is its block's page
     /// RVA plus the entry's low 12 bits, and `kind` is its high 4 bits. A page plus offset that overflows the 32-bit
-    /// RVA space is `Malformed`.
+    /// RVA space is `Malformed`, and the total count shares [`relocations`](Self::relocations)'s cap, so both views
+    /// accept and reject the same directories.
     pub fn relocation_entries(&self) -> Result<Vec<Relocation>, PeError> {
         let mut relocations = Vec::new();
         for block in self.relocation_blocks()? {
@@ -162,7 +181,7 @@ impl PeImage<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{RelocSummary, Relocation};
+    use super::{MAX_RELOCATION_ENTRIES, RelocSummary, Relocation};
     use crate::test_builder::{full_directory_fixture, image_with_data, put_u16, put_u32};
     use crate::{DirectoryIndex, PeError, PeImage, Rva};
 
@@ -359,5 +378,60 @@ mod tests {
                 limit: 1 << 20,
             })
         );
+    }
+
+    /// A relocation directory holding `entries` type-0 padding entries in one block. Padding fills the table so the
+    /// entry cap cannot be dodged by an all-`ABSOLUTE` block, which every other count ignores.
+    fn padding_relocation_image(entries: usize) -> Vec<u8> {
+        let len = 8 + 2 * entries;
+        let mut data = vec![0u8; len];
+        put_u32(&mut data, 0, 0x1000);
+        put_u32(
+            &mut data,
+            4,
+            u32::try_from(len).expect("the fixture fits in u32"),
+        );
+        image_with_data(
+            &data,
+            &[(
+                DirectoryIndex::BaseReloc,
+                0,
+                u32::try_from(len).expect("the fixture fits in u32"),
+            )],
+        )
+    }
+
+    #[test]
+    fn relocation_limit_counts_padding_in_both_views() {
+        let at_limit = padding_relocation_image(MAX_RELOCATION_ENTRIES);
+        let image = PeImage::parse(&at_limit).expect("the at-limit fixture parses");
+
+        assert_eq!(
+            image.relocations().expect("scanning accepts the limit"),
+            RelocSummary {
+                blocks: 1,
+                entries: 0,
+                dir64: 0,
+            },
+            "padding is excluded from the summary's own count"
+        );
+        let entries = image
+            .relocation_entries()
+            .expect("collection accepts the limit");
+        assert_eq!(entries.len(), MAX_RELOCATION_ENTRIES);
+        assert_eq!(
+            (entries[0].kind, entries[MAX_RELOCATION_ENTRIES - 1].kind),
+            (0, 0),
+            "the table is filled with ABSOLUTE padding, which still consumes the cap"
+        );
+
+        let over = padding_relocation_image(MAX_RELOCATION_ENTRIES + 1);
+        let image = PeImage::parse(&over).expect("the over-limit fixture parses");
+        let expected = PeError::TooManyEntries {
+            what: "relocation entries",
+            limit: MAX_RELOCATION_ENTRIES,
+        };
+        assert_eq!(image.relocations().err(), Some(expected));
+        assert_eq!(image.relocation_entries().err(), Some(expected));
     }
 }

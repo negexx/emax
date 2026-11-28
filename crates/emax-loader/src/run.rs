@@ -81,12 +81,12 @@ pub fn boot(
     let entry = entry_address(&pe, &mapped)?;
 
     sink.emit(&Event::Mapped {
-        preferred_base: mapped.preferred_base,
-        actual_base: mapped.base,
+        preferred_base: mapped.preferred_base.get(),
+        actual_base: mapped.base.get(),
         relocated: mapped.relocated,
     });
 
-    set_title_callbacks(mapped.base, callbacks.clone());
+    set_title_callbacks(mapped.base.get(), callbacks.clone());
     call_process_attach(&mapped, &callbacks);
 
     let code = call_entry(entry);
@@ -111,14 +111,14 @@ fn rebased_callbacks(pe: &PeImage<'_>, image: &MappedImage) -> Result<Vec<u64>, 
     for &callback in &tls.callbacks {
         // `emax-pe` guarantees the callback is at or above the preferred base, and both that base and a user mapping
         // end far below the end of the address space, so the offset is a small in-image RVA.
-        let offset = callback.wrapping_sub(image.preferred_base);
+        let offset = callback.get().wrapping_sub(image.preferred_base.get());
         if !is_executable(pe, offset) {
             return Err(LoaderError::Parse(PeError::Malformed {
                 what: "TLS callback address",
-                offset: callback as usize,
+                offset: callback.get() as usize,
             }));
         }
-        callbacks.push(image.base.wrapping_add(offset));
+        callbacks.push(image.base.get().wrapping_add(offset));
     }
     Ok(callbacks)
 }
@@ -138,7 +138,7 @@ fn call_process_attach(image: &MappedImage, callbacks: &[u64]) {
         // pass it: the title's base as the module handle, the loader's reason, and a null reserved value.
         unsafe {
             callback(
-                image.base as usize as *mut c_void,
+                image.base.get() as usize as *mut c_void,
                 DLL_PROCESS_ATTACH,
                 std::ptr::null_mut(),
             )
@@ -168,7 +168,7 @@ fn entry_address(pe: &PeImage<'_>, image: &MappedImage) -> Result<u64, LoaderErr
             offset: entry as usize,
         }));
     }
-    Ok(image.base + u64::from(entry))
+    Ok(image.base.get() + u64::from(entry))
 }
 
 /// True when the RVA `rva` lies inside a section the image marks executable, over the same span
@@ -454,7 +454,7 @@ mod tests {
 
         let entry = entry_address(&pe, &image).expect("the entry is in executable code");
 
-        assert_eq!(entry, image.base + 0x1010);
+        assert_eq!(entry, image.base.get() + 0x1010);
     }
 
     #[test]
@@ -468,7 +468,7 @@ mod tests {
             pe.tls()
                 .expect("the directory parses")
                 .map(|tls| tls.callbacks),
-            Some(vec![0x1_4000_9000]),
+            Some(vec![emax_pe::TitleVa::new(0x1_4000_9000)]),
             "the fixture's directory names a callback past the image"
         );
         let image = map(&pe, true).expect("the fixture maps elsewhere");
@@ -498,7 +498,7 @@ mod tests {
                 .expect("the directory parses")
                 .expect("the fixture has a directory")
                 .callbacks,
-            vec![0x1_4000_1020],
+            vec![emax_pe::TitleVa::new(0x1_4000_1020)],
             "the fixture's directory names one callback in `.text`"
         );
         let image = map(&pe, true).expect("the fixture maps elsewhere");
@@ -511,7 +511,7 @@ mod tests {
 
         assert_eq!(
             callbacks,
-            vec![image.base + 0x1020],
+            vec![image.base.get() + 0x1020],
             "the callback moved with the image"
         );
     }

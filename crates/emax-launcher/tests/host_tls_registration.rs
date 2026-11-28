@@ -35,7 +35,7 @@ fn the_host_registers_a_tls_callback_in_executable_code() {
         .expect("the host has a TLS directory");
 
     let callback_rva = export_rva(&pe, "emax_host_tls_callback");
-    let base = pe.headers().image_base;
+    let base = pe.headers().preferred_base.get();
     let callback = base + u64::from(callback_rva);
 
     let std_callbacks = std_tls_callback_count();
@@ -47,12 +47,12 @@ fn the_host_registers_a_tls_callback_in_executable_code() {
         tls.callbacks
     );
     assert!(
-        tls.callbacks.contains(&callback),
+        tls.callbacks.iter().any(|entry| entry.get() == callback),
         "the TLS directory does not call the host's registered callback: {:x?}",
         tls.callbacks
     );
     for &entry in &tls.callbacks {
-        let rva = u32::try_from(entry - base).expect("a callback at or above the image base");
+        let rva = u32::try_from(entry.get() - base).expect("a callback at or above the image base");
         assert_executable(&pe, rva);
     }
 }
