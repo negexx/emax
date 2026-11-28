@@ -481,6 +481,125 @@ fn a_failed_recording_skips_only_its_submission() {
     assert!(errors.is_empty(), "validation errors: {errors:#?}");
 }
 
+/// Releases a recording worker held behind a fixture gate when it drops, so an assertion that
+/// fires while the worker is parked cannot make the recorder's shutdown wait forever.
+struct ReleaseOnDrop(std::sync::mpsc::Sender<()>);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+#[test]
+fn queue_mismatch_is_rejected_before_fence_assignment() {
+    let dev = device();
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+    let spine = spine(&dev);
+    let fence = TitleFence::new(&dev).expect("the title fence must be created");
+    let rejected_calls = Arc::new(AtomicUsize::new(0));
+    let next_calls = Arc::new(AtomicUsize::new(0));
+
+    // The copy is recorded for Compute but the submission asks for Direct. Its worker parks on
+    // the gate, so submit can only return the mismatch by reading the recorded kind, not by
+    // waiting for the recording.
+    let (started, started_rx) = std::sync::mpsc::channel();
+    let (gate, gate_rx) = std::sync::mpsc::channel();
+    let release = ReleaseOnDrop(gate);
+    let wrong = spine.recorder().record(
+        QueueKind::Compute,
+        Box::new(move |_| {
+            let _ = started.send(());
+            let _ = gate_rx.recv();
+            Ok(())
+        }),
+    );
+    started_rx
+        .recv_timeout(WAIT)
+        .expect("the wrong-kind recording must reach its worker");
+    let valid = spine
+        .recorder()
+        .record(QueueKind::Direct, Box::new(|_| Ok(())));
+    let rejected = Arc::clone(&rejected_calls);
+    let items = vec![
+        Item::Signal(fence.clone(), 1),
+        Item::Lists(vec![valid]),
+        Item::Lists(vec![wrong]),
+        Item::OnComplete(Box::new(move || {
+            rejected.fetch_add(1, Ordering::SeqCst);
+        })),
+    ];
+
+    std::thread::scope(|scope| {
+        let spine = &spine;
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let submitter = scope.spawn(move || {
+            let _ = result_tx.send(spine.submit(QueueKind::Direct, items));
+        });
+        let result = result_rx
+            .recv_timeout(WAIT)
+            .expect("a queue mismatch must be rejected without waiting for its recording");
+        match result {
+            Err(GpuError::QueueMismatch {
+                recorded,
+                requested,
+            }) => {
+                assert_eq!(recorded, QueueKind::Compute);
+                assert_eq!(requested, QueueKind::Direct);
+            }
+            other => panic!("a wrong-kind list must fail with QueueMismatch, got {other:?}"),
+        }
+        // The error reached the caller while the worker was still parked, so the mismatch was
+        // rejected from the recorded kind alone. Release the worker before joining it.
+        drop(release);
+        submitter
+            .join()
+            .expect("the submitting thread must not panic");
+    });
+
+    assert_eq!(
+        fence.completed(),
+        0,
+        "a rejected submission must not execute its title signal"
+    );
+
+    let next = Arc::clone(&next_calls);
+    let accepted = spine
+        .submit(
+            QueueKind::Direct,
+            vec![Item::OnComplete(Box::new(move || {
+                next.fetch_add(1, Ordering::SeqCst);
+            }))],
+        )
+        .expect("the next valid submission must be accepted");
+    assert_eq!(
+        accepted.value, 1,
+        "the rejected submission must not consume a private fence value"
+    );
+    assert_eq!(accepted.queue, QueueKind::Direct);
+    wait_for_values(&spine, &[accepted]);
+    wait_until("the next submission's callback", || {
+        next_calls.load(Ordering::SeqCst) == 1
+    });
+    assert_eq!(
+        rejected_calls.load(Ordering::SeqCst),
+        0,
+        "a rejected submission's success callback must never run"
+    );
+    assert_eq!(
+        fence.completed(),
+        0,
+        "a rejected submission must never execute its title signal"
+    );
+
+    drop(spine);
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    assert!(errors.is_empty(), "validation errors: {errors:#?}");
+}
+
 #[test]
 fn unpinned_waits_for_the_last_use_on_every_queue() {
     let dev = device();

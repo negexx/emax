@@ -37,7 +37,9 @@ fn error_stage(error: &GpuError) -> &'static str {
         GpuError::TooManyWindows | GpuError::CommitHeadroom { .. } => "limits",
         GpuError::OpenHeap(_) => "open_heap",
         GpuError::DeviceRemoved(_) => "device_removed",
-        GpuError::SpineThread(_) | GpuError::Record(_) => "submission",
+        GpuError::SpineThread(_) | GpuError::Record(_) | GpuError::QueueMismatch { .. } => {
+            "submission"
+        }
         GpuError::Busy => "busy",
     }
 }

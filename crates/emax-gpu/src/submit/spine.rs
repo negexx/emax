@@ -280,14 +280,31 @@ impl Spine {
         if let Some(error) = self.progress.error() {
             return Err(error);
         }
-        // The value and the enqueue are one step under the jobs lock. Taking a value without
-        // reaching the channel in the same order would let the queue signal 6 before 5, and
-        // retirement would then free what 5 still uses. The send is non-blocking (unbounded
-        // channel), so the lock is held only for the value assignment and the enqueue.
+        // Validation, the value assignment and the enqueue are one ordered step under the jobs
+        // lock. Taking a value without reaching the channel in the same order would let the
+        // queue signal 6 before 5, and retirement would then free what 5 still uses. The send
+        // is non-blocking (unbounded channel), and validation only reads record-time kinds, so
+        // the lock is never held across a recording.
         let jobs = self.lock_jobs();
         let Some(sender) = jobs.as_ref() else {
             return Err(GpuError::SpineThread(SUBMIT_THREAD));
         };
+        // Reject a wrong-kind recording before taking a value: every item belongs to this
+        // enqueue, so none of it may run or consume a private value. The recorded kind is
+        // known at record time, so this never waits for a recording.
+        for item in &items {
+            if let Item::Lists(recordings) = item {
+                for recording in recordings {
+                    let recorded = recording.queue_kind();
+                    if recorded != queue {
+                        return Err(GpuError::QueueMismatch {
+                            recorded,
+                            requested: queue,
+                        });
+                    }
+                }
+            }
+        }
         let value = self.next_value[queue as usize].fetch_add(1, Ordering::SeqCst) + 1;
         sender
             .send(Submission {

@@ -5,6 +5,7 @@ use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY}
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_NOT_FOUND;
 
 use crate::memory::WindowKind;
+use crate::ownership::QueueKind;
 
 #[derive(Debug, Clone)]
 pub enum GpuError {
@@ -49,6 +50,11 @@ pub enum GpuError {
     SpineThread(&'static str),
     /// A recording job failed; carries the job's own message.
     Record(String),
+    /// A command list recorded for one queue was submitted to another.
+    QueueMismatch {
+        recorded: QueueKind,
+        requested: QueueKind,
+    },
     /// The resource still has work in flight, so it may not move or be released.
     Busy,
 }
@@ -85,6 +91,14 @@ impl fmt::Display for GpuError {
             GpuError::DeviceRemoved(hr) => write!(f, "the device was removed ({hr:#010x})"),
             GpuError::SpineThread(what) => write!(f, "a submission thread failed: {what}"),
             GpuError::Record(message) => write!(f, "recording failed: {message}"),
+            GpuError::QueueMismatch {
+                recorded,
+                requested,
+            } => write!(
+                f,
+                "a command list recorded for the {recorded:?} queue cannot run on the \
+                 {requested:?} queue"
+            ),
             GpuError::Busy => f.write_str("the resource is still in use"),
         }
     }
@@ -105,7 +119,9 @@ impl GpuError {
             GpuError::NoHardwareAdapter => DXGI_ERROR_NOT_FOUND.0,
             GpuError::DeviceRemoved(hr) => *hr,
             GpuError::Unsupported(_) | GpuError::WindowKindGated(_) => E_NOTIMPL.0,
-            GpuError::BadRange { .. } | GpuError::WindowOverlap { .. } => E_INVALIDARG.0,
+            GpuError::BadRange { .. }
+            | GpuError::WindowOverlap { .. }
+            | GpuError::QueueMismatch { .. } => E_INVALIDARG.0,
             GpuError::CommitHeadroom { .. } => E_OUTOFMEMORY.0,
             GpuError::ShaderCompile(_)
             | GpuError::TooManyWindows
@@ -137,6 +153,7 @@ impl Error for GpuError {
             | GpuError::DeviceRemoved(_)
             | GpuError::SpineThread(_)
             | GpuError::Record(_)
+            | GpuError::QueueMismatch { .. }
             | GpuError::Busy => None,
         }
     }
@@ -172,6 +189,10 @@ mod tests {
             GpuError::DeviceRemoved(0),
             GpuError::SpineThread("emax-gpu-submit"),
             GpuError::Record("the job failed".to_owned()),
+            GpuError::QueueMismatch {
+                recorded: QueueKind::Compute,
+                requested: QueueKind::Direct,
+            },
             GpuError::Busy,
         ] {
             assert!(err.source().is_none(), "{err:?} must not expose a source");
@@ -266,6 +287,13 @@ mod tests {
                 .to_string()
                 .contains("the job failed")
         );
+        let mismatch = GpuError::QueueMismatch {
+            recorded: QueueKind::Compute,
+            requested: QueueKind::Direct,
+        }
+        .to_string();
+        assert!(mismatch.contains("Compute"), "{mismatch}");
+        assert!(mismatch.contains("Direct"), "{mismatch}");
         assert!(!GpuError::TooManyWindows.to_string().is_empty());
         assert!(!GpuError::Busy.to_string().is_empty());
     }
@@ -294,6 +322,14 @@ mod tests {
             E_INVALIDARG.0
         );
         assert_eq!(GpuError::WindowOverlap { va: 0 }.hresult(), E_INVALIDARG.0);
+        assert_eq!(
+            GpuError::QueueMismatch {
+                recorded: QueueKind::Copy,
+                requested: QueueKind::Direct,
+            }
+            .hresult(),
+            E_INVALIDARG.0
+        );
         assert_eq!(
             GpuError::CommitHeadroom {
                 need: 1,
