@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use emax_launcher::run::run_title;
+use emax_launcher::run::{RunOptions, run_title};
 
 /// The host binary this package builds for the tests.
 const HOST: &str = env!("CARGO_BIN_EXE_emax-host");
@@ -58,8 +58,14 @@ fn rule_of<'a>(report: &'a emax_launcher::run::RunReport, dll: &str, import: &st
 fn run_test_title_exits_0x45() {
     let scratch = Scratch::new("preferred");
 
-    let report = run_title(&title_dir(), None, Path::new(HOST), scratch.path(), false)
-        .expect("the test title runs at its preferred base");
+    let report = run_title(
+        &title_dir(),
+        None,
+        Path::new(HOST),
+        scratch.path(),
+        RunOptions::default(),
+    )
+    .expect("the test title runs at its preferred base");
 
     assert_eq!(report.exit_code, 0x45, "{report:#?}");
     assert_eq!(report.title_exe, "basic.exe");
@@ -116,8 +122,17 @@ fn assert_title_bindings(report: &emax_launcher::run::RunReport) {
 fn run_test_title_relocated_exits_0x45() {
     let scratch = Scratch::new("relocated");
 
-    let report = run_title(&title_dir(), None, Path::new(HOST), scratch.path(), true)
-        .expect("the test title runs relocated");
+    let report = run_title(
+        &title_dir(),
+        None,
+        Path::new(HOST),
+        scratch.path(),
+        RunOptions {
+            base_policy: emax_loader::BasePolicy::ForceRelocate,
+            ..RunOptions::default()
+        },
+    )
+    .expect("the test title runs relocated");
 
     assert_eq!(report.exit_code, 0x45, "{report:#?}");
     assert!(report.relocated, "the image was forced elsewhere");
@@ -141,8 +156,14 @@ fn run_test_title_leaves_the_title_folder_unchanged() {
         "the generated title is there: {before:?}"
     );
 
-    let report = run_title(&title_dir(), None, Path::new(HOST), scratch.path(), false)
-        .expect("the test title runs");
+    let report = run_title(
+        &title_dir(),
+        None,
+        Path::new(HOST),
+        scratch.path(),
+        RunOptions::default(),
+    )
+    .expect("the test title runs");
 
     assert_eq!(report.exit_code, 0x45, "{report:#?}");
     assert_eq!(
@@ -155,36 +176,56 @@ fn run_test_title_leaves_the_title_folder_unchanged() {
 #[test]
 fn run_refuses_an_image_the_host_cannot_parse() {
     // A title image that is not a PE: the host reads it, fails to parse it, and exits with the reserved loader code
-    // before mapping or running anything. The launcher reports that, not a title exit code.
+    // before mapping or running anything. The fold persists an unconfirmed report (the manifest holds only its session
+    // frame) instead of failing the launcher outright, and keeps the raw reserved code.
     let scratch = Scratch::new("not-a-pe");
     let title = scratch.path().join("title");
     std::fs::create_dir_all(&title).expect("create the title folder");
     std::fs::write(title.join("basic.exe"), b"not a PE image").expect("write a bad image");
 
-    let error = run_title(
+    let report = run_title(
         &title,
         None,
         Path::new(HOST),
         &scratch.path().join("run"),
-        false,
+        RunOptions::default(),
     )
-    .expect_err("an unparseable image is a loader failure");
+    .expect("an unparseable image is an unconfirmed run, not a launcher failure");
 
+    assert_eq!(report.outcome, "protocol_damage", "{report:#?}");
+    assert_eq!(report.damage.as_deref(), Some("manifest_fault"));
+    assert_eq!(report.exit_code, 1);
+    assert_eq!(
+        report.child_exit_code,
+        Some(emax_loader::ExitCode::LoaderFailed as u32)
+    );
+    assert!(!report.protocol_complete);
     assert!(
-        matches!(
-            error,
-            emax_launcher::run::RunError::LoaderFailed { code, .. }
-                if code == (emax_loader::ExitCode::LoaderFailed as u32)
-        ),
-        "{error:?}"
+        report.incomplete.is_some(),
+        "missing confirmation is explicit"
+    );
+    assert_eq!(
+        report
+            .incomplete
+            .as_ref()
+            .map(|incomplete| incomplete.reason.as_str()),
+        Some("missing_confirmation")
+    );
+    assert!(
+        report
+            .host_diagnostic
+            .as_deref()
+            .is_some_and(|message| message.contains("cannot parse the image")),
+        "{:?}",
+        report.host_diagnostic
     );
 }
 
 #[test]
-fn cli_run_exits_with_the_loader_code_and_repeats_the_hosts_message() {
-    // The host's one-line `emax-host: {error}` goes to stderr, and the launcher must both repeat it and end with the
-    // host's reserved loader code, not a plain 1.
-    let scratch = Scratch::new("cli-loader-failed");
+fn cli_run_persists_the_unconfirmed_report_and_repeats_the_hosts_message() {
+    // The host's one-line `emax-host: {error}` goes to stderr; the launcher repeats it and persists the partial
+    // report, returning 1 because nothing about the run was confirmed.
+    let scratch = Scratch::new("cli-unconfirmed");
     let title = scratch.path().join("title");
     std::fs::create_dir_all(&title).expect("create the title folder");
     std::fs::write(title.join("basic.exe"), b"not a PE image").expect("write a bad image");
@@ -200,8 +241,8 @@ fn cli_run_exits_with_the_loader_code_and_repeats_the_hosts_message() {
 
     assert_eq!(
         output.status.code().map(|code| code as u32),
-        Some(emax_loader::ExitCode::LoaderFailed as u32),
-        "the launcher ends with the host's reserved code; stderr:\n{}",
+        Some(1),
+        "an unconfirmed run is a launcher-side failure; stderr:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -209,7 +250,16 @@ fn cli_run_exits_with_the_loader_code_and_repeats_the_hosts_message() {
         stderr.contains("emax-host: cannot parse the image"),
         "the host's own line is repeated: {stderr}"
     );
-    assert!(!out.exists(), "a failed run writes no report");
+    let raw = std::fs::read_to_string(&out).expect("the partial report is persisted");
+    let report: serde_json::Value = serde_json::from_str(&raw).expect("the report is JSON");
+    assert_eq!(report["outcome"], "protocol_damage");
+    assert_eq!(report["exit_code"], 1);
+    assert_eq!(
+        report["child_exit_code"],
+        emax_loader::ExitCode::LoaderFailed as u32
+    );
+    assert_eq!(report["damage"], "manifest_fault");
+    assert_eq!(report["incomplete"]["reason"], "missing_confirmation");
 }
 
 #[test]

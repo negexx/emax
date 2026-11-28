@@ -25,6 +25,75 @@ use emax_loader::exit::{RuntimeSnapshot, TerminalKind, TerminalRecord};
 /// The persisted run schema this fold's report is promoted to in Task 6.
 pub const RUN_REPORT_SCHEMA_VERSION: u32 = 2;
 
+/// The status a parent timeout returns: a reserved host code, so it can never be mistaken for a title's own return.
+pub const TIMEOUT_EXIT_CODE: u32 = 0xE0A0_0004;
+
+impl RunOutcome {
+    /// The persisted token for this outcome. The report keeps tokens, never free text.
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Returned { .. } => "returned",
+            Self::Trapped { .. } => "trapped",
+            Self::Refused { .. } => "refused",
+            Self::TimedOut => "timed_out",
+            Self::UnconfirmedExit { .. } => "unconfirmed_exit",
+            Self::UnknownExit => "unknown_exit",
+            Self::ProtocolDamage { .. } => "protocol_damage",
+        }
+    }
+
+    /// The status the launcher itself returns for this outcome. A confirmed outcome returns the status the parent
+    /// observed and the fold verified; a timeout returns its reserved code; everything unconfirmed is a launcher-side
+    /// failure and returns `1`. The observed code stays in the report either way.
+    pub fn launcher_status(self, observed: Option<u32>) -> u32 {
+        match self {
+            Self::Returned { .. } | Self::Trapped { .. } | Self::Refused { .. } => {
+                observed.unwrap_or(1)
+            }
+            Self::TimedOut => TIMEOUT_EXIT_CODE,
+            Self::UnconfirmedExit { .. } | Self::UnknownExit | Self::ProtocolDamage { .. } => 1,
+        }
+    }
+
+    /// The refusal token, when the host refused startup before any title code.
+    pub fn refusal(self) -> Option<&'static str> {
+        match self {
+            Self::Refused { reason } => Some(reason.as_str()),
+            _ => None,
+        }
+    }
+}
+
+impl DamageReason {
+    /// The persisted token for this reason.
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::ManifestFault => "manifest_fault",
+            Self::MissingTerminalFrame => "missing_terminal_frame",
+            Self::MissingSnapshot => "missing_snapshot",
+            Self::SnapshotTooShort => "snapshot_too_short",
+            Self::UnknownTerminalKind => "unknown_terminal_kind",
+            Self::TerminalOutOfRange => "terminal_out_of_range",
+            Self::TerminalRuleMismatch => "terminal_rule_mismatch",
+            Self::ReturnStatusMismatch => "return_status_mismatch",
+            Self::TrapStatusMismatch => "trap_status_mismatch",
+            Self::RefusalStatusMismatch => "refusal_status_mismatch",
+            Self::RefusalWithRuntimeEvidence => "refusal_with_runtime_evidence",
+            Self::InconsistentMapping => "inconsistent_mapping",
+        }
+    }
+}
+
+/// The persisted token for which terminal path won.
+pub fn terminal_kind_token(kind: emax_loader::exit::TerminalKind) -> &'static str {
+    use emax_loader::exit::TerminalKind;
+    match kind {
+        TerminalKind::EntryReturn => "entry_return",
+        TerminalKind::UnresolvedImport => "unresolved_import",
+        TerminalKind::StubPanic => "stub_panic",
+    }
+}
+
 /// What the decoder keeps from one manifest stream: the evidence it accepted and, when the stream is damaged, one
 /// bounded reason. Evidence before a fault is retained so a report can still say how far startup got.
 #[derive(Debug, Default)]

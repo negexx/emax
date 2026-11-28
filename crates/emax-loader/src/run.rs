@@ -31,8 +31,9 @@ use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows::Win32::System::Threading::ExitProcess;
 
 use crate::LoaderError;
-use crate::bind::bind_imports;
-use crate::events::{Event, EventSink, flush_stdout};
+use crate::bind::bind_imports_with_telemetry;
+use crate::events::{Event, EventSink, ManifestFrame, Telemetry, WIRE_VERSION, flush_stdout};
+use crate::exit::TerminalKind;
 use crate::map::{BasePolicy, MappedImage, ReservedImage, protection_length};
 use crate::tls::{TlsCallback, install, set_title_callbacks};
 
@@ -51,6 +52,56 @@ pub struct BootOptions<'a> {
     pub scratch: &'a Path,
     /// Where the image may be placed.
     pub base_policy: BasePolicy,
+}
+
+/// The destination of the v2 startup manifest: the host's dedicated pipe.
+///
+/// The host writes the manifest while it prepares the title, so a frame is one bounded write under the sink's own
+/// lock. A failed write is the launcher's protocol-damage evidence, not a title failure, so [`Self::frame`] does not
+/// return an error: the launcher notices a missing or truncated manifest on its side.
+pub trait ManifestSink: Send + Sync {
+    /// Writes one frame and its newline.
+    fn frame(&self, frame: &ManifestFrame);
+
+    /// Completes and closes the manifest. It is called after the terminal frame and before any title code, so the
+    /// parent never waits for the title to finish before it can decode the startup manifest.
+    fn finish(&self);
+}
+
+/// The optional IPC channels one boot writes through. Detached is the legacy stdout host.
+#[derive(Clone, Copy, Default)]
+pub struct BootChannels {
+    telemetry: Telemetry,
+    manifest: Option<&'static dyn ManifestSink>,
+}
+
+impl BootChannels {
+    /// The legacy host: stdout events only, no counters and no manifest.
+    pub const fn detached() -> Self {
+        Self {
+            telemetry: Telemetry::detached(),
+            manifest: None,
+        }
+    }
+
+    /// The fixed runtime bank and the dedicated manifest pipe. Both belong to the launcher's process-lifetime objects,
+    /// so the sink is `'static`.
+    pub fn attach(telemetry: Telemetry, manifest: &'static dyn ManifestSink) -> Self {
+        Self {
+            telemetry,
+            manifest: Some(manifest),
+        }
+    }
+
+    /// The counter bank every thunk and terminal path uses.
+    pub fn telemetry(&self) -> Telemetry {
+        self.telemetry
+    }
+
+    /// The startup manifest destination, when this boot has one.
+    pub fn manifest(&self) -> Option<&'static dyn ManifestSink> {
+        self.manifest
+    }
 }
 
 /// The directory entries compared between the prefix and the full parse, in the same order every time.
@@ -84,10 +135,7 @@ fn mark_callbacks_ready() {
 
 /// Prepares the supplied image and transfers control to its native entry point.
 ///
-/// Preparation is one owned operation: the file handle, the reserved range, the validated PE, the import fixups, the
-/// TLS carrier and the final protections pass through one private chain of stages. Every setup error releases the
-/// reservation or mapping and returns a typed [`LoaderError`]; a failed preparation never publishes callbacks and never
-/// returns a runnable image.
+/// This is [`boot_with_channels`] with no host IPC: the legacy stdout host.
 ///
 /// # Safety
 ///
@@ -99,14 +147,92 @@ pub unsafe fn boot(
     options: BootOptions<'_>,
     sink: &'static dyn EventSink,
 ) -> Result<Infallible, LoaderError> {
+    // SAFETY: this call adds only the process-lifetime IPC channels; the caller contract is the one documented here.
+    unsafe { boot_with_channels(options, sink, BootChannels::detached()) }
+}
+
+/// Prepares the supplied image and transfers control to it, writing the v2 startup manifest and the runtime snapshot
+/// through `channels`.
+///
+/// The session frame is written before the image is opened; the terminal `Mapped` frame and every `Bound` row are
+/// written and the manifest is closed after the last protection and callback check, before any title callback or
+/// entry can run. A preparation failure that has a bounded refusal reason writes one `Refused` frame in place of
+/// `Mapped`, so the launcher can report a readiness refusal instead of an ambiguous exit. A failure without one
+/// leaves the session frame alone and closes the manifest: the launcher reports the missing terminal frame.
+///
+/// # Safety
+///
+/// As [`boot`]: the caller must be the dedicated, disposable host launched for exactly this one supplied, trusted,
+/// ABI-compatible title, and nothing may boot twice in one process.
+pub unsafe fn boot_with_channels(
+    options: BootOptions<'_>,
+    sink: &'static dyn EventSink,
+    channels: BootChannels,
+) -> Result<Infallible, LoaderError> {
     if BOOT_ATTEMPTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return Err(LoaderError::AlreadyBooted);
     }
-    let mut reader = FileReader::open(options.image)?;
-    let runnable = prepare_with_reader(options, &mut reader, sink)?;
+    if let Some(manifest) = channels.manifest() {
+        manifest.frame(&ManifestFrame::Session {
+            version: WIRE_VERSION,
+        });
+    }
+    let mut reader = match FileReader::open(options.image) {
+        Ok(reader) => reader,
+        Err(error) => {
+            refuse_manifest(channels.manifest(), &error);
+            return Err(error);
+        }
+    };
+    let runnable = match prepare_with_reader(options, &mut reader, sink, channels) {
+        Ok(runnable) => runnable,
+        Err(error) => {
+            refuse_manifest(channels.manifest(), &error);
+            return Err(error);
+        }
+    };
     // `Runnable` is only built after preparation validated, bound, protected and checked the image; its `run` never
     // returns.
-    runnable.run(sink)
+    runnable.run(sink, channels)
+}
+
+/// Writes the one bounded refusal frame a preparation failure maps to, then closes the manifest.
+fn refuse_manifest(manifest: Option<&'static dyn ManifestSink>, error: &LoaderError) {
+    let Some(manifest) = manifest else {
+        return;
+    };
+    if let Some(reason) = refusal_reason(error) {
+        manifest.frame(&ManifestFrame::Refused { reason });
+    }
+    manifest.finish();
+}
+
+/// The bounded refusal token a preparation error maps to, or `None` when it is a structural failure the manifest has
+/// no vocabulary for (a file that is not a PE, an unreadable path).
+fn refusal_reason(error: &LoaderError) -> Option<crate::events::RefusalReason> {
+    use crate::events::RefusalReason;
+    match error {
+        LoaderError::PreferredBaseUnavailable { .. } => {
+            Some(RefusalReason::PreferredBaseUnavailable)
+        }
+        LoaderError::UnsupportedRelocation { .. } => Some(RefusalReason::RelocationUnavailable),
+        LoaderError::FileTooLarge { .. } => Some(RefusalReason::ImageOverCap),
+        LoaderError::Carrier(crate::CarrierError::TlsBlockTooLarge { .. }) => {
+            Some(RefusalReason::TlsBlockOverCap)
+        }
+        LoaderError::Carrier(_) => None,
+        LoaderError::LoadConfig(_) => Some(RefusalReason::UnsupportedLoadConfig),
+        LoaderError::Parse(PeError::UnsupportedMachine(_)) => Some(RefusalReason::UnsupportedImage),
+        LoaderError::ImageChanged => Some(RefusalReason::PrefixChanged),
+        LoaderError::Allocate { .. }
+        | LoaderError::Reserve { .. }
+        | LoaderError::Protect { .. }
+        | LoaderError::MetadataProtect { .. }
+        | LoaderError::UnwindChanged { .. }
+        | LoaderError::UnwindRegister { .. } => Some(RefusalReason::MappingFailed),
+        LoaderError::Bind(_) => Some(RefusalReason::BindingFailed),
+        LoaderError::Read { .. } | LoaderError::Parse(_) | LoaderError::AlreadyBooted => None,
+    }
 }
 
 /// The second read's fault, so the bounded reader can report an over-cap file without an input-sized allocation.
@@ -243,11 +369,13 @@ struct Writable {
 #[derive(Debug)]
 struct Bound {
     image: MappedImage,
+    imports: crate::bind::BoundImports,
 }
 
 #[derive(Debug)]
 struct Installed {
     image: MappedImage,
+    imports: crate::bind::BoundImports,
 }
 
 #[derive(Debug)]
@@ -255,16 +383,25 @@ struct Runnable {
     image: MappedImage,
     entry: u64,
     callbacks: Vec<u64>,
+    imports: crate::bind::BoundImports,
     /// The registration stays alive for the process's life; `run` never returns and never drops it.
     _unwind: Option<crate::unwind::UnwindRegistration>,
 }
 
 impl Writable {
-    fn bind(self, pe: &PeImage<'_>, sink: &'static dyn EventSink) -> Result<Bound, LoaderError> {
-        match bind_imports(pe, &self.image, sink) {
-            // The thunk page is never freed and the process ends with the title, so it is not kept. A later failure
-            // releases only the mapping; the page is process-lifetime and the host exits on the error.
-            Ok(_thunks) => Ok(Bound { image: self.image }),
+    fn bind(
+        self,
+        pe: &PeImage<'_>,
+        sink: &'static dyn EventSink,
+        telemetry: Telemetry,
+    ) -> Result<Bound, LoaderError> {
+        match bind_imports_with_telemetry(pe, &self.image, sink, telemetry) {
+            // The thunk page is never freed and the process ends with the title, so only the manifest is kept. A later
+            // failure releases only the mapping; the page is process-lifetime and the host exits on the error.
+            Ok(imports) => Ok(Bound {
+                image: self.image,
+                imports,
+            }),
             Err(error) => {
                 self.image.release();
                 Err(LoaderError::Bind(error))
@@ -278,7 +415,10 @@ impl Bound {
         match install(pe, &self.image, scratch) {
             // A loaded carrier module is never freed: a failure here releases only the mapping, and the host exits
             // on the returned error before the stale carrier could be observed again.
-            Ok(_carrier) => Ok(Installed { image: self.image }),
+            Ok(_carrier) => Ok(Installed {
+                image: self.image,
+                imports: self.imports,
+            }),
             Err(error) => {
                 self.image.release();
                 Err(error)
@@ -298,6 +438,7 @@ impl Installed {
         match crate::unwind::register(pe, &self.image) {
             Ok(unwind) => Ok(Protected {
                 image: self.image,
+                imports: self.imports,
                 unwind,
             }),
             Err(error) => {
@@ -311,12 +452,17 @@ impl Installed {
 #[derive(Debug)]
 struct Protected {
     image: MappedImage,
+    imports: crate::bind::BoundImports,
     unwind: Option<crate::unwind::UnwindRegistration>,
 }
 
 impl Protected {
     fn validate(self, pe: &PeImage<'_>) -> Result<Runnable, LoaderError> {
-        let Protected { image, unwind } = self;
+        let Protected {
+            image,
+            imports,
+            unwind,
+        } = self;
         let callbacks = match rebased_callbacks(pe, &image) {
             Ok(callbacks) => callbacks,
             Err(error) => {
@@ -338,13 +484,29 @@ impl Protected {
             image,
             entry,
             callbacks,
+            imports,
             _unwind: unwind,
         })
     }
 }
 
 impl Runnable {
-    fn run(self, sink: &'static dyn EventSink) -> ! {
+    fn run(self, sink: &'static dyn EventSink, channels: BootChannels) -> ! {
+        // The startup manifest is finished and closed before the title's callbacks or entry can run: a title thread
+        // never shares a pipe with the parent's decoder.
+        if let Some(manifest) = channels.manifest() {
+            for frame in self.imports.manifest().frames() {
+                manifest.frame(&frame);
+            }
+            manifest.frame(&ManifestFrame::Mapped {
+                preferred_base: self.image.preferred_base().get(),
+                actual_base: self.image.base().get(),
+                relocated: self.image.relocated(),
+                import_count: self.imports.manifest().import_count(),
+            });
+            manifest.finish();
+        }
+
         sink.emit(&Event::Mapped {
             preferred_base: self.image.preferred_base().get(),
             actual_base: self.image.base().get(),
@@ -357,13 +519,18 @@ impl Runnable {
         call_process_attach(&self.image, &self.callbacks);
 
         let code = call_entry(self.entry);
+        // One first-writer claim: an entry return that races a trap or a stub panic keeps the winner's status, which
+        // is the status this process must end with.
+        let status = channels
+            .telemetry()
+            .publish_terminal(TerminalKind::EntryReturn, code);
         sink.emit(&Event::Exited { code });
         // `ExitProcess` does not drain a buffered writer; the ordering is explicit even though `StdoutSink` flushes.
         flush_stdout();
         // SAFETY: ExitProcess accepts any code and does not return. The title has returned from its entry point, which
         // is what an EXE's loader does for a title whose main thread returned; a thread the title left running is ended
         // with the process, as Windows would.
-        unsafe { ExitProcess(code) }
+        unsafe { ExitProcess(status) }
     }
 }
 
@@ -372,6 +539,7 @@ fn prepare_with_reader(
     options: BootOptions<'_>,
     reader: &mut dyn ImageReader,
     sink: &'static dyn EventSink,
+    channels: BootChannels,
 ) -> Result<Runnable, LoaderError> {
     let path = options.image;
     let file_len = reader.file_len().map_err(|source| LoaderError::Read {
@@ -430,7 +598,7 @@ fn prepare_with_reader(
     let writable = Writable {
         image: reserved.commit(&pe)?,
     };
-    let bound = writable.bind(&pe, sink)?;
+    let bound = writable.bind(&pe, sink, channels.telemetry())?;
     let installed = bound.install_tls(&pe, options.scratch)?;
     let protected = installed.protect(&pe)?;
     protected.validate(&pe)
@@ -558,6 +726,7 @@ mod tests {
 
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Mutex, PoisonError};
 
     use emax_hle::imports::{ImportKey, lookup};
     use emax_pe::{MAX_IMAGE_BYTES, MAX_TLS_BLOCK_BYTES, Rva};
@@ -567,6 +736,7 @@ mod tests {
         VIRTUAL_ALLOCATION_TYPE, VirtualAlloc, VirtualFree, VirtualQuery,
     };
 
+    use crate::events::RefusalReason;
     use crate::events::test_support::RecordingSink;
     use crate::map::BasePolicy;
     use crate::map::map;
@@ -625,6 +795,26 @@ mod tests {
     /// The image bytes `boot` would read, so the pieces under test can parse the same file.
     fn put(bytes: &mut [u8], offset: usize, value: &[u8]) {
         bytes[offset..offset + value.len()].copy_from_slice(value);
+    }
+
+    /// A plain x64 image whose size-valid load config declares CFG instrumentation, which this slice refuses before
+    /// any title code.
+    fn guarded_image() -> Vec<u8> {
+        let mut bytes = text_image(0x6000_0020, 0x1000);
+        // A load config directory (slot 10) inside `.text` at RVA 0x1200: Size 0x94 with CFG instrumented.
+        put(
+            &mut bytes,
+            OPTIONAL + 112 + 8 * 10,
+            &0x1200u32.to_le_bytes(),
+        );
+        put(
+            &mut bytes,
+            OPTIONAL + 112 + 8 * 10 + 4,
+            &0x94u32.to_le_bytes(),
+        );
+        put(&mut bytes, TEXT + 0x200, &0x94u32.to_le_bytes());
+        put(&mut bytes, TEXT + 0x200 + 0x90, &0x100u32.to_le_bytes());
+        bytes
     }
 
     /// Points the TLS data directory (10th) at a 40-byte directory at RVA 0x1140 inside `.text`, whose callbacks list
@@ -886,6 +1076,148 @@ mod tests {
             callbacks,
             vec![image.base().get() + 0x1020],
             "the callback moved with the image"
+        );
+    }
+
+    /// A manifest sink that keeps every frame the loader wrote and whether it was finished. The host's pipe sink is
+    /// the production implementation; this is the same contract without I/O.
+    #[derive(Default)]
+    struct RecordingManifest {
+        frames: Mutex<Vec<ManifestFrame>>,
+        finished: AtomicBool,
+    }
+
+    impl RecordingManifest {
+        fn frames(&self) -> Vec<ManifestFrame> {
+            self.frames
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
+        fn finished(&self) -> bool {
+            self.finished.load(Ordering::SeqCst)
+        }
+    }
+
+    impl ManifestSink for RecordingManifest {
+        fn frame(&self, frame: &ManifestFrame) {
+            self.frames
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(frame.clone());
+        }
+
+        fn finish(&self) {
+            self.finished.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn an_unsupported_machine_is_a_bounded_refusal_reason() {
+        assert_eq!(
+            refusal_reason(&LoaderError::Parse(PeError::UnsupportedMachine(0x14c))),
+            Some(RefusalReason::UnsupportedImage)
+        );
+        assert_eq!(
+            refusal_reason(&LoaderError::Parse(PeError::BadDosMagic)),
+            None,
+            "a file that is not a PE has no readiness refusal token"
+        );
+        assert_eq!(
+            refusal_reason(&LoaderError::ImageChanged),
+            Some(RefusalReason::PrefixChanged)
+        );
+    }
+
+    #[test]
+    fn boot_writes_the_session_frame_before_a_missing_image_fails() {
+        let manifest: &'static RecordingManifest =
+            Box::leak(Box::new(RecordingManifest::default()));
+        let sink: &'static RecordingSink = Box::leak(Box::new(RecordingSink::new()));
+        let missing = std::env::temp_dir().join("emax-manifest-session-only.exe");
+        let scratch = std::env::temp_dir();
+
+        // SAFETY: the image is missing, so the call fails while opening it and never reaches native code.
+        let error = unsafe {
+            boot_with_channels(
+                BootOptions {
+                    image: &missing,
+                    scratch: &scratch,
+                    base_policy: BasePolicy::AllowRelocate,
+                },
+                sink,
+                BootChannels::attach(Telemetry::detached(), manifest),
+            )
+        }
+        .expect_err("a missing image cannot be read");
+
+        assert!(matches!(error, LoaderError::Read { .. }), "{error:?}");
+        assert_eq!(
+            manifest.frames(),
+            [ManifestFrame::Session {
+                version: WIRE_VERSION
+            }],
+            "the session frame is the one thing a pre-image failure publishes"
+        );
+        assert!(manifest.finished(), "the manifest is closed on failure");
+        assert!(sink.events().is_empty(), "nothing was reported");
+    }
+
+    #[test]
+    fn boot_refuses_an_unsupported_image_with_one_terminal_frame() {
+        let manifest: &'static RecordingManifest =
+            Box::leak(Box::new(RecordingManifest::default()));
+        let sink: &'static RecordingSink = Box::leak(Box::new(RecordingSink::new()));
+        let image =
+            std::env::temp_dir().join(format!("emax-manifest-guarded-{}.exe", std::process::id()));
+        std::fs::write(&image, guarded_image()).expect("the guarded fixture is written");
+        let scratch = std::env::temp_dir();
+
+        // SAFETY: the guarded fixture is refused at load-config readiness before any callback or entry, so no title
+        // code runs.
+        let error = unsafe {
+            boot_with_channels(
+                BootOptions {
+                    image: &image,
+                    scratch: &scratch,
+                    base_policy: BasePolicy::AllowRelocate,
+                },
+                sink,
+                BootChannels::attach(Telemetry::detached(), manifest),
+            )
+        }
+        .expect_err("a guarded image is refused");
+        let _ = std::fs::remove_file(&image);
+
+        assert!(
+            matches!(
+                error,
+                LoaderError::LoadConfig(emax_pe::UnsupportedLoadConfig::GuardFlags {
+                    flags: 0x100
+                })
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            manifest.frames(),
+            [
+                ManifestFrame::Session {
+                    version: WIRE_VERSION
+                },
+                ManifestFrame::Refused {
+                    reason: RefusalReason::UnsupportedLoadConfig
+                },
+            ],
+            "a readiness refusal is one typed terminal frame in place of Mapped"
+        );
+        assert!(
+            manifest.finished(),
+            "the manifest is closed before the host exits"
+        );
+        assert!(
+            sink.events().is_empty(),
+            "failed readiness must not publish an event"
         );
     }
 
@@ -1201,6 +1533,7 @@ mod tests {
             },
             reader,
             &crate::events::StdoutSink,
+            BootChannels::detached(),
         )
     }
 
@@ -1513,20 +1846,7 @@ mod tests {
     #[test]
     fn guarded_image_is_refused_before_callbacks_are_ready() {
         CALLBACKS_READY.store(false, Ordering::SeqCst);
-        let mut bytes = text_image(0x6000_0020, 0x1000);
-        // A load config directory (slot 10) inside `.text` at RVA 0x1200: Size 0x94 with CFG instrumented.
-        put(
-            &mut bytes,
-            OPTIONAL + 112 + 8 * 10,
-            &0x1200u32.to_le_bytes(),
-        );
-        put(
-            &mut bytes,
-            OPTIONAL + 112 + 8 * 10 + 4,
-            &0x94u32.to_le_bytes(),
-        );
-        put(&mut bytes, TEXT + 0x200, &0x94u32.to_le_bytes());
-        put(&mut bytes, TEXT + 0x200 + 0x90, &0x100u32.to_le_bytes());
+        let bytes = guarded_image();
         let sink: &'static RecordingSink = Box::leak(Box::new(RecordingSink::new()));
         let scratch = std::env::temp_dir();
 
@@ -1538,6 +1858,7 @@ mod tests {
             },
             &mut FakeReader::new(bytes),
             sink,
+            BootChannels::detached(),
         )
         .expect_err("a guarded image is refused");
 

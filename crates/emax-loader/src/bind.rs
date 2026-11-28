@@ -33,25 +33,14 @@ use crate::map::MappedImage;
 use crate::thunks::{Action, ThunkInput, ThunkPage, build_page};
 
 /// Resolves every import of `pe`, writes each address table slot in `image`, reports each decision to `sink`, and
-/// returns the executable thunk page with the frozen manifest. Only the loader's staged preparation calls this; the
-/// legacy path attaches no runtime telemetry.
+/// returns the executable thunk page with the frozen manifest.
 ///
 /// `image` must be the mapping prepared for `pe` and must still be writable: the protection stage runs afterwards,
 /// never before.
-pub(crate) fn bind_imports(
-    pe: &PeImage<'_>,
-    image: &MappedImage,
-    sink: &'static dyn EventSink,
-) -> Result<BoundImports, BindError> {
-    bind_imports_with(pe, image, sink, lookup, Telemetry::detached())
-}
-
-/// [`bind_imports`] with the host's fixed runtime telemetry attached.
 ///
-/// This is the Task 6 entry point: the caller passes the [`Telemetry`] built over the page-file mapping, keeps
-/// [`BoundImports::manifest`] for the startup writer, and publishes the final `Mapped` frame with
-/// `manifest.import_count()`.
-#[allow(dead_code)] // Called by Task 6's `run.rs` once the host attaches the fixed mapping.
+/// This is the entry point the loader's staged preparation calls: the caller passes the [`Telemetry`] built over the
+/// host's fixed mapping (or [`Telemetry::detached`] on the legacy stdout path), keeps [`BoundImports::manifest`] for
+/// the startup writer, and publishes the final `Mapped` frame with `manifest.import_count()`.
 pub(crate) fn bind_imports_with_telemetry(
     pe: &PeImage<'_>,
     image: &MappedImage,
@@ -381,7 +370,7 @@ mod tests {
         );
         let image = map(&pe, true).expect("the fixture maps elsewhere");
 
-        let error = bind_imports(&pe, &image, sink)
+        let error = bind_imports_with_telemetry(&pe, &image, sink, Telemetry::detached())
             .expect_err("an address table at RVA 0 cannot be written");
 
         assert!(
@@ -422,7 +411,7 @@ mod tests {
         // SAFETY: `image.base` is the start of a mapping that is never released, and eight bytes of it are committed.
         let before = unsafe { std::ptr::read_unaligned(image.base().get() as *const [u8; 8]) };
 
-        let error = bind_imports(&pe, &image, sink)
+        let error = bind_imports_with_telemetry(&pe, &image, sink, Telemetry::detached())
             .expect_err("an address table at RVA 0 cannot be written");
 
         assert!(
@@ -448,8 +437,8 @@ mod tests {
         let pe = PeImage::parse(&bytes).expect("the fixture parses");
         let image = map(&pe, true).expect("the fixture maps elsewhere");
 
-        let error =
-            bind_imports(&pe, &image, sink).expect_err("a slot past the image cannot be written");
+        let error = bind_imports_with_telemetry(&pe, &image, sink, Telemetry::detached())
+            .expect_err("a slot past the image cannot be written");
 
         assert!(
             matches!(error, BindError::IatOutOfRange { rva: 0x9000 }),
@@ -672,8 +661,8 @@ mod tests {
         let pe = PeImage::parse(&bytes).expect("the fixture parses");
         let image = map(&pe, true).expect("the fixture maps elsewhere");
 
-        let error =
-            bind_imports(&pe, &image, sink).expect_err("a slot crossing the image end is refused");
+        let error = bind_imports_with_telemetry(&pe, &image, sink, Telemetry::detached())
+            .expect_err("a slot crossing the image end is refused");
 
         assert!(
             matches!(error, BindError::IatOutOfRange { rva: 0x2FF9 }),
@@ -694,7 +683,8 @@ mod tests {
         // SAFETY: 0x2050 is the normal module's address-table slot inside the mapping.
         let before = unsafe { read_slot(&image, 0x2050) };
 
-        let error = bind_imports(&pe, &image, sink).expect_err("the delay IAT at RVA 0 is refused");
+        let error = bind_imports_with_telemetry(&pe, &image, sink, Telemetry::detached())
+            .expect_err("the delay IAT at RVA 0 is refused");
 
         assert!(
             matches!(error, BindError::IatOutOfRange { rva: 0 }),
@@ -999,7 +989,8 @@ mod tests {
         let pe = PeImage::parse(&bytes).expect("the headers parse");
         let image = map(&pe, true).expect("the fixture maps elsewhere");
 
-        let error = bind_imports(&pe, &image, sink).expect_err("the table cannot be listed");
+        let error = bind_imports_with_telemetry(&pe, &image, sink, Telemetry::detached())
+            .expect_err("the table cannot be listed");
 
         assert!(
             matches!(
@@ -1020,8 +1011,13 @@ mod tests {
         let pe = PeImage::parse(&bytes).expect("the child's fixture parses");
         let image = map(&pe, true).expect("the child's fixture maps elsewhere");
 
-        bind_imports(&pe, &image, &crate::events::StdoutSink)
-            .expect("an import with no rule binds to a trap");
+        bind_imports_with_telemetry(
+            &pe,
+            &image,
+            &crate::events::StdoutSink,
+            Telemetry::detached(),
+        )
+        .expect("an import with no rule binds to a trap");
 
         // SAFETY: binding has just written the trap thunk's address into the checked slot at RVA 0x2050, and the
         // thunk is an `extern "system" fn() -> u64` that ends the process instead of returning.
@@ -1090,7 +1086,8 @@ mod tests {
             let pe = PeImage::parse(&bytes).expect("the test title parses");
             let image = map(&pe, true).expect("the test title maps elsewhere");
 
-            let bound = bind_imports(&pe, &image, sink).expect("the test title binds");
+            let bound = bind_imports_with_telemetry(&pe, &image, sink, Telemetry::detached())
+                .expect("the test title binds");
 
             let module = pe
                 .imports()

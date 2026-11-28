@@ -1,0 +1,1255 @@
+//! Windows child and IPC ownership for one title launch.
+//!
+//! The launcher creates every channel before it starts the host: one dedicated manifest pipe, one unnamed page-file
+//! section for the fixed runtime snapshot, and one bounded pipe each for stdout and stderr. The host is started by
+//! absolute path with an explicit `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, so exactly those handles cross into the child.
+//! Every end the parent does not need is closed as soon as the child owns it, the readers stop on a cancellation flag
+//! rather than waiting for an EOF a leaked writer could withhold, and the snapshot is mapped only after the child was
+//! confirmed terminated.
+
+use std::ffi::{OsStr, OsString, c_void};
+use std::fmt;
+use std::io::{self, Read, Write};
+use std::mem::size_of;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use emax_loader::events::ManifestFrame;
+use emax_loader::exit::{RuntimeCounters, RuntimeSnapshot, SNAPSHOT_BYTES, SNAPSHOT_WORDS};
+use emax_loader::run::ManifestSink;
+
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
+};
+use windows::Win32::Security::SECURITY_ATTRIBUTES;
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile,
+};
+use windows::Win32::System::Memory::{
+    CreateFileMappingW, FILE_MAP_ALL_ACCESS, FILE_MAP_READ, MapViewOfFile, PAGE_READWRITE,
+    UnmapViewOfFile,
+};
+use windows::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
+use windows::Win32::System::Threading::{
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject,
+};
+use windows::core::{BOOL, PCWSTR, PWSTR};
+
+use crate::protocol::{ChildStatus, ManifestDecode, TIMEOUT_EXIT_CODE};
+
+/// The one registered bootstrap switch. It names the private descriptor and is scrubbed before native code.
+pub const BOOTSTRAP_VARIABLE: &str = crate::boot::BOOTSTRAP_VARIABLE;
+/// How much of a diagnostic stream a run retains: the first 4 KiB, the same bound [`crate::run`]'s `host_message`
+/// scans when it builds the one-line diagnostic for the report and the launcher's stderr.
+pub const CAPTURE_LIMIT: usize = 4096;
+/// How often a reader checks its cancellation flag and the pipe. Small enough that a lost writer cannot delay
+/// shutdown, large enough that four idle readers stay cheap.
+const POLL_INTERVAL: Duration = Duration::from_millis(2);
+
+/// A handle this process owns and closes exactly once.
+#[derive(Debug)]
+pub struct OwnedHandle(HANDLE);
+
+impl OwnedHandle {
+    /// Takes ownership of a raw handle.
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be an open handle this process owns, it must be the only value that will close it, and it must
+    /// not be a pseudo-handle such as `INVALID_HANDLE_VALUE`.
+    pub(crate) unsafe fn new(handle: HANDLE) -> Self {
+        Self(handle)
+    }
+
+    pub fn raw(&self) -> HANDLE {
+        self.0
+    }
+
+    /// The value the child sees for this handle. Handles inherited through a handle list keep their values.
+    pub fn value(&self) -> u64 {
+        self.0.0 as usize as u64
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        // SAFETY: this value is the only owner of the handle, so it is closed exactly once here.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Both ends of one anonymous pipe.
+#[derive(Debug)]
+pub struct AnonymousPipe {
+    pub reader: OwnedHandle,
+    pub writer: OwnedHandle,
+}
+
+/// Creates a pipe whose writer may cross into the child and whose reader stays here.
+pub fn anonymous_pipe() -> io::Result<AnonymousPipe> {
+    let attributes = inheritable();
+    let mut reader = HANDLE::default();
+    let mut writer = HANDLE::default();
+    // SAFETY: the attributes are a valid SECURITY_ATTRIBUTES with its length set, and both slots are valid out values
+    // for the two handles `CreatePipe` returns.
+    unsafe { CreatePipe(&mut reader, &mut writer, Some(&attributes), 0) }.map_err(last_error)?;
+    // SAFETY: `CreatePipe` just returned these two fresh handles; each is wrapped exactly once, below and here.
+    let reader = unsafe { OwnedHandle::new(reader) };
+    // The child must not inherit the parent's read end: only the writer is on the handle list. `CreatePipe` marks both
+    // ends inheritable because the attributes apply to the pair.
+    clear_inheritance(reader.raw())?;
+    // SAFETY: the second fresh handle from `CreatePipe`, owned by this value alone.
+    let writer = unsafe { OwnedHandle::new(writer) };
+    Ok(AnonymousPipe { reader, writer })
+}
+
+/// The read end of the NUL device, marked inheritable so it can be listed as the child's stdin. The child gets an
+/// empty input stream instead of the launcher's own stdin.
+pub fn null_input() -> io::Result<OwnedHandle> {
+    let name: Vec<u16> = "NUL\0".encode_utf16().collect();
+    // SAFETY: `name` is a NUL-terminated UTF-16 literal, and every other argument is a documented default for opening
+    // an existing device.
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(name.as_ptr()),
+            windows::Win32::Foundation::GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    }
+    .map_err(last_error)?;
+    // SAFETY: `CreateFileW` just returned a fresh handle this function owns; it is wrapped exactly once.
+    let handle = unsafe { OwnedHandle::new(handle) };
+    set_inheritable(handle.raw())?;
+    Ok(handle)
+}
+
+/// The fixed, unnamed page-file-backed section the host writes counters and the terminal word into.
+#[derive(Debug)]
+pub struct SnapshotSection {
+    handle: OwnedHandle,
+    bytes: usize,
+}
+
+impl SnapshotSection {
+    /// Creates the fixed mapping at exactly [`SNAPSHOT_BYTES`], zero-filled by the kernel and inheritable.
+    pub fn create() -> io::Result<Self> {
+        let attributes = inheritable();
+        let size = SNAPSHOT_BYTES as u64;
+        // SAFETY: the attributes are valid, `INVALID_HANDLE_VALUE` selects the page file, and the two size halves are
+        // the fixed mapping's length, which fits a 64-bit value.
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                Some(&attributes),
+                PAGE_READWRITE,
+                (size >> 32) as u32,
+                size as u32,
+                PCWSTR::null(),
+            )
+        }
+        .map_err(last_error)?;
+        // SAFETY: `CreateFileMappingW` just returned a fresh section handle owned here alone.
+        let handle = unsafe { OwnedHandle::new(handle) };
+        Ok(Self {
+            handle,
+            bytes: SNAPSHOT_BYTES,
+        })
+    }
+
+    pub fn handle(&self) -> HANDLE {
+        self.handle.raw()
+    }
+
+    pub fn value(&self) -> u64 {
+        self.handle.value()
+    }
+
+    /// Clears the inherit flag the child's copy no longer needs, so a descendant the title starts does not inherit the
+    /// whole counter bank.
+    pub fn clear_inheritance(&self) -> io::Result<()> {
+        clear_inheritance(self.handle.raw())
+    }
+
+    /// Reads the terminal word and the first `rows` counters. Only called after the child was confirmed terminated.
+    pub fn snapshot(&self, rows: u32) -> Option<RuntimeSnapshot> {
+        // A section of any other length is not the fixed layout, so it is refused before a view exists and there is no
+        // early return after a mapping.
+        if self.bytes != SNAPSHOT_BYTES {
+            return None;
+        }
+        // SAFETY: the section is exactly SNAPSHOT_BYTES long and page-aligned, so the view starts on an 8-byte boundary
+        // and the whole fixed layout is addressable.
+        let view = unsafe { MapViewOfFile(self.handle.raw(), FILE_MAP_READ, 0, 0, self.bytes) };
+        if view.Value.is_null() {
+            return None;
+        }
+        // SAFETY: the view is SNAPSHOT_BYTES long, 64 KiB aligned and mapped once by this call; every word is only
+        // read or updated atomically, so a slice of AtomicU64 is the right view of it.
+        let words =
+            unsafe { std::slice::from_raw_parts(view.Value.cast::<AtomicU64>(), SNAPSHOT_WORDS) };
+        let snapshot = RuntimeCounters::new(words).and_then(|counters| counters.snapshot(rows));
+        // SAFETY: the snapshot copied every value it read, so no reference into the view outlives this unmap, and
+        // this view is unmapped exactly once.
+        unsafe {
+            let _ = UnmapViewOfFile(view);
+        }
+        snapshot
+    }
+}
+
+/// Maps the host's inherited snapshot section for its whole process lifetime and returns the fixed words.
+pub fn map_snapshot(handle: u64, bytes: u64) -> io::Result<&'static [AtomicU64]> {
+    if bytes != SNAPSHOT_BYTES as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the snapshot section is not the fixed layout",
+        ));
+    }
+    let raw = usize::try_from(handle).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the snapshot handle is not a value",
+        )
+    })?;
+    if raw == 0 || raw == usize::MAX {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the snapshot handle is not an object",
+        ));
+    }
+    let handle = HANDLE(raw as *mut c_void);
+    // SAFETY: the descriptor's handle is the launcher's inherited section and this process is its only user; the view
+    // is the fixed length and page-aligned, and it is never unmapped.
+    let view = unsafe { MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, SNAPSHOT_BYTES) };
+    if view.Value.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: as above; the words are a fixed 8-byte-aligned array of atomics living until process exit.
+    let words =
+        unsafe { std::slice::from_raw_parts(view.Value.cast::<AtomicU64>(), SNAPSHOT_WORDS) };
+    Ok(words)
+}
+
+/// Clears the inherit flag on an inherited handle the host has taken over, so a descendant the title starts cannot
+/// inherit it. The descriptor's handle value must name this process's copy.
+pub fn clear_inherited(handle: u64) -> io::Result<()> {
+    let raw = usize::try_from(handle)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "the handle is not a value"))?;
+    if raw == 0 || raw == usize::MAX {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the handle is not an object",
+        ));
+    }
+    clear_inheritance(HANDLE(raw as *mut c_void))
+}
+
+/// The curated environment the host is started with: sorted, minimal, and carrying exactly one bootstrap variable.
+#[derive(Debug)]
+pub struct Environment {
+    vars: Vec<(OsString, OsString)>,
+}
+
+impl Environment {
+    /// Builds the child environment. Nothing is inherited: the system root and its `System32` search path, the run's
+    /// private scratch as temp, and the descriptor path.
+    pub fn minimal(system_root: &OsStr, scratch: &Path, bootstrap: &Path) -> Self {
+        let system32 = Path::new(system_root).join("System32");
+        let mut vars = vec![
+            (
+                OsString::from(BOOTSTRAP_VARIABLE),
+                bootstrap.as_os_str().to_os_string(),
+            ),
+            (OsString::from("PATH"), system32.into_os_string()),
+            (OsString::from("SystemRoot"), system_root.to_os_string()),
+            (OsString::from("TEMP"), scratch.as_os_str().to_os_string()),
+            (OsString::from("TMP"), scratch.as_os_str().to_os_string()),
+        ];
+        vars.sort_by_key(|(name, _)| name.to_string_lossy().to_uppercase());
+        Self { vars }
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.vars.iter().filter_map(|(name, _)| name.to_str())
+    }
+
+    /// A variable's value, matched the way Windows matches environment names.
+    pub fn get(&self, name: &str) -> Option<&OsStr> {
+        self.vars
+            .iter()
+            .find(|(candidate, _)| candidate.to_string_lossy().eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_os_str())
+    }
+
+    /// The block `CreateProcessW` takes with `CREATE_UNICODE_ENVIRONMENT`: `NAME=VALUE\0` per entry and one extra
+    /// terminating NUL.
+    pub fn block(&self) -> Result<Vec<u16>, EnvironmentError> {
+        let mut block = Vec::new();
+        for (name, value) in &self.vars {
+            let Some(name) = name.to_str() else {
+                return Err(EnvironmentError::NotUnicode);
+            };
+            if name.contains('=') || name.contains('\0') {
+                return Err(EnvironmentError::MalformedName);
+            }
+            block.extend(name.encode_utf16());
+            block.push(u16::from(b'='));
+            for unit in value.encode_wide() {
+                if unit == 0 {
+                    return Err(EnvironmentError::EmbeddedNul);
+                }
+                block.push(unit);
+            }
+            block.push(0);
+        }
+        block.push(0);
+        Ok(block)
+    }
+}
+
+/// Why the curated environment cannot be encoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvironmentError {
+    /// A name is not text this block can carry.
+    NotUnicode,
+    /// A name holds `=` or a NUL.
+    MalformedName,
+    /// A value holds a NUL, which would end its entry early.
+    EmbeddedNul,
+}
+
+impl fmt::Display for EnvironmentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotUnicode => f.write_str("an environment name is not Unicode"),
+            Self::MalformedName => f.write_str("an environment name holds '=' or NUL"),
+            Self::EmbeddedNul => f.write_str("an environment value holds NUL"),
+        }
+    }
+}
+
+impl std::error::Error for EnvironmentError {}
+
+/// Removes the bootstrap variable from this process before any title code can read it. The host calls this once, on
+/// its startup thread, before it creates threads or prepares native code.
+pub fn scrub_bootstrap() {
+    // SAFETY: the host calls this before any thread exists that could read or write the environment, and no other
+    // code in this process touches the environment afterwards except the title's own calls inside `boot`.
+    unsafe { std::env::remove_var(BOOTSTRAP_VARIABLE) };
+}
+
+/// Builds one Win32 command line: the program and every argument, quoted by the rules the C runtime and `std` use to
+/// parse it. The launcher owns this because it hands `CreateProcessW` a mutable line, and the title's own arguments
+/// travel on it.
+pub fn quote_command_line(program: &Path, args: &[OsString]) -> Vec<u16> {
+    let mut line = Vec::new();
+    append_quoted(&mut line, program.as_os_str());
+    for arg in args {
+        line.push(u16::from(b' '));
+        append_quoted(&mut line, arg);
+    }
+    line.push(0);
+    line
+}
+
+/// True when a value holds an embedded NUL, which no Win32 command line can carry.
+fn contains_nul(value: &OsStr) -> bool {
+    value.encode_wide().any(|unit| unit == 0)
+}
+
+fn append_quoted(line: &mut Vec<u16>, value: &OsStr) {
+    let needs_quotes = value.is_empty()
+        || value.encode_wide().any(|unit| {
+            unit == u16::from(b' ') || unit == u16::from(b'\t') || unit == u16::from(b'"')
+        });
+    if !needs_quotes {
+        line.extend(value.encode_wide());
+        return;
+    }
+    line.push(u16::from(b'"'));
+    let mut backslashes = 0;
+    for unit in value.encode_wide() {
+        if unit == u16::from(b'\\') {
+            backslashes += 1;
+        } else if unit == u16::from(b'"') {
+            line.extend(std::iter::repeat_n(u16::from(b'\\'), backslashes * 2 + 1));
+            line.push(u16::from(b'"'));
+            backslashes = 0;
+        } else {
+            line.extend(std::iter::repeat_n(u16::from(b'\\'), backslashes));
+            backslashes = 0;
+            line.push(unit);
+        }
+    }
+    line.extend(std::iter::repeat_n(u16::from(b'\\'), backslashes * 2));
+    line.push(u16::from(b'"'));
+}
+
+/// One run's inherited handles, before the child exists.
+pub struct SpawnRequest<'a> {
+    /// The host executable, absolute.
+    pub host: &'a Path,
+    /// The canonical working directory, the run's own scratch directory.
+    pub cwd: &'a Path,
+    /// The title's arguments, which follow the host's `--` separator.
+    pub title_args: &'a [OsString],
+    pub environment: &'a Environment,
+    pub stdin: OwnedHandle,
+    pub stdout: AnonymousPipe,
+    pub stderr: AnonymousPipe,
+    pub manifest: AnonymousPipe,
+    pub snapshot: SnapshotSection,
+}
+
+/// A started host: its process, its four readers and the snapshot section the parent keeps for the post-mortem read.
+pub struct Child {
+    process: OwnedHandle,
+    stdout: Capture,
+    stderr: Capture,
+    manifest: ManifestCapture,
+    snapshot: SnapshotSection,
+}
+
+/// Everything the child left behind, after confirmed termination.
+pub struct ChildOutcome {
+    pub status: ChildStatus,
+    pub manifest: ManifestDecode,
+    pub stdout: Captured,
+    pub stderr: Captured,
+    pub snapshot: Option<RuntimeSnapshot>,
+}
+
+impl Child {
+    /// Waits for the child with a deadline, terminates it when the deadline expires, cancels the readers, and only
+    /// then maps the snapshot. `rows` reads the manifest's own import count, so the snapshot is copied with exactly
+    /// the counters the frozen manifest declared (or as many as the evidence holds when it never finished).
+    pub fn wait_and_collect(
+        self,
+        timeout: Duration,
+        rows: impl FnOnce(&ManifestDecode) -> u32,
+    ) -> ChildOutcome {
+        let Self {
+            process,
+            stdout,
+            stderr,
+            manifest,
+            snapshot,
+        } = self;
+        let status = wait_and_terminate(&process, timeout);
+        let manifest = manifest.finish();
+        let stdout = stdout.finish();
+        let stderr = stderr.finish();
+        let rows = rows(&manifest);
+        let snapshot = match status {
+            ChildStatus::Exited { .. } | ChildStatus::TimedOut { code: Some(_) } => {
+                snapshot.snapshot(rows)
+            }
+            // No confirmed termination means the host may still be writing; the counter bank is not read.
+            ChildStatus::TimedOut { code: None } | ChildStatus::Unobserved => None,
+        };
+        drop(process);
+        ChildOutcome {
+            status,
+            manifest,
+            stdout,
+            stderr,
+            snapshot,
+        }
+    }
+}
+
+/// Starts the host. Every child end is closed here, as soon as `CreateProcessW` accepted the process.
+pub fn spawn(request: SpawnRequest<'_>) -> Result<Child, SpawnError> {
+    let SpawnRequest {
+        host,
+        cwd,
+        title_args,
+        environment,
+        stdin,
+        stdout,
+        stderr,
+        manifest,
+        snapshot,
+    } = request;
+
+    let mut arguments = Vec::with_capacity(title_args.len() + 1);
+    arguments.push(OsString::from("--"));
+    arguments.extend_from_slice(title_args);
+    // A NUL cannot appear in a Win32 command line: the C runtime would see the argument end there and silently run a
+    // different title command line. Reject it typed instead of truncating.
+    if title_args.iter().any(|argument| contains_nul(argument)) {
+        return Err(SpawnError::EmbeddedNul);
+    }
+    let mut command = quote_command_line(host, &arguments);
+    let application: Vec<u16> = host.as_os_str().encode_wide().chain([0]).collect();
+    let directory: Vec<u16> = cwd.as_os_str().encode_wide().chain([0]).collect();
+    let mut block = environment.block()?;
+    let handles = [
+        stdin.raw(),
+        stdout.writer.raw(),
+        stderr.writer.raw(),
+        manifest.writer.raw(),
+        snapshot.handle(),
+    ];
+    // Every handle on the list must be inheritable, and only listed handles cross.
+    let attribute_list = AttributeList::new(&handles)?;
+
+    let mut startup = STARTUPINFOEXW::default();
+    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = stdin.raw();
+    startup.StartupInfo.hStdOutput = stdout.writer.raw();
+    startup.StartupInfo.hStdError = stderr.writer.raw();
+    startup.lpAttributeList = attribute_list.pointer();
+
+    let mut process = PROCESS_INFORMATION::default();
+    // SAFETY: the application name and working directory are NUL-terminated buffers alive across the call, the
+    // command line is a mutable NUL-terminated buffer, the environment is the sorted block built above, the startup
+    // information is a `STARTUPINFOEXW` whose `cb` covers it and whose attribute list was initialised, `bInheritHandles`
+    // is true so the handle list is honoured, and `process` is a valid out value. Every handle in the list is
+    // inheritable and belongs to this process.
+    let created = unsafe {
+        CreateProcessW(
+            PCWSTR(application.as_ptr()),
+            Some(PWSTR(command.as_mut_ptr())),
+            None,
+            None,
+            true,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+            Some(block.as_mut_ptr() as *const c_void),
+            PCWSTR(directory.as_ptr()),
+            &startup.StartupInfo,
+            &mut process,
+        )
+    };
+    // The list must be deleted whether or not the process was created.
+    drop(attribute_list);
+    created.map_err(|source| SpawnError::Windows {
+        what: "create the host process",
+        source,
+    })?;
+    // The thread handle is not used: the host runs one entry thread and the launcher only waits for the process.
+    // SAFETY: `hThread` is a handle this call owns and no other value holds.
+    unsafe {
+        let _ = CloseHandle(process.hThread);
+    }
+    // SAFETY: `hProcess` is the fresh process handle `CreateProcessW` returned and nothing else owns it.
+    let process = unsafe { OwnedHandle::new(process.hProcess) };
+
+    // The child owns its ends now. Closing ours is what lets a normal child's manifest reach EOF; the readers also do
+    // not depend on it, so a leaked writer cannot hold shutdown either way.
+    drop(stdin);
+    let AnonymousPipe {
+        reader: stdout_reader,
+        writer: stdout_writer,
+    } = stdout;
+    let AnonymousPipe {
+        reader: stderr_reader,
+        writer: stderr_writer,
+    } = stderr;
+    let AnonymousPipe {
+        reader: manifest_reader,
+        writer: manifest_writer,
+    } = manifest;
+    drop(stdout_writer);
+    drop(stderr_writer);
+    drop(manifest_writer);
+    if let Err(source) = snapshot.clear_inheritance() {
+        terminate_quietly(&process);
+        return Err(SpawnError::Io {
+            what: "clear the snapshot's inherit flag",
+            source,
+        });
+    }
+
+    // A failed reader thread must not leave the host running unobserved: end it and report the typed error.
+    let stdout = match Capture::start(stdout_reader) {
+        Ok(capture) => capture,
+        Err(source) => {
+            terminate_quietly(&process);
+            return Err(SpawnError::Io {
+                what: "start the stdout reader",
+                source,
+            });
+        }
+    };
+    let stderr = match Capture::start(stderr_reader) {
+        Ok(capture) => capture,
+        Err(source) => {
+            terminate_quietly(&process);
+            return Err(SpawnError::Io {
+                what: "start the stderr reader",
+                source,
+            });
+        }
+    };
+    let manifest = match ManifestCapture::start(manifest_reader) {
+        Ok(capture) => capture,
+        Err(source) => {
+            terminate_quietly(&process);
+            return Err(SpawnError::Io {
+                what: "start the manifest reader",
+                source,
+            });
+        }
+    };
+
+    Ok(Child {
+        process,
+        stdout,
+        stderr,
+        manifest,
+        snapshot,
+    })
+}
+
+/// Ends a host that started but whose launcher-side setup failed, and reaps it.
+fn terminate_quietly(process: &OwnedHandle) {
+    // SAFETY: `process` is the handle `CreateProcessW` returned and carries PROCESS_TERMINATE; the bounded wait reaps
+    // the terminated process.
+    unsafe {
+        let _ = TerminateProcess(process.raw(), emax_loader::ExitCode::LoaderFailed as u32);
+        let _ = WaitForSingleObject(process.raw(), 5000);
+    }
+}
+
+/// The wait duration in the API's milliseconds. `u32::MAX` is `INFINITE`, which is not a deadline, so a timeout at or
+/// above it is clamped to the largest finite wait; a zero duration still waits one millisecond.
+fn wait_millis(timeout: Duration) -> u32 {
+    u32::try_from(timeout.as_millis())
+        .unwrap_or(u32::MAX)
+        .clamp(1, u32::MAX - 1)
+}
+
+/// Waits with a deadline; on timeout the child is terminated and reaped, and the timeout is the observation.
+fn wait_and_terminate(process: &OwnedHandle, timeout: Duration) -> ChildStatus {
+    let millis = wait_millis(timeout);
+    // SAFETY: `process` is the handle `CreateProcessW` returned; a wait only reads its state.
+    let waited = unsafe { WaitForSingleObject(process.raw(), millis) };
+    if waited == WAIT_OBJECT_0 {
+        return ChildStatus::Exited {
+            code: exit_code(process),
+        };
+    }
+    if waited == WAIT_TIMEOUT {
+        // SAFETY: the deadline expired and the handle carries PROCESS_TERMINATE; the code is the launcher's reserved
+        // timeout status, so the raw code and the launcher's result agree.
+        let _ = unsafe { TerminateProcess(process.raw(), TIMEOUT_EXIT_CODE) };
+        // SAFETY: the same handle; this second, unbounded wait reaps the process so the snapshot is read only after
+        // termination is confirmed.
+        let reaped = unsafe { WaitForSingleObject(process.raw(), INFINITE) };
+        return ChildStatus::TimedOut {
+            code: if reaped == WAIT_OBJECT_0 {
+                Some(exit_code(process))
+            } else {
+                None
+            },
+        };
+    }
+    ChildStatus::Unobserved
+}
+
+fn exit_code(process: &OwnedHandle) -> u32 {
+    let mut code = 0u32;
+    // SAFETY: `process` is a valid handle and `code` is a valid out value.
+    unsafe { GetExitCodeProcess(process.raw(), &mut code) }.ok();
+    code
+}
+
+/// A bounded copy of one diagnostic stream, plus how much was read in total.
+#[derive(Debug, Default)]
+pub struct Captured {
+    bytes: Vec<u8>,
+    total: u64,
+}
+
+impl Captured {
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Every byte the child wrote, including the ones beyond [`CAPTURE_LIMIT`].
+    pub fn total(&self) -> u64 {
+        self.total
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.total > self.bytes.len() as u64
+    }
+
+    fn push(&mut self, chunk: &[u8], limit: usize) {
+        self.total = self.total.saturating_add(chunk.len() as u64);
+        let room = limit.saturating_sub(self.bytes.len());
+        if room > 0 {
+            self.bytes
+                .extend_from_slice(&chunk[..chunk.len().min(room)]);
+        }
+    }
+}
+
+/// A reader thread for stdout or stderr. Cancelling it is a flag, so a writer that outlives the child never blocks
+/// the launcher.
+struct Capture {
+    _reader: OwnedHandle,
+    cancel: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<Captured>>,
+}
+
+impl Capture {
+    fn start(reader: OwnedHandle) -> io::Result<Self> {
+        let raw = reader.raw().0 as usize;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let thread = std::thread::Builder::new()
+            .name("emax-capture".to_owned())
+            .spawn(move || drain(raw, &flag, CAPTURE_LIMIT))?;
+        Ok(Self {
+            _reader: reader,
+            cancel,
+            thread: Some(thread),
+        })
+    }
+
+    fn finish(mut self) -> Captured {
+        self.cancel.store(true, Ordering::Release);
+        match self.thread.take() {
+            Some(thread) => thread.join().unwrap_or_default(),
+            None => Captured::default(),
+        }
+    }
+
+    /// Cancels and joins the reader, if it is still running. `finish` consumes the joined result; `Drop` uses this
+    /// when a capture was started but the child never reached `finish` (a later reader failed to start).
+    fn stop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        // Join before `_reader` drops: the thread only holds the raw handle value, so closing the handle first would
+        // let a detached reader use a closed or reused value.
+        self.stop();
+    }
+}
+
+/// The manifest reader thread: the decoder itself runs there, so the parent drains the pipe while it waits.
+struct ManifestCapture {
+    _reader: OwnedHandle,
+    cancel: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<ManifestDecode>>,
+}
+
+impl ManifestCapture {
+    fn start(reader: OwnedHandle) -> io::Result<Self> {
+        let raw = reader.raw().0 as usize;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let thread = std::thread::Builder::new()
+            .name("emax-manifest".to_owned())
+            .spawn(move || {
+                let mut reader = PipeReader {
+                    raw,
+                    cancel: Arc::clone(&flag),
+                };
+                let decode = crate::protocol::decode_manifest(&mut reader);
+                // The decoder stops at its first fault. Keep draining the pipe afterwards: the host may still be
+                // writing a larger manifest, and a full pipe would block it until the parent's deadline. The bytes
+                // are discarded; the fault and the evidence before it are already in `decode`.
+                drain_after_fault(&mut reader);
+                decode
+            })?;
+        Ok(Self {
+            _reader: reader,
+            cancel,
+            thread: Some(thread),
+        })
+    }
+
+    fn finish(mut self) -> ManifestDecode {
+        self.cancel.store(true, Ordering::Release);
+        match self.thread.take() {
+            Some(thread) => thread.join().unwrap_or_default(),
+            None => ManifestDecode::default(),
+        }
+    }
+
+    /// Cancels and joins the manifest decoder, if it is still running.
+    fn stop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for ManifestCapture {
+    fn drop(&mut self) {
+        // Join before `_reader` drops: the decoder only holds the raw handle value.
+        self.stop();
+    }
+}
+
+/// `Read` over an inherited pipe. When no bytes are available it polls; a cancellation request is an end of stream,
+/// which is what lets the decoder finish with the evidence already read even while a leaked writer holds the pipe.
+struct PipeReader {
+    raw: usize,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Read for PipeReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let pipe = HANDLE(self.raw as *mut c_void);
+        loop {
+            let mut available = 0u32;
+            // SAFETY: `PeekNamedPipe` only queries the buffer state of a handle this reader owns.
+            if unsafe { PeekNamedPipe(pipe, None, 0, None, Some(&mut available), None) }.is_err() {
+                return Ok(0);
+            }
+            if available == 0 {
+                if self.cancel.load(Ordering::Acquire) {
+                    return Ok(0);
+                }
+                std::thread::sleep(POLL_INTERVAL);
+                continue;
+            }
+            let want = (available as usize).min(out.len());
+            let mut read = 0u32;
+            // SAFETY: `out[..want]` is a valid mutable buffer and `read` a valid out value.
+            match unsafe { ReadFile(pipe, Some(&mut out[..want]), Some(&mut read), None) } {
+                Ok(()) if read > 0 => return Ok(read as usize),
+                _ => return Ok(0),
+            }
+        }
+    }
+}
+
+/// After the decoder accepts no more frames, keep the manifest pipe empty until the writer closes or the run is
+/// cancelled. The decoder's own read ends at its first fault; without this a host writing a larger manifest would
+/// stall on a full pipe until the deadline.
+fn drain_after_fault(reader: &mut PipeReader) {
+    let mut discard = [0u8; 8192];
+    loop {
+        match reader.read(&mut discard) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+    }
+}
+
+/// Drains one diagnostic pipe until it breaks, the child exits or the reader is cancelled, keeping a bounded prefix.
+/// The cancellation check comes only after an empty peek, so bytes already in the pipe are read before shutdown.
+fn drain(raw: usize, cancel: &AtomicBool, limit: usize) -> Captured {
+    let pipe = HANDLE(raw as *mut c_void);
+    let mut captured = Captured::default();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let mut available = 0u32;
+        // SAFETY: `PeekNamedPipe` only queries the buffer state of a handle this reader owns.
+        if unsafe { PeekNamedPipe(pipe, None, 0, None, Some(&mut available), None) }.is_err() {
+            return captured;
+        }
+        if available == 0 {
+            if cancel.load(Ordering::Acquire) {
+                return captured;
+            }
+            std::thread::sleep(POLL_INTERVAL);
+            continue;
+        }
+        let want = (available as usize).min(buffer.len());
+        let mut read = 0u32;
+        // SAFETY: `buffer[..want]` is a valid mutable buffer and `read` a valid out value.
+        match unsafe { ReadFile(pipe, Some(&mut buffer[..want]), Some(&mut read), None) } {
+            Ok(()) if read > 0 => captured.push(&buffer[..read as usize], limit),
+            _ => return captured,
+        }
+    }
+}
+
+/// Writes the v2 startup manifest to the inherited pipe and closes it when the startup phase ends.
+pub struct PipeManifest {
+    file: Mutex<Option<std::fs::File>>,
+}
+
+impl PipeManifest {
+    /// Takes ownership of the inherited manifest write handle. The descriptor's value names this process's handle.
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be this process's inherited write end of the launcher's manifest pipe, it must not be used by any
+    /// other value, and it must be closed exactly once (when the returned value finishes or drops).
+    pub unsafe fn new(handle: u64) -> io::Result<Self> {
+        use std::os::windows::io::FromRawHandle;
+        let raw = usize::try_from(handle).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the manifest handle is not a value",
+            )
+        })?;
+        if raw == 0 || raw == usize::MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the manifest handle is not an object",
+            ));
+        }
+        // SAFETY: the descriptor's handle is this process's inherited write end of the manifest pipe, and this File is
+        // the only owner of that value, so it is closed exactly once when the File drops.
+        let file = unsafe { std::fs::File::from_raw_handle(raw as *mut c_void) };
+        Ok(Self {
+            file: Mutex::new(Some(file)),
+        })
+    }
+}
+
+impl ManifestSink for PipeManifest {
+    fn frame(&self, frame: &ManifestFrame) {
+        let Ok(line) = frame.to_json_line() else {
+            return;
+        };
+        let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+        let written = match file.as_mut() {
+            Some(open) => open
+                .write_all(line.as_bytes())
+                .and_then(|()| open.write_all(b"\n"))
+                .and_then(|()| open.flush()),
+            None => return,
+        };
+        if written.is_err() {
+            // The launcher stopped reading: the manifest is already damaged evidence, so stop writing to a closed
+            // pipe instead of retrying for every row.
+            *file = None;
+        }
+    }
+
+    fn finish(&self) {
+        let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+        *file = None;
+    }
+}
+
+fn inheritable() -> SECURITY_ATTRIBUTES {
+    SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: BOOL(1),
+    }
+}
+
+fn clear_inheritance(handle: HANDLE) -> io::Result<()> {
+    // SAFETY: the mask selects the one flag and zero clears it; the handle belongs to this process.
+    unsafe {
+        windows::Win32::Foundation::SetHandleInformation(
+            handle,
+            HANDLE_FLAG_INHERIT.0,
+            HANDLE_FLAGS(0),
+        )
+    }
+    .map_err(last_error)
+}
+
+fn set_inheritable(handle: HANDLE) -> io::Result<()> {
+    // SAFETY: the mask selects the one flag and the flags value sets it; the handle belongs to this process.
+    unsafe {
+        windows::Win32::Foundation::SetHandleInformation(
+            handle,
+            HANDLE_FLAG_INHERIT.0,
+            HANDLE_FLAG_INHERIT,
+        )
+    }
+    .map_err(last_error)
+}
+
+/// A Win32 failure as an `io::Error`, which is this module's one error currency below [`SpawnError`].
+fn last_error(source: windows::core::Error) -> io::Error {
+    io::Error::other(source.to_string())
+}
+
+/// The process-and-thread attribute list that carries the handle allowlist. It is deleted when it drops, including on
+/// the error paths after it was initialised.
+struct AttributeList {
+    storage: Vec<usize>,
+}
+
+impl AttributeList {
+    fn new(handles: &[HANDLE]) -> Result<Self, SpawnError> {
+        let mut size = 0usize;
+        // SAFETY: a null list with the attribute count asks only for the required buffer size.
+        let _ = unsafe { InitializeProcThreadAttributeList(None, 1, None, &mut size) };
+        if size == 0 {
+            return Err(SpawnError::AttributeList);
+        }
+        let words = size.div_ceil(size_of::<usize>());
+        let mut storage = vec![0usize; words];
+        let list = LPPROC_THREAD_ATTRIBUTE_LIST(storage.as_mut_ptr().cast());
+        // SAFETY: `storage` is at least `size` bytes and aligned for a pointer, which is what the API requires.
+        unsafe { InitializeProcThreadAttributeList(Some(list), 1, None, &mut size) }.map_err(
+            |source| SpawnError::Windows {
+                what: "initialise the handle list",
+                source,
+            },
+        )?;
+        let list = Self { storage };
+        // SAFETY: the list was just initialised with one slot; the value is the array of inheritable handles, which
+        // stays alive until `spawn` drops the list after `CreateProcessW`.
+        unsafe {
+            UpdateProcThreadAttribute(
+                list.pointer(),
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                Some(handles.as_ptr().cast()),
+                size_of_val(handles),
+                None,
+                None,
+            )
+        }
+        .map_err(|source| SpawnError::Windows {
+            what: "set the handle list",
+            source,
+        })?;
+        Ok(list)
+    }
+
+    fn pointer(&self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        LPPROC_THREAD_ATTRIBUTE_LIST(self.storage.as_ptr() as *mut c_void)
+    }
+}
+
+impl Drop for AttributeList {
+    fn drop(&mut self) {
+        // SAFETY: the storage was initialised by `InitializeProcThreadAttributeList` when this value was built, and
+        // this is its one deletion.
+        unsafe { DeleteProcThreadAttributeList(self.pointer()) };
+    }
+}
+
+/// Why a host could not be started.
+#[derive(Debug)]
+pub enum SpawnError {
+    /// A pipe, mapping or handle operation failed.
+    Io {
+        what: &'static str,
+        source: io::Error,
+    },
+    /// A Win32 call failed.
+    Windows {
+        what: &'static str,
+        source: windows::core::Error,
+    },
+    /// The curated environment cannot be encoded.
+    Environment(EnvironmentError),
+    /// The attribute list could not be sized.
+    AttributeList,
+    /// A title argument contains a NUL, which no Win32 command line can carry.
+    EmbeddedNul,
+}
+
+impl From<EnvironmentError> for SpawnError {
+    fn from(error: EnvironmentError) -> Self {
+        Self::Environment(error)
+    }
+}
+
+impl fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { what, source } => write!(f, "cannot {what}: {source}"),
+            Self::Windows { what, source } => write!(f, "cannot {what}: {source}"),
+            Self::Environment(error) => write!(f, "cannot build the child environment: {error}"),
+            Self::AttributeList => f.write_str("cannot size the child's handle list"),
+            Self::EmbeddedNul => f.write_str("a title argument contains a NUL"),
+        }
+    }
+}
+
+impl std::error::Error for SpawnError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::Windows { source, .. } => Some(source),
+            Self::Environment(error) => Some(error),
+            Self::AttributeList | Self::EmbeddedNul => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    use super::*;
+
+    #[test]
+    fn bootstrap_is_absent_from_the_curated_environment() {
+        let scratch = Path::new(r"C:\Temp\emax-run\1");
+        let descriptor = scratch.join("emax-boot.json");
+        let launcher_only = "EMAX_LAUNCHER_LOCAL_SECRET";
+        // SAFETY: this test owns the process, and no other thread of it reads or writes the environment.
+        unsafe { std::env::set_var(launcher_only, "must not cross") };
+
+        let environment = Environment::minimal(OsStr::new(r"C:\Windows"), scratch, &descriptor);
+
+        let names: Vec<&str> = environment.names().collect();
+        assert_eq!(
+            names,
+            ["EMAX_BOOT", "PATH", "SystemRoot", "TEMP", "TMP"],
+            "the child gets a sorted, minimal environment and nothing else"
+        );
+        assert_eq!(
+            environment.get(BOOTSTRAP_VARIABLE),
+            Some(descriptor.as_os_str()),
+            "the descriptor path is the one bootstrap variable"
+        );
+        assert_eq!(
+            environment.get("SystemRoot"),
+            Some(OsStr::new(r"C:\Windows"))
+        );
+        assert_eq!(
+            environment.get("PATH"),
+            Some(OsStr::new(r"C:\Windows\System32")),
+            "the system directory is the whole search path"
+        );
+        for name in ["TEMP", "TMP"] {
+            assert_eq!(environment.get(name), Some(scratch.as_os_str()), "{name}");
+        }
+        assert_eq!(
+            environment.get("emax_launcher_local_secret"),
+            None,
+            "the launcher's own variables never reach the child"
+        );
+
+        let block = environment.block().expect("the environment encodes");
+        assert_eq!(
+            block.iter().filter(|unit| **unit == 0).count(),
+            names.len() + 1,
+            "one terminator per entry plus the block's own"
+        );
+        assert_eq!(block.last(), Some(&0));
+
+        // The host removes the bootstrap variable before any native code, so the descriptor path cannot leak into the
+        // title through the inherited environment block.
+        // SAFETY: this test owns the process, and no other thread of it reads or writes the environment.
+        unsafe { std::env::set_var(BOOTSTRAP_VARIABLE, &descriptor) };
+        assert_eq!(
+            std::env::var_os(BOOTSTRAP_VARIABLE).as_deref(),
+            Some(descriptor.as_os_str())
+        );
+        scrub_bootstrap();
+        assert_eq!(std::env::var_os(BOOTSTRAP_VARIABLE), None);
+    }
+
+    #[test]
+    fn the_wait_is_never_infinite() {
+        assert_eq!(wait_millis(Duration::ZERO), 1);
+        assert_eq!(wait_millis(Duration::from_millis(120_000)), 120_000);
+        assert_eq!(
+            wait_millis(Duration::from_millis(u32::MAX as u64)),
+            u32::MAX - 1,
+            "u32::MAX milliseconds is INFINITE, not a deadline"
+        );
+        assert_eq!(wait_millis(Duration::MAX), u32::MAX - 1);
+    }
+
+    #[test]
+    fn a_title_argument_nul_is_detected() {
+        assert!(contains_nul(OsStr::new("a\0b")));
+        assert!(!contains_nul(OsStr::new("plain")));
+        assert!(!contains_nul(OsStr::new("")));
+    }
+
+    #[test]
+    fn impossible_handle_values_are_refused() {
+        assert!(map_snapshot(0, SNAPSHOT_BYTES as u64).is_err());
+        assert!(map_snapshot(u64::MAX, SNAPSHOT_BYTES as u64).is_err());
+        assert!(map_snapshot(1, 1).is_err(), "not the fixed layout");
+        assert!(clear_inherited(0).is_err());
+        assert!(clear_inherited(u64::MAX).is_err());
+        // SAFETY: `u64::MAX` names no handle, so no ownership is taken; the call only refuses the value.
+        assert!(unsafe { PipeManifest::new(u64::MAX) }.is_err());
+        // SAFETY: as above, zero names no handle and is refused.
+        assert!(unsafe { PipeManifest::new(0) }.is_err());
+    }
+
+    #[test]
+    fn a_dropped_capture_stops_before_its_handle_closes() {
+        let pipe = anonymous_pipe().expect("a pipe");
+        let reader_value = pipe.reader.raw().0 as usize as u64;
+        let writer = pipe.writer;
+        let capture = Capture::start(pipe.reader).expect("the stdout reader starts");
+
+        // Give the reader work so it is mid-loop when it is dropped.
+        // SAFETY: `writer` is this pipe's write end and the slice is one byte.
+        unsafe {
+            windows::Win32::Storage::FileSystem::WriteFile(writer.raw(), Some(b"x"), None, None)
+        }
+        .expect("the reader end is alive");
+
+        drop(capture);
+
+        let mut flags = 0u32;
+        // SAFETY: `GetHandleInformation` only reads the flags of the value; a closed handle is a documented error.
+        let closed = unsafe {
+            windows::Win32::Foundation::GetHandleInformation(
+                HANDLE(reader_value as usize as *mut c_void),
+                &mut flags,
+            )
+        }
+        .is_err();
+        assert!(
+            closed,
+            "a capture that never reached finish joins its reader before closing the handle"
+        );
+        // The read end is closed, so a further write fails instead of blocking on a pipe nobody reads.
+        // SAFETY: `writer` is still this pipe's write end.
+        assert!(
+            unsafe {
+                windows::Win32::Storage::FileSystem::WriteFile(writer.raw(), Some(b"y"), None, None)
+            }
+            .is_err(),
+            "the reader's end is closed"
+        );
+    }
+
+    #[test]
+    fn quoting_follows_the_windows_rules() {
+        let program = Path::new(r"C:\Program Files\emax\emax-host.exe");
+        let args: Vec<OsString> = [
+            "--",
+            "",
+            "plain",
+            "a b",
+            r#"say "hi""#,
+            r"c:\dir\\",
+            r"c:\dir with space\\",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+
+        let line = quote_command_line(program, &args);
+        let text: String = String::from_utf16_lossy(&line[..line.len() - 1]);
+
+        assert_eq!(
+            text,
+            concat!(
+                r#""C:\Program Files\emax\emax-host.exe" -- "" plain "a b" "say \"hi\"" c:\dir\\ "#,
+                r#""c:\dir with space\\\\""#
+            )
+        );
+    }
+}

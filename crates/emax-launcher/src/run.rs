@@ -1,49 +1,250 @@
-//! `emax-launcher run`: start `emax-host` on one title image and fold its event stream into a run report.
+//! `emax-launcher run`: start `emax-host` on one title image and fold its startup manifest and runtime snapshot into a
+//! run report.
 //!
-//! The launcher never maps the title. It resolves which image to run, gives the host a scratch directory of its own,
-//! starts it with a minimal explicit environment and its stdout on a pipe, then reads one JSON event per line. The
-//! title's own exit code is the host's, so a loader failure is one of the reserved codes in
-//! [`emax_loader::ExitCode`] — far from any code a title returns.
+//! The launcher never maps the title. It resolves which image to run, creates the run's private IPC — a dedicated
+//! manifest pipe, a fixed page-file section for counters and the terminal word, and bounded stdout and stderr pipes —
+//! and starts the host by absolute path with an explicit handle allowlist, a curated environment and a bootstrap
+//! descriptor in the run's own scratch directory. It waits with a deadline, cancels the readers once the child is
+//! confirmed terminated, and only then reads the snapshot. The title's own exit code is the host's, so a loader failure
+//! is one of the reserved codes in [`emax_loader::ExitCode`] — far from any code a title returns.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fmt;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::time::Duration;
 
+use emax_loader::BasePolicy;
+use emax_loader::events::ImportId;
+use emax_loader::exit::TerminalKind;
 use serde::Serialize;
+
+use crate::boot::BootDescriptor;
+pub use crate::protocol::RUN_REPORT_SCHEMA_VERSION;
+use crate::protocol::{self, ManifestDecode, ManifestOutcome, RunReportV2};
+use crate::spawn::{self, Environment, SpawnRequest};
+
+/// The launcher's default deadline for one run.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// One run's options: where the image may go, how long the title has, and the arguments the title's own command line
+/// carries after `--`.
+#[derive(Debug, Clone, Copy)]
+pub struct RunOptions<'a> {
+    pub base_policy: BasePolicy,
+    pub timeout: Duration,
+    pub title_args: &'a [OsString],
+}
+
+impl Default for RunOptions<'_> {
+    fn default() -> Self {
+        Self {
+            base_policy: BasePolicy::AllowRelocate,
+            timeout: DEFAULT_TIMEOUT,
+            title_args: &[],
+        }
+    }
+}
 
 /// What one run did. The field order is the report's; `run-report.json` is this serialised.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RunReport {
+    /// The persisted schema version, [`RUN_REPORT_SCHEMA_VERSION`].
+    pub schema_version: u32,
     /// The image's file name inside the title folder, e.g. `basic.exe`.
     pub title_exe: String,
-    /// The base the image was linked for.
+    /// The one labelled outcome: `returned`, `trapped`, `refused`, `timed_out`, `unconfirmed_exit`, `unknown_exit` or
+    /// `protocol_damage`.
+    pub outcome: String,
+    /// The readiness refusal token, when the host refused startup before any title code.
+    pub refusal: Option<String>,
+    /// The protocol-damage token when the evidence contradicts itself (`trap_status_mismatch`, …).
+    pub damage: Option<String>,
+    /// The status the launcher returns for this run: the verified child status for a confirmed outcome, the reserved
+    /// timeout status for a parent timeout, and `1` when nothing was confirmed.
+    pub exit_code: u32,
+    /// The raw code the child process ended with, when the parent observed one. Kept even when the launcher's own
+    /// result is different.
+    pub child_exit_code: Option<u32>,
+    /// The parent's deadline expired and it ended the child.
+    pub timed_out: bool,
+    /// The observed code looks like an NTSTATUS exception rather than an ordinary exit.
+    pub exception_like_exit: bool,
+    /// The manifest was a complete, bounded v2 stream.
+    pub protocol_complete: bool,
+    /// The one reason it was not, as a short token-like diagnostic with no input text.
+    pub protocol_fault: Option<String>,
+    /// The host's one-line stderr diagnostic, when it wrote one. The launcher repeats it on its own stderr.
+    pub host_diagnostic: Option<String>,
+    /// Manifest frames accepted, including the session frame.
+    pub startup_frames: u32,
+    /// Bytes read from the manifest stream.
+    pub wire_bytes: u64,
+    /// Bytes the retained manifest evidence is charged against its cap.
+    pub retained_bytes: u64,
+    /// The manifest ended with a `Mapped` frame.
+    pub mapped: bool,
+    /// The base the image was linked for; zero when nothing mapped.
     pub preferred_base: u64,
-    /// The base it actually ran at.
+    /// The base it actually ran at; zero when nothing mapped.
     pub actual_base: u64,
     /// True when the image was moved, so its base relocations were applied.
     pub relocated: bool,
-    /// The title's exit code, or one of [`emax_loader::ExitCode`]'s values when the host failed.
-    pub exit_code: u32,
-    /// Every import, in binding order, with the rule that resolved it.
+    /// The frozen manifest's import count, when a `Mapped` frame declared one.
+    pub import_count: Option<u32>,
+    /// Every import, in manifest order, with its stable zero-based id, rule and acquired count.
     pub imports: Vec<ImportRow>,
-    /// Calls per stub, keyed `"dll!import"`, counted by the host.
+    /// Calls summed over the two stub classes, saturating.
+    pub stub_total: u64,
+    /// Calls per stub import, keyed `"dll!import"` and bounded to `u32`. The per-row counts above are exact.
     pub stub_calls: BTreeMap<String, u32>,
-    /// Every trap the title hit, as `"dll!import (reason)"`.
+    /// A counter sat at its maximum (or the stub total overflowed), so a count may be truncated.
+    pub saturation_possible: bool,
+    /// The first confirmed trap, named from the manifest row its payload indexes.
+    pub first_trap: Option<TrapRow>,
+    /// The first trap as `"dll!import (kind)"`. Empty when no trap was confirmed.
     pub traps: Vec<String>,
+    /// Why this report is not a confirmed outcome, when it is not.
+    pub incomplete: Option<ReportIncomplete>,
 }
 
-/// One import and the rule that resolved it: `hle`, `system_dll`, `stub`, `passthrough_unavailable` or `trap`.
+/// One import and what bound it: `hle`, `system_dll`, `stub`, `passthrough_unavailable` or `trap`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ImportRow {
+    /// The zero-based manifest index; the same id the counter bank and the terminal word use.
+    pub id: u32,
     pub dll: String,
     pub import: String,
     pub rule: String,
+    /// Stub calls acquired for this row, from the fixed mapping. A count on a non-stub rule stays here but is not
+    /// summed into [`RunReport::stub_total`].
+    pub calls: u64,
 }
 
-/// Why a run could not be made or its result could not be read. A title that runs and exits with any code is not an
-/// error: its code is in [`RunReport::exit_code`].
+/// The confirmed first trap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TrapRow {
+    /// `unresolved_import` or `stub_panic`.
+    pub kind: String,
+    pub import: u32,
+    pub dll: String,
+    pub name: String,
+}
+
+/// Why a report is explicit about not being confirmed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReportIncomplete {
+    /// `missing_confirmation` for a run whose outcome was not confirmed, or `report_budget` when the complete
+    /// encoding crossed [`crate::cli::RUN_REPORT_LIMIT`] and this small report replaced it. The specific protocol
+    /// damage, when there is one, stays in [`RunReport::damage`].
+    pub reason: String,
+    /// For a budget overrun, the byte cap the complete encoding would have crossed.
+    pub limit: Option<u64>,
+}
+
+impl RunReport {
+    /// Builds the persisted report from the pure fold, the title's identity and the host's bounded diagnostic.
+    pub fn from_fold(
+        fold: RunReportV2,
+        title_exe: String,
+        host_diagnostic: Option<String>,
+    ) -> Self {
+        let mapped = fold.mapped.as_ref();
+        let imports: Vec<ImportRow> = fold
+            .imports
+            .iter()
+            .map(|row| ImportRow {
+                id: row.id.get(),
+                dll: row.dll.clone(),
+                import: row.import.clone(),
+                rule: row.rule.as_str().to_owned(),
+                calls: row.calls,
+            })
+            .collect();
+        let mut stub_calls = BTreeMap::new();
+        for row in &imports {
+            if matches!(row.rule.as_str(), "stub" | "passthrough_unavailable") && row.calls > 0 {
+                let count = u32::try_from(row.calls).unwrap_or(u32::MAX);
+                stub_calls.insert(format!("{}!{}", row.dll, row.import), count);
+            }
+        }
+        // A confirmed trap names the row its terminal word indexes; an unconfirmed one still keeps the claimed word,
+        // so a status mismatch is diagnosable from the report instead of losing which import trapped.
+        let first_trap = match (&fold.first_trap, fold.terminal.claimed()) {
+            (Some(trap), _) => Some(TrapRow {
+                kind: protocol::terminal_kind_token(trap.kind).to_owned(),
+                import: trap.import.get(),
+                dll: trap.dll.clone(),
+                name: trap.name.clone(),
+            }),
+            (None, Some(word)) if word.kind() != TerminalKind::EntryReturn => {
+                let import = ImportId::new(word.payload());
+                fold.imports.get(import.index()).map(|row| TrapRow {
+                    kind: protocol::terminal_kind_token(word.kind()).to_owned(),
+                    import: import.get(),
+                    dll: row.dll.clone(),
+                    name: row.import.clone(),
+                })
+            }
+            (None, _) => None,
+        };
+        let traps = first_trap
+            .iter()
+            .map(|trap| format!("{}!{} ({})", trap.dll, trap.name, trap.kind))
+            .collect();
+        let damage = match fold.outcome {
+            protocol::RunOutcome::ProtocolDamage { reason } => Some(reason.token().to_owned()),
+            _ => None,
+        };
+        let confirmed = matches!(
+            fold.outcome,
+            protocol::RunOutcome::Returned { .. }
+                | protocol::RunOutcome::Trapped { .. }
+                | protocol::RunOutcome::Refused { .. }
+        );
+        Self {
+            schema_version: RUN_REPORT_SCHEMA_VERSION,
+            title_exe,
+            outcome: fold.outcome.token().to_owned(),
+            refusal: fold.outcome.refusal().map(str::to_owned),
+            damage,
+            exit_code: fold.outcome.launcher_status(fold.child_exit_code),
+            child_exit_code: fold.child_exit_code,
+            timed_out: fold.timed_out,
+            exception_like_exit: fold.exception_like_exit,
+            protocol_complete: fold.protocol_complete,
+            protocol_fault: fold.protocol_fault.map(|fault| fault.to_string()),
+            host_diagnostic,
+            startup_frames: fold.startup_frames,
+            wire_bytes: fold.wire_bytes,
+            retained_bytes: fold.retained_bytes,
+            mapped: mapped.is_some(),
+            preferred_base: mapped.map_or(0, |mapped| mapped.preferred_base),
+            actual_base: mapped.map_or(0, |mapped| mapped.actual_base),
+            relocated: mapped.is_some_and(|mapped| mapped.relocated),
+            import_count: mapped.map(|mapped| mapped.import_count),
+            imports,
+            stub_total: fold.stub_total,
+            stub_calls,
+            saturation_possible: fold.saturation_possible,
+            first_trap,
+            traps,
+            incomplete: if confirmed {
+                None
+            } else {
+                // A missing confirmation is one fixed reason; the specific protocol damage stays in `damage` rather
+                // than replacing the incompleteness token. A budget overrun is the CLI's separate `report_budget`.
+                Some(ReportIncomplete {
+                    reason: "missing_confirmation".to_owned(),
+                    limit: None,
+                })
+            },
+        }
+    }
+}
+/// Why a run could not be made. A title that runs and exits with any code is not an error: its result is a
+/// [`RunReport`], even when nothing about it could be confirmed.
 #[derive(Debug)]
 pub enum RunError {
     /// Listing the title folder, creating the scratch directory, naming the host or starting it failed.
@@ -52,13 +253,10 @@ pub enum RunError {
     Image { dir: PathBuf, message: String },
     /// This process's environment lacks a variable the host is started with.
     Environment { name: &'static str },
-    /// A line the host wrote is not an event this launcher understands.
-    Protocol { line: String },
-    /// The `exited` event names a different code from the one the process ended with.
-    ExitCodeMismatch { event: u32, process: u32 },
-    /// The host ended before mapping the title, so it never ran: `code` is the loader's own failure code and `message`
-    /// is the one-line diagnostic the host wrote to stderr (empty when it wrote none).
-    LoaderFailed { code: u32, message: String },
+    /// The bootstrap descriptor could not be built or read.
+    Boot(crate::boot::BootError),
+    /// The host process could not be created or its IPC could not be set up.
+    Spawn(spawn::SpawnError),
     /// The run's scratch directory is the title folder or lies inside it. The host writes its fixed-name TLS carrier
     /// into the scratch directory, so this would change a folder that is read-only by rule.
     ScratchInsideTitle { path: PathBuf },
@@ -70,23 +268,8 @@ impl fmt::Display for RunError {
             Self::Io { path, source } => write!(f, "cannot use {}: {source}", path.display()),
             Self::Image { dir, message } => write!(f, "{}: {message}", dir.display()),
             Self::Environment { name } => write!(f, "the environment has no {name}"),
-            Self::Protocol { line } => {
-                write!(f, "the host wrote a line this launcher cannot read: {line}")
-            }
-            Self::ExitCodeMismatch { event, process } => write!(
-                f,
-                "the host reported exit code {event:#x} but the process ended with {process:#x}"
-            ),
-            Self::LoaderFailed { code, message } => {
-                write!(
-                    f,
-                    "the host could not load the title (exit code {code:#010x})"
-                )?;
-                if !message.is_empty() {
-                    write!(f, ": {message}")?;
-                }
-                Ok(())
-            }
+            Self::Boot(error) => write!(f, "{error}"),
+            Self::Spawn(error) => write!(f, "{error}"),
             Self::ScratchInsideTitle { path } => write!(
                 f,
                 "refusing to use {} as the run's scratch directory: it is inside the title folder",
@@ -100,12 +283,9 @@ impl std::error::Error for RunError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
-            Self::Image { .. }
-            | Self::Environment { .. }
-            | Self::Protocol { .. }
-            | Self::ExitCodeMismatch { .. }
-            | Self::LoaderFailed { .. }
-            | Self::ScratchInsideTitle { .. } => None,
+            Self::Boot(error) => Some(error),
+            Self::Spawn(error) => Some(error),
+            Self::Image { .. } | Self::Environment { .. } | Self::ScratchInsideTitle { .. } => None,
         }
     }
 }
@@ -113,16 +293,16 @@ impl std::error::Error for RunError {
 /// Runs the title in `title_dir` through `host` and returns what it did.
 ///
 /// `exe` names the image to run and is required only when the folder holds more than one `.exe`. `scratch` is the
-/// directory the host writes its TLS carrier into; it belongs to this run alone (the carrier's file name is fixed) and
-/// is created here if it does not exist. It must not be, or lie inside, `title_dir` — that is
-/// [`RunError::ScratchInsideTitle`], because the title folder is read-only by rule. `relocate` forces the image
-/// somewhere other than its preferred base.
+/// directory the host writes its TLS carrier and its bootstrap descriptor into; it belongs to this run alone (both
+/// names are fixed) and is created here if it does not exist. It must not be, or lie inside, `title_dir` — that is
+/// [`RunError::ScratchInsideTitle`], because the title folder is read-only by rule. `options` names the base policy,
+/// the deadline and the title's own arguments.
 pub fn run_title(
     title_dir: &Path,
     exe: Option<&str>,
     host: &Path,
     scratch: &Path,
-    relocate: bool,
+    options: RunOptions<'_>,
 ) -> Result<RunReport, RunError> {
     let image = resolve_image(title_dir, exe)?;
     let title_exe = image
@@ -135,50 +315,69 @@ pub fn run_title(
         path: scratch.to_path_buf(),
         source,
     })?;
+    // The host's working directory is the canonical scratch directory: never whatever directory the launcher was
+    // started in, and never inside the title folder.
+    let cwd = std::fs::canonicalize(&scratch).map_err(|source| RunError::Io {
+        path: scratch.clone(),
+        source,
+    })?;
     let image = self::absolute(image)?;
-
-    let mut command = Command::new(host);
-    command
-        .arg("--image")
-        .arg(&image)
-        .arg("--scratch")
-        .arg(&scratch);
-    if relocate {
-        command.arg("--relocate");
-    }
-    // A run gets a fixed environment and none of the launcher's own: no inherited variables, stdin on the null device,
-    // and only stdout and stderr as pipes. stdout is the event stream; stderr carries the host's one-line loader
-    // diagnostic, which the launcher repeats in its own error. The working directory is the scratch directory, not
-    // wherever the launcher was started.
-    //
-    // `std` starts the child with `bInheritHandles = TRUE` (its `STARTUPINFO` then selects the three standard
-    // handles), so a handle is inherited only if it is inheritable, and the launcher creates none: the two pipes `std`
-    // marks inheritable for exactly this purpose are the only handles that cross. A future launcher that holds an
-    // inheritable handle across a spawn would need `CreateProcessW` with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` instead.
+    let host = std::fs::canonicalize(host).map_err(|source| RunError::Io {
+        path: host.to_path_buf(),
+        source,
+    })?;
     let system_root =
         std::env::var_os("SystemRoot").ok_or(RunError::Environment { name: "SystemRoot" })?;
-    let system32 = Path::new(&system_root).join("System32");
-    let output = command
-        .env_clear()
-        .env("SystemRoot", &system_root)
-        .env("PATH", &system32)
-        .env("TEMP", &scratch)
-        .env("TMP", &scratch)
-        .current_dir(&scratch)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .and_then(|child| child.wait_with_output())
-        .map_err(|source| RunError::Io {
-            path: host.to_path_buf(),
-            source,
-        })?;
 
-    // `ExitStatus::code` reports the DWORD the process ended with as an `i32`; casting it back recovers the host's own
-    // (possibly large) value. Windows always has a code, so `None` is a code no path here can produce.
-    let code = output.status.code().map_or(u32::MAX, |code| code as u32);
-    fold_events(&output.stdout, &output.stderr, title_exe, code)
+    let manifest = spawn::anonymous_pipe().map_err(spawn_io("create the manifest pipe"))?;
+    let stdout = spawn::anonymous_pipe().map_err(spawn_io("create the stdout pipe"))?;
+    let stderr = spawn::anonymous_pipe().map_err(spawn_io("create the stderr pipe"))?;
+    let stdin = spawn::null_input().map_err(spawn_io("open the null input device"))?;
+    let snapshot =
+        spawn::SnapshotSection::create().map_err(spawn_io("create the snapshot section"))?;
+
+    let descriptor = BootDescriptor::new(
+        &image,
+        &cwd,
+        options.base_policy,
+        manifest.writer.value(),
+        snapshot.value(),
+    );
+    let descriptor_path = descriptor.write(&scratch).map_err(RunError::Boot)?;
+    let environment = Environment::minimal(&system_root, &cwd, &descriptor_path);
+
+    let child = spawn::spawn(SpawnRequest {
+        host: &host,
+        cwd: &cwd,
+        title_args: options.title_args,
+        environment: &environment,
+        stdin,
+        stdout,
+        stderr,
+        manifest,
+        snapshot,
+    })
+    .map_err(RunError::Spawn)?;
+
+    let outcome = child.wait_and_collect(options.timeout, manifest_rows);
+    // The bounded first stderr line is the host's one-line diagnostic; it is kept for the report and repeated on the
+    // launcher's own stderr, including when the run is unconfirmed.
+    let host_diagnostic = host_diagnostic(outcome.stderr.bytes());
+    let fold = protocol::fold_outcome(outcome.manifest, outcome.snapshot, outcome.status);
+    Ok(RunReport::from_fold(fold, title_exe, host_diagnostic))
+}
+
+fn spawn_io(what: &'static str) -> impl FnOnce(io::Error) -> RunError {
+    move |source| RunError::Spawn(spawn::SpawnError::Io { what, source })
+}
+
+/// The snapshot's row count: the frozen manifest's declared count when the terminal frame arrived, otherwise the rows
+/// the evidence holds.
+fn manifest_rows(manifest: &ManifestDecode) -> u32 {
+    match manifest.outcome() {
+        Some(ManifestOutcome::Mapped { import_count, .. }) => *import_count,
+        _ => u32::try_from(manifest.rows().len()).unwrap_or(u32::MAX),
+    }
 }
 
 /// The image to run: `exe` when given, otherwise the folder's only `.exe`.
@@ -253,11 +452,11 @@ fn absolute(path: PathBuf) -> Result<PathBuf, RunError> {
 
 /// Rejects a scratch directory that is or lies inside `title_dir`, before anything is created.
 ///
-/// The title folder is read-only by rule, and the host writes its fixed-name TLS carrier into the scratch directory,
-/// so a scratch under the title folder would put a file there. Both sides are canonicalised — symlinks, `..` and
-/// aliases resolved — before the prefix check. `scratch` may not exist yet, so its longest existing ancestor is
-/// canonicalised and the missing components are appended. This guard belongs to the run, not the CLI: the default
-/// scratch is under the system temp directory, but any future `--scratch` passes the same check.
+/// The title folder is read-only by rule, and the host writes its fixed-name TLS carrier and bootstrap descriptor into
+/// the scratch directory, so a scratch under the title folder would put files there. Both sides are canonicalised —
+/// symlinks, `..` and aliases resolved — before the prefix check. `scratch` may not exist yet, so its longest existing
+/// ancestor is canonicalised and the missing components are appended. This guard belongs to the run, not the CLI: the
+/// default scratch is under the system temp directory, but any future `--scratch` passes the same check.
 fn check_scratch(title_dir: &Path, scratch: &Path) -> Result<(), RunError> {
     let title = std::fs::canonicalize(title_dir).map_err(|source| RunError::Io {
         path: title_dir.to_path_buf(),
@@ -314,95 +513,11 @@ fn is_bare_file_name(name: &str) -> bool {
     !name.is_empty() && !name.contains(['\\', '/', ':']) && name != ".." && name != "."
 }
 
-/// Folds the host's event stream into a report. `exit_code` is the code the host process actually ended with;
-/// `stderr` is its diagnostic output, carried into a loader failure.
-fn fold_events(
-    stdout: &[u8],
-    stderr: &[u8],
-    title_exe: String,
-    exit_code: u32,
-) -> Result<RunReport, RunError> {
-    let mut report = RunReport {
-        title_exe,
-        preferred_base: 0,
-        actual_base: 0,
-        relocated: false,
-        exit_code,
-        imports: Vec::new(),
-        stub_calls: BTreeMap::new(),
-        traps: Vec::new(),
-    };
-    let mut mapped = None;
-    let mut exited = None;
-    for line in String::from_utf8_lossy(stdout)
-        .lines()
-        .filter(|line| !line.is_empty())
-    {
-        let event: serde_json::Value =
-            serde_json::from_str(line).map_err(|_| RunError::Protocol {
-                line: line.to_owned(),
-            })?;
-        let field = |name: &str| {
-            event
-                .get(name)
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| RunError::Protocol {
-                    line: line.to_owned(),
-                })
-        };
-        match event.get("event").and_then(serde_json::Value::as_str) {
-            Some("mapped") => {
-                report.preferred_base = required_u64(&event, "preferred_base", line)?;
-                report.actual_base = required_u64(&event, "actual_base", line)?;
-                report.relocated = event
-                    .get("relocated")
-                    .and_then(serde_json::Value::as_bool)
-                    .ok_or_else(|| RunError::Protocol {
-                        line: line.to_owned(),
-                    })?;
-                mapped = Some(());
-            }
-            Some("bound") => report.imports.push(ImportRow {
-                dll: field("dll")?.to_owned(),
-                import: field("import")?.to_owned(),
-                rule: field("rule")?.to_owned(),
-            }),
-            Some("stub_called") => {
-                let key = format!("{}!{}", field("dll")?, field("import")?);
-                *report.stub_calls.entry(key).or_insert(0) += 1;
-            }
-            Some("trap") => report.traps.push(format!(
-                "{}!{} ({})",
-                field("dll")?,
-                field("import")?,
-                field("reason")?
-            )),
-            Some("exited") => exited = Some(required_u32(&event, "code", line)?),
-            _ => {
-                // A later slice adding an event must keep old launchers working: this arm rejects one it does not know.
-                return Err(RunError::Protocol {
-                    line: line.to_owned(),
-                });
-            }
-        }
-    }
-    if let Some(event) = exited {
-        // Both values are the same DWORD: the host emits the code it passes to `ExitProcess`, and the process's own
-        // exit status is that DWORD. A difference means a line was lost or foreign output reached stdout.
-        if event != exit_code {
-            return Err(RunError::ExitCodeMismatch {
-                event,
-                process: exit_code,
-            });
-        }
-    }
-    if mapped.is_none() {
-        return Err(RunError::LoaderFailed {
-            code: exit_code,
-            message: host_message(stderr),
-        });
-    }
-    Ok(report)
+/// The host's first non-empty stderr line, when it wrote one. This is the diagnostic the launcher repeats on its own
+/// stderr and keeps in the report; it is bounded by [`host_message`].
+fn host_diagnostic(stderr: &[u8]) -> Option<String> {
+    let message = host_message(stderr);
+    (!message.is_empty()).then_some(message)
 }
 
 /// The host's stderr as one line for a loader-failure message: the first non-empty line, at most 512 characters,
@@ -427,226 +542,264 @@ fn host_message(stderr: &[u8]) -> String {
     message
 }
 
-/// A required unsigned field of an event (`preferred_base`, `actual_base`).
-fn required_u64(event: &serde_json::Value, name: &str, line: &str) -> Result<u64, RunError> {
-    event
-        .get(name)
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| RunError::Protocol {
-            line: line.to_owned(),
-        })
-}
-
-/// A required unsigned field of an event that fits a `u32` (`exited`'s `code`).
-fn required_u32(event: &serde_json::Value, name: &str, line: &str) -> Result<u32, RunError> {
-    u32::try_from(required_u64(event, name, line)?).map_err(|_| RunError::Protocol {
-        line: line.to_owned(),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    use emax_loader::ExitCode;
+
     use crate::test_support::ScratchDir;
 
-    /// One host event line, built from `Event`'s own serialiser so the two cannot drift.
-    fn line(event: &emax_loader::Event) -> String {
-        event.to_json_line()
-    }
-
-    fn stream(lines: &[String]) -> Vec<u8> {
-        let mut bytes = lines.join("\n").into_bytes();
-        bytes.push(b'\n');
-        bytes
-    }
-
-    fn mapped(relocated: bool) -> String {
-        line(&emax_loader::Event::Mapped {
-            preferred_base: 0x1_4000_0000,
-            actual_base: if relocated {
-                0x1_6000_0000
-            } else {
-                0x1_4000_0000
-            },
-            relocated,
-        })
+    fn fold(outcome: protocol::RunOutcome, child_exit_code: Option<u32>) -> RunReportV2 {
+        RunReportV2 {
+            schema_version: RUN_REPORT_SCHEMA_VERSION,
+            outcome,
+            child_exit_code,
+            timed_out: matches!(outcome, protocol::RunOutcome::TimedOut),
+            exception_like_exit: false,
+            protocol_complete: true,
+            protocol_fault: None,
+            startup_frames: 3,
+            wire_bytes: 100,
+            retained_bytes: 10,
+            mapped: None,
+            imports: Vec::new(),
+            stub_total: 0,
+            saturation_possible: false,
+            terminal: emax_loader::exit::TerminalRecord::Unclaimed,
+            first_trap: None,
+        }
     }
 
     #[test]
-    fn events_fold_into_the_report_fields() {
-        let stdout = stream(&[
-            mapped(false),
-            line(&emax_loader::Event::Bound {
-                dll: "xgameruntime.dll".to_owned(),
-                import: "XTaskQueueCreate".to_owned(),
-                rule: "stub",
-            }),
-            line(&emax_loader::Event::StubCalled {
-                dll: "xgameruntime.dll".to_owned(),
-                import: "XTaskQueueCreate".to_owned(),
-            }),
-            line(&emax_loader::Event::StubCalled {
-                dll: "xgameruntime.dll".to_owned(),
-                import: "XTaskQueueCreate".to_owned(),
-            }),
-            line(&emax_loader::Event::Exited { code: 0x45 }),
-        ]);
+    fn a_confirmed_return_keeps_the_titles_status() {
+        let report = RunReport::from_fold(
+            fold(protocol::RunOutcome::Returned { code: 0x45 }, Some(0x45)),
+            "basic.exe".to_owned(),
+            None,
+        );
 
-        let report =
-            fold_events(&stdout, b"", "basic.exe".to_owned(), 0x45).expect("the stream folds");
-
-        assert_eq!(report.title_exe, "basic.exe");
-        assert_eq!(report.preferred_base, 0x1_4000_0000);
-        assert_eq!(report.actual_base, 0x1_4000_0000);
-        assert!(!report.relocated);
+        assert_eq!(report.outcome, "returned");
         assert_eq!(report.exit_code, 0x45);
-        assert_eq!(
-            report.imports,
-            [ImportRow {
-                dll: "xgameruntime.dll".to_owned(),
-                import: "XTaskQueueCreate".to_owned(),
-                rule: "stub".to_owned(),
-            }]
-        );
-        assert_eq!(
-            report.stub_calls,
-            BTreeMap::from([("xgameruntime.dll!XTaskQueueCreate".to_owned(), 2u32)])
-        );
-        assert!(report.traps.is_empty());
+        assert_eq!(report.child_exit_code, Some(0x45));
+        assert!(report.incomplete.is_none());
+        assert_eq!(report.schema_version, 2);
     }
 
     #[test]
-    fn a_trap_records_its_import_and_reason() {
-        let stdout = stream(&[
-            mapped(false),
-            line(&emax_loader::Event::Trap {
-                dll: "kernelx.dll".to_owned(),
-                import: "ExitProcess".to_owned(),
-                reason: emax_loader::events::TRAP_UNRESOLVED,
-            }),
-        ]);
+    fn a_parent_timeout_returns_the_reserved_status_and_keeps_the_raw_code() {
+        let mut folded = fold(
+            protocol::RunOutcome::TimedOut,
+            Some(protocol::TIMEOUT_EXIT_CODE),
+        );
+        folded.timed_out = true;
+        let report = RunReport::from_fold(folded, "basic.exe".to_owned(), None);
 
-        let report =
-            fold_events(&stdout, b"", "basic.exe".to_owned(), 0xE0A0_0002).expect("a trap folds");
-
+        assert_eq!(report.outcome, "timed_out");
+        assert_eq!(report.exit_code, protocol::TIMEOUT_EXIT_CODE);
+        assert_eq!(report.child_exit_code, Some(protocol::TIMEOUT_EXIT_CODE));
+        assert!(report.timed_out);
         assert_eq!(
-            report.traps,
-            ["kernelx.dll!ExitProcess (unresolved_import)"],
-            "the trap keeps its import and its reason"
+            report
+                .incomplete
+                .as_ref()
+                .map(|incomplete| incomplete.reason.as_str()),
+            Some("missing_confirmation")
         );
     }
 
     #[test]
-    fn mapping_followed_by_a_trap_is_a_run_result_not_a_loader_failure() {
-        // What `boot` must produce when a process-attach callback hits a trap: `mapped` first, then `trap`, and no
-        // `exited`. The launcher folds that into a report carrying the trap and the host's reserved code; it is a run,
-        // not "the host could not load the title".
-        let stdout = stream(&[
-            mapped(false),
-            line(&emax_loader::Event::Trap {
-                dll: "kernelx.dll".to_owned(),
-                import: "ExitProcess".to_owned(),
-                reason: emax_loader::events::TRAP_UNRESOLVED,
-            }),
-        ]);
+    fn missing_confirmation_is_explicit_and_returns_one() {
+        for outcome in [
+            protocol::RunOutcome::UnconfirmedExit { code: 0x45 },
+            protocol::RunOutcome::UnknownExit,
+            protocol::RunOutcome::ProtocolDamage {
+                reason: protocol::DamageReason::MissingTerminalFrame,
+            },
+        ] {
+            let report =
+                RunReport::from_fold(fold(outcome, Some(0x45)), "basic.exe".to_owned(), None);
+            assert_eq!(report.exit_code, 1, "{outcome:?}");
+            assert!(report.incomplete.is_some(), "{outcome:?}");
+            assert_eq!(report.child_exit_code, Some(0x45));
+        }
+    }
 
-        let report = fold_events(&stdout, b"", "basic.exe".to_owned(), 0xE0A0_0002)
-            .expect("a trap after mapping is a run's outcome");
+    #[test]
+    fn a_confirmed_trap_names_its_row_and_keeps_the_host_status() {
+        let import = emax_loader::events::ImportId::new(1);
+        let mut folded = fold(
+            protocol::RunOutcome::Trapped {
+                kind: emax_loader::exit::TerminalKind::UnresolvedImport,
+                import,
+            },
+            Some(ExitCode::UnresolvedImport as u32),
+        );
+        folded.first_trap = Some(protocol::TrapReport {
+            kind: emax_loader::exit::TerminalKind::UnresolvedImport,
+            import,
+            dll: "kernelx.dll".to_owned(),
+            name: "ExitProcess".to_owned(),
+        });
+        let report = RunReport::from_fold(folded, "basic.exe".to_owned(), None);
 
-        assert_eq!(report.exit_code, 0xE0A0_0002);
+        assert_eq!(report.outcome, "trapped");
+        assert_eq!(report.exit_code, ExitCode::UnresolvedImport as u32);
+        assert_eq!(report.first_trap.as_ref().map(|trap| trap.import), Some(1));
         assert_eq!(
             report.traps,
             ["kernelx.dll!ExitProcess (unresolved_import)"]
         );
+        assert!(report.incomplete.is_none());
     }
 
     #[test]
-    fn an_host_that_never_mapped_the_title_is_a_loader_failure() {
-        // No `mapped` line: the host stopped before the title was in memory. It is not a title result.
-        let error = fold_events(b"", b"", "basic.exe".to_owned(), 0xE0A0_0001)
-            .expect_err("a run with no mapped event never started");
-
-        assert!(
-            matches!(error, RunError::LoaderFailed { code, .. } if code == 0xE0A0_0001),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn a_loader_failure_carries_the_hosts_one_line_message() {
-        let stderr = b"emax-host: cannot parse the image: bad NT signature\n";
-
-        let error = fold_events(b"", stderr, "basic.exe".to_owned(), 0xE0A0_0001)
-            .expect_err("a run with no mapped event never started");
-
-        match error {
-            RunError::LoaderFailed { code, message } => {
-                assert_eq!(code, 0xE0A0_0001);
-                assert_eq!(
-                    message,
-                    "emax-host: cannot parse the image: bad NT signature"
-                );
-            }
-            other => panic!("expected a loader failure, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_loader_failure_with_no_or_huge_stderr_neither_panics_nor_floods_the_report() {
-        let empty = fold_events(b"", b"", "basic.exe".to_owned(), 0xE0A0_0001)
-            .expect_err("no mapped event is a loader failure");
-        assert!(
-            matches!(&empty, RunError::LoaderFailed { message, .. } if message.is_empty()),
-            "{empty:?}"
-        );
-        assert!(empty.to_string().contains("0xe0a00001"), "{empty}");
-
-        let huge = vec![b'x'; 1_000_000];
-        let error = fold_events(b"", &huge, "basic.exe".to_owned(), 0xE0A0_0001)
-            .expect_err("no mapped event is a loader failure");
-        match error {
-            RunError::LoaderFailed { message, .. } => {
-                assert!(
-                    message.chars().count() <= 513,
-                    "{} characters is not truncated",
-                    message.chars().count()
-                );
-            }
-            other => panic!("expected a loader failure, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn an_exit_event_that_disagrees_with_the_process_is_an_error() {
-        let stdout = stream(&[
-            mapped(false),
-            line(&emax_loader::Event::Exited { code: 0x45 }),
-        ]);
-
-        let error = fold_events(&stdout, b"", "basic.exe".to_owned(), 0x46)
-            .expect_err("a lost line must not pass silently");
-
-        assert!(
-            matches!(
-                error,
-                RunError::ExitCodeMismatch {
-                    event: 0x45,
-                    process: 0x46
-                }
+    fn a_refusal_is_a_confirmed_host_status_with_its_reason() {
+        let report = RunReport::from_fold(
+            fold(
+                protocol::RunOutcome::Refused {
+                    reason: emax_loader::events::RefusalReason::PreferredBaseUnavailable,
+                },
+                Some(ExitCode::LoaderFailed as u32),
             ),
-            "{error:?}"
+            "basic.exe".to_owned(),
+            None,
         );
+
+        assert_eq!(report.outcome, "refused");
+        assert_eq!(
+            report.refusal.as_deref(),
+            Some("preferred_base_unavailable")
+        );
+        assert_eq!(report.exit_code, ExitCode::LoaderFailed as u32);
+        assert!(report.incomplete.is_none());
     }
 
     #[test]
-    fn a_line_that_is_not_an_event_is_a_protocol_error() {
-        let stdout = stream(&[mapped(false), "this is not json".to_owned()]);
+    fn imports_keep_their_zero_based_ids_rules_and_counts() {
+        let mut folded = fold(protocol::RunOutcome::Returned { code: 0 }, Some(0));
+        folded.imports = vec![
+            protocol::RunImportRow {
+                id: emax_loader::events::ImportId::new(0),
+                dll: "kernelx.dll".to_owned(),
+                import: "VirtualAlloc".to_owned(),
+                rule: emax_loader::events::BindRule::Hle,
+                calls: 0,
+            },
+            protocol::RunImportRow {
+                id: emax_loader::events::ImportId::new(1),
+                dll: "xgameruntime.dll".to_owned(),
+                import: "XTaskQueueCreate".to_owned(),
+                rule: emax_loader::events::BindRule::Stub,
+                calls: 7,
+            },
+        ];
+        folded.stub_total = 7;
+        let report = RunReport::from_fold(folded, "basic.exe".to_owned(), None);
 
-        let error =
-            fold_events(&stdout, b"", "basic.exe".to_owned(), 0).expect_err("a stray line fails");
+        assert_eq!(report.imports[0].id, 0);
+        assert_eq!(report.imports[1].id, 1);
+        assert_eq!(report.imports[1].rule, "stub");
+        assert_eq!(report.imports[1].calls, 7);
+        assert_eq!(report.stub_total, 7);
+        assert_eq!(
+            report.stub_calls.get("xgameruntime.dll!XTaskQueueCreate"),
+            Some(&7u32)
+        );
+        assert!(!report.stub_calls.contains_key("kernelx.dll!VirtualAlloc"));
+    }
 
-        assert!(matches!(error, RunError::Protocol { .. }), "{error:?}");
+    #[test]
+    fn run_options_default_to_allow_relocate_120_seconds_and_no_arguments() {
+        // `RunOptions` is the only way in; the pre-A5 bool shim was removed so a call site cannot silently lose a
+        // timeout or the title arguments.
+        let options = RunOptions::default();
+        assert_eq!(options.base_policy, BasePolicy::AllowRelocate);
+        assert_eq!(options.timeout, DEFAULT_TIMEOUT);
+        assert!(options.title_args.is_empty());
+    }
+
+    #[test]
+    fn protocol_damage_keeps_its_reason_token() {
+        let report = RunReport::from_fold(
+            fold(
+                protocol::RunOutcome::ProtocolDamage {
+                    reason: protocol::DamageReason::TrapStatusMismatch,
+                },
+                Some(0x45),
+            ),
+            "basic.exe".to_owned(),
+            None,
+        );
+
+        assert_eq!(report.outcome, "protocol_damage");
+        assert_eq!(report.damage.as_deref(), Some("trap_status_mismatch"));
+        assert_eq!(
+            report
+                .incomplete
+                .as_ref()
+                .map(|incomplete| incomplete.reason.as_str()),
+            Some("missing_confirmation")
+        );
+        assert_eq!(report.exit_code, 1);
+        assert_eq!(report.child_exit_code, Some(0x45));
+    }
+
+    #[test]
+    fn an_unconfirmed_trap_word_still_names_its_row() {
+        let mut folded = fold(
+            protocol::RunOutcome::ProtocolDamage {
+                reason: protocol::DamageReason::TrapStatusMismatch,
+            },
+            Some(ExitCode::LoaderFailed as u32),
+        );
+        folded.terminal =
+            emax_loader::exit::TerminalRecord::Claimed(emax_loader::exit::TerminalWord::new(
+                emax_loader::exit::TerminalKind::UnresolvedImport,
+                1,
+            ));
+        folded.imports = vec![
+            protocol::RunImportRow {
+                id: ImportId::new(0),
+                dll: "kernelx.dll".to_owned(),
+                import: "VirtualAlloc".to_owned(),
+                rule: emax_loader::events::BindRule::Hle,
+                calls: 0,
+            },
+            protocol::RunImportRow {
+                id: ImportId::new(1),
+                dll: "kernelx.dll".to_owned(),
+                import: "ExitProcess".to_owned(),
+                rule: emax_loader::events::BindRule::Trap,
+                calls: 0,
+            },
+        ];
+        let report = RunReport::from_fold(folded, "basic.exe".to_owned(), None);
+
+        assert_eq!(report.outcome, "protocol_damage");
+        let trap = report
+            .first_trap
+            .as_ref()
+            .expect("the claimed word names a row");
+        assert_eq!(trap.kind, "unresolved_import");
+        assert_eq!(trap.import, 1);
+        assert_eq!(trap.dll, "kernelx.dll");
+        assert_eq!(trap.name, "ExitProcess");
+    }
+
+    #[test]
+    fn the_host_diagnostic_is_kept_in_the_report() {
+        let report = RunReport::from_fold(
+            fold(protocol::RunOutcome::UnknownExit, Some(0xE0A0_0001)),
+            "basic.exe".to_owned(),
+            Some("emax-host: cannot parse the image".to_owned()),
+        );
+
+        assert_eq!(
+            report.host_diagnostic.as_deref(),
+            Some("emax-host: cannot parse the image")
+        );
+        assert!(report.incomplete.is_some());
     }
 
     #[test]
@@ -710,7 +863,7 @@ mod tests {
             title.join("target").join("emax-run"),
             title.join("..").join("title").join("scratch"),
         ] {
-            let error = run_title(&title, None, &host, &scratch, false)
+            let error = run_title(&title, None, &host, &scratch, RunOptions::default())
                 .expect_err("a scratch inside the title folder must be refused");
 
             assert!(
@@ -750,24 +903,33 @@ mod tests {
 
     #[test]
     fn the_report_serialises_in_the_plan_field_order() {
-        let report = RunReport {
-            title_exe: "basic.exe".to_owned(),
-            preferred_base: 0x1_4000_0000,
-            actual_base: 0x1_4000_0000,
-            relocated: false,
-            exit_code: 0x45,
-            imports: Vec::new(),
-            stub_calls: BTreeMap::new(),
-            traps: Vec::new(),
-        };
+        let report = RunReport::from_fold(
+            {
+                let mut folded = fold(protocol::RunOutcome::Returned { code: 0x45 }, Some(0x45));
+                folded.mapped = Some(protocol::MappedImage {
+                    preferred_base: 0x1_4000_0000,
+                    actual_base: 0x1_4000_0000,
+                    relocated: false,
+                    import_count: 0,
+                });
+                folded
+            },
+            "basic.exe".to_owned(),
+            None,
+        );
 
         let json = serde_json::to_string(&report).expect("the report serialises");
 
         assert_eq!(
             json,
             concat!(
-                r#"{"title_exe":"basic.exe","preferred_base":5368709120,"actual_base":5368709120,"#,
-                r#""relocated":false,"exit_code":69,"imports":[],"stub_calls":{},"traps":[]}"#
+                r#"{"schema_version":2,"title_exe":"basic.exe","outcome":"returned","refusal":null,"#,
+                r#""damage":null,"exit_code":69,"child_exit_code":69,"timed_out":false,"#,
+                r#""exception_like_exit":false,"protocol_complete":true,"protocol_fault":null,"#,
+                r#""host_diagnostic":null,"startup_frames":3,"wire_bytes":100,"#,
+                r#""retained_bytes":10,"mapped":true,"preferred_base":5368709120,"actual_base":5368709120,"#,
+                r#""relocated":false,"import_count":0,"imports":[],"stub_total":0,"stub_calls":{},"#,
+                r#""saturation_possible":false,"first_trap":null,"traps":[],"incomplete":null}"#
             )
         );
     }
