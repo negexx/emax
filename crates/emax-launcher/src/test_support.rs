@@ -89,10 +89,11 @@ pub const TEXT_CHARACTERISTICS: u32 = 0x6000_0020;
 /// `IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ`.
 pub const DATA_CHARACTERISTICS: u32 = 0x4000_0040;
 /// File offset of `SizeOfImage` in the builder's default layout.
-pub const SIZE_OF_IMAGE_AT: usize = 0x40 + 24 + 56;
+pub const SIZE_OF_IMAGE_AT: usize = NT_OFFSET + OPTIONAL_FROM_NT + 56;
 
 const NT_OFFSET: usize = 0x40;
-const OPTIONAL_AT: usize = NT_OFFSET + 24;
+/// Offset of the optional header from the NT signature.
+const OPTIONAL_FROM_NT: usize = 24;
 const OPTIONAL_LEN: usize = 240;
 const SECTION_HEADER_LEN: usize = 40;
 const FILE_ALIGNMENT: usize = 0x200;
@@ -108,6 +109,7 @@ struct SectionSpec {
 
 /// A PE32+ image with named sections and data directories, for the inspect fixtures.
 pub struct PeBuilder {
+    nt_offset: usize,
     entry_rva: u32,
     stack: [u64; 4],
     directories: [(u32, u32); 16],
@@ -117,11 +119,18 @@ pub struct PeBuilder {
 impl PeBuilder {
     pub fn new() -> Self {
         Self {
+            nt_offset: NT_OFFSET,
             entry_rva: 0x1000,
             stack: [0x10_0000, 0x1000, 0x10_0000, 0x1000],
             directories: [(0, 0); 16],
             sections: Vec::new(),
         }
+    }
+
+    /// Moves the NT headers to `offset`, so a fixture can put them past a reader's fixed prefix.
+    pub fn nt_offset(mut self, offset: usize) -> Self {
+        self.nt_offset = offset;
+        self
     }
 
     pub fn entry_rva(mut self, rva: u32) -> Self {
@@ -160,7 +169,8 @@ impl PeBuilder {
     }
 
     pub fn build(&self) -> Vec<u8> {
-        let table = OPTIONAL_AT + OPTIONAL_LEN;
+        let optional_at = self.nt_offset + OPTIONAL_FROM_NT;
+        let table = optional_at + OPTIONAL_LEN;
         let size_of_headers = align_up(
             table + SECTION_HEADER_LEN * self.sections.len(),
             FILE_ALIGNMENT,
@@ -187,10 +197,10 @@ impl PeBuilder {
         let size_of_image = image_end.div_ceil(SECTION_ALIGNMENT) * SECTION_ALIGNMENT;
 
         put(&mut file, 0, b"MZ");
-        put(&mut file, 0x3C, &(NT_OFFSET as u32).to_le_bytes());
-        put(&mut file, NT_OFFSET, b"PE\0\0");
+        put(&mut file, 0x3C, &(self.nt_offset as u32).to_le_bytes());
+        put(&mut file, self.nt_offset, b"PE\0\0");
 
-        let file_header = NT_OFFSET + 4;
+        let file_header = self.nt_offset + 4;
         put(&mut file, file_header, &0x8664u16.to_le_bytes());
         put(
             &mut file,
@@ -208,45 +218,45 @@ impl PeBuilder {
             &FILE_CHARACTERISTICS.to_le_bytes(),
         );
 
-        put(&mut file, OPTIONAL_AT, &0x020bu16.to_le_bytes());
-        put(&mut file, OPTIONAL_AT + 16, &self.entry_rva.to_le_bytes());
-        put(&mut file, OPTIONAL_AT + 24, &IMAGE_BASE.to_le_bytes());
+        put(&mut file, optional_at, &0x020bu16.to_le_bytes());
+        put(&mut file, optional_at + 16, &self.entry_rva.to_le_bytes());
+        put(&mut file, optional_at + 24, &IMAGE_BASE.to_le_bytes());
         put(
             &mut file,
-            OPTIONAL_AT + 32,
+            optional_at + 32,
             &SECTION_ALIGNMENT.to_le_bytes(),
         );
         put(
             &mut file,
-            OPTIONAL_AT + 36,
+            optional_at + 36,
             &(FILE_ALIGNMENT as u32).to_le_bytes(),
         );
-        put(&mut file, OPTIONAL_AT + 56, &size_of_image.to_le_bytes());
+        put(&mut file, optional_at + 56, &size_of_image.to_le_bytes());
         put(
             &mut file,
-            OPTIONAL_AT + 60,
+            optional_at + 60,
             &(size_of_headers as u32).to_le_bytes(),
         );
         put(
             &mut file,
-            OPTIONAL_AT + 68,
+            optional_at + 68,
             &SUBSYSTEM_CONSOLE.to_le_bytes(),
         );
         put(
             &mut file,
-            OPTIONAL_AT + 70,
+            optional_at + 70,
             &DLL_CHARACTERISTICS.to_le_bytes(),
         );
         for (index, value) in self.stack.iter().enumerate() {
             put(
                 &mut file,
-                OPTIONAL_AT + 72 + 8 * index,
+                optional_at + 72 + 8 * index,
                 &value.to_le_bytes(),
             );
         }
-        put(&mut file, OPTIONAL_AT + 108, &16u32.to_le_bytes());
+        put(&mut file, optional_at + 108, &16u32.to_le_bytes());
         for (index, (rva, size)) in self.directories.iter().enumerate() {
-            let at = OPTIONAL_AT + 112 + 8 * index;
+            let at = optional_at + 112 + 8 * index;
             put(&mut file, at, &rva.to_le_bytes());
             put(&mut file, at + 4, &size.to_le_bytes());
         }
@@ -397,6 +407,23 @@ pub fn over_cap_relocation_image() -> Vec<u8> {
             emax_pe::DirectoryIndex::BaseReloc as usize,
             0x2000,
             len as u32,
+        )
+        .build()
+}
+
+/// An otherwise minimal valid image whose NT headers and section table start exactly at the loader's fixed prefix cap,
+/// so a complete parse and layout succeed while the prefix a boot reads first cannot hold the headers.
+pub fn prefix_overflow_image() -> Vec<u8> {
+    const TEXT_RVA: u32 = 0x11_000;
+    PeBuilder::new()
+        .nt_offset(emax_pe::MAX_PREFIX_BYTES)
+        .entry_rva(TEXT_RVA)
+        .section(
+            ".text",
+            TEXT_RVA,
+            &[0xC3; 0x200],
+            0x200,
+            TEXT_CHARACTERISTICS,
         )
         .build()
 }

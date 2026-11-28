@@ -10,20 +10,21 @@
 //! when the validated layout places it inside the image, and as `{"va": "..."}` when it lies outside it.
 //!
 //! `loader_readiness` is static eligibility only. It replays the checks `emax-loader`'s boot makes from the image bytes,
-//! in the same order, before it needs the address space: the shared layout, the load config's supported baseline, the
-//! relocation walk, the IAT and combined import-row checks, the TLS block cap and index/callback placement, the unwind
-//! metadata and the entry point. Reserving and committing the range, resolving system exports, protecting sections,
-//! registering the unwind table and loading the TLS carrier remain for the boot itself. A directory error is an error on
-//! its own field; when the loader consumes that directory, the same failure is also a typed readiness blocker whose
-//! category never depends on the parse text.
+//! in the same order, before it needs the address space: the fixed 64 KiB prefix's parse and its agreement with the
+//! complete file, the shared layout, the load config's supported baseline, the relocation walk, the IAT and combined
+//! import-row checks, the TLS block cap and index/callback placement, the unwind metadata and the entry point.
+//! Reserving and committing the range, resolving system exports, protecting sections, registering the unwind table and
+//! loading the TLS carrier remain for the boot itself. A directory error is an error on its own field; when the loader
+//! consumes that directory, the same failure is also a typed readiness blocker whose category never depends on the
+//! parse text.
 //!
 //! Only image-named links (`.exe`/`.dll`) are listed; other links are skipped silently, and no link is ever followed.
 
 use emax_loader::events::MAX_IMPORT_ROWS;
 use emax_pe::{
     DirectoryIndex, Exports, Headers, ImageLayout, ImportEntry, ImportModule, LoadConfig,
-    MAX_TLS_BLOCK_BYTES, PeError, PeImage, RelocSummary, Relocation, RuntimeFunctionTable, Rva,
-    Section, TitleVa, TlsInfo, UnsupportedLoadConfig,
+    MAX_PREFIX_BYTES, MAX_TLS_BLOCK_BYTES, PeError, PeImage, PePrefix, RelocSummary, Relocation,
+    RuntimeFunctionTable, Rva, Section, TitleVa, TlsInfo, UnsupportedLoadConfig,
 };
 use serde::Serialize;
 
@@ -208,6 +209,9 @@ pub enum ReadinessReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "category", rename_all = "snake_case")]
 pub enum ReadinessBlocker {
+    /// The fixed 64 KiB prefix a boot reads before it reserves anything does not hold the headers and section table, or
+    /// disagrees with the complete file this report describes.
+    Prefix,
     /// The shared layout (image extent, headers and page-rounded section spans) is invalid.
     Layout,
     /// The load config does not parse, or asks for a feature the loader does not support.
@@ -535,14 +539,17 @@ fn readiness(
     layout: Option<&ImageLayout>,
     image: &PeImage<'_>,
 ) -> ReadinessReport {
+    let mut blockers = Vec::new();
+    check_prefix(image, layout, &mut blockers);
+
     // Without a validated extent no later check has bounds; a boot stops at the prefix layout too.
     let Some(layout) = layout else {
-        return ReadinessReport::Blocked {
-            blockers: vec![ReadinessBlocker::Layout],
-        };
+        if !blockers.contains(&ReadinessBlocker::Layout) {
+            blockers.push(ReadinessBlocker::Layout);
+        }
+        return ReadinessReport::Blocked { blockers };
     };
     let image_size = u64::from(layout.image_len);
-    let mut blockers = Vec::new();
 
     match &parsed.load_config {
         Ok(Some(config)) => {
@@ -632,6 +639,58 @@ fn readiness(
         ReadinessReport::StaticEligible
     } else {
         ReadinessReport::Blocked { blockers }
+    }
+}
+
+/// The directory entries a boot compares between its fixed prefix and the complete parse, in the same order.
+const DIRECTORY_INDICES: [DirectoryIndex; 11] = [
+    DirectoryIndex::Export,
+    DirectoryIndex::Import,
+    DirectoryIndex::Resource,
+    DirectoryIndex::Exception,
+    DirectoryIndex::Security,
+    DirectoryIndex::BaseReloc,
+    DirectoryIndex::Debug,
+    DirectoryIndex::Tls,
+    DirectoryIndex::LoadConfig,
+    DirectoryIndex::Iat,
+    DirectoryIndex::DelayImport,
+];
+
+/// Replays the two-phase boot's prefix checks: the fixed 64 KiB prefix parses and lays out on its own, and it agrees
+/// with the complete file this report describes. A prefix that cannot hold the headers is
+/// [`ReadinessBlocker::Prefix`]; a prefix layout failure is the same [`ReadinessBlocker::Layout`] the complete parse
+/// reports.
+fn check_prefix(
+    image: &PeImage<'_>,
+    layout: Option<&ImageLayout>,
+    blockers: &mut Vec<ReadinessBlocker>,
+) {
+    let bytes = image.bytes();
+    let prefix = match PePrefix::parse(&bytes[..bytes.len().min(MAX_PREFIX_BYTES)]) {
+        Ok(prefix) => prefix,
+        Err(_) => {
+            blockers.push(ReadinessBlocker::Prefix);
+            return;
+        }
+    };
+    let prefix_layout = match prefix.layout() {
+        Ok(prefix_layout) => prefix_layout,
+        Err(_) => {
+            blockers.push(ReadinessBlocker::Layout);
+            return;
+        }
+    };
+    // The prefix is the complete file's own first bytes, so this can only differ when the file changes between a boot's
+    // two reads; a report made from one read still mirrors the comparison a boot refuses on.
+    let agrees = prefix.headers() == image.headers()
+        && prefix.sections() == image.sections()
+        && DIRECTORY_INDICES
+            .iter()
+            .all(|&index| prefix.data_directory(index) == image.data_directory(index))
+        && layout.is_none_or(|layout| *layout == prefix_layout);
+    if !agrees {
+        blockers.push(ReadinessBlocker::Prefix);
     }
 }
 

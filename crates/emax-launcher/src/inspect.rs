@@ -210,7 +210,7 @@ mod tests {
         LOAD_CONFIG, SECURITY_COOKIE, SIZE_OF_IMAGE_AT, STACK_HEAP, ScratchDir, TLS_INDEX,
         TLS_TEMPLATE, a5_prerequisite_image, bad_layout_image, data_rva, guarded_a5_image,
         malformed_exception_image, outside_callback_image, over_cap_relocation_image,
-        pe32plus_with_export_dir,
+        pe32plus_with_export_dir, prefix_overflow_image,
     };
     use emax_loader::{BindError, CarrierError, LoaderError};
     use emax_pe::{
@@ -567,6 +567,24 @@ mod tests {
 
     #[test]
     fn inspect_and_boot_agree_on_readiness() {
+        let prefix_overflow = prefix_overflow_image();
+        let report = assert_readiness_agrees(
+            "headers-past-prefix.exe",
+            &prefix_overflow,
+            ReadinessBlocker::Prefix,
+            |refusal| {
+                matches!(
+                    refusal,
+                    LoaderError::Parse(PeError::Truncated { offset, .. })
+                        if *offset == MAX_PREFIX_BYTES
+                )
+            },
+        );
+        assert!(
+            matches!(ok_image(&report).layout, Outcome::Value(_)),
+            "the complete file parses and lays out; only the fixed prefix cannot hold the headers"
+        );
+
         let guarded = guarded_a5_image();
         assert_readiness_agrees(
             "guarded.exe",
