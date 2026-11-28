@@ -3,13 +3,14 @@
 #![allow(clippy::expect_used)]
 
 use std::mem::ManuallyDrop;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use emax_core::TitleVa;
 use emax_core::switches::TestAdapter;
 use emax_gpu::memory::{
-    Backing, Event, MAX_WINDOW_BYTES, MAX_WINDOWS, TestTitleMemory, WindowKind, WindowPolicy,
-    WindowTable,
+    Backing, Event, GpuObject, MAX_WINDOW_BYTES, MAX_WINDOWS, ObjectChange, ReleaseObserver,
+    TestTitleMemory, TitleMemory, TitleRange, WindowKind, WindowPolicy, WindowTable,
 };
 use emax_gpu::ownership::QueueKind;
 use emax_gpu::submit::{Item, Spine, SpineConfig, TitleFence};
@@ -50,14 +51,14 @@ fn pattern() -> Vec<u8> {
 }
 
 /// The bytes the CPU sees at `va`, through the title's own view of its memory.
-fn title_bytes(va: u64, len: usize) -> Vec<u8> {
+fn title_bytes(va: TitleVa, len: usize) -> Vec<u8> {
     // SAFETY: `va` lies inside memory the test double allocated and keeps mapped for the whole
     // test, and every call happens after the fence that covers the GPU writes to it.
-    unsafe { std::slice::from_raw_parts(va as usize as *const u8, len) }.to_vec()
+    unsafe { std::slice::from_raw_parts(va.get() as usize as *const u8, len) }.to_vec()
 }
 
-/// Waits until the completion thread has dropped the window and run its `unpinned`.
-fn wait_for_unpinned(memory: &TestTitleMemory, va: u64) {
+/// Waits until the completion thread has dropped the window and run its release.
+fn wait_for_unpinned(memory: &TestTitleMemory, va: TitleVa) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !memory
         .events()
@@ -66,7 +67,8 @@ fn wait_for_unpinned(memory: &TestTitleMemory, va: u64) {
     {
         assert!(
             std::time::Instant::now() < deadline,
-            "the window at {va:#x} must unpin"
+            "the window at {:#x} must unpin",
+            va.get()
         );
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
@@ -74,7 +76,7 @@ fn wait_for_unpinned(memory: &TestTitleMemory, va: u64) {
 
 /// Waits until `va` has been unpinned `times` times, so a reopened range is not mistaken for
 /// an earlier window's event.
-fn wait_for_unpins(memory: &TestTitleMemory, va: u64, times: usize) {
+fn wait_for_unpins(memory: &TestTitleMemory, va: TitleVa, times: usize) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while memory
         .events()
@@ -85,9 +87,103 @@ fn wait_for_unpins(memory: &TestTitleMemory, va: u64, times: usize) {
     {
         assert!(
             Instant::now() < deadline,
-            "the window at {va:#x} must unpin {times} times"
+            "the window at {:#x} must unpin {times} times",
+            va.get()
         );
         std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Every acquire or release recorded for `va` after the first `seen` events, in order. A freed
+/// allocation's address can be handed out again, so a scenario must not read an earlier one's
+/// events.
+fn events_after(memory: &TestTitleMemory, seen: usize, va: TitleVa) -> Vec<Event> {
+    memory
+        .events()
+        .into_iter()
+        .skip(seen)
+        .filter(|(_, at)| *at == va)
+        .map(|(event, _)| event)
+        .collect()
+}
+
+/// The GPU objects the window table created and released, in the order it reported them.
+#[derive(Default)]
+struct ReleaseLog {
+    events: Mutex<Vec<(TitleVa, GpuObject, ObjectChange)>>,
+    violations: Mutex<Vec<String>>,
+}
+
+impl ReleaseLog {
+    fn count(&self, va: TitleVa, object: GpuObject, change: ObjectChange) -> usize {
+        let events = match self.events.lock() {
+            Ok(events) => events,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        events
+            .iter()
+            .filter(|(at, kind, seen)| *at == va && *kind == object && *seen == change)
+            .count()
+    }
+
+    fn violates(&self, message: String) {
+        let mut violations = match self.violations.lock() {
+            Ok(violations) => violations,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        violations.push(message);
+    }
+
+    fn violations(&self) -> Vec<String> {
+        match self.violations.lock() {
+            Ok(violations) => violations.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+}
+
+impl ReleaseObserver for ReleaseLog {
+    fn object_event(&self, va: TitleVa, object: GpuObject, change: ObjectChange) {
+        let mut events = match self.events.lock() {
+            Ok(events) => events,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        events.push((va, object, change));
+    }
+}
+
+/// A [`TitleMemory`] that checks, at the moment of a release, that every GPU object the open
+/// made over that range has already been released. A regression that dropped the pin before
+/// the heap or G1's view would be recorded as a violation.
+struct OrderingMemory {
+    inner: Arc<TestTitleMemory>,
+    releases: Arc<ReleaseLog>,
+}
+
+// SAFETY: the acquire and its one release are the double's own, under the double's lock; this
+// wrapper only reads the release log before delegating, so it keeps the double's contract.
+unsafe impl TitleMemory for OrderingMemory {
+    fn try_pin(&self, va: TitleVa, len: u64) -> Option<TitleRange> {
+        self.inner.try_pin(va, len)
+    }
+
+    unsafe fn unpin(&self, range: &TitleRange) {
+        for object in [GpuObject::Heap, GpuObject::View] {
+            let created = self.releases.count(range.va, object, ObjectChange::Created);
+            let released = self
+                .releases
+                .count(range.va, object, ObjectChange::Released);
+            if created != released {
+                self.releases.violates(format!(
+                    "the {object:?} of the range at {:#x} was released {released} times for \
+                     {created} creations before the pin",
+                    range.va.get()
+                ));
+            }
+        }
+        // SAFETY: `range` came from this wrapper's `try_pin`, which delegates to `inner`, and
+        // this is its one release; the wrapper adds no other acquire or release.
+        unsafe { self.inner.unpin(range) };
     }
 }
 
@@ -297,7 +393,7 @@ fn whole_window_round_trips_a_copy() {
     let readback = gpu_copy(&dev, &buffer, COPY_OFFSET);
     assert_eq!(readback, pattern(), "the readback must hold the pattern");
     assert_eq!(
-        title_bytes(va + COPY_OFFSET, COPY_BYTES),
+        title_bytes(TitleVa::new(va.get() + COPY_OFFSET), COPY_BYTES),
         pattern(),
         "the title's own view must hold the pattern"
     );
@@ -330,16 +426,16 @@ fn translate_stays_inside_one_window() {
 
     assert_eq!(table.translate(va, 4096), Some(gpu_va));
     assert_eq!(
-        table.translate(va + TEST_WINDOW_BYTES - 4096, 4096),
+        table.translate(TitleVa::new(va.get() + TEST_WINDOW_BYTES - 4096), 4096),
         Some(gpu_va + TEST_WINDOW_BYTES - 4096)
     );
     assert_eq!(
-        table.translate(va + TEST_WINDOW_BYTES - 4096, 8192),
+        table.translate(TitleVa::new(va.get() + TEST_WINDOW_BYTES - 4096), 8192),
         None,
         "a range straddling the window's end is outside it"
     );
     assert_eq!(
-        table.translate(va - GRANULARITY, 4096),
+        table.translate(TitleVa::new(va.get() - GRANULARITY), 4096),
         None,
         "a range before the window is outside it"
     );
@@ -373,10 +469,20 @@ fn shipping_policy_refuses_parts_and_section_views() {
         table.open(section, MIB),
         Err(GpuError::WindowKindGated(WindowKind::SectionView))
     ));
-    assert!(
-        memory.events().is_empty(),
-        "a refused window must never pin its range: {:?}",
-        memory.events()
+    assert_eq!(
+        memory.events(),
+        vec![
+            (Event::Pinned, part),
+            (Event::Unpinned, part),
+            (Event::Pinned, section),
+            (Event::Unpinned, section),
+        ],
+        "a refused window must release exactly the range it acquired"
+    );
+    assert_eq!(
+        memory.pinned_len(),
+        0,
+        "a gated open must leave no range pinned"
     );
 
     drop(table);
@@ -411,7 +517,7 @@ fn part_and_section_windows_round_trip_or_report_device13() {
                 "the part's readback must hold the pattern"
             );
             assert_eq!(
-                title_bytes(part + COPY_OFFSET, COPY_BYTES),
+                title_bytes(TitleVa::new(part.get() + COPY_OFFSET), COPY_BYTES),
                 pattern(),
                 "the title's own view of the part must hold the pattern"
             );
@@ -437,7 +543,7 @@ fn part_and_section_windows_round_trip_or_report_device13() {
                 "the section's readback must hold the pattern"
             );
             assert_eq!(
-                title_bytes(section + COPY_OFFSET, COPY_BYTES),
+                title_bytes(TitleVa::new(section.get() + COPY_OFFSET), COPY_BYTES),
                 pattern(),
                 "G1's second view must write the title's view"
             );
@@ -473,21 +579,21 @@ fn bad_ranges_are_refused_with_their_reason() {
     );
     assert!(
         matches!(
-            table.open(u64::MAX - 65535, 131_072),
+            table.open(TitleVa::new(u64::MAX - 65535), 131_072),
             Err(GpuError::BadRange { .. })
         ),
         "a range that overflows the address space must be refused"
     );
     assert!(
         matches!(
-            table.open(whole + 4096, GRANULARITY),
+            table.open(TitleVa::new(whole.get() + 4096), GRANULARITY),
             Err(GpuError::BadRange { .. })
         ),
         "a misaligned va must be refused"
     );
     assert!(
         matches!(
-            table.open(GRANULARITY, MAX_WINDOW_BYTES + GRANULARITY),
+            table.open(TitleVa::new(GRANULARITY), MAX_WINDOW_BYTES + GRANULARITY),
             Err(GpuError::BadRange { .. })
         ),
         "a range over the maximum window size must be refused"
@@ -496,7 +602,7 @@ fn bad_ranges_are_refused_with_their_reason() {
     let id = table.open(whole, MIB).expect("a whole window must open");
     assert!(
         matches!(
-            table.open(whole + GRANULARITY, GRANULARITY),
+            table.open(TitleVa::new(whole.get() + GRANULARITY), GRANULARITY),
             Err(GpuError::WindowOverlap { .. })
         ),
         "a range overlapping an open window must be refused"
@@ -576,10 +682,275 @@ fn failed_open_unpins() {
     assert_eq!(
         memory.events(),
         vec![(Event::Pinned, part), (Event::Unpinned, part)],
-        "a failed open must pin and then unpin its range"
+        "a failed open must acquire and then release its range"
     );
 
     drop(table);
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    assert!(errors.is_empty(), "validation errors: {errors:#?}");
+}
+
+#[test]
+fn every_successful_acquire_is_released_once() {
+    let dev = device();
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+    let memory = Arc::new(TestTitleMemory::new());
+    let releases = Arc::new(ReleaseLog::default());
+    let observer: Arc<dyn ReleaseObserver> = releases.clone();
+    let ordered: Arc<dyn TitleMemory> = Arc::new(OrderingMemory {
+        inner: Arc::clone(&memory),
+        releases: Arc::clone(&releases),
+    });
+
+    // Gated: the worker acquires before the policy refuses the kind, so the refusal releases
+    // exactly the acquire it made and leaves no pin and no GPU object behind.
+    let (base, part) = memory
+        .alloc_with_part(2 * MIB, MIB, MIB)
+        .expect("an allocation with a private part");
+    let gated_section = memory.alloc_section(MIB, true).expect("a section view");
+    let shipping = WindowTable::new(&dev, Arc::clone(&ordered), WindowPolicy::SHIPPING);
+    shipping.observe_releases_for_test(Arc::clone(&observer));
+    assert!(matches!(
+        shipping.open(part, MIB),
+        Err(GpuError::WindowKindGated(WindowKind::Part))
+    ));
+    assert!(matches!(
+        shipping.open(gated_section, MIB),
+        Err(GpuError::WindowKindGated(WindowKind::SectionView))
+    ));
+    assert_eq!(
+        memory.events(),
+        vec![
+            (Event::Pinned, part),
+            (Event::Unpinned, part),
+            (Event::Pinned, gated_section),
+            (Event::Unpinned, gated_section),
+        ],
+        "a gated open must release exactly the range it acquired"
+    );
+    assert_eq!(memory.pinned_len(), 0, "no pin may outlive a gated open");
+    assert_eq!(
+        releases.count(part, GpuObject::Heap, ObjectChange::Created),
+        0,
+        "a gated open must not open a heap"
+    );
+    assert_eq!(
+        releases.count(gated_section, GpuObject::View, ObjectChange::Created),
+        0,
+        "a gated open must not map G1's view"
+    );
+    drop(shipping);
+    assert!(
+        memory.close_section(gated_section),
+        "the gated open's release must let the title close the section's handle"
+    );
+
+    // Partial open failure after a real heap: a 1 MiB allocation is over-claimed as a 2 MiB
+    // range, so `OpenExistingHeapFromAddress` makes a heap and the placed buffer then does not
+    // fit. The heap must be released before the range, which `OrderingMemory::unpin` checks.
+    let measuring = WindowTable::new(&dev, Arc::clone(&ordered), WindowPolicy::measuring());
+    measuring.observe_releases_for_test(Arc::clone(&observer));
+    let claimed = memory.alloc_whole(MIB).expect("a whole allocation");
+    let before = memory.events().len();
+    memory.lie_next_range(TitleRange {
+        va: claimed,
+        len: 2 * MIB,
+        backing: Backing::WholeAllocation,
+    });
+    let err = measuring
+        .open(claimed, 2 * MIB)
+        .expect_err("a buffer larger than its heap must fail");
+    assert!(
+        matches!(err, GpuError::OpenHeap(_)),
+        "unexpected error: {err:?}"
+    );
+    // The deliberate refusal is the debug layer's expected noise for this call.
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    eprintln!("partial open failure messages: {errors:#?}");
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+    assert_eq!(
+        events_after(&memory, before, claimed),
+        vec![Event::Pinned, Event::Unpinned],
+        "a failed open must release the range it acquired"
+    );
+    assert_eq!(
+        memory.pinned_len(),
+        0,
+        "a failed open must leave no range pinned"
+    );
+    assert_eq!(
+        releases.count(claimed, GpuObject::Heap, ObjectChange::Created),
+        1,
+        "the failed open must have opened a heap"
+    );
+    assert_eq!(
+        releases.count(claimed, GpuObject::Heap, ObjectChange::Released),
+        1,
+        "the heap must be released before the range"
+    );
+
+    // A section window really maps G1's own view: retirement must release that view and the
+    // heap over it before the range, and G1's view is the only secondary mapping.
+    let spine = Spine::new(&dev, SpineConfig::default()).expect("the spine must start");
+    let section = memory.alloc_section(2 * MIB, true).expect("a section view");
+    let seen = memory.events().len();
+    match measuring.open(section, 2 * MIB) {
+        Ok(id) => {
+            measuring.close(id, &spine);
+            wait_for_unpinned(&memory, section);
+            assert_eq!(
+                events_after(&memory, seen, section),
+                vec![Event::Pinned, Event::Unpinned],
+                "retirement must release the one acquire it made"
+            );
+            for object in [GpuObject::View, GpuObject::Heap] {
+                assert_eq!(
+                    releases.count(section, object, ObjectChange::Created),
+                    1,
+                    "the section window must have created its {object:?}"
+                );
+                assert_eq!(
+                    releases.count(section, object, ObjectChange::Released),
+                    1,
+                    "the {object:?} must be released before the range"
+                );
+            }
+        }
+        Err(GpuError::Unsupported("ID3D12Device13")) => {
+            eprintln!("section window: Unsupported(ID3D12Device13)");
+            assert_eq!(
+                events_after(&memory, seen, section),
+                vec![Event::Pinned, Event::Unpinned]
+            );
+        }
+        Err(err) => panic!("section window: unexpected error {err:?}"),
+    }
+
+    // Normal retirement: the acquire outlives the window's resources and every queue's last
+    // use, and its release comes exactly once.
+    let va = memory.alloc_whole(MIB).expect("a whole allocation");
+    let seen = memory.events().len();
+    let fence = TitleFence::new(&dev).expect("the title fence must be created");
+    let id = measuring.open(va, MIB).expect("a whole window must open");
+    let buffer = measuring
+        .buffer(id)
+        .expect("the open window must have a buffer");
+    let blocked = spine
+        .submit(QueueKind::Direct, vec![Item::Wait(fence.clone(), 1)])
+        .expect("the blocked submission must be accepted");
+    measuring.close(id, &spine);
+    drop(buffer);
+
+    assert!(
+        measuring.buffer(id).is_none(),
+        "a closed window has no buffer"
+    );
+    assert_eq!(
+        measuring.translate(va, 4096),
+        None,
+        "a closed window translates no range"
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        events_after(&memory, seen, va),
+        vec![Event::Pinned],
+        "the acquire must outlive every queue's last use"
+    );
+    assert!(
+        !memory.free_whole(va),
+        "the acquire must keep its allocation from being freed"
+    );
+    assert_eq!(
+        releases.count(va, GpuObject::Heap, ObjectChange::Released),
+        0,
+        "the heap must outlive every queue's last use"
+    );
+
+    let signal = spine
+        .submit(QueueKind::Compute, vec![Item::Signal(fence.clone(), 1)])
+        .expect("the signal must be accepted");
+    wait_for_values(&spine, &[blocked, signal]);
+    wait_for_unpinned(&memory, va);
+    assert_eq!(
+        events_after(&memory, seen, va),
+        vec![Event::Pinned, Event::Unpinned],
+        "retirement must release the one acquire it made"
+    );
+    assert_eq!(
+        releases.count(va, GpuObject::Heap, ObjectChange::Created),
+        1
+    );
+    assert_eq!(
+        releases.count(va, GpuObject::Heap, ObjectChange::Released),
+        1,
+        "the heap must be released before the range"
+    );
+
+    // A repeat acquisition of the same range gets its own single release. The range can still
+    // be in the table's closing set for a moment after the provider's release, so an overlap is
+    // retried rather than treated as a failure.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let again = loop {
+        match measuring.open(va, MIB) {
+            Ok(id) => break id,
+            Err(GpuError::WindowOverlap { .. }) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "a released range must open again"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(err) => panic!("a released range must open again: {err:?}"),
+        }
+    };
+    measuring.close(again, &spine);
+    wait_for_unpins(&memory, va, 2);
+    assert_eq!(
+        events_after(&memory, seen, va),
+        vec![
+            Event::Pinned,
+            Event::Unpinned,
+            Event::Pinned,
+            Event::Unpinned,
+        ],
+        "each acquire must have exactly one release"
+    );
+    assert_eq!(
+        releases.count(va, GpuObject::Heap, ObjectChange::Created),
+        2
+    );
+    assert_eq!(
+        releases.count(va, GpuObject::Heap, ObjectChange::Released),
+        2,
+        "each acquire's heap must be released before its range"
+    );
+
+    assert_eq!(
+        releases.violations(),
+        Vec::<String>::new(),
+        "every GPU object must be released before its range"
+    );
+
+    drop(spine);
+    drop(measuring);
+    assert!(
+        memory.free_whole(claimed),
+        "the failed open's release must leave the allocation free"
+    );
+    assert!(
+        memory.free_whole(va),
+        "the last release must let the title free the allocation"
+    );
+    assert!(
+        memory.free_private(base),
+        "the allocations the test made must still be freeable"
+    );
     let errors = dev
         .validation_errors()
         .expect("the info queue must be available");
@@ -606,7 +977,7 @@ fn a_closing_range_cannot_reopen_before_its_unpin() {
     assert!(
         matches!(
             table.open(va, MIB),
-            Err(GpuError::WindowOverlap { va: overlap }) if overlap == va
+            Err(GpuError::WindowOverlap { va: overlap }) if overlap == va.get()
         ),
         "a range whose heap is still retiring must not reopen"
     );
@@ -623,7 +994,7 @@ fn a_closing_range_cannot_reopen_before_its_unpin() {
     wait_for_values(&spine, &[blocked, signal]);
     wait_for_unpinned(&memory, va);
 
-    // The closing range is removed immediately after the window's `unpinned`; give that a
+    // The closing range is removed immediately after the window's release; give that a
     // moment and reopen the same range.
     let deadline = Instant::now() + Duration::from_secs(10);
     let reopened = loop {

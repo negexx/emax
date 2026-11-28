@@ -6,6 +6,7 @@ use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use emax_core::TitleVa;
 use emax_core::switches::TestAdapter;
 use emax_gpu::memory::{
     Event, STRIDE, TestTitleMemory, TitleMemory, TitleRange, WindowPolicy, WindowTable,
@@ -40,8 +41,8 @@ fn device() -> GpuDevice {
         .expect("device creation must succeed")
 }
 
-/// Waits until the completion thread has dropped the window and run its `unpinned`.
-fn wait_for_unpinned(memory: &TestTitleMemory, va: u64) {
+/// Waits until the completion thread has dropped the window and run its release.
+fn wait_for_unpinned(memory: &TestTitleMemory, va: TitleVa) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while !memory
         .events()
@@ -50,7 +51,8 @@ fn wait_for_unpinned(memory: &TestTitleMemory, va: u64) {
     {
         assert!(
             std::time::Instant::now() < deadline,
-            "the window at {va:#x} must unpin"
+            "the window at {:#x} must unpin",
+            va.get()
         );
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -64,10 +66,10 @@ fn pattern() -> Vec<u8> {
 }
 
 /// The bytes the CPU sees at `va`, through the title's own view of its memory.
-fn title_bytes(va: u64, len: usize) -> Vec<u8> {
+fn title_bytes(va: TitleVa, len: usize) -> Vec<u8> {
     // SAFETY: `va` lies inside memory the test double adopted and kept mapped for the whole
     // test, and every call happens after the fence that covers the GPU writes to it.
-    unsafe { std::slice::from_raw_parts(va as usize as *const u8, len) }.to_vec()
+    unsafe { std::slice::from_raw_parts(va.get() as usize as *const u8, len) }.to_vec()
 }
 
 fn buffer_desc(bytes: u64) -> D3D12_RESOURCE_DESC {
@@ -241,7 +243,7 @@ fn gpu_copy(dev: &GpuDevice, dest: &ID3D12Resource, dest_offset: u64) -> Vec<u8>
     out
 }
 
-/// A [`TitleMemory`] whose `describe` parks until the test releases it, so the test can prove
+/// A [`TitleMemory`] whose `try_pin` parks until the test releases it, so the test can prove
 /// that `open_async` returned before the open completed.
 struct GatedMemory {
     inner: Arc<TestTitleMemory>,
@@ -249,8 +251,11 @@ struct GatedMemory {
     release: Mutex<mpsc::Receiver<()>>,
 }
 
-impl TitleMemory for GatedMemory {
-    fn describe(&self, va: u64, len: u64) -> Option<TitleRange> {
+// SAFETY: the wrapper delegates every acquire and release to `TestTitleMemory` without adding
+// a path of its own, so it keeps the double's contract: the pin is recorded under the double's
+// lock before this call returns, and this wrapper's `unpin` is the only release it arms.
+unsafe impl TitleMemory for GatedMemory {
+    fn try_pin(&self, va: TitleVa, len: u64) -> Option<TitleRange> {
         let _ = self.entered.send(());
         match self.release.lock() {
             Ok(release) => {
@@ -260,15 +265,13 @@ impl TitleMemory for GatedMemory {
                 let _ = poisoned.into_inner().recv_timeout(Duration::from_secs(10));
             }
         }
-        self.inner.describe(va, len)
+        self.inner.try_pin(va, len)
     }
 
-    fn pinned(&self, range: &TitleRange) {
-        self.inner.pinned(range);
-    }
-
-    fn unpinned(&self, range: &TitleRange) {
-        self.inner.unpinned(range);
+    unsafe fn unpin(&self, range: &TitleRange) {
+        // SAFETY: `range` came from this wrapper's `try_pin`, which delegates the acquire to
+        // `inner`, and this is its one release; the wrapper adds no other acquire or release.
+        unsafe { self.inner.unpin(range) };
     }
 }
 
@@ -306,11 +309,11 @@ fn strides_are_aligned_and_open_whole() {
     let spine = Spine::new(&dev, SpineConfig::default()).expect("the spine must start");
 
     let first = table
-        .open_async(strides[0].base(), TEST_WINDOW_BYTES)
+        .open_async(TitleVa::new(strides[0].base()), TEST_WINDOW_BYTES)
         .wait()
         .expect("the first stride must open as a whole window");
     let second = table
-        .open_async(strides[1].base(), TEST_WINDOW_BYTES)
+        .open_async(TitleVa::new(strides[1].base()), TEST_WINDOW_BYTES)
         .wait()
         .expect("the second stride must open as a whole window");
 
@@ -320,7 +323,7 @@ fn strides_are_aligned_and_open_whole() {
     let readback = gpu_copy(&dev, &buffer, COPY_OFFSET);
     assert_eq!(readback, pattern(), "the readback must hold the pattern");
     assert_eq!(
-        title_bytes(strides[1].base() + COPY_OFFSET, COPY_BYTES),
+        title_bytes(TitleVa::new(strides[1].base() + COPY_OFFSET), COPY_BYTES),
         pattern(),
         "the stride's own memory must hold the pattern"
     );
@@ -358,7 +361,7 @@ fn open_async_never_runs_on_the_caller() {
     let ticket = table.open_async(va, MIB);
     entered_rx
         .recv_timeout(Duration::from_secs(10))
-        .expect("open_async must return before the worker reaches describe");
+        .expect("open_async must return before the worker reaches the acquire");
     assert_eq!(
         table.translate(va, 4096),
         None,
@@ -366,7 +369,7 @@ fn open_async_never_runs_on_the_caller() {
     );
     release_tx
         .send(())
-        .expect("the worker must be parked in describe");
+        .expect("the worker must be parked in the acquire");
     let (result, thread) = ticket.wait_with_thread_name();
     let id = result.expect("the async open must succeed");
     assert_eq!(

@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use emax_core::TitleVa;
 use emax_core::switches::TestAdapter;
 use emax_gpu::memory::{Event, TestTitleMemory, WindowPolicy, WindowTable};
 use emax_gpu::ownership::{Home, QueueKind};
@@ -227,13 +228,13 @@ fn record_region(
     )
 }
 
-fn title_bytes(va: u64) -> Vec<u8> {
+fn title_bytes(va: TitleVa) -> Vec<u8> {
     // SAFETY: `va` lies inside memory the test double allocated and keeps mapped for the whole
     // test, and every call happens after the fence that covers the GPU writes to it.
-    unsafe { std::slice::from_raw_parts(va as usize as *const u8, COPY_BYTES) }.to_vec()
+    unsafe { std::slice::from_raw_parts(va.get() as usize as *const u8, COPY_BYTES) }.to_vec()
 }
 
-fn unpinned(memory: &TestTitleMemory, va: u64) -> bool {
+fn unpinned(memory: &TestTitleMemory, va: TitleVa) -> bool {
     memory
         .events()
         .iter()
@@ -242,7 +243,7 @@ fn unpinned(memory: &TestTitleMemory, va: u64) -> bool {
 
 /// Waits for an `Unpinned` of `va` among the events recorded after `seen`. A freed allocation's
 /// address can be handed out again, so a window must be told apart from an earlier one's event.
-fn wait_for_unpinned_after(memory: &TestTitleMemory, va: u64, seen: usize) {
+fn wait_for_unpinned_after(memory: &TestTitleMemory, va: TitleVa, seen: usize) {
     wait_until("the window to unpin", || {
         memory
             .events()
@@ -618,7 +619,7 @@ fn window_open_close_cycles_return_commit() {
         table.close(id, &spine);
 
         // The heap pins the pages while it stands: the allocation may be freed only once the
-        // window's retirement has passed and `unpinned` has run.
+        // window's retirement has passed and its release has run.
         wait_for_unpinned_after(&memory, va, seen);
         assert!(
             memory.free_whole(va),

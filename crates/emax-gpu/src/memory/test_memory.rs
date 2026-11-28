@@ -1,10 +1,17 @@
 //! A [`TitleMemory`] for tests that makes real memory: whole `VirtualAlloc` allocations,
 //! parts of a private allocation, and pagefile sections with a mapped title view.
+//!
+//! Every acquire and every mutation the title can make to a range takes the same [`Mutex`], so
+//! the double linearizes them as the real registry must: `try_pin` records the pin before it
+//! returns, and [`TestTitleMemory::free_whole`], [`TestTitleMemory::free_private`] and
+//! [`TestTitleMemory::close_section`] refuse any range a pin holds. Every allocation and
+//! section handle it reports stays valid until the pin's release, and the double frees or
+//! closes it only afterwards.
 
-use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::{Mutex, MutexGuard};
 
+use emax_core::TitleVa;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_WRITE, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
@@ -18,7 +25,7 @@ use super::{Backing, RawHandle, Stride, TitleMemory, TitleRange};
 use crate::error::GpuError;
 use crate::probe::context::commit_headroom;
 
-/// A `pinned` or `unpinned` call, in the order it happened, with the range's `va`.
+/// A `try_pin` or `unpin` call, in the order it happened, with the range's address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum Event {
@@ -27,18 +34,19 @@ pub enum Event {
 }
 
 struct WholeAllocation {
-    base: u64,
+    base: TitleVa,
     len: u64,
 }
 
 struct PartAllocation {
-    base: u64,
+    base: TitleVa,
+    total: u64,
     offset: u64,
     len: u64,
 }
 
 struct SectionAllocation {
-    view: u64,
+    view: TitleVa,
     len: u64,
     section: isize,
 }
@@ -50,16 +58,19 @@ struct State {
     adopted: Vec<WholeAllocation>,
     parts: Vec<PartAllocation>,
     sections: Vec<SectionAllocation>,
-    events: Vec<(Event, u64)>,
-    pinned: HashSet<u64>,
-    /// A backing the next successful `describe` reports instead of what it found.
+    events: Vec<(Event, TitleVa)>,
+    /// Every range an acquire currently holds, with the length it was acquired at.
+    pinned: Vec<(TitleVa, u64)>,
+    /// A backing the next successful `try_pin` reports instead of what it found.
     lie: Option<Backing>,
+    /// A range the next `try_pin` reports without validating it, for fault injection.
+    lie_range: Option<TitleRange>,
     /// Overrides the system's commit headroom, so a refusal can be reproduced on any machine.
     headroom_override: Option<u64>,
 }
 
 /// Real title memory for tests. Every allocation is freed on drop, which also asserts in
-/// debug builds that no range is still pinned.
+/// debug builds that no range is still held by an acquire.
 #[doc(hidden)]
 pub struct TestTitleMemory {
     state: Mutex<State>,
@@ -79,19 +90,19 @@ impl TestTitleMemory {
     }
 
     /// A whole committed read-write `VirtualAlloc` allocation; returns its base.
-    pub fn alloc_whole(&self, len: u64) -> Result<u64, GpuError> {
+    pub fn alloc_whole(&self, len: u64) -> Result<TitleVa, GpuError> {
         check_headroom(len, self.headroom())?;
         let base = virtual_alloc(len)?;
         self.lock().whole.push(WholeAllocation { base, len });
         Ok(base)
     }
 
-    /// Frees a whole allocation made by [`TestTitleMemory::alloc_whole`]; returns whether it was
-    /// one of this double's allocations and no window was still pinning it.
+    /// Frees a whole allocation made by [`TestTitleMemory::alloc_whole`]; returns whether it
+    /// was one of this double's allocations and no acquire still held any of its pages.
     ///
     /// A heap opened over the range pins its pages, so the title can free them only after the
-    /// window's `unpinned` has run.
-    pub fn free_whole(&self, va: u64) -> bool {
+    /// window's release has run.
+    pub fn free_whole(&self, va: TitleVa) -> bool {
         let mut state = self.lock();
         let Some(index) = state
             .whole
@@ -100,7 +111,10 @@ impl TestTitleMemory {
         else {
             return false;
         };
-        if state.pinned.contains(&va) {
+        let allocation = &state.whole[index];
+        if state.pinned.iter().any(|(pinned_va, pinned_len)| {
+            overlaps(allocation.base, allocation.len, *pinned_va, *pinned_len)
+        }) {
             return false;
         }
         let allocation = state.whole.remove(index);
@@ -111,7 +125,7 @@ impl TestTitleMemory {
     /// the memory, this double only describes it.
     pub fn adopt_stride(&self, stride: &Stride) {
         self.lock().adopted.push(WholeAllocation {
-            base: stride.base(),
+            base: TitleVa::new(stride.base()),
             len: stride.window_bytes(),
         });
     }
@@ -123,7 +137,7 @@ impl TestTitleMemory {
         total: u64,
         part_offset: u64,
         part_len: u64,
-    ) -> Result<(u64, u64), GpuError> {
+    ) -> Result<(TitleVa, TitleVa), GpuError> {
         let within = part_offset
             .checked_add(part_len)
             .is_some_and(|end| end <= total);
@@ -136,18 +150,44 @@ impl TestTitleMemory {
         }
         check_headroom(total, self.headroom())?;
         let base = virtual_alloc(total)?;
+        let part = TitleVa::new(base.get() + part_offset);
         self.lock().parts.push(PartAllocation {
             base,
+            total,
             offset: part_offset,
             len: part_len,
         });
-        Ok((base, base + part_offset))
+        Ok((base, part))
+    }
+
+    /// Frees a private allocation made by [`TestTitleMemory::alloc_with_part`], given its base
+    /// or the part inside it; returns whether it was one of this double's allocations and no
+    /// acquire still held any of its pages.
+    pub fn free_private(&self, va: TitleVa) -> bool {
+        let mut state = self.lock();
+        let Some(index) = state
+            .parts
+            .iter()
+            .position(|part| part.base == va || TitleVa::new(part.base.get() + part.offset) == va)
+        else {
+            return false;
+        };
+        let part = &state.parts[index];
+        if state
+            .pinned
+            .iter()
+            .any(|(pinned_va, pinned_len)| overlaps(part.base, part.total, *pinned_va, *pinned_len))
+        {
+            return false;
+        }
+        let part = state.parts.remove(index);
+        free(part.base)
     }
 
     /// A pagefile-backed section with a mapped title view; returns the view's `va`. With
     /// `committed` the section is `SEC_COMMIT`; otherwise it is `SEC_RESERVE` and the view's
     /// pages are committed through `VirtualAlloc(MEM_COMMIT)`.
-    pub fn alloc_section(&self, len: u64, committed: bool) -> Result<u64, GpuError> {
+    pub fn alloc_section(&self, len: u64, committed: bool) -> Result<TitleVa, GpuError> {
         check_headroom(len, self.headroom())?;
         let protection = if committed { SEC_COMMIT } else { SEC_RESERVE };
         // SAFETY: INVALID_HANDLE_VALUE asks for a pagefile-backed section; no security
@@ -198,7 +238,7 @@ impl TestTitleMemory {
             }
         }
 
-        let va = view.Value as usize as u64;
+        let va = TitleVa::new(view.Value as usize as u64);
         self.lock().sections.push(SectionAllocation {
             view: va,
             len,
@@ -207,16 +247,71 @@ impl TestTitleMemory {
         Ok(va)
     }
 
-    /// Every `pinned` and `unpinned` call so far, in order.
-    pub fn events(&self) -> Vec<(Event, u64)> {
+    /// Closes a section made by [`TestTitleMemory::alloc_section`], unmapping the title's view
+    /// and closing its handle; returns whether it was this double's section and no acquire
+    /// held any of its pages.
+    ///
+    /// A section view's pin keeps the handle valid through the secondary view's teardown, so
+    /// the title can close it only after the release has run.
+    pub fn close_section(&self, va: TitleVa) -> bool {
+        let section = {
+            let mut state = self.lock();
+            let Some(index) = state.sections.iter().position(|section| section.view == va) else {
+                return false;
+            };
+            let section = &state.sections[index];
+            if state.pinned.iter().any(|(pinned_va, pinned_len)| {
+                overlaps(section.view, section.len, *pinned_va, *pinned_len)
+            }) {
+                return false;
+            }
+            state.sections.remove(index)
+        };
+        // SAFETY: `view` was mapped by `alloc_section` and no pin or other frame holds it now;
+        // this is its only unmap.
+        let _ = unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: section.view.get() as usize as *mut c_void,
+            })
+        };
+        // SAFETY: `section` is the handle `alloc_section` created and stored; it is closed only
+        // here, after the view above is gone.
+        let _ = unsafe { CloseHandle(HANDLE(section.section as *mut c_void)) };
+        true
+    }
+
+    /// The section handle behind the view at `va`, while the double owns it.
+    pub fn section_handle(&self, va: TitleVa) -> Option<RawHandle> {
+        self.lock()
+            .sections
+            .iter()
+            .find(|section| section.view == va)
+            .map(|section| RawHandle(section.section))
+    }
+
+    /// Every `try_pin` and `unpin` call so far, in order.
+    pub fn events(&self) -> Vec<(Event, TitleVa)> {
         self.lock().events.clone()
     }
 
-    /// Makes the next successful `describe` report `backing` instead of what it found, so a
+    /// How many ranges an acquire currently holds, so a test can prove a release ran.
+    pub fn pinned_len(&self) -> usize {
+        self.lock().pinned.len()
+    }
+
+    /// Makes the next successful `try_pin` report `backing` instead of what it found, so a
     /// test can drive the failure path of an open call that refuses the reported kind.
     #[doc(hidden)]
     pub fn lie_next(&self, backing: Backing) {
         self.lock().lie = Some(backing);
+    }
+
+    /// Fault-injection seam: makes the next `try_pin` report `range` without validating it, so
+    /// a test can over-claim a window and fail an open *after* a heap exists. The reported
+    /// range is not checked against the title's allocations.
+    #[doc(hidden)]
+    pub fn lie_next_range(&self, range: TitleRange) {
+        self.lock().lie_range = Some(range);
     }
 
     /// Test hook: replaces the system's commit headroom for the following allocations, so the
@@ -238,13 +333,27 @@ impl TestTitleMemory {
     }
 }
 
-impl TitleMemory for TestTitleMemory {
-    fn describe(&self, va: u64, len: u64) -> Option<TitleRange> {
+// SAFETY: every acquire and every mutation of `State` takes the one `Mutex`: `try_pin`
+// validates the range and records the pin before it returns, and `free_whole`, `free_private`
+// and `close_section` refuse any range a pin holds, so a mutation either wins before the
+// acquire (and `try_pin` reports `None`) or waits for the release. A whole allocation and a
+// private part stay committed and uniformly protected until freed, which only happens after
+// every pin on them is released; a section's handle stays open, and its view stays mapped,
+// until the pin is released, so `offset` and `len` stay valid through G1's secondary view. Each
+// successful `try_pin` is released once by `unpin`, which only removes the recorded pin.
+unsafe impl TitleMemory for TestTitleMemory {
+    fn try_pin(&self, va: TitleVa, len: u64) -> Option<TitleRange> {
         if len == 0 {
             return None;
         }
         let end = va.checked_add(len)?;
         let mut state = self.lock();
+
+        if let Some(reported) = state.lie_range.take() {
+            state.events.push((Event::Pinned, reported.va));
+            state.pinned.push((reported.va, reported.len));
+            return Some(reported);
+        }
 
         let found = state
             .whole
@@ -262,33 +371,42 @@ impl TitleMemory for TestTitleMemory {
                 state
                     .parts
                     .iter()
-                    .any(|part| contains(part.base + part.offset, part.len, va, end))
+                    .any(|part| {
+                        let part_va = TitleVa::new(part.base.get() + part.offset);
+                        contains(part_va, part.len, va, end)
+                    })
                     .then_some(Backing::PrivatePart)
             })
             .or_else(|| {
                 state.sections.iter().find_map(|section| {
-                    contains(section.view, section.len, va, end).then(|| Backing::SectionView {
+                    let offset = va.checked_sub(section.view)?;
+                    contains(section.view, section.len, va, end).then_some(Backing::SectionView {
                         section: RawHandle(section.section),
-                        offset: va - section.view,
+                        offset,
                     })
                 })
             });
 
         let real = found?;
         let backing = state.lie.take().unwrap_or(real);
+        state.events.push((Event::Pinned, va));
+        state.pinned.push((va, len));
         Some(TitleRange { va, len, backing })
     }
 
-    fn pinned(&self, range: &TitleRange) {
-        let mut state = self.lock();
-        state.events.push((Event::Pinned, range.va));
-        state.pinned.insert(range.va);
-    }
-
-    fn unpinned(&self, range: &TitleRange) {
+    unsafe fn unpin(&self, range: &TitleRange) {
         let mut state = self.lock();
         state.events.push((Event::Unpinned, range.va));
-        state.pinned.remove(&range.va);
+        let released = state
+            .pinned
+            .iter()
+            .position(|(pinned_va, _)| *pinned_va == range.va)
+            .map(|index| state.pinned.remove(index));
+        debug_assert!(
+            released.is_some(),
+            "a release of a range no acquire held: {:#x}",
+            range.va.get()
+        );
     }
 }
 
@@ -297,7 +415,7 @@ impl Drop for TestTitleMemory {
         let state = self.lock();
         debug_assert!(
             state.pinned.is_empty(),
-            "ranges still pinned at drop: {:#x?}",
+            "ranges still held by an acquire at drop: {:#x?}",
             state.pinned
         );
         for allocation in &state.whole {
@@ -310,7 +428,7 @@ impl Drop for TestTitleMemory {
             // SAFETY: `view` was mapped by `alloc_section` and is unmapped only here.
             let _ = unsafe {
                 UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
-                    Value: section.view as usize as *mut c_void,
+                    Value: section.view.get() as usize as *mut c_void,
                 })
             };
             // SAFETY: `section` is the handle created by `alloc_section`, closed only here.
@@ -319,14 +437,20 @@ impl Drop for TestTitleMemory {
     }
 }
 
-fn contains(base: u64, len: u64, va: u64, end: u64) -> bool {
+fn contains(base: TitleVa, len: u64, va: TitleVa, end: TitleVa) -> bool {
     va >= base
         && base
             .checked_add(len)
             .is_some_and(|allocation_end| end <= allocation_end)
 }
 
-fn virtual_alloc(len: u64) -> Result<u64, GpuError> {
+fn overlaps(base: TitleVa, len: u64, pinned: TitleVa, pinned_len: u64) -> bool {
+    let base_end = base.get().saturating_add(len);
+    let pinned_end = pinned.get().saturating_add(pinned_len);
+    pinned.get() < base_end && base.get() < pinned_end
+}
+
+fn virtual_alloc(len: u64) -> Result<TitleVa, GpuError> {
     // SAFETY: a null base lets the system pick the address; the size and flags are plain
     // values. A null return is the failure case and is handled below.
     let base = unsafe {
@@ -340,11 +464,11 @@ fn virtual_alloc(len: u64) -> Result<u64, GpuError> {
     if base.is_null() {
         return Err(GpuError::Memory(windows::core::Error::from_thread()));
     }
-    Ok(base as usize as u64)
+    Ok(TitleVa::new(base as usize as u64))
 }
 
-fn free(base: u64) -> bool {
+fn free(base: TitleVa) -> bool {
     // SAFETY: `base` came from a successful `VirtualAlloc` of a whole allocation and is
     // released only here; `MEM_RELEASE` requires a size of 0.
-    unsafe { VirtualFree(base as usize as *mut c_void, 0, MEM_RELEASE) }.is_ok()
+    unsafe { VirtualFree(base.get() as usize as *mut c_void, 0, MEM_RELEASE) }.is_ok()
 }
