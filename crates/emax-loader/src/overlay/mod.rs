@@ -7,13 +7,15 @@
 
 mod error;
 mod path;
+mod store;
 #[cfg(test)]
 mod test_support;
 #[allow(dead_code)] // Consumed by the session, resolver, writer and directory tasks.
 mod winfs;
 
-pub use error::{BackingFault, OverlayError, PathFault};
+pub use error::{BackingFault, BaseIdentity, OverlayError, PathFault};
 pub use path::OverlayPath;
+pub use store::Overlay;
 
 /// What a visible entry is: a regular file or a directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
