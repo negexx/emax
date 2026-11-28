@@ -202,13 +202,36 @@ fn io_error(path: &Path, source: io::Error) -> InspectError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::report::{ImageReport, Outcome};
-    use crate::test_support::{ScratchDir, pe32plus_with_export_dir};
+    use crate::report::{
+        ImageOk, ImageReport, LoadConfigFeature, Outcome, ReadinessBlocker, ReadinessReport,
+    };
+    use crate::test_support::{
+        DELAY_IAT, EXCEPTION_DIR, FUNCTION_BEGIN, HEADERS_SIZE, IMAGE_SIZE, IMPORT_IAT,
+        LOAD_CONFIG, SECURITY_COOKIE, SIZE_OF_IMAGE_AT, STACK_HEAP, ScratchDir, TLS_INDEX,
+        TLS_TEMPLATE, a5_prerequisite_image, bad_layout_image, data_rva, guarded_a5_image,
+        malformed_exception_image, outside_callback_image, over_cap_relocation_image,
+        pe32plus_with_export_dir,
+    };
+    use emax_loader::{BindError, CarrierError, LoaderError};
+    use emax_pe::{
+        MAX_PREFIX_BYTES, MAX_TLS_BLOCK_BYTES, PeError, PeImage, PePrefix, UnsupportedLoadConfig,
+    };
     use std::error::Error as _;
     use std::fs::File;
 
+    fn hex(rva: u32) -> String {
+        format!("{rva:#010x}")
+    }
+
     fn paths(report: &Report) -> Vec<&str> {
         report.images.iter().map(ImageReport::path).collect()
+    }
+
+    fn ok_image(report: &Report) -> &ImageOk {
+        match &report.images[0] {
+            ImageReport::Ok(image) => image,
+            other => panic!("expected an ok image, got {other:?}"),
+        }
     }
 
     #[test]
@@ -266,6 +289,11 @@ mod tests {
                 assert!(!error.is_empty());
                 assert_eq!(image.sections.len(), 1);
                 assert!(matches!(&image.imports, Outcome::Value(modules) if modules.is_empty()));
+                assert_eq!(
+                    image.loader_readiness,
+                    ReadinessReport::StaticEligible,
+                    "a directory the loader never reads cannot block readiness"
+                );
             }
             other => panic!("expected an ok image, got {other:?}"),
         }
@@ -378,5 +406,413 @@ mod tests {
             }
             other => panic!("expected the symlink to be reported, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn inspect_v2_reports_all_a5_prerequisites() {
+        let dir = ScratchDir::new("a5-prerequisites");
+        let bytes = a5_prerequisite_image();
+        dir.write("title.exe", &bytes);
+
+        let report = inspect_dir(dir.path()).expect("inspect succeeds");
+        let image = ok_image(&report);
+
+        assert_eq!(report.schema_version, 2);
+        assert_eq!(image.path, "title.exe");
+        assert_eq!(image.machine, "0x8664");
+        assert_eq!(image.characteristics, "0x0022");
+        assert_eq!(image.dll_characteristics, "0x0140");
+        assert_eq!(image.image_base, "0x0000000140000000");
+        assert_eq!(image.entry_rva, "0x00001004");
+        assert_eq!(image.subsystem, "0x0003");
+
+        let Outcome::Value(layout) = &image.layout else {
+            panic!("layout should parse, got {:?}", image.layout);
+        };
+        assert_eq!(layout.preferred_base, "0x0000000140000000");
+        assert_eq!(layout.image_size, IMAGE_SIZE);
+        assert_eq!(layout.headers_size, HEADERS_SIZE);
+        assert_eq!(layout.section_alignment, 0x1000);
+        assert_eq!(layout.file_alignment, 0x200);
+        assert_eq!(
+            [
+                layout.stack_reserve,
+                layout.stack_commit,
+                layout.heap_reserve,
+                layout.heap_commit,
+            ],
+            STACK_HEAP,
+            "the optional header's stack and heap sizing is part of the layout"
+        );
+
+        let Outcome::Value(imports) = &image.imports else {
+            panic!("imports should parse, got {:?}", image.imports);
+        };
+        assert_eq!(imports.len(), 1);
+        assert_eq!(imports[0].dll, "kernelx.dll");
+        assert_eq!(
+            imports[0].iat_rva,
+            hex(data_rva(IMPORT_IAT)),
+            "the normal IAT's RVA"
+        );
+        assert_eq!(imports[0].entries.len(), 2);
+
+        let Outcome::Value(delays) = &image.delay_imports else {
+            panic!("delay imports should parse, got {:?}", image.delay_imports);
+        };
+        assert_eq!(delays.len(), 1);
+        assert_eq!(delays[0].dll, "xaudio2_9.dll");
+        assert_eq!(
+            delays[0].iat_rva,
+            hex(data_rva(DELAY_IAT)),
+            "the delay IAT's RVA is reported beside the normal one"
+        );
+        assert_eq!(delays[0].entries.len(), 1);
+
+        let Outcome::Value(Some(tls)) = &image.tls else {
+            panic!("TLS should parse, got {:?}", image.tls);
+        };
+        assert_eq!(tls.template, hex(data_rva(TLS_TEMPLATE)));
+        assert_eq!(tls.template_size, 16);
+        assert_eq!(tls.zero_fill, 8);
+        assert_eq!(tls.alignment, 8);
+        assert_eq!(tls.characteristics.as_deref(), Some("0x00400000"));
+        assert_eq!(
+            tls.index,
+            crate::report::VaReport::Rva(hex(data_rva(TLS_INDEX)))
+        );
+        assert_eq!(
+            tls.callbacks,
+            [
+                crate::report::VaReport::Rva(hex(FUNCTION_BEGIN)),
+                crate::report::VaReport::Rva(hex(FUNCTION_BEGIN + 8)),
+            ]
+        );
+
+        let Outcome::Value(Some(table)) = &image.exception_table else {
+            panic!(
+                "the exception table should parse, got {:?}",
+                image.exception_table
+            );
+        };
+        assert_eq!(table.rva, hex(data_rva(EXCEPTION_DIR)));
+        assert_eq!(table.functions, 1);
+        assert!(
+            table.entry_covered,
+            "the entry point lies inside the runtime function's range"
+        );
+
+        let Outcome::Value(Some(config)) = &image.load_config else {
+            panic!("the load config should parse, got {:?}", image.load_config);
+        };
+        assert_eq!(config.rva, hex(data_rva(LOAD_CONFIG)));
+        assert_eq!(config.size, 0x70);
+        assert_eq!(
+            config.security_cookie,
+            Some(crate::report::VaReport::Rva(hex(data_rva(SECURITY_COOKIE))))
+        );
+        assert!(config.security_cookie_backed);
+        assert_eq!(config.guard_flags, None);
+
+        let Outcome::Value(relocations) = &image.relocations else {
+            panic!("relocations should parse, got {:?}", image.relocations);
+        };
+        assert_eq!(
+            (relocations.blocks, relocations.entries, relocations.dir64),
+            (1, 1, 1)
+        );
+
+        assert_eq!(
+            image.loader_readiness,
+            ReadinessReport::StaticEligible,
+            "a normal image's readiness is static eligibility only"
+        );
+        assert!(
+            static_boot_refusal(&bytes).is_none(),
+            "every static check emax-loader's boot makes first must also pass"
+        );
+    }
+
+    #[test]
+    fn inspect_keeps_other_fields_when_a_directory_is_malformed() {
+        let dir = ScratchDir::new("malformed-directory");
+        dir.write("title.exe", &malformed_exception_image());
+
+        let report = inspect_dir(dir.path()).expect("inspect succeeds");
+        let image = ok_image(&report);
+
+        let Outcome::Error { error } = &image.exception_table else {
+            panic!(
+                "the exception table should fail, got {:?}",
+                image.exception_table
+            );
+        };
+        assert!(!error.is_empty());
+        assert!(matches!(image.layout, Outcome::Value(_)));
+        assert_eq!(image.sections.len(), 2);
+        let Outcome::Value(imports) = &image.imports else {
+            panic!("imports should still parse, got {:?}", image.imports);
+        };
+        assert_eq!(imports.len(), 1);
+        assert!(matches!(image.tls, Outcome::Value(Some(_))));
+        assert!(matches!(image.load_config, Outcome::Value(Some(_))));
+        assert_eq!(
+            image.loader_readiness,
+            ReadinessReport::Blocked {
+                blockers: vec![ReadinessBlocker::Unwind],
+            },
+            "a directory the loader consumes is a typed readiness blocker, not only a field error"
+        );
+    }
+
+    #[test]
+    fn inspect_and_boot_agree_on_readiness() {
+        let guarded = guarded_a5_image();
+        assert_readiness_agrees(
+            "guarded.exe",
+            &guarded,
+            ReadinessBlocker::LoadConfig {
+                feature: Some(LoadConfigFeature::GuardFlags { flags: 0x100 }),
+            },
+            |refusal| {
+                matches!(
+                    refusal,
+                    LoaderError::LoadConfig(UnsupportedLoadConfig::GuardFlags { flags: 0x100 })
+                )
+            },
+        );
+
+        let bad_layout = bad_layout_image();
+        assert_readiness_agrees(
+            "bad-layout.exe",
+            &bad_layout,
+            ReadinessBlocker::Layout,
+            |refusal| {
+                matches!(
+                    refusal,
+                    LoaderError::Parse(PeError::Malformed {
+                        what: "size of image alignment",
+                        offset,
+                    }) if *offset == SIZE_OF_IMAGE_AT
+                )
+            },
+        );
+
+        let over_cap = over_cap_relocation_image();
+        assert_readiness_agrees(
+            "over-cap.exe",
+            &over_cap,
+            ReadinessBlocker::Relocations,
+            |refusal| {
+                matches!(
+                    refusal,
+                    LoaderError::Parse(PeError::TooManyEntries {
+                        what: "relocation entries",
+                        limit,
+                    }) if *limit == emax_pe::MAX_RELOCATION_ENTRIES
+                )
+            },
+        );
+
+        let outside = outside_callback_image();
+        let report = assert_readiness_agrees(
+            "outside-callback.exe",
+            &outside,
+            ReadinessBlocker::TlsCallback,
+            |refusal| {
+                matches!(
+                    refusal,
+                    LoaderError::Parse(PeError::Malformed {
+                        what: "TLS callback address",
+                        ..
+                    })
+                )
+            },
+        );
+        let Outcome::Value(Some(tls)) = &ok_image(&report).tls else {
+            panic!("the TLS directory should parse");
+        };
+        assert_eq!(
+            tls.callbacks,
+            [
+                crate::report::VaReport::Rva(hex(FUNCTION_BEGIN)),
+                crate::report::VaReport::Outside {
+                    va: "0x0000000140009000".to_owned(),
+                },
+            ],
+            "a callback outside the image is kept as the raw address it names"
+        );
+    }
+
+    fn assert_readiness_agrees(
+        file: &str,
+        bytes: &[u8],
+        blocker: ReadinessBlocker,
+        refused_as: impl Fn(&LoaderError) -> bool,
+    ) -> Report {
+        let dir = ScratchDir::new("agreement");
+        dir.write(file, bytes);
+
+        let report = inspect_dir(dir.path()).expect("inspect succeeds");
+
+        assert_eq!(
+            ok_image(&report).loader_readiness,
+            ReadinessReport::Blocked {
+                blockers: vec![blocker],
+            },
+            "{file}: inspect's readiness"
+        );
+        let refusal = static_boot_refusal(bytes)
+            .unwrap_or_else(|| panic!("{file}: boot's static preflight must refuse the image"));
+        assert!(
+            refused_as(&refusal),
+            "{file}: boot refused with {refusal:?}, which inspect's category does not name"
+        );
+        report
+    }
+
+    /// The static preflight `emax_loader::boot` runs from the image bytes, in preparation's order, before it needs the
+    /// address space. `None` means every static check passed. The frozen prefix is what a boot actually reads first.
+    fn static_boot_refusal(bytes: &[u8]) -> Option<LoaderError> {
+        let prefix_bytes = &bytes[..bytes.len().min(MAX_PREFIX_BYTES)];
+        let prefix = match PePrefix::parse(prefix_bytes) {
+            Ok(prefix) => prefix,
+            Err(error) => return Some(LoaderError::Parse(error)),
+        };
+        if let Err(error) = prefix.layout() {
+            return Some(LoaderError::Parse(error));
+        }
+        let image = match PeImage::parse(bytes) {
+            Ok(image) => image,
+            Err(error) => return Some(LoaderError::Parse(error)),
+        };
+        let layout = match image.layout() {
+            Ok(layout) => layout,
+            Err(error) => return Some(LoaderError::Parse(error)),
+        };
+        match image.load_config() {
+            Ok(Some(config)) => {
+                if let Err(feature) = config.boot_support() {
+                    return Some(LoaderError::LoadConfig(feature));
+                }
+            }
+            Ok(None) => {}
+            Err(error) => return Some(LoaderError::Parse(error)),
+        }
+
+        // `ReservedImage::commit` walks every relocation before it commits anything.
+        let entries = match image.relocation_entries() {
+            Ok(entries) => entries,
+            Err(error) => return Some(LoaderError::Parse(error)),
+        };
+        for entry in &entries {
+            match entry.kind {
+                0 => {}
+                10 => {
+                    if u64::from(entry.rva.0) + 8 > u64::from(layout.image_len) {
+                        return Some(LoaderError::Parse(PeError::RvaOutOfBounds {
+                            rva: entry.rva.0,
+                        }));
+                    }
+                }
+                kind => {
+                    return Some(LoaderError::UnsupportedRelocation {
+                        rva: entry.rva.0,
+                        kind,
+                    });
+                }
+            }
+        }
+
+        // The binder's first pass: list both tables, cap the combined rows, check every address-table span.
+        let imports = match image.imports() {
+            Ok(imports) => imports,
+            Err(error) => return Some(LoaderError::Bind(BindError::ImportTable(error))),
+        };
+        let delays = match image.delay_imports() {
+            Ok(delays) => delays,
+            Err(error) => return Some(LoaderError::Bind(BindError::ImportTable(error))),
+        };
+        let rows: usize = imports
+            .iter()
+            .chain(&delays)
+            .map(|module| module.entries.len())
+            .sum();
+        if rows > emax_loader::events::MAX_IMPORT_ROWS {
+            return Some(LoaderError::Bind(BindError::TooManyImports {
+                count: rows,
+                limit: emax_loader::events::MAX_IMPORT_ROWS,
+            }));
+        }
+        let image_size = u64::from(layout.image_len);
+        let headers = u64::from(image.headers().size_of_headers).min(image_size);
+        for module in imports.iter().chain(&delays) {
+            let start = u64::from(module.iat_rva.0);
+            let end = start + 8 * module.entries.len() as u64;
+            if start == 0 || (headers != 0 && start < headers) || end > image_size {
+                return Some(LoaderError::Bind(BindError::IatOutOfRange {
+                    rva: module.iat_rva.0,
+                }));
+            }
+        }
+
+        // The TLS carrier: block cap, index slot and callbacks become addresses this process may write or call.
+        let tls = match image.tls() {
+            Ok(tls) => tls,
+            Err(error) => return Some(LoaderError::Parse(error)),
+        };
+        if let Some(tls) = tls {
+            let Some(total) = tls.total_size() else {
+                return Some(LoaderError::Parse(PeError::Malformed {
+                    what: "TLS template plus zero fill",
+                    offset: tls.template_rva.0 as usize,
+                }));
+            };
+            if total > MAX_TLS_BLOCK_BYTES {
+                return Some(LoaderError::Carrier(CarrierError::TlsBlockTooLarge {
+                    size: total,
+                    limit: MAX_TLS_BLOCK_BYTES,
+                }));
+            }
+            let index = tls
+                .index_va
+                .get()
+                .checked_sub(layout.preferred_base.get())
+                .filter(|offset| offset + 4 <= image_size);
+            if index.is_none() {
+                return Some(LoaderError::Carrier(CarrierError::NoIndex));
+            }
+            for &callback in &tls.callbacks {
+                let rva = callback.get().wrapping_sub(layout.preferred_base.get());
+                if !executable(&image, rva) {
+                    return Some(LoaderError::Parse(PeError::Malformed {
+                        what: "TLS callback address",
+                        offset: callback.get() as usize,
+                    }));
+                }
+            }
+        }
+
+        if let Err(error) = image.exception_table() {
+            return Some(LoaderError::Parse(error));
+        }
+        let entry = u64::from(image.headers().entry_rva.0);
+        if !executable(&image, entry) {
+            return Some(LoaderError::Parse(PeError::Malformed {
+                what: "entry point",
+                offset: entry as usize,
+            }));
+        }
+        None
+    }
+
+    fn executable(image: &PeImage<'_>, rva: u64) -> bool {
+        const MEM_EXECUTE: u32 = 0x2000_0000;
+        image.sections().iter().any(|section| {
+            let start = u64::from(section.virtual_address.0);
+            section.characteristics & MEM_EXECUTE != 0
+                && rva >= start
+                && rva < start + u64::from(section.virtual_span())
+        })
     }
 }
