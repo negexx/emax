@@ -82,7 +82,7 @@ pub(crate) fn register(
 
 /// Every mapped span must still equal the metadata the parser validated before preparation.
 fn verify_mapped(image: &MappedImage, table: &RuntimeFunctionTable) -> Result<(), LoaderError> {
-    for (rva, expected) in table.metadata_spans() {
+    for (rva, expected) in table.metadata_spans().map_err(LoaderError::Parse)? {
         let start = u64::from(rva.0);
         let length = expected.len() as u64;
         if start
@@ -112,7 +112,7 @@ fn protect_metadata(image: &MappedImage, table: &RuntimeFunctionTable) -> Result
         PAGE_READWRITE.0 | PAGE_EXECUTE_READWRITE.0 | PAGE_WRITECOPY.0 | PAGE_EXECUTE_WRITECOPY.0;
     const EXECUTE: u32 =
         PAGE_EXECUTE.0 | PAGE_EXECUTE_READ.0 | PAGE_EXECUTE_READWRITE.0 | PAGE_EXECUTE_WRITECOPY.0;
-    for (rva, bytes) in table.metadata_spans() {
+    for (rva, bytes) in table.metadata_spans().map_err(LoaderError::Parse)? {
         let start = u64::from(rva.0);
         let end = start
             .checked_add(bytes.len() as u64)
@@ -193,6 +193,7 @@ fn last_error() -> i32 {
 #[cfg(test)]
 mod tests {
     use std::ffi::c_void;
+    use std::sync::Arc;
 
     use super::{protect_metadata, register};
     use crate::LoaderError;
@@ -225,6 +226,21 @@ mod tests {
         rdata_characteristics: u32,
         relocation_rva: Option<u32>,
     ) -> Vec<u8> {
+        unwind_image_with_rows(
+            image_base,
+            rdata_characteristics,
+            relocation_rva,
+            &[(0x1000, 0x1010)],
+        )
+    }
+
+    /// The same image, with one table row per `rows` entry, all naming the one unwind record at 0x2000.
+    fn unwind_image_with_rows(
+        image_base: u64,
+        rdata_characteristics: u32,
+        relocation_rva: Option<u32>,
+        rows: &[(u32, u32)],
+    ) -> Vec<u8> {
         let mut bytes = vec![0u8; 0x800];
         put(&mut bytes, 0, b"MZ");
         put(&mut bytes, 0x3C, &0x40u32.to_le_bytes());
@@ -242,9 +258,13 @@ mod tests {
         put(&mut bytes, OPTIONAL + 60, &0x400u32.to_le_bytes());
         put(&mut bytes, OPTIONAL + 68, &2u16.to_le_bytes());
         put(&mut bytes, OPTIONAL + 108, &16u32.to_le_bytes());
-        // Exception directory: one 12-byte entry at 0x2010.
+        // Exception directory: one 12-byte entry per row at 0x2010.
         put(&mut bytes, OPTIONAL + 112 + 8 * 3, &0x2010u32.to_le_bytes());
-        put(&mut bytes, OPTIONAL + 112 + 8 * 3 + 4, &12u32.to_le_bytes());
+        put(
+            &mut bytes,
+            OPTIONAL + 112 + 8 * 3 + 4,
+            &(12 * rows.len() as u32).to_le_bytes(),
+        );
         if let Some(target) = relocation_rva {
             // Base relocation directory: one block at 0x2030 with one DIR64 entry at `target`.
             put(&mut bytes, OPTIONAL + 112 + 8 * 5, &0x2030u32.to_le_bytes());
@@ -292,9 +312,12 @@ mod tests {
         // Version 1, no flags, prolog 4, one code: UWOP_ALLOC_SMALL with op info 3 (32 bytes).
         bytes[RDATA_RAW..RDATA_RAW + 8]
             .copy_from_slice(&[0x01, 0x04, 0x01, 0x00, 0x04, 0x32, 0x00, 0x00]);
-        put(&mut bytes, RDATA_RAW + 0x10, &0x1000u32.to_le_bytes());
-        put(&mut bytes, RDATA_RAW + 0x14, &0x1010u32.to_le_bytes());
-        put(&mut bytes, RDATA_RAW + 0x18, &0x2000u32.to_le_bytes());
+        for (index, &(begin, end)) in rows.iter().enumerate() {
+            let at = RDATA_RAW + 0x10 + 12 * index;
+            put(&mut bytes, at, &begin.to_le_bytes());
+            put(&mut bytes, at + 4, &end.to_le_bytes());
+            put(&mut bytes, at + 8, &0x2000u32.to_le_bytes());
+        }
         bytes
     }
 
@@ -417,6 +440,91 @@ mod tests {
     }
 
     #[test]
+    fn rows_sharing_one_unwind_record_both_register_and_unwind() {
+        let spare = spare_range(0x3000);
+        let preferred = spare as usize as u64;
+        let bytes = unwind_image_with_rows(
+            preferred,
+            0xC000_0040,
+            None,
+            &[(0x1000, 0x1010), (0x1020, 0x1030)],
+        );
+        let pe = PeImage::parse(&bytes).expect("the fixture parses");
+        let table = pe
+            .exception_table()
+            .expect("the shared metadata parses")
+            .expect("the fixture has a table");
+        assert_eq!(table.entries.len(), 2);
+        assert_eq!(
+            table.entries[0].unwind_rva, table.entries[1].unwind_rva,
+            "both rows name the one validated record"
+        );
+        // Released after the fixture and parser allocations, immediately before the map.
+        release(spare);
+        let image = map(&pe, false).expect("the fixture maps");
+        image
+            .protect_sections(&pe)
+            .expect("the section protections are applied");
+
+        let registration = register(&pe, &image)
+            .expect("the shared metadata registers")
+            .expect("the fixture has a table");
+
+        let mut image_base = 0u64;
+        for (control, begin) in [(0x1008u64, 0x1000u32), (0x1028, 0x1020)] {
+            // SAFETY: the lookup only reads the process's function-table registry for a user-mode address.
+            let entry = unsafe {
+                RtlLookupFunctionEntry(image.base().get() + control, &mut image_base, None)
+            };
+            assert!(
+                !entry.is_null(),
+                "the OS resolves the row around {control:#x}"
+            );
+            assert_eq!(image_base, image.base().get());
+            // SAFETY: the non-null entry points into the mapped table, whose bytes were verified and made read-only.
+            assert_eq!(unsafe { (*entry).BeginAddress }, begin);
+        }
+
+        let control = image.base().get() + 0x1028;
+        // SAFETY: as above; the entry is now in the OS's dynamic function-table registry.
+        let entry = unsafe { RtlLookupFunctionEntry(control, &mut image_base, None) };
+        assert!(!entry.is_null(), "the second row's entry resolves");
+        let mut stack = [0u64; 8];
+        stack[4] = 0xDEAD_BEEF;
+        let frame_base = stack.as_ptr() as u64 + 4 * 8;
+        let mut context = CONTEXT {
+            ContextFlags: CONTEXT_CONTROL_AMD64,
+            Rip: control,
+            Rsp: frame_base - 32,
+            ..Default::default()
+        };
+        let mut handler_data: *mut c_void = std::ptr::null_mut();
+        let mut establisher = 0u64;
+        // SAFETY: `entry` was returned for `control`, the context's RIP/RSP describe a frame inside the synthetic
+        // function, and the stack word at `frame_base` holds the expected return PC.
+        let routine = unsafe {
+            RtlVirtualUnwind(
+                UNW_FLAG_NHANDLER,
+                image.base().get(),
+                control,
+                entry,
+                &mut context,
+                &mut handler_data,
+                &mut establisher,
+                None,
+            )
+        };
+        assert!(routine.is_none(), "the fixture has no language handler");
+        assert_eq!(
+            context.Rip, 0xDEAD_BEEF,
+            "the second row unwinds through the shared record"
+        );
+        assert_eq!(context.Rsp, frame_base + 8);
+
+        drop(registration);
+    }
+
+    #[test]
     fn register_rejects_metadata_changed_by_a_fixup() {
         let spare = spare_range(0x3000);
         let preferred = spare as usize as u64;
@@ -486,7 +594,7 @@ mod tests {
                 begin: Rva(0x1000),
                 end: Rva(0x1010),
                 unwind_rva: Some(Rva(unwind_rva)),
-                unwind: Some(UnwindInfo {
+                unwind: Some(Arc::new(UnwindInfo {
                     rva: Rva(unwind_rva),
                     version: 1,
                     flags: 0,
@@ -497,7 +605,7 @@ mod tests {
                     handler: None,
                     chain: Vec::new(),
                     raw: vec![0; unwind_len],
-                }),
+                })),
             }],
         }
     }

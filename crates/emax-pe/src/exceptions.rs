@@ -5,17 +5,58 @@
 //! trailer must be file-backed; every chained record repeats its primary's frame register and offset; and every chain
 //! is followed with a 32-link bound and cycle detection. Each record keeps the exact bytes it was validated from, so
 //! the loader can compare the mapped metadata after all fixups.
+//!
+//! The parse is bounded: the row count is checked before anything is allocated, every row, record and reuse is
+//! charged to one aggregate work budget, validated records are cached by RVA and shared through `Arc` so rows that
+//! name one record reuse its parse and chain instead of copying it, and the executable section spans are computed
+//! once per call.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::error::PeError;
 use crate::headers::{DirectoryIndex, Rva};
 use crate::image::PeImage;
 use crate::read::{u16_at, u32_at};
+use crate::sections::Section;
 
 const RUNTIME_FUNCTION_LEN: u32 = 12;
 const UNWIND_INFO_HEADER_LEN: u32 = 4;
 const UNWIND_CODE_LEN: u32 = 2;
 /// A chain may name at most this many further unwind records; the top-level record is link zero.
 const MAX_CHAIN_LINKS: usize = 32;
+/// Most rows one exception directory may declare, checked before the rows are read and before the entry vector is
+/// reserved. Two Mi rows is a 24 MiB table plus at most 48 MiB of parsed entries — several times the exception table
+/// of any shipped title — and a full cap of records still fits the work budget, so the budget never rejects a table
+/// the row cap admits at realistic record sizes.
+const MAX_RUNTIME_FUNCTIONS: usize = 2 << 20;
+/// Work one record read and validated costs before its bytes: the header read, the flag, frame and code-slot checks,
+/// and the chain recursion.
+const RECORD_PARSE_WORK: usize = 32;
+/// What one validated record retains besides its own bytes, rounded up: the shared record, its chain slot, the
+/// shared-pointer header and the RVA-cache entry that names it. The charge sits above the actual layout, so the budget
+/// never understates the memory a parse can retain.
+const RECORD_NODE_WORK: usize = 256;
+/// Work one row that reuses a cached record costs: the RVA lookup and the reference bump that shares it. A shared
+/// record is never copied, so naming a 32-link chain twice costs nothing per link.
+const RECORD_SHARE_WORK: usize = 8;
+/// Aggregate work one parse may spend, in byte-equivalents, and the bound on what it may retain.
+///
+/// Every row spends `RUNTIME_FUNCTION_LEN` for its table bytes and `size_of::<RuntimeFunction>()` for its entry; every
+/// record read and cached spends [`RECORD_PARSE_WORK`] + [`RECORD_NODE_WORK`] plus its file bytes; every row that
+/// reuses a record spends [`RECORD_SHARE_WORK`]. Records are shared through `Arc`, so a row's cost does not grow with
+/// the chain it names, and every charge covers allocation the parse actually makes.
+///
+/// A 2 Mi-row table whose every row names its own 96-byte record spends 2 Mi × (36 + 384) ≈ 840 MiB and fits; 2 Mi
+/// rows that all name one 32-link chain spend 2 Mi × 44 ≈ 88 MiB plus that chain's records; and 2 Mi rows each naming
+/// a distinct 32-link chain would retain tens of GiB, so they are refused after 1 GiB.
+const MAX_UNWIND_WORK: usize = 1 << 30;
+/// Cache entries one fallible growth step reserves. The cache holds a shared reference to each validated record, so
+/// it is an index into metadata the rows share, not a second store of it.
+const CACHE_GROWTH: usize = 64;
+/// Spans one fallible growth step reserves for [`RuntimeFunctionTable::metadata_spans`]. The collection grows with the
+/// unique records a table reaches, never with the rows that name them.
+const SPAN_GROWTH: usize = 64;
 /// `IMAGE_SCN_MEM_EXECUTE` (`winnt.h`).
 const MEM_EXECUTE: u32 = 0x2000_0000;
 
@@ -35,7 +76,8 @@ pub struct RuntimeFunction {
     pub end: Rva,
     /// The record's `UnwindData`. A present row that names no unwind info is rejected, so this is always set.
     pub unwind_rva: Option<Rva>,
-    pub unwind: Option<UnwindInfo>,
+    /// The validated record. Rows that name one record share it, so a common prolog is parsed and stored once.
+    pub unwind: Option<Arc<UnwindInfo>>,
 }
 
 /// A validated version 1 x64 `UNWIND_INFO` record, including its chained records.
@@ -60,7 +102,8 @@ pub struct UnwindInfo {
 pub struct ChainedFunction {
     pub begin: Rva,
     pub end: Rva,
-    pub unwind: UnwindInfo,
+    /// The chained record, shared with the row or chain that named it first.
+    pub unwind: Arc<UnwindInfo>,
 }
 
 /// The validated exception directory.
@@ -73,16 +116,78 @@ pub struct RuntimeFunctionTable {
 }
 
 impl RuntimeFunctionTable {
-    /// Every span the loader must verify against the mapped image and make read-only: the table and every unwind
-    /// record, including chained ones.
-    pub fn metadata_spans(&self) -> Vec<(Rva, &[u8])> {
-        let mut spans = vec![(self.rva, self.table_bytes.as_slice())];
+    /// Every unique mapped span the loader must verify against the mapped image and make read-only, in table order:
+    /// the table itself, then each distinct unwind record and chain link exactly once. Records that rows share
+    /// through `Arc` are yielded once, so a table whose rows all name one chain costs one span per link, not one per
+    /// row. The collection is fallible; a refused reservation is [`PeError::Allocate`], never an abort.
+    pub fn metadata_spans(&self) -> Result<Vec<(Rva, &[u8])>, PeError> {
+        let mut spans = SpanSet::new();
+        spans.push_table(self.rva, self.table_bytes.as_slice())?;
         for entry in &self.entries {
             if let Some(unwind) = &entry.unwind {
-                unwind.push_spans(&mut spans);
+                unwind.collect_spans(&mut spans)?;
             }
         }
-        spans
+        Ok(spans.finish())
+    }
+}
+
+/// One span per unique RVA, with the vector and its index growing fallibly.
+#[derive(Debug)]
+struct SpanSet<'a> {
+    spans: Vec<(Rva, &'a [u8])>,
+    seen: HashSet<u32>,
+}
+
+impl<'a> SpanSet<'a> {
+    fn new() -> Self {
+        Self {
+            spans: Vec::new(),
+            seen: HashSet::new(),
+        }
+    }
+
+    /// Reserves room for `additional` more spans. A refused reservation is the typed error, never an abort.
+    fn reserve(&mut self, additional: usize) -> Result<(), PeError> {
+        if self.spans.len() == self.spans.capacity() {
+            self.spans
+                .try_reserve(additional)
+                .map_err(|_| PeError::Allocate {
+                    what: "unwind metadata spans",
+                    bytes: additional.saturating_mul(size_of::<(Rva, &[u8])>()),
+                })?;
+        }
+        if self.seen.len() == self.seen.capacity() {
+            self.seen
+                .try_reserve(additional)
+                .map_err(|_| PeError::Allocate {
+                    what: "unwind metadata span index",
+                    bytes: additional.saturating_mul(size_of::<u32>()),
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Adds the table's own span first. Its RVA is not in the index: a record that happens to begin at the table's
+    /// address covers different bytes, so it must still be verified.
+    fn push_table(&mut self, rva: Rva, bytes: &'a [u8]) -> Result<(), PeError> {
+        self.reserve(1)?;
+        self.spans.push((rva, bytes));
+        Ok(())
+    }
+
+    /// Adds `(rva, bytes)` and reports whether it was new.
+    fn insert(&mut self, rva: Rva, bytes: &'a [u8]) -> Result<bool, PeError> {
+        self.reserve(SPAN_GROWTH)?;
+        if !self.seen.insert(rva.0) {
+            return Ok(false);
+        }
+        self.spans.push((rva, bytes));
+        Ok(true)
+    }
+
+    fn finish(self) -> Vec<(Rva, &'a [u8])> {
+        self.spans
     }
 }
 
@@ -94,12 +199,164 @@ impl UnwindInfo {
             .map_or(self, |chained| chained.unwind.primary())
     }
 
-    fn push_spans<'a>(&'a self, spans: &mut Vec<(Rva, &'a [u8])>) {
-        spans.push((self.rva, self.raw.as_slice()));
-        for chained in &self.chain {
-            chained.unwind.push_spans(spans);
-        }
+    /// The number of chain links below this record: how far it extends a walk that names it.
+    fn chain_depth(&self) -> usize {
+        self.chain
+            .first()
+            .map_or(0, |chained| 1 + chained.unwind.chain_depth())
     }
+
+    /// Adds this record and its chain to `spans`, each RVA once. A record already collected had its whole chain
+    /// collected with it, so the walk stops there.
+    fn collect_spans<'a>(&'a self, spans: &mut SpanSet<'a>) -> Result<(), PeError> {
+        if !spans.insert(self.rva, self.raw.as_slice())? {
+            return Ok(());
+        }
+        for chained in &self.chain {
+            chained.unwind.collect_spans(spans)?;
+        }
+        Ok(())
+    }
+}
+
+/// The aggregate work one exception-table parse may spend, in byte-equivalents, and how much it already has.
+#[derive(Debug)]
+struct WorkBudget {
+    spent: usize,
+    limit: usize,
+}
+
+impl WorkBudget {
+    fn new(limit: usize) -> Self {
+        Self { spent: 0, limit }
+    }
+
+    fn spend(&mut self, work: usize) -> Result<(), PeError> {
+        self.spent = self
+            .spent
+            .checked_add(work)
+            .filter(|&spent| spent <= self.limit)
+            .ok_or(PeError::WorkBudgetExceeded {
+                what: "unwind metadata",
+                limit: self.limit,
+            })?;
+        Ok(())
+    }
+}
+
+/// What one record read, validated and cached costs: the validation walk, the record and cache entry it retains, and
+/// its file bytes.
+fn parse_work(bytes: usize) -> usize {
+    RECORD_PARSE_WORK + RECORD_NODE_WORK + bytes
+}
+
+/// The image's executable spans, sorted and merged once per parse so every row and chain trailer is checked by a binary
+/// search instead of a fresh scan and sort of the section table per row.
+#[derive(Debug)]
+struct ExecutableSpans {
+    spans: Vec<(u64, u64)>,
+}
+
+impl ExecutableSpans {
+    fn new(sections: &[Section]) -> Self {
+        let mut spans: Vec<(u64, u64)> = sections
+            .iter()
+            .filter(|section| section.characteristics & MEM_EXECUTE != 0)
+            .map(|section| {
+                let start = u64::from(section.virtual_address.0);
+                (start, start + u64::from(section.virtual_span()))
+            })
+            .filter(|(start, end)| start < end)
+            .collect();
+        spans.sort_unstable_by_key(|&(start, _)| start);
+        // Two spans that touch cover one contiguous range, so a range crossing them is still executable.
+        let mut merged = 0;
+        for read in 0..spans.len() {
+            let (start, end) = spans[read];
+            if merged > 0 && start <= spans[merged - 1].1 {
+                spans[merged - 1].1 = spans[merged - 1].1.max(end);
+            } else {
+                spans[merged] = (start, end);
+                merged += 1;
+            }
+        }
+        spans.truncate(merged);
+        Self { spans }
+    }
+
+    /// The end of the merged span that could hold `value`: spans never overlap, so only the last one starting at or
+    /// below it can.
+    fn span_end(&self, value: u64) -> Option<u64> {
+        let index = self
+            .spans
+            .partition_point(|&(start, _)| start <= value)
+            .checked_sub(1)?;
+        Some(self.spans[index].1)
+    }
+
+    /// True when `rva` lies in an executable span.
+    fn contains(&self, rva: u32) -> bool {
+        let value = u64::from(rva);
+        self.span_end(value).is_some_and(|end| value < end)
+    }
+
+    /// True when the whole `[begin, end)` range is covered by executable spans. Endpoints alone are not enough: a range
+    /// that starts in one executable section and ends in another can cross a non-executable gap.
+    fn covers(&self, begin: u32, end: u32) -> bool {
+        if begin >= end {
+            return false;
+        }
+        self.span_end(u64::from(begin))
+            .is_some_and(|span_end| span_end >= u64::from(end))
+    }
+}
+
+/// A validated unwind record, kept so rows and chains that name it again reuse its parse, its chain and its storage.
+#[derive(Debug)]
+struct CachedUnwind {
+    /// Links below this record: the deepest a walk through it can be extended.
+    depth: usize,
+    info: Arc<UnwindInfo>,
+}
+
+/// Validated unwind records by RVA. A record is inserted only once its whole chain has validated, so a hit is a
+/// record that can neither repeat work nor close a cycle; the map and the rows share one allocation per record.
+#[derive(Debug, Default)]
+struct UnwindCache {
+    records: HashMap<u32, CachedUnwind>,
+}
+
+impl UnwindCache {
+    fn get(&self, rva: Rva) -> Option<&CachedUnwind> {
+        self.records.get(&rva.0)
+    }
+
+    fn insert(&mut self, info: Arc<UnwindInfo>) -> Result<(), PeError> {
+        if self.records.len() == self.records.capacity() {
+            self.records
+                .try_reserve(CACHE_GROWTH)
+                .map_err(|_| PeError::Allocate {
+                    what: "unwind metadata cache",
+                    bytes: CACHE_GROWTH * size_of::<(u32, CachedUnwind)>(),
+                })?;
+        }
+        let depth = info.chain_depth();
+        self.records
+            .insert(info.rva.0, CachedUnwind { depth, info });
+        Ok(())
+    }
+}
+
+/// Copies `bytes` with a fallible allocation: an over-large table or record is a typed error, not an abort.
+fn copy_bytes(bytes: &[u8], what: &'static str) -> Result<Vec<u8>, PeError> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(bytes.len())
+        .map_err(|_| PeError::Allocate {
+            what,
+            bytes: bytes.len(),
+        })?;
+    copy.extend_from_slice(bytes);
+    Ok(copy)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -131,8 +388,18 @@ impl PeImage<'_> {
     ///
     /// Every record must be DWORD-aligned, sorted, non-overlapping, executable and backed by file bytes for its
     /// unwind header, code slots and trailer. Version 1 opcodes are interpreted only far enough to size their slots;
-    /// chained records are followed to a bound of 32 links with cycle detection.
+    /// chained records are followed to a bound of 32 links with cycle detection. Work is bounded: a table over two Mi
+    /// rows, or one whose rows, records and shares exceed the aggregate budget, is a typed error.
     pub fn exception_table(&self) -> Result<Option<RuntimeFunctionTable>, PeError> {
+        self.exception_table_within(&mut WorkBudget::new(MAX_UNWIND_WORK))
+    }
+
+    /// [`Self::exception_table`] with an explicit work budget, so a test can exercise the aggregate cap without an
+    /// image sized to exhaust the production budget.
+    fn exception_table_within(
+        &self,
+        work: &mut WorkBudget,
+    ) -> Result<Option<RuntimeFunctionTable>, PeError> {
         let Some(directory) = self.data_directory(DirectoryIndex::Exception) else {
             return Ok(None);
         };
@@ -151,7 +418,31 @@ impl PeImage<'_> {
         let (offset, bytes) =
             self.range_at_rva(directory.rva, directory.size, "exception directory")?;
         let count = (directory.size / RUNTIME_FUNCTION_LEN) as usize;
-        let mut entries = Vec::with_capacity(count);
+        if count > MAX_RUNTIME_FUNCTIONS {
+            return Err(PeError::TooManyEntries {
+                what: "runtime functions",
+                limit: MAX_RUNTIME_FUNCTIONS,
+            });
+        }
+        work.spend(count * RUNTIME_FUNCTION_LEN as usize)?;
+        work.spend(count * size_of::<RuntimeFunction>())?;
+        let executable = ExecutableSpans::new(self.sections());
+        let mut cache = UnwindCache::default();
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(count)
+            .map_err(|_| PeError::Allocate {
+                what: "runtime function table",
+                bytes: count * size_of::<RuntimeFunction>(),
+            })?;
+        let table_bytes = copy_bytes(bytes, "exception table")?;
+        let mut visited = Vec::new();
+        visited
+            .try_reserve_exact(MAX_CHAIN_LINKS + 1)
+            .map_err(|_| PeError::Allocate {
+                what: "unwind chain stack",
+                bytes: (MAX_CHAIN_LINKS + 1) * size_of::<Rva>(),
+            })?;
         let mut previous: Option<(u32, u32)> = None;
         for index in 0..count {
             let at = RUNTIME_FUNCTION_LEN as usize * index;
@@ -179,7 +470,7 @@ impl PeImage<'_> {
                     });
                 }
             }
-            if !self.is_executable_span(begin, end) {
+            if !executable.covers(begin, end) {
                 return Err(PeError::Malformed {
                     what: "runtime function code",
                     offset: error_offset,
@@ -192,8 +483,15 @@ impl PeImage<'_> {
                     offset: error_offset + 8,
                 });
             }
-            let mut visited = Vec::new();
-            let unwind = self.parse_unwind_info(Rva(unwind_rva), 0, &mut visited)?;
+            visited.clear();
+            let unwind = self.parse_unwind_info(
+                Rva(unwind_rva),
+                0,
+                &mut visited,
+                &executable,
+                &mut cache,
+                work,
+            )?;
             validate_prolog(&unwind, Rva(begin), Rva(end))?;
             entries.push(RuntimeFunction {
                 begin: Rva(begin),
@@ -205,7 +503,7 @@ impl PeImage<'_> {
         Ok(Some(RuntimeFunctionTable {
             rva: directory.rva,
             entries,
-            table_bytes: bytes.to_vec(),
+            table_bytes,
         }))
     }
 
@@ -214,7 +512,10 @@ impl PeImage<'_> {
         rva: Rva,
         links: usize,
         visited: &mut Vec<Rva>,
-    ) -> Result<UnwindInfo, PeError> {
+        executable: &ExecutableSpans,
+        cache: &mut UnwindCache,
+        work: &mut WorkBudget,
+    ) -> Result<Arc<UnwindInfo>, PeError> {
         if links > MAX_CHAIN_LINKS {
             return Err(PeError::TooManyEntries {
                 what: "unwind chain",
@@ -232,6 +533,20 @@ impl PeImage<'_> {
                 what: "unwind chain cycle",
                 offset: rva.0 as usize,
             });
+        }
+        if let Some(cached) = cache.get(rva) {
+            // The record validated with its whole chain, so its depth is known: naming it here must not extend the
+            // walk past the link bound the uncached traversal would enforce.
+            if links + cached.depth > MAX_CHAIN_LINKS {
+                return Err(PeError::TooManyEntries {
+                    what: "unwind chain",
+                    limit: MAX_CHAIN_LINKS,
+                });
+            }
+            // A hit shares the validated record and its whole chain; nothing is re-read, validated or copied.
+            work.spend(RECORD_SHARE_WORK)?;
+            visited.push(rva);
+            return Ok(Arc::clone(&cached.info));
         }
         visited.push(rva);
 
@@ -273,6 +588,9 @@ impl PeImage<'_> {
         };
         let raw_len = UNWIND_INFO_HEADER_LEN + UNWIND_CODE_LEN * aligned_codes + trailer_len;
         let (_, raw) = self.range_at_rva(rva, raw_len, "unwind info")?;
+        // Charged before the record is built and cached; chained records charge their own parse as the recursion
+        // reaches them.
+        work.spend(parse_work(raw.len()))?;
 
         let mut cursor = UNWIND_INFO_HEADER_LEN as usize;
         let mut remaining = usize::from(count_of_codes);
@@ -382,7 +700,7 @@ impl PeImage<'_> {
                     offset: header_offset + trailer_at,
                 });
             }
-            if !self.is_executable_span(begin, end) {
+            if !executable.covers(begin, end) {
                 return Err(PeError::Malformed {
                     what: "unwind chain code",
                     offset: header_offset + trailer_at,
@@ -394,7 +712,14 @@ impl PeImage<'_> {
                     offset: header_offset + trailer_at + 8,
                 });
             }
-            let chained = self.parse_unwind_info(Rva(unwind_rva), links + 1, visited)?;
+            let chained = self.parse_unwind_info(
+                Rva(unwind_rva),
+                links + 1,
+                visited,
+                executable,
+                cache,
+                work,
+            )?;
             validate_prolog(&chained, Rva(begin), Rva(end))?;
             let primary = chained.primary();
             if primary.frame_register != frame_register || primary.frame_offset != frame_offset {
@@ -403,6 +728,10 @@ impl PeImage<'_> {
                     offset: header_offset,
                 });
             }
+            chain.try_reserve_exact(1).map_err(|_| PeError::Allocate {
+                what: "unwind chain",
+                bytes: size_of::<ChainedFunction>(),
+            })?;
             chain.push(ChainedFunction {
                 begin: Rva(begin),
                 end: Rva(end),
@@ -410,7 +739,7 @@ impl PeImage<'_> {
             });
         } else if flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER) != 0 {
             let handler_rva = u32_at(raw, trailer_at, "unwind handler")?;
-            if !self.is_executable_rva(handler_rva) {
+            if !executable.contains(handler_rva) {
                 return Err(PeError::Malformed {
                     what: "unwind handler",
                     offset: header_offset + trailer_at,
@@ -419,7 +748,7 @@ impl PeImage<'_> {
             handler = Some(Rva(handler_rva));
         }
 
-        Ok(UnwindInfo {
+        let info = Arc::new(UnwindInfo {
             rva,
             version,
             flags,
@@ -429,52 +758,10 @@ impl PeImage<'_> {
             frame_offset,
             handler,
             chain,
-            raw: raw.to_vec(),
-        })
-    }
-
-    /// True when `rva` lies in a section marked executable, over the span a loader maps.
-    fn is_executable_rva(&self, rva: u32) -> bool {
-        let value = u64::from(rva);
-        self.sections().iter().any(|section| {
-            section.characteristics & MEM_EXECUTE != 0
-                && value >= u64::from(section.virtual_address.0)
-                && value < u64::from(section.virtual_address.0) + u64::from(section.virtual_span())
-        })
-    }
-
-    /// True when the whole `[begin, end)` range is covered by executable section spans. Endpoints alone are not
-    /// enough: a range that starts in one executable section and ends in another can cross a non-executable gap.
-    fn is_executable_span(&self, begin: u32, end: u32) -> bool {
-        if begin >= end {
-            return false;
-        }
-        let mut spans: Vec<(u64, u64)> = self
-            .sections()
-            .iter()
-            .filter(|section| section.characteristics & MEM_EXECUTE != 0)
-            .map(|section| {
-                let start = u64::from(section.virtual_address.0);
-                (start, start + u64::from(section.virtual_span()))
-            })
-            .filter(|(start, span_end)| start < span_end)
-            .collect();
-        spans.sort_unstable();
-        let end = u64::from(end);
-        let mut cursor = u64::from(begin);
-        for (start, span_end) in spans {
-            if span_end <= cursor {
-                continue;
-            }
-            if start > cursor {
-                return false;
-            }
-            cursor = span_end;
-            if cursor >= end {
-                return true;
-            }
-        }
-        false
+            raw: copy_bytes(raw, "unwind info")?,
+        });
+        cache.insert(Arc::clone(&info))?;
+        Ok(info)
     }
 }
 
@@ -495,7 +782,12 @@ fn validate_prolog(info: &UnwindInfo, begin: Rva, end: Rva) -> Result<(), PeErro
 
 #[cfg(test)]
 mod tests {
-    use super::ExceptionSummary;
+    use std::sync::Arc;
+
+    use super::{
+        ExceptionSummary, MAX_CHAIN_LINKS, MAX_RUNTIME_FUNCTIONS, MAX_UNWIND_WORK,
+        RECORD_SHARE_WORK, RUNTIME_FUNCTION_LEN, RuntimeFunction, SpanSet, WorkBudget, parse_work,
+    };
     use crate::test_builder::{PeBuilder, full_directory_fixture, image_with_data, put_u32};
     use crate::{DirectoryIndex, PeError, PeImage, Rva};
 
@@ -649,10 +941,11 @@ mod tests {
         assert_eq!(c.chain[0].unwind.rva, Rva(0x2028));
         assert_eq!(c.chain[0].unwind.flags, 0);
 
-        assert_eq!(
-            table.metadata_spans().len(),
-            5,
-            "the table plus A, B, C and D"
+        let spans = table.metadata_spans().expect("the metadata spans collect");
+        assert_eq!(spans.len(), 5, "the table plus A, B, C and D");
+        assert!(
+            spans.windows(2).all(|pair| pair[0].0 != pair[1].0),
+            "each unique span is yielded once"
         );
     }
 
@@ -929,5 +1222,312 @@ mod tests {
             image.exception_table().expect("an absent table is valid"),
             None
         );
+    }
+
+    #[test]
+    fn a_table_over_the_row_cap_is_rejected_before_its_rows_are_read() {
+        // Every row is zeroed, so none of them can be valid: only a cap checked before the rows are parsed can
+        // report the cap instead of the first row's malformed range.
+        let rows = MAX_RUNTIME_FUNCTIONS + 1;
+        let data = vec![0u8; rows * 12];
+        let bytes = image_with_data(&data, &[(DirectoryIndex::Exception, 0, data.len() as u32)]);
+        let image = PeImage::parse(&bytes).expect("the fixture parses");
+
+        assert_eq!(
+            image.exception_table().err(),
+            Some(PeError::TooManyEntries {
+                what: "runtime functions",
+                limit: MAX_RUNTIME_FUNCTIONS,
+            })
+        );
+    }
+
+    // --- shared metadata and aggregate work -------------------------------------------------------------------
+
+    /// One 8-byte unwind record: version 1, prolog 4, one `UWOP_ALLOC_SMALL` code slot.
+    const SHARED_RECORD: [u8; 8] = [0x01, 0x04, 0x01, 0x00, 0x04, 0x32, 0x00, 0x00];
+    const SHARED_ROWS: usize = 4;
+
+    /// Writes row `index` of a table at `table_at`: `0x1000 + 8 * index .. +8`, naming `unwind`.
+    fn put_row(data: &mut [u8], table_at: usize, index: usize, unwind: u32) {
+        let begin = 0x1000 + 8 * index as u32;
+        let at = table_at + 12 * index;
+        data[at..at + 4].copy_from_slice(&begin.to_le_bytes());
+        data[at + 4..at + 8].copy_from_slice(&(begin + 8).to_le_bytes());
+        data[at + 8..at + 12].copy_from_slice(&unwind.to_le_bytes());
+    }
+
+    /// Four rows that all name the one record at 0x2000, with the table directly after it.
+    fn shared_record_image() -> Vec<u8> {
+        let table_at = 0x2008;
+        let mut data = vec![0u8; 0x08 + 12 * SHARED_ROWS];
+        data[..8].copy_from_slice(&SHARED_RECORD);
+        for index in 0..SHARED_ROWS {
+            put_row(&mut data, 0x08, index, 0x2000);
+        }
+        unwind_image(&data, table_at - 0x2000, 12 * SHARED_ROWS as u32)
+    }
+
+    /// The same four rows, each naming its own copy of the record, laid out from 0x2000.
+    fn distinct_record_image() -> Vec<u8> {
+        let table_at = 0x2020;
+        let mut data = vec![0u8; 0x20 + 12 * SHARED_ROWS];
+        for index in 0..SHARED_ROWS {
+            let at = 8 * index;
+            data[at..at + 8].copy_from_slice(&SHARED_RECORD);
+            put_row(&mut data, 0x20, index, 0x2000 + 8 * index as u32);
+        }
+        unwind_image(&data, table_at - 0x2000, 12 * SHARED_ROWS as u32)
+    }
+
+    /// The valid three-row fixture extended with a fourth row that names the same chained record C as the third:
+    /// the second row to name C gets a cache hit that shares a whole validated chain.
+    fn shared_chain_image() -> Vec<u8> {
+        let mut data = valid_unwind_data();
+        put_u32(&mut data, 0x54, 0x1030);
+        put_u32(&mut data, 0x58, 0x1040);
+        put_u32(&mut data, 0x5C, 0x2010);
+        unwind_image(&data, 0x30, 48)
+    }
+
+    /// A 32-link chain C0..C31 ending at the leaf record P, plus X which chains to C0. A row naming C0 walks exactly
+    /// the 32 links the bound allows; a row naming X would walk 33.
+    fn long_chain_data() -> Vec<u8> {
+        let mut data = vec![0u8; 0x238];
+        for index in 0..32u32 {
+            let at = 0x10 * index as usize;
+            data[at..at + 4].copy_from_slice(&[0x21, 0x00, 0x00, 0x00]);
+            put_u32(&mut data, at + 4, 0x1000);
+            put_u32(&mut data, at + 8, 0x1020);
+            put_u32(&mut data, at + 12, 0x2000 + 0x10 * (index + 1));
+        }
+        // P at 0x2200: version 1, no flags, no prolog or codes.
+        data[0x200..0x204].copy_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+        // X at 0x2210: CHAININFO back to C0.
+        data[0x210..0x214].copy_from_slice(&[0x21, 0x00, 0x00, 0x00]);
+        put_u32(&mut data, 0x214, 0x1000);
+        put_u32(&mut data, 0x218, 0x1020);
+        put_u32(&mut data, 0x21C, 0x2000);
+        // Table at 0x2220: row 0 names C0, row 1 names X.
+        for (row, begin, end, unwind) in [
+            (0x220, 0x1000u32, 0x1010u32, 0x2000u32),
+            (0x22C, 0x1010, 0x1020, 0x2210),
+        ] {
+            put_u32(&mut data, row, begin);
+            put_u32(&mut data, row + 4, end);
+            put_u32(&mut data, row + 8, unwind);
+        }
+        data
+    }
+
+    #[test]
+    fn rows_that_share_one_unwind_record_validate_it_once() {
+        let shared_bytes = shared_record_image();
+        let shared_image = PeImage::parse(&shared_bytes).expect("the fixture parses");
+        let mut shared_work = WorkBudget::new(MAX_UNWIND_WORK);
+        let shared = shared_image
+            .exception_table_within(&mut shared_work)
+            .expect("the shared record validates")
+            .expect("the fixture has a table");
+        assert_eq!(shared.entries.len(), SHARED_ROWS);
+        let first = shared.entries[0]
+            .unwind
+            .as_ref()
+            .expect("the first row has its record");
+        let last = shared.entries[SHARED_ROWS - 1]
+            .unwind
+            .as_ref()
+            .expect("the last row has its record");
+        assert!(
+            Arc::ptr_eq(first, last),
+            "rows that name one record share the validated record, not a copy of it"
+        );
+
+        let distinct_bytes = distinct_record_image();
+        let distinct_image = PeImage::parse(&distinct_bytes).expect("the fixture parses");
+        let mut distinct_work = WorkBudget::new(MAX_UNWIND_WORK);
+        distinct_image
+            .exception_table_within(&mut distinct_work)
+            .expect("the distinct records validate")
+            .expect("the fixture has a table");
+
+        assert!(
+            shared_work.spent < distinct_work.spent,
+            "a shared record is validated and cached once, not once per row: {} vs {}",
+            shared_work.spent,
+            distinct_work.spent
+        );
+    }
+
+    #[test]
+    fn rows_that_share_a_chained_record_share_its_whole_chain() {
+        let bytes = shared_chain_image();
+        let image = PeImage::parse(&bytes).expect("the fixture parses");
+        let mut work = WorkBudget::new(MAX_UNWIND_WORK);
+        let table = image
+            .exception_table_within(&mut work)
+            .expect("the shared chain validates")
+            .expect("the fixture has a table");
+
+        assert_eq!(table.entries.len(), 4);
+        let third = table.entries[2]
+            .unwind
+            .as_ref()
+            .expect("the third row has its record");
+        let fourth = table.entries[3]
+            .unwind
+            .as_ref()
+            .expect("the fourth row has its record");
+        assert!(
+            Arc::ptr_eq(third, fourth),
+            "the second row that names the chained record shares it, chain included"
+        );
+        assert_eq!(third.chain.len(), 1);
+        assert_eq!(third.chain[0].unwind.rva, Rva(0x2028));
+        assert_eq!(fourth.chain[0].unwind.rva, Rva(0x2028));
+        assert_eq!(
+            table.entries[2].unwind_rva,
+            Some(Rva(0x2010)),
+            "both rows still name C"
+        );
+    }
+
+    #[test]
+    fn a_cached_record_cannot_extend_a_chain_past_the_link_bound() {
+        let data = long_chain_data();
+        // C0 alone is exactly 32 links from the top, so a row that names it is valid.
+        let alone = unwind_image(&data, 0x220, 12);
+        assert!(
+            PeImage::parse(&alone)
+                .expect("the fixture parses")
+                .exception_table()
+                .expect("32 links are within the bound")
+                .is_some(),
+            "the chain alone is accepted"
+        );
+
+        // The second row names X, which chains to the already-cached C0: 1 + its depth of 32 is 33 links.
+        let both = unwind_image(&data, 0x220, 24);
+        assert_eq!(
+            PeImage::parse(&both)
+                .expect("the fixture parses")
+                .exception_table()
+                .err(),
+            Some(PeError::TooManyEntries {
+                what: "unwind chain",
+                limit: MAX_CHAIN_LINKS,
+            })
+        );
+    }
+
+    #[test]
+    fn unwind_work_over_the_budget_is_a_typed_error() {
+        let bytes = shared_record_image();
+        let image = PeImage::parse(&bytes).expect("the fixture parses");
+        // The four-row table alone costs more than this, so the budget is exhausted before the first record is read.
+        let mut work = WorkBudget::new(12);
+
+        assert_eq!(
+            image.exception_table_within(&mut work).err(),
+            Some(PeError::WorkBudgetExceeded {
+                what: "unwind metadata",
+                limit: 12,
+            })
+        );
+    }
+
+    #[test]
+    fn the_budget_stops_at_a_record_parse_the_rows_admit() {
+        let bytes = shared_record_image();
+        let image = PeImage::parse(&bytes).expect("the fixture parses");
+        let rows = SHARED_ROWS * row_work();
+        let limit = rows + 1;
+        let mut work = WorkBudget::new(limit);
+
+        assert_eq!(
+            image.exception_table_within(&mut work).err(),
+            Some(PeError::WorkBudgetExceeded {
+                what: "unwind metadata",
+                limit,
+            })
+        );
+    }
+
+    #[test]
+    fn the_budget_stops_at_a_cache_hit_the_parse_admits() {
+        let bytes = shared_record_image();
+        let image = PeImage::parse(&bytes).expect("the fixture parses");
+        // Exactly the rows plus one record parse: the first row fits, the second row's hit does not.
+        let limit = SHARED_ROWS * row_work() + parse_work(SHARED_RECORD.len());
+        let mut work = WorkBudget::new(limit);
+
+        assert_eq!(
+            image.exception_table_within(&mut work).err(),
+            Some(PeError::WorkBudgetExceeded {
+                what: "unwind metadata",
+                limit,
+            })
+        );
+    }
+
+    /// Work one row of a full table costs: its twelve table bytes and its entry.
+    fn row_work() -> usize {
+        RUNTIME_FUNCTION_LEN as usize + size_of::<RuntimeFunction>()
+    }
+
+    #[test]
+    fn the_work_budget_admits_the_row_cap_and_stops_distinct_chains() {
+        let row = row_work();
+        // A full row cap whose every row names its own 96-byte record must fit, so the row cap stays the limit a
+        // realistic image meets first.
+        assert!(MAX_RUNTIME_FUNCTIONS * (row + parse_work(96)) < MAX_UNWIND_WORK);
+        // A full row cap of rows that all share one record costs rows plus one share each: sharing is a reference
+        // bump, not a per-link copy, so this fits comfortably.
+        assert!(MAX_RUNTIME_FUNCTIONS * (row + RECORD_SHARE_WORK) < MAX_UNWIND_WORK);
+        // The same rows each naming a distinct 32-link chain must not fit: the budget stops them well before the row
+        // cap, which is where a hostile table would otherwise retain tens of GiB of records.
+        assert!(MAX_RUNTIME_FUNCTIONS * (row + 32 * parse_work(16)) > MAX_UNWIND_WORK);
+    }
+
+    #[test]
+    fn rows_that_share_a_chained_record_yield_each_span_once() {
+        let bytes = shared_chain_image();
+        let image = PeImage::parse(&bytes).expect("the fixture parses");
+        let table = image
+            .exception_table()
+            .expect("the shared chain validates")
+            .expect("the fixture has a table");
+
+        let spans = table.metadata_spans().expect("the metadata spans collect");
+
+        // Four rows name A, B, C and C again; C chains to D. Five unique spans, not one per row and link.
+        assert_eq!(
+            spans.len(),
+            5,
+            "the table plus the unique records A, B, C and D"
+        );
+        let mut rvas: Vec<Rva> = spans.iter().map(|(rva, _)| *rva).collect();
+        rvas.sort_unstable();
+        rvas.dedup();
+        assert_eq!(rvas.len(), spans.len(), "no RVA is yielded twice");
+        assert!(
+            spans.iter().any(|(rva, _)| *rva == Rva(0x2028)),
+            "D is reached through C"
+        );
+    }
+
+    #[test]
+    fn a_refused_span_reservation_is_a_typed_error() {
+        // `try_reserve` reports a capacity overflow instead of aborting; the collection maps it to the typed error.
+        let mut spans = SpanSet::new();
+
+        assert_eq!(
+            spans.reserve(usize::MAX),
+            Err(PeError::Allocate {
+                what: "unwind metadata spans",
+                bytes: usize::MAX,
+            })
+        );
+        assert!(spans.spans.is_empty(), "nothing was allocated or collected");
     }
 }
