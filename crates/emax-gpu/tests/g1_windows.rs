@@ -843,7 +843,8 @@ fn every_successful_acquire_is_released_once() {
         .expect("the open window must have a buffer");
     let blocked = spine
         .submit(QueueKind::Direct, vec![Item::Wait(fence.clone(), 1)])
-        .expect("the blocked submission must be accepted");
+        .expect("the blocked submission must be accepted")
+        .id();
     measuring.close(id, &spine);
     drop(buffer);
 
@@ -874,7 +875,8 @@ fn every_successful_acquire_is_released_once() {
 
     let signal = spine
         .submit(QueueKind::Compute, vec![Item::Signal(fence.clone(), 1)])
-        .expect("the signal must be accepted");
+        .expect("the signal must be accepted")
+        .id();
     wait_for_values(&spine, &[blocked, signal]);
     wait_for_unpinned(&memory, va);
     assert_eq!(
@@ -971,7 +973,8 @@ fn a_closing_range_cannot_reopen_before_its_unpin() {
     let id = table.open(va, MIB).expect("a whole window must open");
     let blocked = spine
         .submit(QueueKind::Direct, vec![Item::Wait(fence.clone(), 1)])
-        .expect("the blocked submission must be accepted");
+        .expect("the blocked submission must be accepted")
+        .id();
     table.close(id, &spine);
 
     assert!(
@@ -990,7 +993,8 @@ fn a_closing_range_cannot_reopen_before_its_unpin() {
 
     let signal = spine
         .submit(QueueKind::Compute, vec![Item::Signal(fence.clone(), 1)])
-        .expect("the signal must be accepted");
+        .expect("the signal must be accepted")
+        .id();
     wait_for_values(&spine, &[blocked, signal]);
     wait_for_unpinned(&memory, va);
 

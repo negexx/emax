@@ -6,6 +6,7 @@ use windows::Win32::Graphics::Dxgi::DXGI_ERROR_NOT_FOUND;
 
 use crate::memory::WindowKind;
 use crate::ownership::QueueKind;
+use crate::submit::SubmissionId;
 
 #[derive(Debug, Clone)]
 pub enum GpuError {
@@ -55,6 +56,15 @@ pub enum GpuError {
         recorded: QueueKind,
         requested: QueueKind,
     },
+    /// The caller's wait for this submission expired; its accepted work may still be running.
+    SubmissionTimedOut {
+        id: SubmissionId,
+    },
+    /// The submission's producer or spine shut down before its outcome was known, without a
+    /// recorded fatal cause.
+    SubmissionAbandoned {
+        id: SubmissionId,
+    },
     /// The resource still has work in flight, so it may not move or be released.
     Busy,
 }
@@ -99,6 +109,20 @@ impl fmt::Display for GpuError {
                 "a command list recorded for the {recorded:?} queue cannot run on the \
                  {requested:?} queue"
             ),
+            GpuError::SubmissionTimedOut { id } => {
+                write!(
+                    f,
+                    "the {:?} submission at value {} timed out",
+                    id.queue, id.value
+                )
+            }
+            GpuError::SubmissionAbandoned { id } => {
+                write!(
+                    f,
+                    "the {:?} submission at value {} was abandoned",
+                    id.queue, id.value
+                )
+            }
             GpuError::Busy => f.write_str("the resource is still in use"),
         }
     }
@@ -127,6 +151,8 @@ impl GpuError {
             | GpuError::TooManyWindows
             | GpuError::SpineThread(_)
             | GpuError::Record(_)
+            | GpuError::SubmissionTimedOut { .. }
+            | GpuError::SubmissionAbandoned { .. }
             | GpuError::Busy => E_FAIL.0,
         }
     }
@@ -154,6 +180,8 @@ impl Error for GpuError {
             | GpuError::SpineThread(_)
             | GpuError::Record(_)
             | GpuError::QueueMismatch { .. }
+            | GpuError::SubmissionTimedOut { .. }
+            | GpuError::SubmissionAbandoned { .. }
             | GpuError::Busy => None,
         }
     }
@@ -170,6 +198,10 @@ mod tests {
 
     #[test]
     fn only_variants_without_an_inner_error_have_no_source() {
+        let id = SubmissionId {
+            queue: QueueKind::Compute,
+            value: 7,
+        };
         for err in [
             GpuError::NoHardwareAdapter,
             GpuError::ShaderCompile("log".to_owned()),
@@ -193,6 +225,8 @@ mod tests {
                 recorded: QueueKind::Compute,
                 requested: QueueKind::Direct,
             },
+            GpuError::SubmissionTimedOut { id },
+            GpuError::SubmissionAbandoned { id },
             GpuError::Busy,
         ] {
             assert!(err.source().is_none(), "{err:?} must not expose a source");
@@ -294,6 +328,16 @@ mod tests {
         .to_string();
         assert!(mismatch.contains("Compute"), "{mismatch}");
         assert!(mismatch.contains("Direct"), "{mismatch}");
+        let id = SubmissionId {
+            queue: QueueKind::Compute,
+            value: 7,
+        };
+        let timeout = GpuError::SubmissionTimedOut { id }.to_string();
+        assert!(timeout.contains("Compute"), "{timeout}");
+        assert!(timeout.contains('7'), "{timeout}");
+        let abandoned = GpuError::SubmissionAbandoned { id }.to_string();
+        assert!(abandoned.contains("Compute"), "{abandoned}");
+        assert!(abandoned.contains('7'), "{abandoned}");
         assert!(!GpuError::TooManyWindows.to_string().is_empty());
         assert!(!GpuError::Busy.to_string().is_empty());
     }
@@ -350,6 +394,18 @@ mod tests {
             GpuError::TooManyWindows,
             GpuError::SpineThread("emax-gpu-submit"),
             GpuError::Record(String::new()),
+            GpuError::SubmissionTimedOut {
+                id: SubmissionId {
+                    queue: QueueKind::Direct,
+                    value: 1,
+                },
+            },
+            GpuError::SubmissionAbandoned {
+                id: SubmissionId {
+                    queue: QueueKind::Copy,
+                    value: 2,
+                },
+            },
             GpuError::Busy,
         ] {
             assert_eq!(err.hresult(), E_FAIL.0, "{err:?}");

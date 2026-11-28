@@ -5,6 +5,7 @@
 //! A submission hands its [`Recorded`] lists to the queues and retires the allocators from the
 //! record workers' pools only after every queue has passed the fence that covers them.
 
+mod completion;
 mod frames;
 mod queues;
 mod record;
@@ -24,6 +25,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DE
 use crate::error::GpuError;
 use crate::ownership::QueueKind;
 
+pub use completion::SubmissionTicket;
 pub use queues::TitleFence;
 pub use record::{Recorded, Recorder};
 pub use spine::{Item, Spine, SubmissionId, WATCHDOG};
