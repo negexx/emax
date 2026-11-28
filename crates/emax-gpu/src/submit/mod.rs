@@ -63,6 +63,7 @@ const LATENCY_COMPLETION_DEADLINE: Duration = Duration::from_secs(30);
 struct LatencyOptions {
     fail_recording_at: Option<usize>,
     hold_fence: Option<(TitleFence, u64)>,
+    hold_queue: Option<QueueKind>,
     completion_deadline: Duration,
     success_probe: Option<Arc<AtomicUsize>>,
     drop_probe: Option<Arc<AtomicUsize>>,
@@ -73,6 +74,7 @@ impl Default for LatencyOptions {
         Self {
             fail_recording_at: None,
             hold_fence: None,
+            hold_queue: None,
             completion_deadline: LATENCY_COMPLETION_DEADLINE,
             success_probe: None,
             drop_probe: None,
@@ -86,9 +88,12 @@ impl Default for LatencyOptions {
 pub struct LatencyConfig {
     /// The 0-based accepted submission whose recording job returns an injected error.
     pub fail_recording_at: Option<usize>,
-    /// A fence and value every submission waits on before its lists, so accepted work can be
-    /// held while the workload reports a failure.
+    /// A fence and value submissions wait on before their lists, so accepted work can be held
+    /// while the workload reports a failure. Only the submissions on `hold_queue` wait when it
+    /// is set; with `hold_queue` unset every queue waits.
     pub hold_fence: Option<(TitleFence, u64)>,
+    /// Which queue's submissions wait on `hold_fence`. `None` holds every queue.
+    pub hold_queue: Option<QueueKind>,
     /// The budget for one batch's ticket waits, taken after the batch's last enqueue.
     pub completion_deadline: Duration,
     /// Counts every ticket wait that resolves `Ok(())`.
@@ -103,6 +108,7 @@ impl Default for LatencyConfig {
         Self {
             fail_recording_at: None,
             hold_fence: None,
+            hold_queue: None,
             completion_deadline: LATENCY_COMPLETION_DEADLINE,
             success_probe: None,
             drop_probe: None,
@@ -137,6 +143,7 @@ pub fn submit_latency_workload_with(
         &LatencyOptions {
             fail_recording_at: cfg.fail_recording_at,
             hold_fence: cfg.hold_fence,
+            hold_queue: cfg.hold_queue,
             completion_deadline: cfg.completion_deadline,
             success_probe: cfg.success_probe,
             drop_probe: cfg.drop_probe,
@@ -203,8 +210,12 @@ fn run_latency_workload(
         let mut tickets = Vec::with_capacity(recordings.len());
         for (queue, recording) in recordings {
             // The items are built outside the timer: only the call itself is measured.
-            let mut items = Vec::with_capacity(if options.hold_fence.is_some() { 2 } else { 1 });
-            if let Some((fence, value)) = &options.hold_fence {
+            let held = match options.hold_queue {
+                Some(kind) if kind != queue => None,
+                _ => options.hold_fence.as_ref(),
+            };
+            let mut items = Vec::with_capacity(if held.is_some() { 2 } else { 1 });
+            if let Some((fence, value)) = held {
                 items.push(Item::Wait(fence.clone(), *value));
             }
             items.push(Item::Lists(vec![recording]));
