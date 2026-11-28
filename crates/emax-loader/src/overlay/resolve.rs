@@ -184,8 +184,8 @@ pub(crate) fn resolve_base(
 /// Whether an exact whiteout marker exists for `path`, validating a regular marker's shape.
 ///
 /// A directory at the exact whiteout path is a parent container for nested markers, not a marker for this name, so
-/// it reports no whiteout and lets the base entry show (v1 has no directory whiteouts). A non-empty file or a reparse
-/// point at the exact path is not a state this format produces and is refused.
+/// it reports no whiteout and lets the base entry show (v1 has no directory whiteouts). A non-empty file, a file with
+/// more than one hard link, or a reparse point at the exact path is not a state this format produces and is refused.
 pub(crate) fn whiteout_marker(session: &Session, path: &OverlayPath) -> Result<bool, OverlayError> {
     let marker = session.whiteouts().join(path.as_relative_path());
     match open_checked(
@@ -210,6 +210,12 @@ pub(crate) fn whiteout_marker(session: &Session, path: &OverlayPath) -> Result<b
                 return Err(OverlayError::UnsupportedFormat {
                     path: marker,
                     detail: "a whiteout marker is not empty",
+                });
+            }
+            if entry.links() > 1 {
+                return Err(OverlayError::UnsupportedFormat {
+                    path: marker,
+                    detail: "a whiteout marker has more than one hard link",
                 });
             }
             Ok(true)
@@ -493,6 +499,7 @@ mod tests {
         tree.file("base/nonempty.bin", b"base nonempty");
         tree.file("base/directory-marker.bin", b"base directory marker");
         tree.file("base/junction-marker.bin", b"base junction marker");
+        tree.file("base/marker-source.bin", b"");
         let sentinel = tree.off_root_sentinel();
         let outside_before = manifest(&tree.join("outside"));
         let overlay_dir = tree.dir("overlay");
@@ -502,7 +509,10 @@ mod tests {
         tree.file("overlay/whiteouts/nonempty.bin", b"not an empty marker");
         tree.dir("overlay/whiteouts/directory-marker.bin");
         tree.junction("outside", "overlay/whiteouts/junction-marker.bin");
+        tree.dir("overlay/whiteouts");
+        tree.hard_link("base/marker-source.bin", "overlay/whiteouts/marker.bin");
         let base_before = tree.manifest("base");
+        let whiteouts_before = tree.manifest("overlay/whiteouts");
 
         match refused(&overlay, "linked.bin") {
             OverlayError::ReparseEntry { .. } => {}
@@ -528,6 +538,22 @@ mod tests {
                 ),
                 other => panic!("{case} must be unsupported, not a base fallback, got {other}"),
             }
+        }
+        match refused(&overlay, "marker.bin") {
+            OverlayError::UnsupportedFormat { path, detail } => {
+                assert_eq!(detail, "a whiteout marker has more than one hard link");
+                assert!(
+                    path.starts_with(tree.join("overlay/whiteouts")),
+                    "the multi-link marker refusal names the whiteout tree, got {}",
+                    path.display()
+                );
+            }
+            other => panic!("a multi-link marker must be unsupported, got {other}"),
+        }
+        match overlay.open_read(&parse("marker.bin")) {
+            Err(OverlayError::UnsupportedFormat { .. }) => {}
+            Ok(_) => panic!("a multi-link marker must not open or fall back"),
+            Err(error) => panic!("a multi-link marker must stay unsupported, got {error}"),
         }
         assert_eq!(
             resolved(&overlay, "directory-marker.bin"),
@@ -574,6 +600,59 @@ mod tests {
             "the off-root junction target is unchanged"
         );
         assert_eq!(tree.read("outside/sentinel.txt"), sentinel);
+        assert_eq!(
+            tree.manifest("overlay/whiteouts"),
+            whiteouts_before,
+            "no refused resolve or read may change the whiteout tree"
+        );
+        assert_eq!(
+            tree.read("base/marker-source.bin"),
+            b"",
+            "the base hard-link source stays empty"
+        );
+    }
+
+    #[test]
+    fn a_path_below_a_whiteouted_name_is_not_an_io_failure() {
+        let tree = TempTree::new("resolve-whiteout-child");
+        let base = tree.dir("base");
+        tree.file("base/base.bin", b"base file");
+        let overlay_dir = tree.dir("overlay");
+        let overlay = open(&base, &overlay_dir);
+        let base_before = tree.manifest("base");
+
+        match overlay.delete_file(&parse("base.bin")) {
+            Ok(()) => {}
+            Err(error) => panic!("deleting a base file should publish a whiteout: {error}"),
+        }
+        assert_eq!(
+            tree.read("overlay/whiteouts/base.bin"),
+            b"",
+            "the deletion published an exact marker"
+        );
+        let whiteouts_after_delete = tree.manifest("overlay/whiteouts");
+
+        match overlay.open_read(&parse("base.bin/child")) {
+            Err(OverlayError::NotFound { .. } | OverlayError::NotADirectory { .. }) => {}
+            Ok(_) => panic!("a child below a whiteouted name must not open"),
+            Err(OverlayError::Io { .. }) => {
+                panic!("a child below a whiteouted name leaked a raw I/O failure")
+            }
+            Err(error) => panic!(
+                "a child below a whiteouted name must be NotFound or NotADirectory, got {error}"
+            ),
+        }
+
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "resolving below a whiteout changes nothing in the base"
+        );
+        assert_eq!(
+            tree.manifest("overlay/whiteouts"),
+            whiteouts_after_delete,
+            "resolving below a whiteout changes no marker"
+        );
     }
 
     #[test]
