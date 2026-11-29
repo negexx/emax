@@ -2,8 +2,12 @@
 //!
 //! Deliberately stricter than the Windows loader: a block smaller than its 8-byte header, with an odd size, or running
 //! past the directory's declared size is `Malformed`, and the directory must lie inside file-backed section bytes.
-//! The walk is bounded by the directory size, by 2^20 blocks and by [`MAX_RELOCATION_ENTRIES`] entries, padding
-//! included.
+//! Every entry's page plus offset is checked — `ABSOLUTE` padding included — through one validator both views share,
+//! so neither can accept a directory the other rejects. The walk is bounded by the directory size, by 2^20 blocks and
+//! by [`MAX_RELOCATION_ENTRIES`] entries, padding included, and the list reserves its vector fallibly from the
+//! validated count before filling it.
+
+use std::mem::size_of;
 
 use crate::error::PeError;
 use crate::headers::{DirectoryIndex, Rva};
@@ -44,6 +48,31 @@ struct RelocationBlock<'a> {
     page: u32,
     entries_at: usize,
     entries: &'a [u8],
+}
+
+impl RelocationBlock<'_> {
+    /// The block's entries in order, each with its page-plus-offset RVA checked. An `ABSOLUTE` padding entry is
+    /// checked as strictly as a typed one, so a page near the top of the RVA space plus a non-zero offset is
+    /// `Malformed` in both views.
+    fn checked_entries(&self) -> impl Iterator<Item = Result<Relocation, PeError>> + '_ {
+        self.entries
+            .chunks_exact(2)
+            .enumerate()
+            .map(|(index, entry)| {
+                let value = u16_at(entry, 0, "relocation entry")?;
+                let rva = self
+                    .page
+                    .checked_add(u32::from(value & ENTRY_OFFSET_MASK))
+                    .ok_or(PeError::Malformed {
+                        what: "relocation entry RVA",
+                        offset: self.entries_at + 2 * index,
+                    })?;
+                Ok(Relocation {
+                    rva: Rva(rva),
+                    kind: (value >> ENTRY_KIND_SHIFT) as u8,
+                })
+            })
+    }
 }
 
 /// Walks the relocation directory one block at a time. Yields at most one error, then stops.
@@ -122,48 +151,48 @@ impl<'a> Iterator for RelocationBlocks<'a> {
 
 impl PeImage<'_> {
     /// Counts the relocation blocks inside the directory's declared size. A block that is smaller than its header,
-    /// has an odd entry area, or runs past the directory is `Malformed`, and the directory's total entry count, padding
-    /// included, must stay within [`MAX_RELOCATION_ENTRIES`].
+    /// has an odd entry area, or runs past the directory is `Malformed`; every entry's page plus offset is checked,
+    /// padding included; and the directory's total entry count must stay within [`MAX_RELOCATION_ENTRIES`]. This is
+    /// the same walk [`relocation_entries`](Self::relocation_entries) uses, so both views accept and reject the same
+    /// directories.
     pub fn relocations(&self) -> Result<RelocSummary, PeError> {
-        self.relocation_blocks()?
-            .try_fold(RelocSummary::default(), |mut summary, block| {
-                let block = block?;
-                summary.blocks += 1;
-                for entry in block.entries.chunks_exact(2) {
-                    match u16_at(entry, 0, "relocation entry")? >> ENTRY_KIND_SHIFT {
-                        TYPE_ABSOLUTE => {}
-                        TYPE_DIR64 => {
-                            summary.entries += 1;
-                            summary.dir64 += 1;
-                        }
-                        _ => summary.entries += 1,
+        let mut summary = RelocSummary::default();
+        for block in self.relocation_blocks()? {
+            let block = block?;
+            summary.blocks += 1;
+            for entry in block.checked_entries() {
+                match u16::from(entry?.kind) {
+                    TYPE_ABSOLUTE => {}
+                    TYPE_DIR64 => {
+                        summary.entries += 1;
+                        summary.dir64 += 1;
                     }
+                    _ => summary.entries += 1,
                 }
-                Ok(summary)
-            })
+            }
+        }
+        Ok(summary)
     }
 
     /// Lists every relocation entry, type-0 padding included, in block order. Each entry's `rva` is its block's page
     /// RVA plus the entry's low 12 bits, and `kind` is its high 4 bits. A page plus offset that overflows the 32-bit
-    /// RVA space is `Malformed`, and the total count shares [`relocations`](Self::relocations)'s cap, so both views
-    /// accept and reject the same directories.
+    /// RVA space is `Malformed`, and the total count shares [`relocations`](Self::relocations)'s cap. The count is
+    /// validated before the vector is reserved, so a malformed directory costs no table-sized allocation, and a
+    /// refused reservation is [`PeError::Allocate`], never an abort.
     pub fn relocation_entries(&self) -> Result<Vec<Relocation>, PeError> {
-        let mut relocations = Vec::new();
+        let mut count = 0;
         for block in self.relocation_blocks()? {
-            let block = block?;
-            for (index, entry) in block.entries.chunks_exact(2).enumerate() {
-                let value = u16_at(entry, 0, "relocation entry")?;
-                let rva = block
-                    .page
-                    .checked_add(u32::from(value & ENTRY_OFFSET_MASK))
-                    .ok_or(PeError::Malformed {
-                        what: "relocation entry RVA",
-                        offset: block.entries_at + 2 * index,
-                    })?;
-                relocations.push(Relocation {
-                    rva: Rva(rva),
-                    kind: (value >> ENTRY_KIND_SHIFT) as u8,
-                });
+            for entry in block?.checked_entries() {
+                entry?;
+                count += 1;
+            }
+        }
+        let mut relocations = reserve_relocations(count)?;
+        // The second pass reads the same immutable bytes as the first, so the vector never grows past its exact
+        // reservation.
+        for block in self.relocation_blocks()? {
+            for entry in block?.checked_entries() {
+                relocations.push(entry?);
             }
         }
         Ok(relocations)
@@ -179,14 +208,41 @@ impl PeImage<'_> {
     }
 }
 
+/// A relocation vector with room for `count` entries. The count comes from the validated walk and the block iterator
+/// bounds it by [`MAX_RELOCATION_ENTRIES`], so the collection never has to grow; a refused reservation is the typed
+/// error, never an abort.
+fn reserve_relocations(count: usize) -> Result<Vec<Relocation>, PeError> {
+    let mut relocations = Vec::new();
+    relocations
+        .try_reserve_exact(count)
+        .map_err(|_| PeError::Allocate {
+            what: "relocation entries",
+            bytes: count.saturating_mul(size_of::<Relocation>()),
+        })?;
+    Ok(relocations)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{MAX_RELOCATION_ENTRIES, RelocSummary, Relocation};
+    use super::{MAX_RELOCATION_ENTRIES, RelocSummary, Relocation, reserve_relocations};
     use crate::test_builder::{full_directory_fixture, image_with_data, put_u16, put_u32};
     use crate::{DirectoryIndex, PeError, PeImage, Rva};
 
     fn image(data: &[u8]) -> Vec<u8> {
         image_with_data(data, &[(DirectoryIndex::BaseReloc, 0, data.len() as u32)])
+    }
+
+    /// Both views share the block walk and the entry validator, so a directory either rejects must be rejected by
+    /// both with the same kind of error.
+    fn assert_both_views_reject(image: &PeImage<'_>, expected: impl Fn(&PeError) -> bool) {
+        for (view, error) in [
+            ("summary", image.relocations().err()),
+            ("listing", image.relocation_entries().err()),
+        ] {
+            let error =
+                error.unwrap_or_else(|| panic!("{view} view accepted a rejected directory"));
+            assert!(expected(&error), "{view} view returned {error:?}");
+        }
     }
 
     #[test]
@@ -278,13 +334,81 @@ mod tests {
         let bytes = image(&data);
         let image = PeImage::parse(&bytes).expect("fixture parses");
 
-        assert!(matches!(
-            image.relocation_entries(),
-            Err(PeError::Malformed {
-                what: "relocation entry RVA",
-                ..
+        assert_both_views_reject(&image, |error| {
+            matches!(
+                error,
+                PeError::Malformed {
+                    what: "relocation entry RVA",
+                    ..
+                }
+            )
+        });
+    }
+
+    #[test]
+    fn reloc_padding_entry_rva_overflow_is_err() {
+        // ABSOLUTE padding is validated as strictly as a typed entry: its offset must not carry the page past 32 bits.
+        let mut data = Vec::new();
+        put_u32(&mut data, 0, 0xFFFF_FFF0);
+        put_u32(&mut data, 4, 8 + 2);
+        put_u16(&mut data, 8, 0x0020);
+        let bytes = image(&data);
+        let image = PeImage::parse(&bytes).expect("fixture parses");
+
+        assert_both_views_reject(&image, |error| {
+            matches!(
+                error,
+                PeError::Malformed {
+                    what: "relocation entry RVA",
+                    ..
+                }
+            )
+        });
+    }
+
+    #[test]
+    fn reloc_entry_rva_at_the_top_of_the_space_is_accepted() {
+        let mut data = Vec::new();
+        put_u32(&mut data, 0, 0xFFFF_F000);
+        put_u32(&mut data, 4, 8 + 2 * 2);
+        put_u16(&mut data, 8, 0xAFFF);
+        put_u16(&mut data, 10, 0x0FFF);
+        let bytes = image(&data);
+        let image = PeImage::parse(&bytes).expect("fixture parses");
+
+        assert_eq!(
+            image
+                .relocations()
+                .expect("the summary accepts the last RVA")
+                .dir64,
+            1
+        );
+        assert_eq!(
+            image
+                .relocation_entries()
+                .expect("the listing accepts the last RVA"),
+            [
+                Relocation {
+                    rva: Rva(0xFFFF_FFFF),
+                    kind: 10,
+                },
+                Relocation {
+                    rva: Rva(0xFFFF_FFFF),
+                    kind: 0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn relocation_entry_reservation_refusal_is_allocate() {
+        assert_eq!(
+            reserve_relocations(usize::MAX),
+            Err(PeError::Allocate {
+                what: "relocation entries",
+                bytes: usize::MAX,
             })
-        ));
+        );
     }
 
     #[test]
@@ -297,10 +421,7 @@ mod tests {
             let bytes = image(&data);
             let image = PeImage::parse(&bytes).expect("fixture parses");
 
-            assert!(
-                matches!(image.relocations(), Err(PeError::Malformed { .. })),
-                "size {size}"
-            );
+            assert_both_views_reject(&image, |error| matches!(error, PeError::Malformed { .. }));
         }
     }
 
@@ -313,10 +434,7 @@ mod tests {
         let bytes = image(&data);
         let image = PeImage::parse(&bytes).expect("fixture parses");
 
-        assert!(matches!(
-            image.relocations(),
-            Err(PeError::Malformed { .. })
-        ));
+        assert_both_views_reject(&image, |error| matches!(error, PeError::Malformed { .. }));
     }
 
     #[test]
@@ -328,10 +446,7 @@ mod tests {
         let bytes = image(&data);
         let image = PeImage::parse(&bytes).expect("fixture parses");
 
-        assert!(matches!(
-            image.relocations(),
-            Err(PeError::Malformed { .. })
-        ));
+        assert_both_views_reject(&image, |error| matches!(error, PeError::Malformed { .. }));
     }
 
     #[test]
@@ -343,10 +458,7 @@ mod tests {
         let bytes = image(&data);
         let image = PeImage::parse(&bytes).expect("fixture parses");
 
-        assert!(matches!(
-            image.relocations(),
-            Err(PeError::Truncated { .. })
-        ));
+        assert_both_views_reject(&image, |error| matches!(error, PeError::Truncated { .. }));
     }
 
     #[test]
@@ -354,10 +466,9 @@ mod tests {
         let bytes = image_with_data(&[0u8; 16], &[(DirectoryIndex::BaseReloc, 0x10_000, 16)]);
         let image = PeImage::parse(&bytes).expect("fixture parses");
 
-        assert!(matches!(
-            image.relocations(),
-            Err(PeError::RvaOutOfBounds { .. })
-        ));
+        assert_both_views_reject(&image, |error| {
+            matches!(error, PeError::RvaOutOfBounds { .. })
+        });
     }
 
     #[test]
@@ -371,13 +482,12 @@ mod tests {
         let bytes = image(&data);
         let image = PeImage::parse(&bytes).expect("fixture parses");
 
-        assert_eq!(
-            image.relocations().err(),
-            Some(PeError::TooManyEntries {
-                what: "relocation blocks",
-                limit: 1 << 20,
-            })
-        );
+        let expected = Some(PeError::TooManyEntries {
+            what: "relocation blocks",
+            limit: 1 << 20,
+        });
+        assert_eq!(image.relocations().err(), expected);
+        assert_eq!(image.relocation_entries().err(), expected);
     }
 
     /// A relocation directory holding `entries` type-0 padding entries in one block. Padding fills the table so the
