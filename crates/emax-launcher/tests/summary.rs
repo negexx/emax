@@ -495,6 +495,52 @@ fn summary_requires_an_explicit_trap_id_to_verify_a_trap() {
 }
 
 #[test]
+fn summary_rejects_a_trap_contradicted_by_damage_refusal_or_protocol_fault() {
+    // An otherwise verifiable trap cannot be confirmed when the report also declares a protocol-level failure. The
+    // summary only needs the fact that each field is present; the token it carries stays in the report.
+    let mut faulted = trap_report();
+    faulted["protocol_fault"] = json!("manifest_fault");
+    let summary = summarize_value(&faulted).expect("the contradicted report still summarizes");
+    assert_eq!(summary.outcome, SummaryOutcome::Trapped);
+    assert!(
+        !summary.verified,
+        "a protocol fault contradicts a claimed trap"
+    );
+    assert!(!summary.incomplete);
+    assert_eq!(
+        summary.first_unresolved, None,
+        "a contradicted trap exposes no bucket"
+    );
+
+    let mut damaged = trap_report();
+    damaged["damage"] = json!("trap_status_mismatch");
+    let summary = summarize_value(&damaged).expect("the contradicted report still summarizes");
+    assert_eq!(summary.outcome, SummaryOutcome::Trapped);
+    assert!(
+        !summary.verified,
+        "a declared damage contradicts a trap claim"
+    );
+    assert!(!summary.incomplete);
+    assert_eq!(summary.first_unresolved, None);
+
+    let mut refused = trap_report();
+    refused["refusal"] = json!("preferred_base_unavailable");
+    let summary = summarize_value(&refused).expect("the contradicted report still summarizes");
+    assert_eq!(summary.outcome, SummaryOutcome::Trapped);
+    assert!(
+        !summary.verified,
+        "a declared refusal contradicts a claimed trap"
+    );
+    assert!(!summary.incomplete);
+    assert_eq!(summary.first_unresolved, None);
+
+    // The unchanged trap fixture is still the verified control.
+    let summary = summarize_value(&trap_report()).expect("the valid report summarizes");
+    assert!(summary.verified);
+    assert_eq!(summary.first_unresolved, Some(ModuleBucket::KernelX));
+}
+
+#[test]
 fn summary_never_buckets_a_trap_from_a_non_trapped_outcome() {
     // A returned report verifies from its mapped image and status; a stray first_trap must not contribute a bucket.
     let mut returned = base_report();

@@ -12,11 +12,12 @@
 //! [`MAX_IMPORT_ROWS`] import rows. The bounded input is materialized once as a `serde_json::Value` to check the
 //! declared schema version and the row budget before the typed decode; the typed [`RunReportWire`] then omits every
 //! text field the summary does not use, so the title image name, host diagnostic, import names, trap text and
-//! stub-call keys are discarded by that decode and never reach the output. Declared and actual counts must agree, the
-//! recorded stub total must equal the rows' stub-call sum, and every aggregate uses checked arithmetic, so a damaged
-//! report is a typed error rather than a misleading summary. A trap is confirmed only from its explicit id when the
-//! declared count and the rows' contiguous zero-based ids frame the row set; a partial one leaves the summary
-//! unverified with no bucket.
+//! stub-call keys are discarded by that decode and never reach the output. A protocol fault, damage or refusal token
+//! is decoded as presence only, so it can withhold a trap's confirmation without its text being retained. Declared
+//! and actual counts must agree, the recorded stub total must equal the rows' stub-call sum, and every aggregate uses
+//! checked arithmetic, so a damaged report is a typed error rather than a misleading summary. A trap is confirmed
+//! only from its explicit id when the declared count and the rows' contiguous zero-based ids frame the row set and
+//! the report declares no fault; a partial or contradicted one leaves the summary unverified with no bucket.
 
 use std::fmt;
 use std::io::{self, Read};
@@ -610,8 +611,8 @@ fn build(report: RunReportWire) -> Result<A5Summary, SummaryError> {
 }
 
 /// Re-derives whether the report's own evidence confirms its outcome. The report's `outcome` token is not trusted on
-/// its own: a trap needs the row its terminal word indexes, the row's rule, the matching child status, and a complete
-/// import index frame.
+/// its own: a trap needs the row its terminal word indexes, the row's rule, the matching child status, a complete
+/// import index frame, and no declared protocol fault, damage or refusal.
 fn verified(
     report: &RunReportWire,
     outcome: SummaryOutcome,
@@ -633,7 +634,7 @@ fn verified(
             !report.mapped && status_agrees && report.exit_code == ExitCode::LoaderFailed as u32
         }
         SummaryOutcome::Trapped => {
-            if !import_evidence || !report.mapped || !status_agrees {
+            if !import_evidence || !report.mapped || !status_agrees || report.declares_a_failure() {
                 return false;
             }
             let Some(row) = trap_row else {
@@ -685,8 +686,9 @@ fn resolve_trap_row(report: &RunReportWire) -> Option<&ImportWire> {
 }
 
 /// The run report's fields the summary needs. The input was materialized once for the schema check; this typed decode
-/// then omits every text field the summary does not use — the title image name, host diagnostic, refusal and damage
-/// tokens, import names, stub-call keys and the trap text are discarded rather than retained.
+/// then omits every text field the summary does not use — the title image name, host diagnostic, import names,
+/// stub-call keys and the trap text are discarded rather than retained. The refusal, damage and protocol-fault tokens
+/// are decoded as presence only: their text is never read, but a claimed trap beside one cannot be confirmed.
 #[derive(Debug, Deserialize)]
 struct RunReportWire {
     #[allow(dead_code)]
@@ -721,6 +723,20 @@ struct RunReportWire {
     traps: Vec<IgnoredAny>,
     #[serde(default)]
     incomplete: Option<IgnoredAny>,
+    #[serde(default)]
+    protocol_fault: Option<IgnoredAny>,
+    #[serde(default)]
+    damage: Option<IgnoredAny>,
+    #[serde(default)]
+    refusal: Option<IgnoredAny>,
+}
+
+impl RunReportWire {
+    /// Whether the report declares a failure beside its outcome: a protocol fault, a damage token or a refusal token.
+    /// Only presence is decoded, so this answers without the token's text ever being retained.
+    fn declares_a_failure(&self) -> bool {
+        self.protocol_fault.is_some() || self.damage.is_some() || self.refusal.is_some()
+    }
 }
 
 #[derive(Debug, Deserialize)]
