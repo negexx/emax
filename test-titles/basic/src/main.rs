@@ -162,6 +162,21 @@ pub unsafe extern "C" fn memcmp(first: *const u8, second: *const u8, length: usi
     0
 }
 
+/// The wide-string length the compiler emits when it folds [`command_line`]'s scan. The title links no CRT, so the
+/// no-CRT image must supply the symbol it calls.
+///
+/// # Safety
+/// `text` must point at a NUL-terminated UTF-16 string readable for its whole length.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wcslen(text: *const u16) -> usize {
+    let mut length = 0usize;
+    // A volatile read keeps the compiler from recognising this loop as `wcslen` and calling it recursively.
+    while unsafe { core::ptr::read_volatile(text.add(length)) } != 0 {
+        length += 1;
+    }
+    length
+}
+
 /// MSVC's marker that the image uses floating point; `compiler_builtins` references it even when this title never
 /// computes with floats, and a real no-CRT image defines it for the same reason.
 #[unsafe(no_mangle)]

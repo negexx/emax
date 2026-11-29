@@ -1173,11 +1173,13 @@ fn a_held_lease_keeps_the_range_pinned_past_close() {
     // and heap are released only after the fence, while the lease still holds the buffer.
     let blocked = spine
         .submit(QueueKind::Direct, vec![Item::Wait(fence.clone(), 1)])
-        .expect("the blocked submission must be accepted");
+        .expect("the blocked submission must be accepted")
+        .id();
     table.close(id, &spine);
     let signal = spine
         .submit(QueueKind::Compute, vec![Item::Signal(fence.clone(), 1)])
-        .expect("the signal must be accepted");
+        .expect("the signal must be accepted")
+        .id();
     wait_for_values(&spine, &[blocked, signal]);
     wait_for_object(&releases, va, GpuObject::Buffer, ObjectChange::Released, 1);
     wait_for_object(&releases, va, GpuObject::Heap, ObjectChange::Released, 1);
