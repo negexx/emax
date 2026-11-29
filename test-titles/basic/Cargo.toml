@@ -18,3 +18,8 @@ lto = false
 panic = "abort"
 opt-level = "s"
 lto = false
+
+[features]
+# The overlay-enabled variant: real KERNELBASE file imports and the two `overlay-*` modes. `cargo xtask
+# gen-test-title` builds it into a separate artifact directory, so the baseline image never gains those imports.
+overlay-fixture = []

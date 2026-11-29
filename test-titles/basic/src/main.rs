@@ -22,11 +22,21 @@
 //! - `--emax-mode=hang`: sleep in one-second steps for a bounded minute; the launcher's deadline ends it first.
 //! - `--emax-mode=tls-loading-template|tls-loading-zero|tls-worker-template|tls-worker-zero`: negative controls that
 //!   poison the calling thread's own block first, so each TLS check must report its documented non-`0x45` code.
+//!
+//! Built with the `overlay-fixture` feature — `cargo xtask gen-test-title` writes that variant to
+//! `target/test-titles/overlay` — the title also declares the six `KERNELBASE` file imports and adds two modes:
+//!
+//! - `--emax-mode=overlay-write`: read `untouched.dat`, update `input.dat` through its copy-up, create `new.dat`,
+//!   delete `retire.dat`, and prove an unsupported open tuple and a traversal name are refused.
+//! - `--emax-mode=overlay-reopen`: check the updated `XYCD`, the untouched `READ`, the created `NEW` and the retired
+//!   name's `ERROR_FILE_NOT_FOUND`. Both modes return `0x45` only after every stage passed.
 #![no_std]
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod imports;
+#[cfg(feature = "overlay-fixture")]
+mod overlay;
 mod tls;
 
 use core::hint::black_box;
@@ -47,7 +57,7 @@ pub const DLL_THREAD_ATTACH: u32 = 2;
 pub const DLL_PROCESS_DETACH: u32 = 0;
 
 /// The happy-path exit code.
-const EXIT_CODE: u32 = 0x45;
+pub(crate) const EXIT_CODE: u32 = 0x45;
 /// The worker did not see the template (`test-titles/basic`'s documented code).
 const TLS_BROKEN: u32 = 0x46;
 /// The loading thread did not see the template, or had no block at all.
@@ -518,6 +528,10 @@ unsafe extern "system" fn worker(parameter: *mut core::ffi::c_void) -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn start() -> u32 {
+    #[cfg(feature = "overlay-fixture")]
+    if let Some(code) = overlay::selected_mode() {
+        return code;
+    }
     if mode_is(HANG_MODE) {
         return hang();
     }
