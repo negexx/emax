@@ -5,9 +5,26 @@ expression: value
 {
   "images": [
     {
-      "delay_imports": [],
+      "characteristics": "[redacted]",
+      "delay_imports": [
+        {
+          "dll": "emax_synthetic_delay.dll",
+          "entries": [
+            {
+              "hint": 0,
+              "name": "DelayProbe"
+            }
+          ],
+          "iat_rva": "[redacted]"
+        }
+      ],
+      "dll_characteristics": "[redacted]",
       "entry_rva": "[redacted]",
-      "exception_functions": "[redacted]",
+      "exception_table": {
+        "entry_covered": true,
+        "functions": "[redacted]",
+        "rva": "[redacted]"
+      },
       "exports": null,
       "image_base": "0x0000000140000000",
       "imports": [
@@ -16,17 +33,30 @@ expression: value
           "entries": [
             {
               "hint": 0,
+              "name": "VirtualAlloc"
+            },
+            {
+              "hint": 0,
+              "name": "Sleep"
+            },
+            {
+              "hint": 0,
+              "name": "GetCommandLineW"
+            },
+            {
+              "hint": 0,
+              "name": "GetCurrentDirectoryW"
+            },
+            {
+              "hint": 0,
               "name": "WaitForSingleObject"
             },
             {
               "hint": 0,
               "name": "CreateThread"
-            },
-            {
-              "hint": 0,
-              "name": "VirtualAlloc"
             }
-          ]
+          ],
+          "iat_rva": "[redacted]"
         },
         {
           "dll": "xgameruntime.dll",
@@ -39,7 +69,8 @@ expression: value
               "hint": 0,
               "name": "XTaskQueueCreate"
             }
-          ]
+          ],
+          "iat_rva": "[redacted]"
         },
         {
           "dll": "xaudio2_9.dll",
@@ -48,24 +79,48 @@ expression: value
               "hint": 0,
               "name": "XAudio2Create"
             }
-          ]
+          ],
+          "iat_rva": "[redacted]"
         },
         {
           "dll": "emax_synthetic_ordinals.dll",
           "entries": [
             {
+              "ordinal": 2
+            },
+            {
               "ordinal": 1
             },
             {
               "ordinal": 7
+            },
+            {
+              "ordinal": 3
             }
-          ]
+          ],
+          "iat_rva": "[redacted]"
         }
       ],
+      "layout": {
+        "file_alignment": 512,
+        "headers_size": "[redacted]",
+        "heap_commit": "[redacted]",
+        "heap_reserve": "[redacted]",
+        "image_size": "[redacted]",
+        "preferred_base": "0x0000000140000000",
+        "section_alignment": 4096,
+        "stack_commit": "[redacted]",
+        "stack_reserve": "[redacted]"
+      },
+      "load_config": null,
+      "loader_readiness": {
+        "state": "static_eligible"
+      },
       "machine": "0x8664",
       "path": "basic.exe",
       "relocations": {
         "blocks": "[redacted]",
+        "dir64": "[redacted]",
         "entries": "[redacted]"
       },
       "result": "ok",
@@ -81,53 +136,63 @@ expression: value
           "characteristics": "0x40000040",
           "name": ".rdata",
           "raw_size": "[redacted]",
-          "rva": "0x00002000",
+          "rva": "0x00003000",
           "virtual_size": "[redacted]"
         },
         {
           "characteristics": "0xc0000040",
           "name": ".data",
           "raw_size": "[redacted]",
-          "rva": "0x00003000",
+          "rva": "0x00004000",
           "virtual_size": "[redacted]"
         },
         {
           "characteristics": "0x40000040",
           "name": ".pdata",
           "raw_size": "[redacted]",
-          "rva": "0x00004000",
+          "rva": "0x00005000",
           "virtual_size": "[redacted]"
         },
         {
           "characteristics": "0x40000040",
           "name": ".tls",
           "raw_size": "[redacted]",
-          "rva": "0x00005000",
+          "rva": "0x00006000",
           "virtual_size": "[redacted]"
         },
         {
           "characteristics": "0x40000040",
           "name": ".CRT",
           "raw_size": "[redacted]",
-          "rva": "0x00006000",
+          "rva": "0x00007000",
           "virtual_size": "[redacted]"
         },
         {
           "characteristics": "0x42000040",
           "name": ".reloc",
           "raw_size": "[redacted]",
-          "rva": "0x00007000",
+          "rva": "0x00008000",
+          "virtual_size": "[redacted]"
+        },
+        {
+          "characteristics": "0xc0000040",
+          "name": ".emaxdl",
+          "raw_size": "[redacted]",
+          "rva": "0x00009000",
           "virtual_size": "[redacted]"
         }
       ],
       "subsystem": "0x0002",
       "tls": {
         "alignment": 1,
-        "callbacks": 1,
+        "callbacks": "[redacted]",
+        "characteristics": "0x00100000",
+        "index": "[redacted]",
+        "template": "[redacted]",
         "template_size": 16,
-        "zero_fill": 0
+        "zero_fill": 32
       }
     }
   ],
-  "schema_version": 1
+  "schema_version": 2
 }

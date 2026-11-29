@@ -7,6 +7,7 @@ use std::fmt;
 pub const TEST_ADAPTER: &str = "EMAX_TEST_ADAPTER";
 pub const GAME_DIR: &str = "EMAX_GAME_DIR";
 pub const PROBE_ORCHESTRATED: &str = "EMAX_PROBE_ORCHESTRATED";
+pub const BOOT: &str = "EMAX_BOOT";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Switch {
@@ -34,6 +35,12 @@ pub const SWITCHES: &[Switch] = &[
         owner: "xtask probe",
         expires: "phase 1 gate review",
         purpose: "set by `cargo xtask probe` on probe children: suppresses the duplicate destructive warning and lets xtask's own gates stand in for the example's confirmation flags",
+    },
+    Switch {
+        name: BOOT,
+        owner: "emax-launcher",
+        expires: "D6 review",
+        purpose: "path to the private emax-boot.json the launcher hands emax-host; the host scrubs it before title code",
     },
 ];
 
@@ -116,6 +123,17 @@ mod tests {
             assert!(!entry.expires.is_empty(), "{name} has no expiry");
             assert!(!entry.purpose.is_empty(), "{name} has no purpose");
         }
+    }
+
+    #[test]
+    fn the_bootstrap_switch_is_registered_with_its_d6_expiry() {
+        let entry = SWITCHES
+            .iter()
+            .find(|switch| switch.name == BOOT)
+            .expect("EMAX_BOOT is in the registry");
+        assert_eq!(entry.owner, "emax-launcher");
+        assert_eq!(entry.expires, "D6 review");
+        assert!(!entry.purpose.is_empty());
     }
 
     #[test]

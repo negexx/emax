@@ -5,14 +5,16 @@
 #![allow(clippy::expect_used)]
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use emax_launcher::run::run_title;
+use emax_launcher::run::{RunOptions, RunReport, run_title};
 
 /// The host binary this package builds for the tests.
 const HOST: &str = env!("CARGO_BIN_EXE_emax-host");
 
-/// The generated test title's folder.
+/// The generated title's folder.
 fn title_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-titles/basic")
 }
@@ -31,6 +33,17 @@ impl Scratch {
         Self(path)
     }
 
+    /// A scratch directory whose path contains a space, so the launcher must quote the `--emax-cwd=` title argument
+    /// and the fixture must undo that quoting.
+    fn with_space(tag: &str) -> Self {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/emax-run/tests with space")
+            .join(format!("{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create the scratch directory");
+        Self(path)
+    }
+
     fn path(&self) -> &Path {
         &self.0
     }
@@ -40,6 +53,46 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// The generated title's whole import list: 6 kernelx names, 2 XGameRuntime, 1 XAudio2.9, 4 synthetic ordinals and
+/// the synthetic delay-load import.
+const IMPORT_COUNT: usize = 14;
+
+/// The delay stub's manifest row. The detach-probe modes make the title's `DLL_PROCESS_DETACH` callback call it, so its
+/// count is the end-to-end proof of whether the loader ran process detach.
+const DETACH_PROBE_ROW: &str = "emax_synthetic_delay.dll!DelayProbe";
+
+/// The title's own arguments for a full happy-path run: the fixture checks its working directory against the
+/// canonical scratch path the launcher sets and passes as `--emax-cwd=`.
+fn happy_arguments(scratch: &Scratch) -> Vec<OsString> {
+    let cwd =
+        std::fs::canonicalize(scratch.path()).expect("the scratch directory is canonicalizable");
+    vec![
+        OsString::from("--emax-mode=happy"),
+        OsString::from(format!("--emax-cwd={}", cwd.display())),
+    ]
+}
+
+/// Runs the generated title with the launcher's own defaults, the given base policy and title arguments.
+fn run_with(
+    scratch: &Scratch,
+    base_policy: emax_loader::BasePolicy,
+    timeout: Duration,
+    title_args: &[OsString],
+) -> RunReport {
+    run_title(
+        &title_dir(),
+        None,
+        Path::new(HOST),
+        scratch.path(),
+        RunOptions {
+            base_policy,
+            timeout,
+            title_args,
+        },
+    )
+    .expect("the generated title runs")
 }
 
 /// The rule the report recorded for one import.
@@ -53,15 +106,32 @@ fn rule_of<'a>(report: &'a emax_launcher::run::RunReport, dll: &str, import: &st
         .as_str()
 }
 
+/// The calls the report acquired for one import.
+fn calls_of(report: &emax_launcher::run::RunReport, dll: &str, import: &str) -> u64 {
+    report
+        .imports
+        .iter()
+        .find(|row| row.dll.eq_ignore_ascii_case(dll) && row.import == import)
+        .unwrap_or_else(|| panic!("{dll}!{import} is not in the report: {:#?}", report.imports))
+        .calls
+}
+
 #[test]
 #[ignore = "needs cargo xtask gen-test-title"]
 fn run_test_title_exits_0x45() {
     let scratch = Scratch::new("preferred");
 
-    let report = run_title(&title_dir(), None, Path::new(HOST), scratch.path(), false)
-        .expect("the test title runs at its preferred base");
+    let report = run_with(
+        &scratch,
+        emax_loader::BasePolicy::AllowRelocate,
+        Duration::from_secs(30),
+        &happy_arguments(&scratch),
+    );
 
-    assert_eq!(report.exit_code, 0x45, "{report:#?}");
+    assert_eq!(
+        report.exit_code, 0x45,
+        "the title's command line and working directory matched: {report:#?}"
+    );
     assert_eq!(report.title_exe, "basic.exe");
     assert_eq!(report.preferred_base, 0x1_4000_0000);
     assert!(!report.relocated, "the preferred base was free");
@@ -70,12 +140,20 @@ fn run_test_title_exits_0x45() {
     assert_title_bindings(&report);
 }
 
-/// The title's eight imports and their binding rules, and the stub calls they produced.
+/// The generated title's imports and their binding rules, and the stub calls a happy path produced.
 ///
-/// Both run tests use this: a relocated run that still exits `0x45` but dropped its bindings must not pass.
+/// Both base tests use this: a relocated run that still exits `0x45` but dropped its bindings must not pass. The
+/// happy path calls every returning stub once, including the delay-load import, and never calls the deliberate traps.
 fn assert_title_bindings(report: &emax_launcher::run::RunReport) {
-    assert_eq!(report.imports.len(), 8, "{:#?}", report.imports);
-    for import in ["VirtualAlloc", "CreateThread", "WaitForSingleObject"] {
+    assert_eq!(report.imports.len(), IMPORT_COUNT, "{:#?}", report.imports);
+    for import in [
+        "VirtualAlloc",
+        "CreateThread",
+        "WaitForSingleObject",
+        "GetCommandLineW",
+        "GetCurrentDirectoryW",
+        "Sleep",
+    ] {
         assert_eq!(rule_of(report, "kernelx.dll", import), "hle", "{import}");
     }
     for import in ["XGameRuntimeInitialize", "XTaskQueueCreate"] {
@@ -92,6 +170,18 @@ fn assert_title_bindings(report: &emax_launcher::run::RunReport) {
             "{ordinal}"
         );
     }
+    for ordinal in ["#2", "#3"] {
+        assert_eq!(
+            rule_of(report, "emax_synthetic_ordinals.dll", ordinal),
+            "trap",
+            "{ordinal}"
+        );
+    }
+    assert_eq!(
+        rule_of(report, "emax_synthetic_delay.dll", "DelayProbe"),
+        "stub",
+        "the delay-load import"
+    );
     let xaudio = rule_of(report, "xaudio2_9.dll", "XAudio2Create");
     assert!(
         matches!(xaudio, "system_dll" | "passthrough_unavailable"),
@@ -103,6 +193,7 @@ fn assert_title_bindings(report: &emax_launcher::run::RunReport) {
         ("xgameruntime.dll!XTaskQueueCreate".to_owned(), 1),
         ("emax_synthetic_ordinals.dll!#1".to_owned(), 1),
         ("emax_synthetic_ordinals.dll!#7".to_owned(), 1),
+        ("emax_synthetic_delay.dll!DelayProbe".to_owned(), 1),
     ]);
     if xaudio == "passthrough_unavailable" {
         // The missing DLL's stub is called exactly as often as the title calls the import.
@@ -116,8 +207,12 @@ fn assert_title_bindings(report: &emax_launcher::run::RunReport) {
 fn run_test_title_relocated_exits_0x45() {
     let scratch = Scratch::new("relocated");
 
-    let report = run_title(&title_dir(), None, Path::new(HOST), scratch.path(), true)
-        .expect("the test title runs relocated");
+    let report = run_with(
+        &scratch,
+        emax_loader::BasePolicy::ForceRelocate,
+        Duration::from_secs(30),
+        &happy_arguments(&scratch),
+    );
 
     assert_eq!(report.exit_code, 0x45, "{report:#?}");
     assert!(report.relocated, "the image was forced elsewhere");
@@ -133,6 +228,379 @@ fn run_test_title_relocated_exits_0x45() {
 
 #[test]
 #[ignore = "needs cargo xtask gen-test-title"]
+fn run_test_title_command_line_and_cwd_are_the_titles() {
+    // The fixture reads its own command line and working directory through its imports. The positive run passes the
+    // canonical scratch path the launcher makes the process's directory; the negative control passes a different
+    // path, so a lost title argument or a directory the launcher did not set turns the fixture's own code non-zero.
+    let scratch = Scratch::new("command-line");
+
+    let report = run_with(
+        &scratch,
+        emax_loader::BasePolicy::AllowRelocate,
+        Duration::from_secs(30),
+        &happy_arguments(&scratch),
+    );
+    assert_eq!(
+        report.exit_code, 0x45,
+        "the title's command line and working directory matched: {report:#?}"
+    );
+
+    let cwd =
+        std::fs::canonicalize(scratch.path()).expect("the scratch directory is canonicalizable");
+    let wrong = cwd.join("not-the-working-directory");
+    let title_args = [
+        OsString::from("--emax-mode=happy"),
+        OsString::from(format!("--emax-cwd={}", wrong.display())),
+    ];
+    let wrong_scratch = Scratch::new("command-line-wrong");
+    let report = run_with(
+        &wrong_scratch,
+        emax_loader::BasePolicy::AllowRelocate,
+        Duration::from_secs(30),
+        &title_args,
+    );
+    assert_eq!(
+        report.exit_code, 0x4B,
+        "the fixture compared the passed path with its actual directory, so the argument really crossed: {report:#?}"
+    );
+    assert_eq!(report.outcome, "returned", "{report:#?}");
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn run_test_title_working_directory_with_spaces() {
+    // The scratch path contains a space, so the launcher quotes `--emax-cwd=<path>` on the title's command line. The
+    // fixture must undo that quoting: a parser that stopped at the first space would compare a truncated path and
+    // return 0x4B instead of 0x45.
+    let scratch = Scratch::with_space("cwd-space");
+
+    let report = run_with(
+        &scratch,
+        emax_loader::BasePolicy::AllowRelocate,
+        Duration::from_secs(30),
+        &happy_arguments(&scratch),
+    );
+
+    assert_eq!(
+        report.exit_code, 0x45,
+        "the title's quoted working directory matched: {report:#?}"
+    );
+    assert_eq!(report.outcome, "returned", "{report:#?}");
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn run_test_title_delay_import_is_called() {
+    let scratch = Scratch::new("delay-import");
+
+    let report = run_with(
+        &scratch,
+        emax_loader::BasePolicy::AllowRelocate,
+        Duration::from_secs(30),
+        &happy_arguments(&scratch),
+    );
+
+    assert_eq!(
+        report.exit_code, 0x45,
+        "the fixture's call returned the delay stub's value: {report:#?}"
+    );
+    assert_eq!(
+        rule_of(&report, "emax_synthetic_delay.dll", "DelayProbe"),
+        "stub"
+    );
+    assert_eq!(
+        report
+            .imports
+            .iter()
+            .find(|row| row.dll == "emax_synthetic_delay.dll" && row.import == "DelayProbe")
+            .map(|row| row.calls),
+        Some(1),
+        "the delay IAT slot was bound and called once: {report:#?}"
+    );
+    assert_eq!(
+        report.stub_calls.get("emax_synthetic_delay.dll!DelayProbe"),
+        Some(&1),
+        "the fixed counter mapping saw the delay stub call: {report:#?}"
+    );
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn run_test_title_traps_from_entry() {
+    let scratch = Scratch::new("trap-entry");
+    let title_args = [OsString::from("--emax-mode=trap-entry")];
+
+    let report = run_with(
+        &scratch,
+        emax_loader::BasePolicy::AllowRelocate,
+        Duration::from_secs(30),
+        &title_args,
+    );
+
+    assert_trap(&report, "#2");
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn run_test_title_traps_from_a_forwarded_thread_attach() {
+    // The title's TLS callback calls a deliberately unbound import on `DLL_THREAD_ATTACH`, which only the host's own
+    // TLS registration forwards; a missing forward leaves the worker to return and the fixture reports `0x4F`. The
+    // same callback calls the delay stub on `DLL_PROCESS_DETACH`, so the zero below proves the fatal path skipped it.
+    let scratch = Scratch::new("trap-attach");
+    let title_args = [OsString::from("--emax-mode=trap-attach")];
+
+    let report = run_with(
+        &scratch,
+        emax_loader::BasePolicy::AllowRelocate,
+        Duration::from_secs(30),
+        &title_args,
+    );
+
+    assert_trap(&report, "#3");
+    assert_eq!(
+        calls_of(&report, "emax_synthetic_delay.dll", "DelayProbe"),
+        0,
+        "the winning fatal trap ends the host with TerminateProcess, so the title's DLL_PROCESS_DETACH callback never \
+         ran and its delay-stub call is not counted: {report:#?}"
+    );
+    assert!(
+        !report.stub_calls.contains_key(DETACH_PROBE_ROW),
+        "the detach stub is not in the per-stub counts either: {report:#?}"
+    );
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn run_test_title_entry_return_runs_the_titles_process_detach() {
+    // The positive control for the trap-attach zero: the same `DLL_PROCESS_DETACH` call is armed, but the entry
+    // returns, so the loader's normal exit runs the detach notification and the delay stub counts one extra call.
+    let scratch = Scratch::new("detach-probe");
+    let title_args = [OsString::from("--emax-mode=detach-probe")];
+
+    let report = run_with(
+        &scratch,
+        emax_loader::BasePolicy::AllowRelocate,
+        Duration::from_secs(30),
+        &title_args,
+    );
+
+    assert_eq!(report.exit_code, 0x45, "{report:#?}");
+    assert_eq!(report.outcome, "returned", "{report:#?}");
+    assert_eq!(
+        calls_of(&report, "emax_synthetic_delay.dll", "DelayProbe"),
+        2,
+        "the entry point's own call plus the process-detach callback's call: {report:#?}"
+    );
+    assert_eq!(
+        report.stub_calls.get(DETACH_PROBE_ROW),
+        Some(&2),
+        "the detach call is counted in the fixed mapping before the host exits: {report:#?}"
+    );
+}
+
+/// The one trapped outcome two trap modes share: the terminal word, the row it names and the reserved status agree.
+fn assert_trap(report: &RunReport, ordinal: &str) {
+    assert_eq!(report.outcome, "trapped", "{report:#?}");
+    assert_eq!(
+        report.exit_code,
+        emax_loader::ExitCode::UnresolvedImport as u32,
+        "{report:#?}"
+    );
+    assert_eq!(
+        report.child_exit_code,
+        Some(emax_loader::ExitCode::UnresolvedImport as u32),
+        "the title's process status is the trap's reserved code: {report:#?}"
+    );
+    assert!(report.protocol_complete, "{report:#?}");
+    assert!(report.incomplete.is_none(), "{report:#?}");
+    let trap = report
+        .first_trap
+        .as_ref()
+        .expect("a confirmed trap names it");
+    assert_eq!(trap.kind, "unresolved_import");
+    assert_eq!(trap.dll, "emax_synthetic_ordinals.dll");
+    assert_eq!(trap.name, ordinal);
+    assert_eq!(
+        report.imports[trap.import as usize].import, ordinal,
+        "the terminal word's import id names the manifest row that trapped"
+    );
+    assert_eq!(
+        report.traps,
+        [format!(
+            "emax_synthetic_ordinals.dll!{ordinal} (unresolved_import)"
+        )]
+    );
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn run_test_title_bounded_hang_times_out_with_a_partial_report() {
+    let scratch = Scratch::new("hang");
+    let title_args = [OsString::from("--emax-mode=hang")];
+
+    let started = Instant::now();
+    let report = run_with(
+        &scratch,
+        emax_loader::BasePolicy::AllowRelocate,
+        // Long enough that a loaded machine cannot race the startup manifest; far below the fixture's 60 s bound.
+        Duration::from_millis(1500),
+        &title_args,
+    );
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "the launcher's deadline ends the hang: {elapsed:?}"
+    );
+    assert_eq!(report.outcome, "timed_out", "{report:#?}");
+    assert!(report.timed_out);
+    assert_eq!(report.exit_code, emax_launcher::protocol::TIMEOUT_EXIT_CODE);
+    assert_eq!(
+        report.child_exit_code,
+        Some(emax_launcher::protocol::TIMEOUT_EXIT_CODE)
+    );
+    // The manifest is finished before the title's entry, so the partial report still carries the mapped image and
+    // every binding even though the title never returned.
+    assert!(report.protocol_complete, "{report:#?}");
+    assert!(report.mapped, "{report:#?}");
+    assert_eq!(report.imports.len(), IMPORT_COUNT, "{report:#?}");
+    assert!(report.startup_frames > 0);
+    assert!(report.wire_bytes > 0);
+    assert!(report.traps.is_empty(), "{:?}", report.traps);
+    assert_eq!(
+        report
+            .incomplete
+            .as_ref()
+            .map(|incomplete| incomplete.reason.as_str()),
+        Some("missing_confirmation")
+    );
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn run_test_title_tls_checks_detect_a_poisoned_block() {
+    // Each mode corrupts one byte of its own thread's block before the check runs, so a check that silently did
+    // nothing would return 0x45 and fail here. The four codes are the fixture's documented TLS failures.
+    let cases = [
+        ("--emax-mode=tls-loading-template", 0x47),
+        ("--emax-mode=tls-loading-zero", 0x48),
+        ("--emax-mode=tls-worker-template", 0x46),
+        ("--emax-mode=tls-worker-zero", 0x49),
+    ];
+    for (index, (mode, expected)) in cases.into_iter().enumerate() {
+        let scratch = Scratch::new(&format!("tls-poison-{index}"));
+        let title_args = [OsString::from(mode)];
+        let report = run_with(
+            &scratch,
+            emax_loader::BasePolicy::AllowRelocate,
+            Duration::from_secs(30),
+            &title_args,
+        );
+
+        assert_eq!(report.exit_code, expected, "{mode}: {report:#?}");
+        assert_eq!(report.outcome, "returned", "{mode}: {report:#?}");
+        assert!(report.traps.is_empty(), "{mode}: {report:#?}");
+    }
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn run_test_title_stub_traffic_is_constant() {
+    // The same image, the same manifest, two stub workloads: 1 call and 100,000 calls. Only the per-row count moves;
+    // every startup byte and the retained capacity the decoder held are identical, and neither counter saturates.
+    const HOT_ROW: &str = "emax_synthetic_delay.dll!DelayProbe";
+    let one_scratch = Scratch::new("stub-one");
+    let many_scratch = Scratch::new("stub-100k");
+    let one_args = [OsString::from("--emax-mode=stub1")];
+    let many_args = [OsString::from("--emax-mode=stub100k")];
+
+    let one = run_with(
+        &one_scratch,
+        emax_loader::BasePolicy::AllowRelocate,
+        Duration::from_secs(60),
+        &one_args,
+    );
+    let many = run_with(
+        &many_scratch,
+        emax_loader::BasePolicy::AllowRelocate,
+        Duration::from_secs(60),
+        &many_args,
+    );
+
+    assert_eq!(one.exit_code, 0x45, "{one:#?}");
+    assert_eq!(many.exit_code, 0x45, "{many:#?}");
+    assert!(
+        !one.relocated && !many.relocated,
+        "both runs must stay at the preferred base, or identical wire bytes could still hide a base difference: \
+         {one:#?} {many:#?}"
+    );
+    assert_eq!(one.stub_calls.get(HOT_ROW), Some(&1), "{one:#?}");
+    assert_eq!(many.stub_calls.get(HOT_ROW), Some(&100_000), "{many:#?}");
+    assert_eq!(
+        many.stub_total,
+        one.stub_total + 99_999,
+        "the only traffic difference is the hot row's workload"
+    );
+    assert!(!one.saturation_possible, "{one:#?}");
+    assert!(!many.saturation_possible, "{many:#?}");
+    assert_eq!(
+        many.imports
+            .iter()
+            .find(|row| format!("{}!{}", row.dll, row.import) == HOT_ROW)
+            .map(|row| row.calls),
+        Some(100_000),
+        "the exact per-row count, not a truncated one: {many:#?}"
+    );
+
+    // The manifest is frozen and closed before the entry point, so a stub call cannot add a frame; the fixed-count
+    // thunk test (`a_hundred_thousand_calls_bump_exactly_that_many`) is what proves the call path emits no event or
+    // frame. Here, identical frame counts and wire bytes across the two workloads are that property's end-to-end
+    // consequence.
+    assert_eq!(one.startup_frames, many.startup_frames, "identical frames");
+    assert_eq!(one.wire_bytes, many.wire_bytes, "identical wire bytes");
+    assert_eq!(
+        one.retained_bytes, many.retained_bytes,
+        "identical retained protocol capacity"
+    );
+    assert!(one.retained_bytes > 0);
+    assert!(
+        one.retained_bytes <= emax_loader::events::MAX_RETAINED_BYTES as u64,
+        "the decoder stayed under its budget"
+    );
+    let manifest = |report: &RunReport| -> Vec<(u32, String, String, String)> {
+        report
+            .imports
+            .iter()
+            .map(|row| {
+                (
+                    row.id,
+                    row.dll.clone(),
+                    row.import.clone(),
+                    row.rule.clone(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        manifest(&one),
+        manifest(&many),
+        "manifest rows, ids and rules are identical across the two workloads"
+    );
+    assert_eq!(
+        one.imports
+            .iter()
+            .find(|row| format!("{}!{}", row.dll, row.import) == HOT_ROW)
+            .map(|row| row.id),
+        many.imports
+            .iter()
+            .find(|row| format!("{}!{}", row.dll, row.import) == HOT_ROW)
+            .map(|row| row.id),
+        "the hot stub keeps one stable manifest id"
+    );
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
 fn run_test_title_leaves_the_title_folder_unchanged() {
     let scratch = Scratch::new("unchanged");
     let before = tree_digest(&title_dir());
@@ -141,8 +609,14 @@ fn run_test_title_leaves_the_title_folder_unchanged() {
         "the generated title is there: {before:?}"
     );
 
-    let report = run_title(&title_dir(), None, Path::new(HOST), scratch.path(), false)
-        .expect("the test title runs");
+    let report = run_title(
+        &title_dir(),
+        None,
+        Path::new(HOST),
+        scratch.path(),
+        RunOptions::default(),
+    )
+    .expect("the test title runs");
 
     assert_eq!(report.exit_code, 0x45, "{report:#?}");
     assert_eq!(
@@ -155,36 +629,56 @@ fn run_test_title_leaves_the_title_folder_unchanged() {
 #[test]
 fn run_refuses_an_image_the_host_cannot_parse() {
     // A title image that is not a PE: the host reads it, fails to parse it, and exits with the reserved loader code
-    // before mapping or running anything. The launcher reports that, not a title exit code.
+    // before mapping or running anything. The fold persists an unconfirmed report (the manifest holds only its session
+    // frame) instead of failing the launcher outright, and keeps the raw reserved code.
     let scratch = Scratch::new("not-a-pe");
     let title = scratch.path().join("title");
     std::fs::create_dir_all(&title).expect("create the title folder");
     std::fs::write(title.join("basic.exe"), b"not a PE image").expect("write a bad image");
 
-    let error = run_title(
+    let report = run_title(
         &title,
         None,
         Path::new(HOST),
         &scratch.path().join("run"),
-        false,
+        RunOptions::default(),
     )
-    .expect_err("an unparseable image is a loader failure");
+    .expect("an unparseable image is an unconfirmed run, not a launcher failure");
 
+    assert_eq!(report.outcome, "protocol_damage", "{report:#?}");
+    assert_eq!(report.damage.as_deref(), Some("manifest_fault"));
+    assert_eq!(report.exit_code, 1);
+    assert_eq!(
+        report.child_exit_code,
+        Some(emax_loader::ExitCode::LoaderFailed as u32)
+    );
+    assert!(!report.protocol_complete);
     assert!(
-        matches!(
-            error,
-            emax_launcher::run::RunError::LoaderFailed { code, .. }
-                if code == (emax_loader::ExitCode::LoaderFailed as u32)
-        ),
-        "{error:?}"
+        report.incomplete.is_some(),
+        "missing confirmation is explicit"
+    );
+    assert_eq!(
+        report
+            .incomplete
+            .as_ref()
+            .map(|incomplete| incomplete.reason.as_str()),
+        Some("missing_confirmation")
+    );
+    assert!(
+        report
+            .host_diagnostic
+            .as_deref()
+            .is_some_and(|message| message.contains("cannot parse the image")),
+        "{:?}",
+        report.host_diagnostic
     );
 }
 
 #[test]
-fn cli_run_exits_with_the_loader_code_and_repeats_the_hosts_message() {
-    // The host's one-line `emax-host: {error}` goes to stderr, and the launcher must both repeat it and end with the
-    // host's reserved loader code, not a plain 1.
-    let scratch = Scratch::new("cli-loader-failed");
+fn cli_run_persists_the_unconfirmed_report_and_repeats_the_hosts_message() {
+    // The host's one-line `emax-host: {error}` goes to stderr; the launcher repeats it and persists the partial
+    // report, returning 1 because nothing about the run was confirmed.
+    let scratch = Scratch::new("cli-unconfirmed");
     let title = scratch.path().join("title");
     std::fs::create_dir_all(&title).expect("create the title folder");
     std::fs::write(title.join("basic.exe"), b"not a PE image").expect("write a bad image");
@@ -200,8 +694,8 @@ fn cli_run_exits_with_the_loader_code_and_repeats_the_hosts_message() {
 
     assert_eq!(
         output.status.code().map(|code| code as u32),
-        Some(emax_loader::ExitCode::LoaderFailed as u32),
-        "the launcher ends with the host's reserved code; stderr:\n{}",
+        Some(1),
+        "an unconfirmed run is a launcher-side failure; stderr:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -209,7 +703,16 @@ fn cli_run_exits_with_the_loader_code_and_repeats_the_hosts_message() {
         stderr.contains("emax-host: cannot parse the image"),
         "the host's own line is repeated: {stderr}"
     );
-    assert!(!out.exists(), "a failed run writes no report");
+    let raw = std::fs::read_to_string(&out).expect("the partial report is persisted");
+    let report: serde_json::Value = serde_json::from_str(&raw).expect("the report is JSON");
+    assert_eq!(report["outcome"], "protocol_damage");
+    assert_eq!(report["exit_code"], 1);
+    assert_eq!(
+        report["child_exit_code"],
+        emax_loader::ExitCode::LoaderFailed as u32
+    );
+    assert_eq!(report["damage"], "manifest_fault");
+    assert_eq!(report["incomplete"]["reason"], "missing_confirmation");
 }
 
 #[test]

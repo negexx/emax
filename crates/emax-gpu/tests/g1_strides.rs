@@ -9,8 +9,8 @@ use std::time::Duration;
 use emax_core::TitleVa;
 use emax_core::switches::TestAdapter;
 use emax_gpu::memory::{
-    Event, STRIDE, TestTitleMemory, TitleMemory, TitleRange, WindowPolicy, WindowTable,
-    reserve_strides,
+    BufferLease, Event, STRIDE, TestTitleMemory, TitleMemory, TitleRange, WindowPolicy,
+    WindowTable, reserve_strides,
 };
 use emax_gpu::submit::{Spine, SpineConfig};
 use emax_gpu::{GpuDevice, create_device};
@@ -243,6 +243,14 @@ fn gpu_copy(dev: &GpuDevice, dest: &ID3D12Resource, dest_offset: u64) -> Vec<u8>
     out
 }
 
+/// Runs `f` with the window's buffer. A lease only lends its resource, so the test adapter
+/// captures the result here instead of letting it out of [`BufferLease::with_resource`].
+fn with_buffer<T>(buffer: &BufferLease, f: impl FnOnce(&ID3D12Resource) -> T) -> T {
+    let mut out = None;
+    buffer.with_resource(|resource| out = Some(f(resource)));
+    out.expect("a lease lends its buffer once")
+}
+
 /// A [`TitleMemory`] whose `try_pin` parks until the test releases it, so the test can prove
 /// that `open_async` returned before the open completed.
 struct GatedMemory {
@@ -320,7 +328,7 @@ fn strides_are_aligned_and_open_whole() {
     let buffer = table
         .buffer(second)
         .expect("the second window must have a buffer");
-    let readback = gpu_copy(&dev, &buffer, COPY_OFFSET);
+    let readback = with_buffer(&buffer, |resource| gpu_copy(&dev, resource, COPY_OFFSET));
     assert_eq!(readback, pattern(), "the readback must hold the pattern");
     assert_eq!(
         title_bytes(TitleVa::new(strides[1].base() + COPY_OFFSET), COPY_BYTES),
@@ -328,6 +336,8 @@ fn strides_are_aligned_and_open_whole() {
         "the stride's own memory must hold the pattern"
     );
 
+    // The lease keeps its window's range pinned, so it is dropped before either window closes.
+    drop(buffer);
     table.close(first, &spine);
     table.close(second, &spine);
     drop(spine);

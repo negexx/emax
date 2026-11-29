@@ -136,6 +136,31 @@ static TABLE: RuleTable = RuleTable(&[
         key: Key::Ordinal(7),
         rule: Rule::Stub { ret: 0 },
     },
+    // Plain Win32 forwards appended after the boot rows above. They are generic HLE entries available to any title;
+    // appending rather than folding them in keeps the table's original order and the deliberately missing synthetic
+    // ordinals out of the boot block. The synthetic fixture is only their first caller.
+    ImportRule {
+        dll: "kernelx",
+        key: Key::Name("GetCommandLineW"),
+        rule: Rule::Hle(kernelx::GetCommandLineW as *const ()),
+    },
+    ImportRule {
+        dll: "kernelx",
+        key: Key::Name("GetCurrentDirectoryW"),
+        rule: Rule::Hle(kernelx::GetCurrentDirectoryW as *const ()),
+    },
+    ImportRule {
+        dll: "kernelx",
+        key: Key::Name("Sleep"),
+        rule: Rule::Hle(kernelx::Sleep as *const ()),
+    },
+    // The test title's synthetic delay-load DLL. It exists only in the generated image: the generator adds a delay
+    // descriptor whose IAT slot this row answers, so a call through that slot is a bound stub, never a trap.
+    ImportRule {
+        dll: "emax_synthetic_delay",
+        key: Key::Name("DelayProbe"),
+        rule: Rule::Stub { ret: 0x7B },
+    },
 ]);
 
 /// Resolves an import: DLL names are compared case-insensitively and with or without the `.dll` suffix; names are
@@ -225,10 +250,36 @@ mod tests {
             lookup("emax_synthetic_ordinals", ImportKey::Name("VirtualAlloc")),
             None
         );
-        assert_eq!(
-            lookup("emax_synthetic_ordinals", ImportKey::Ordinal(2)),
-            None
-        );
+        // #2 and #3 are the test title's deliberate trap rows: the generator's fixture calls them and the loader must
+        // report an unresolved import rather than silently binding something.
+        for ordinal in [2u16, 3] {
+            assert_eq!(
+                lookup("emax_synthetic_ordinals", ImportKey::Ordinal(ordinal)),
+                None,
+                "#{ordinal}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_launcher_fixture_forwards_are_hle_and_the_delay_stub_is_a_stub() {
+        for (name, address) in [
+            ("GetCommandLineW", kernelx::GetCommandLineW as *const ()),
+            (
+                "GetCurrentDirectoryW",
+                kernelx::GetCurrentDirectoryW as *const (),
+            ),
+            ("Sleep", kernelx::Sleep as *const ()),
+        ] {
+            let source =
+                lookup("kernelx", ImportKey::Name(name)).expect("the forward is in the table");
+            assert_eq!(source.kind, RuleKind::Hle, "{name}");
+            assert_eq!(source.rule, Rule::Hle(address), "{name}");
+        }
+        let source = lookup("emax_synthetic_delay", ImportKey::Name("DelayProbe"))
+            .expect("the delay import is in the table");
+        assert_eq!(source.kind, RuleKind::Stub);
+        assert_eq!(source.rule, Rule::Stub { ret: 0x7B });
     }
 
     #[test]
