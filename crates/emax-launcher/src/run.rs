@@ -167,7 +167,10 @@ impl RunReport {
         for row in &imports {
             if matches!(row.rule.as_str(), "stub" | "passthrough_unavailable") && row.calls > 0 {
                 let count = u32::try_from(row.calls).unwrap_or(u32::MAX);
-                stub_calls.insert(format!("{}!{}", row.dll, row.import), count);
+                let entry = stub_calls
+                    .entry(format!("{}!{}", row.dll, row.import))
+                    .or_insert(0u32);
+                *entry = entry.saturating_add(count);
             }
         }
         // A confirmed trap names the row its terminal word indexes; an unconfirmed one still keeps the claimed word,
@@ -708,6 +711,32 @@ mod tests {
             Some(&7u32)
         );
         assert!(!report.stub_calls.contains_key("kernelx.dll!VirtualAlloc"));
+    }
+
+    #[test]
+    fn duplicate_stub_keys_accumulate_and_saturate() {
+        use emax_loader::events::{BindRule, ImportId};
+
+        let mut folded = fold(protocol::RunOutcome::Returned { code: 0x45 }, Some(0x45));
+        let row = |id, dll: &str, import: &str, calls| protocol::RunImportRow {
+            id: ImportId::new(id),
+            dll: dll.to_owned(),
+            import: import.to_owned(),
+            rule: BindRule::Stub,
+            calls,
+        };
+        folded.imports = vec![
+            row(0, "x.dll", "Sum", 10),
+            row(1, "x.dll", "Sum", 3),
+            row(2, "y.dll", "Sat", u32::MAX as u64),
+            row(3, "y.dll", "Sat", 1),
+        ];
+        folded.stub_total = 10 + 3 + u32::MAX as u64 + 1;
+        let report = RunReport::from_fold(folded, "basic.exe".to_owned(), None);
+
+        assert_eq!(report.stub_calls.get("x.dll!Sum"), Some(&13u32));
+        assert_eq!(report.stub_calls.get("y.dll!Sat"), Some(&u32::MAX));
+        assert_eq!(report.stub_total, 10 + 3 + u32::MAX as u64 + 1);
     }
 
     #[test]
