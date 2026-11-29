@@ -716,6 +716,78 @@ fn summarize_writes_explicit_and_default_output_paths() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+#[allow(clippy::print_stderr)]
+fn summarize_refuses_a_hard_linked_output_and_preserves_the_input() {
+    let dir = Scratch::new("summary-hard-link");
+    let bytes = serde_json::to_vec(&base_report()).expect("fixture serialises");
+    let input = dir.write("run-report.json", &bytes);
+    let out = dir.path().join("linked-summary.json");
+    if let Err(error) = fs::hard_link(&input, &out) {
+        eprintln!("skipping hard-link test: the filesystem cannot create a hard link ({error})");
+        return;
+    }
+
+    let error = run_summarize(&summarize_args(&input, Some(&out)))
+        .expect_err("a hard-linked output names the input's own file");
+    assert!(matches!(error, CliError::Usage(_)), "{error:?}");
+    assert_eq!(error.exit_code(), 2);
+    assert_eq!(
+        fs::read(&input).expect("the input stays readable"),
+        bytes,
+        "the input report is byte-identical after the refusal"
+    );
+    assert_eq!(
+        fs::read(&out).expect("the link stays readable"),
+        bytes,
+        "the hard link still names the untouched input"
+    );
+
+    // The default output beside the input is refused the same way when it is the input's hard link.
+    fs::remove_file(&out).expect("remove the first link");
+    let default_out = dir.path().join("a5-summary.json");
+    fs::hard_link(&input, &default_out).expect("create the default-name link");
+    let error = run_summarize(&summarize_args(&input, None))
+        .expect_err("the default output may not be the input's hard link");
+    assert!(matches!(error, CliError::Usage(_)), "{error:?}");
+    assert_eq!(
+        fs::read(&input).expect("the input stays readable"),
+        bytes,
+        "the default output link leaves the input untouched"
+    );
+}
+
+#[test]
+fn summarize_writes_a_separate_output_and_leaves_the_input_untouched() {
+    let dir = Scratch::new("summary-separate-output");
+    let bytes = serde_json::to_vec(&base_report()).expect("fixture serialises");
+    let input = dir.write("run-report.json", &bytes);
+    let out = dir.path().join("a5-summary.json");
+    fs::write(&out, b"stale summary").expect("write the stale destination");
+
+    let code = run_summarize(&summarize_args(&input, Some(&out))).expect("the summary is written");
+    assert_eq!(code, 0);
+    assert_eq!(
+        fs::read(&input).expect("the input stays readable"),
+        bytes,
+        "the input is untouched"
+    );
+    let value: Value = serde_json::from_str(&fs::read_to_string(&out).expect("read the summary"))
+        .expect("the summary is JSON");
+    assert_eq!(value["schema_version"], 1);
+    assert_eq!(value["outcome"], "returned");
+
+    // The summary is published through a temporary file beside the output, so none is left behind.
+    let leftovers: Vec<String> = fs::read_dir(dir.path())
+        .expect("read the scratch directory")
+        .map(|entry| entry.expect("read one directory entry"))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+}
+
 #[test]
 fn summarize_refuses_to_overwrite_the_input() {
     let dir = Scratch::new("summary-alias");

@@ -468,9 +468,9 @@ pub fn summarize<R: Read>(reader: R) -> Result<A5Summary, SummaryError> {
     build(report)
 }
 
-/// Serialises `summary` through the launcher's output helper.
+/// Serialises `summary` through the launcher's replacing output helper, which never opens the destination in place.
 pub fn write_summary(out: &Path, summary: &A5Summary) -> Result<(), SummaryError> {
-    crate::cli::write_json(out, summary).map_err(|error| match error {
+    crate::cli::write_json_replacing(out, summary).map_err(|error| match error {
         CliError::Write { path, source } => SummaryError::Output { path, source },
         other => SummaryError::Output {
             path: out.to_path_buf(),

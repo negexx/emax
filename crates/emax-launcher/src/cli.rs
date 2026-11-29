@@ -163,23 +163,90 @@ fn default_summary_out(input: &Path) -> PathBuf {
 }
 
 /// Refuses an output path that is the input report. Both sides are canonicalised — symlinks and `..` resolved — and
-/// the comparison is case-insensitive on Windows, where the file system is.
+/// the comparison is case-insensitive on Windows, where the file system is. When the output already exists its file
+/// identity is compared too: an NTFS hard link has its own canonical path but names the input's very file, so the
+/// path check alone would let the write truncate the report it is meant to summarise.
 fn check_summary_alias(input: &Path, out: &Path) -> Result<(), CliError> {
-    let input = fs::canonicalize(input)
+    let input_path = fs::canonicalize(input)
         .map_err(|source| CliError::Summarize(SummaryError::Read(source)))?;
-    let out = canonical_allow_missing(out).map_err(|source| {
+    let out_path = canonical_allow_missing(out).map_err(|source| {
         CliError::Summarize(SummaryError::Output {
             path: out.to_path_buf(),
             source,
         })
     })?;
-    if same_path(&input, &out) {
-        return Err(CliError::Usage(format!(
-            "refusing to overwrite the input report: {}",
-            out.display()
-        )));
+    if same_path(&input_path, &out_path) {
+        return Err(summary_alias_error(out));
+    }
+    #[cfg(windows)]
+    {
+        let input_identity = file_identity(input)
+            .map_err(|source| CliError::Summarize(SummaryError::Read(source)))?;
+        match file_identity(&out_path) {
+            Ok(out_identity) if out_identity == input_identity => {
+                return Err(summary_alias_error(out));
+            }
+            // A destination that does not exist yet cannot alias the input.
+            Ok(_) => {}
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(CliError::Summarize(SummaryError::Output {
+                    path: out.to_path_buf(),
+                    source,
+                }));
+            }
+        }
     }
     Ok(())
+}
+
+fn summary_alias_error(out: &Path) -> CliError {
+    CliError::Usage(format!(
+        "refusing to overwrite the input report: {}",
+        out.display()
+    ))
+}
+
+/// The identity Windows gives one file: the volume serial and the 64-bit file index. Two names for the same file —
+/// a hard link, or a second path to it — share both even when their canonical paths differ.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    volume_serial: u32,
+    file_index: u64,
+}
+
+/// The identity of the file `path` currently names, read from an opened handle rather than the path's spelling.
+#[cfg(windows)]
+fn file_identity(path: &Path) -> std::io::Result<FileIdentity> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    let file = fs::File::open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle stays open for as long as `file` lives, and `info` is a live writable structure of the
+    // exact type GetFileInformationByHandle writes.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(|error| std::io::Error::from_raw_os_error(win32_code(&error)))?;
+    Ok(FileIdentity {
+        volume_serial: info.dwVolumeSerialNumber,
+        file_index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    })
+}
+
+/// The Win32 error inside a `windows` error, which wraps Win32 codes as `HRESULT_FROM_WIN32`.
+#[cfg(windows)]
+fn win32_code(error: &windows::core::Error) -> i32 {
+    let hresult = error.code().0 as u32;
+    if hresult & 0xFFFF_0000 == 0x8007_0000 {
+        (hresult & 0xFFFF) as i32
+    } else {
+        hresult as i32
+    }
 }
 
 /// `path` canonicalised even when it does not exist yet: the parent is resolved and the missing final name appended.
@@ -309,6 +376,75 @@ pub(crate) fn write_json<T: serde::Serialize>(out: &Path, value: &T) -> Result<(
         path: out.to_path_buf(),
         source,
     })
+}
+
+/// Writes `value` as pretty JSON with a trailing newline, publishing it through a temporary file in `out`'s parent
+/// directory that is renamed over `out` once it is complete.
+///
+/// The destination is never opened for writing, so an output that still aliases the input — a link a check missed,
+/// or one created after it — cannot truncate the input in place: replacing the destination's name installs the new
+/// file under that name and leaves every other name of the original file untouched.
+pub(crate) fn write_json_replacing<T: serde::Serialize + ?Sized>(
+    out: &Path,
+    value: &T,
+) -> Result<(), CliError> {
+    let mut json = serde_json::to_string_pretty(value).map_err(CliError::Serialize)?;
+    json.push('\n');
+    write_replacing(out, json.as_bytes()).map_err(|source| CliError::Write {
+        path: out.to_path_buf(),
+        source,
+    })
+}
+
+fn write_replacing(out: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let (temp_path, mut file) = create_temp_beside(out)?;
+    let temp = TempOutput(temp_path);
+    file.write_all(bytes)?;
+    file.flush()?;
+    drop(file);
+    fs::rename(&temp.0, out)
+}
+
+/// Removes the temporary path when the write that created it does not reach its rename. A successful rename leaves
+/// nothing at the temporary path, so the removal after it is a harmless no-op.
+struct TempOutput(PathBuf);
+
+impl Drop for TempOutput {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Creates a fresh, empty temporary file in `out`'s parent directory, so the replacing rename stays on one volume.
+fn create_temp_beside(out: &Path) -> std::io::Result<(PathBuf, fs::File)> {
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = match out.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    for _ in 0..64 {
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(
+            ".emax-summary-{}-{nonce}-{counter}.tmp",
+            std::process::id()
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "cannot create a unique temporary file",
+    ))
 }
 
 /// The code the launcher returns and whether the persisted report is the small budget fallback.
