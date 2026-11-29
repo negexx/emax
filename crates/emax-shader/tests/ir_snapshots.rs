@@ -398,6 +398,111 @@ fn valu_effects_span_their_sources() {
     assert_eq!(vgprs(&packed_fma.preserved), [6]);
 }
 
+/// A compare that writes a lane mask ignores its encoded destination: `v_cmpx` writes EXEC,
+/// one dword in wave32 and the pair in wave64, and the next masked instruction consumes the new
+/// mask. A plain `v_cmp` keeps the scalar register the encoding names.
+#[test]
+fn cmpx_writes_exec_in_vopc_and_vop3() {
+    // `v_cmpx_eq_u32 s0, v2`: VOPC has no destination field; the mask is implicit.
+    let vopc = |src0: u32, vsrc1: u32| {
+        let mut instr = Instr::new(Opcode::VCmpxEqU32, Encoding::Vopc);
+        for (name, value) in [("SRC0", src0), ("VSRC1", vsrc1)] {
+            assert!(instr.fields.set(name, value), "VOPC has no field {name}");
+        }
+        instr
+    };
+    // The VOP3 form with a deliberately non-EXEC `VDST`: the encoded `vcc` must not be written.
+    let vop3 = |opcode: Opcode, vdst: u32| {
+        let mut instr = Instr::new(opcode, Encoding::Vop3);
+        for (name, value) in [("VDST", vdst), ("SRC0", 0), ("SRC1", 258)] {
+            assert!(instr.fields.set(name, value), "VOP3 has no field {name}");
+        }
+        instr
+    };
+    // `v_mov_b32 v1, s0`: an ordinary VGPR write, masked by whatever EXEC holds there.
+    let masked = v_mov_b32(1, 0);
+
+    fn check(f: &Function, cmpx: &ir::Inst, masked: &ir::Inst, exec: &[u8]) {
+        assert_eq!(
+            sgprs(&cmpx.writes),
+            exec,
+            "only the EXEC dwords are written"
+        );
+        assert_eq!(
+            sgprs(&cmpx.exec_mask),
+            exec,
+            "the old EXEC masks the compare"
+        );
+        assert_eq!(masked.exec_mask.len(), exec.len());
+        for &code in exec {
+            let old = input(f, Reg::S(code));
+            let new = cmpx
+                .write(Reg::S(code))
+                .unwrap_or_else(|| panic!("no write to s{code}"));
+            assert_eq!(cmpx.read(Reg::S(code)), Some(old), "s{code} is read first");
+            assert_ne!(new, old, "s{code} is a fresh value");
+            assert_eq!(
+                masked.read(Reg::S(code)),
+                Some(new),
+                "the masked write consumes the new s{code}"
+            );
+        }
+        assert!(
+            cmpx.write(Reg::S(106)).is_none(),
+            "the encoded VDST is not written"
+        );
+    }
+
+    for wave64 in [false, true] {
+        let lanes: u8 = if wave64 { 2 } else { 1 };
+        let exec: Vec<u8> = (0..lanes).map(|i| 126 + i).collect();
+        let end = Instr::canonical(Opcode::SEndpgm);
+
+        let f = build(&[vopc(0, 2), masked.clone(), end.clone()], wave64, 256);
+        let [cmpx, mov, _] = &f.blocks[0].insts[..] else {
+            panic!("{:?}", names(&f, 0))
+        };
+        check(&f, cmpx, mov, &exec);
+
+        let f = build(
+            &[vop3(Opcode::VCmpxEqU32, 106), masked.clone(), end.clone()],
+            wave64,
+            256,
+        );
+        let [cmpx, mov, _] = &f.blocks[0].insts[..] else {
+            panic!("{:?}", names(&f, 0))
+        };
+        check(&f, cmpx, mov, &exec);
+
+        // Control: plain `v_cmp_eq_u32 s6, s0, v2` writes the encoded SGPR (s6, or s[6:7]).
+        let f = build(
+            &[vop3(Opcode::VCmpEqU32, 6), masked.clone(), end],
+            wave64,
+            256,
+        );
+        let [cmp, mov, _] = &f.blocks[0].insts[..] else {
+            panic!("{:?}", names(&f, 0))
+        };
+        let dest: Vec<u8> = (6..6 + lanes).collect();
+        assert_eq!(
+            sgprs(&cmp.writes),
+            dest,
+            "plain v_cmp writes its encoded SGPR"
+        );
+        assert!(
+            cmp.write(Reg::S(126)).is_none(),
+            "plain v_cmp does not write EXEC"
+        );
+        for &code in &[126, 127][..usize::from(lanes)] {
+            assert_eq!(
+                mov.read(Reg::S(code)),
+                Some(input(&f, Reg::S(code))),
+                "the next masked write still sees the old s{code}"
+            );
+        }
+    }
+}
+
 #[test]
 fn relative_moves_and_swaps_read_what_they_exchange() {
     // v_movrelsd_2_b32 v0, v2 with four VGPRs: both sides span v0..v3 / v2..v3.

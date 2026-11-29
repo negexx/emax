@@ -1050,7 +1050,12 @@ fn valu_effects(
             }
             let vdst = get(instr, "VDST", pc)?;
             if compare {
-                destination = scalar(vdst, lanes);
+                // `v_cmpx` writes EXEC; its encoded VDST is not a destination.
+                destination = if name.starts_with("v_cmpx") {
+                    scalar(u32::from(EXEC), lanes)
+                } else {
+                    scalar(vdst, lanes)
+                };
             } else if dst_indexed {
                 destination = Regs::Indexed { base: 256 + vdst };
             } else {

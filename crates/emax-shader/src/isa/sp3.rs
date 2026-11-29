@@ -1156,7 +1156,8 @@ fn vop3_valu(instr: &Instr) -> Valu {
     let (dst_dwords, src_dwords) = valu_dwords(name);
     let vop3p = matches!(instr.encoding, Encoding::Vop3p | Encoding::Vop3pInstLiteral);
     let bits = opcode_bits(instr);
-    // VOP3 opcodes below 0x100 are the compares; their destination is a lane mask in `VDST`.
+    // VOP3 opcodes below 0x100 are the compares: `v_cmpx` writes the lane mask to EXEC, plain
+    // `v_cmp` its encoded scalar destination.
     let compare = !vop3p && bits < 0x100;
     let carry_in = carries_in(name);
     let count = if vop3p {
@@ -1201,7 +1202,11 @@ fn vop3_valu(instr: &Instr) -> Valu {
     }
     let mut v = Valu {
         dst: Some(if compare {
-            scalar_text(fields, "VDST", LANES)
+            if name.starts_with("v_cmpx") {
+                mask_text(name)
+            } else {
+                scalar_text(fields, "VDST", LANES)
+            }
         } else {
             valu_dst_text(fields, name, dst_dwords)
         }),
@@ -1643,6 +1648,29 @@ mod tests {
         );
         assert_eq!(one(&[0x0202_0480]), "v_cndmask_b32 v1, 0, v2, vcc");
         assert_eq!(one(&[0x5006_0801]), "v_add_co_ci_u32 v3, vcc, s1, v4, vcc");
+    }
+
+    #[test]
+    fn vop3_cmpx_writes_exec_and_cmp_names_its_scalar_destination() {
+        // `v_cmpx_eq_u32 vcc, s0, v2` in VOP3: the encoded VDST is ignored; the mask written is
+        // EXEC, in the same `exec` spelling the VOPC form uses.
+        assert_eq!(
+            disassemble(&built(
+                Opcode::VCmpxEqU32,
+                Encoding::Vop3,
+                &[("VDST", 106), ("SRC0", 0), ("SRC1", 258)],
+            )),
+            "v_cmpx_eq_u32 exec, s0, v2"
+        );
+        // Plain `v_cmp_eq_u32 s6, s0, v2`: the encoded scalar destination is printed.
+        assert_eq!(
+            disassemble(&built(
+                Opcode::VCmpEqU32,
+                Encoding::Vop3,
+                &[("VDST", 6), ("SRC0", 0), ("SRC1", 258)],
+            )),
+            "v_cmp_eq_u32 s[6:7], s0, v2"
+        );
     }
 
     #[test]
