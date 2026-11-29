@@ -5,9 +5,13 @@
 //! container (ADR 0005).
 #![cfg(feature = "shader-oracle")]
 
+use std::collections::BTreeSet;
+
+use emax_shader::error::ShaderError;
 use emax_shader::generated::Opcode;
 use emax_shader::isa::{Instr, encode};
 use emax_shader::lower::{ComputeInterface, translate_compute};
+use emax_shader_tests::oracle::disasm;
 use emax_shader_tests::validate::validate;
 
 fn instr(opcode: Opcode, fields: &[(&str, u32)]) -> Instr {
@@ -172,4 +176,226 @@ fn every_alu_instruction_passes_the_validator() {
         end(),
     ];
     translates_and_validates(&instrs, 32, "every ALU instruction");
+}
+
+fn s_cmp_eq_u32(a: u8, b: u8) -> Instr {
+    instr(
+        Opcode::SCmpEqU32,
+        &[("SSRC0", u32::from(a)), ("SSRC1", u32::from(b))],
+    )
+}
+
+fn cbranch(opcode: Opcode, delta: i16) -> Instr {
+    assert!(
+        matches!(opcode, Opcode::SCbranchScc0 | Opcode::SCbranchScc1),
+        "a scalar conditional branch"
+    );
+    instr(opcode, &[("SIMM16", u32::from(delta as u16))])
+}
+
+fn s_branch(delta: i16) -> Instr {
+    instr(Opcode::SBranch, &[("SIMM16", u32::from(delta as u16))])
+}
+
+/// A forward uniform diamond: the entry compares two runtime SGPRs and branches on SCC. The
+/// fall-through arm writes the integer `v2 = s3` and reads the root dword `s2`; the branch
+/// target writes `v2` from f32 arithmetic and reads the same `s2`; the join adds the merged
+/// values and stores the result. Direction 0 is `s_cbranch_scc1`, direction 1 `s_cbranch_scc0`;
+/// the branch target is the f32 arm either way, so the polarities exercise the inverted
+/// condition rather than a different CFG.
+fn uniform_diamond(branch: Opcode) -> Vec<Instr> {
+    vec![
+        s_cmp_eq_u32(0, 1),
+        cbranch(branch, 3),
+        // Fall-through arm: the integer definition of v2.
+        mov_v(6, 2), // v6 = s2 (root dword)
+        mov_v(2, 3), // v2 = s3 (root dword)
+        s_branch(4),
+        // Branch target: the float definition of v2, and the same root dword again.
+        mov_v(6, 2),
+        mov_v(2, 240), // 0.5f
+        mov_v(3, 242), // 1.0f
+        vop2(Opcode::VAddF32, 2, 256 + 2, 3),
+        // Join: v2 = (arm value) + (merged root dword), then store it.
+        vop2(Opcode::VAddNcU32, 2, 256 + 2, 6),
+        mov_v(4, 128), // byte offset 0
+        mov_v(5, 128), // window 0
+        global(Opcode::GlobalStoreDword, 4, 2),
+        end(),
+    ]
+}
+
+fn translate_validate_disassemble(instrs: &[Instr], what: &str) -> String {
+    let code: Vec<u32> = instrs.iter().flat_map(encode).collect();
+    let translated = translate_compute(&code, &iface(8))
+        .unwrap_or_else(|error| panic!("{what}: the program translates: {error}"));
+    assert_eq!(&translated.dxil[..4], b"DXBC", "{what}: a container");
+    let signed = validate(&translated.dxil)
+        .unwrap_or_else(|error| panic!("{what}: the pinned dxil.dll rejected the module: {error}"));
+    disasm::disassemble(&signed)
+        .unwrap_or_else(|error| panic!("{what}: the container disassembles: {error}"))
+}
+
+/// The two block labels of the one conditional branch in a disassembly.
+fn conditional_branch_labels(text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.trim_start().starts_with("br i1 "))
+        .collect();
+    assert_eq!(lines.len(), 1, "one conditional branch: {text}");
+    let mut labels = Vec::new();
+    for part in lines[0].split("label %").skip(1) {
+        let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
+        assert!(!digits.is_empty(), "a branch label: {}", lines[0]);
+        labels.push(digits);
+    }
+    assert_eq!(labels.len(), 2, "two ways out: {}", lines[0]);
+    labels
+}
+
+/// The incoming block labels of every `phi i32` in a disassembly.
+fn phi_incoming_labels(text: &str) -> Vec<Vec<String>> {
+    let mut all = Vec::new();
+    for line in text.lines().filter(|line| line.contains(" = phi i32 ")) {
+        let mut labels = Vec::new();
+        for part in line.split('[').skip(1) {
+            let inner = part.split(']').next().unwrap_or(part);
+            let label = inner.rsplit(',').next().unwrap_or("").trim();
+            let label = label.strip_prefix('%').unwrap_or(label);
+            assert!(
+                label.chars().all(|c| c.is_ascii_digit()),
+                "a phi edge label: {line}"
+            );
+            labels.push(label.to_owned());
+        }
+        assert!(!labels.is_empty(), "a phi without incoming blocks: {line}");
+        all.push(labels);
+    }
+    all
+}
+
+#[test]
+fn uniform_diamond_validates_with_entry_values_used_in_both_arms() {
+    for (branch, what) in [
+        (Opcode::SCbranchScc1, "scc1"),
+        (Opcode::SCbranchScc0, "scc0"),
+    ] {
+        let text = translate_validate_disassemble(&uniform_diamond(branch), what);
+
+        let branch_labels = conditional_branch_labels(&text);
+        let ways: BTreeSet<&String> = branch_labels.iter().collect();
+        assert_eq!(ways.len(), 2, "{what}: two distinct arms\n{text}");
+
+        // Both joins -- the dword merge and the root-input merge -- name exactly the two
+        // emitted predecessors the conditional branch selects, never another block.
+        let phis = phi_incoming_labels(&text);
+        assert!(!phis.is_empty(), "{what}: a join phi survives\n{text}");
+        for incoming in &phis {
+            let edges: BTreeSet<&String> = incoming.iter().collect();
+            assert_eq!(
+                edges, ways,
+                "{what}: a phi incoming does not match the actual DXIL predecessor edge\n{text}"
+            );
+        }
+
+        // The mixed f32/i32 merge is converted where it enters the join, and the join is i32.
+        assert!(text.contains("fadd float"), "{what}: the f32 arm\n{text}");
+        assert!(
+            text.contains("bitcast float"),
+            "{what}: the f32 definition is converted on its incoming edge\n{text}"
+        );
+
+        // The root CBV handle and the dword s2 are first needed in the arms but are
+        // materialized in the entry, so one root read dominates the branch and both arms.
+        let branch_line = text
+            .lines()
+            .position(|line| line.trim_start().starts_with("br i1 "))
+            .unwrap_or_else(|| panic!("{what}: the compare's branch\n{text}"));
+        let loads: Vec<usize> = text
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| {
+                line.contains("call") && line.contains("@dx.op.cbufferLoadLegacy.i32(")
+            })
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(loads.len(), 1, "{what}: one shared root row read\n{text}");
+        assert!(
+            loads[0] < branch_line,
+            "{what}: the root read is emitted in the entry, before the branch\n{text}"
+        );
+    }
+}
+
+#[test]
+fn a_conditional_branch_to_one_block_is_refused_as_malformed() {
+    // `s_cbranch_scc1 0` branches to the instruction it would fall through to: two ways to one
+    // target is not a diamond.
+    let instrs = [s_cmp_eq_u32(0, 1), cbranch(Opcode::SCbranchScc1, 0), end()];
+    let code: Vec<u32> = instrs.iter().flat_map(encode).collect();
+    let error = translate_compute(&code, &iface(8))
+        .expect_err("a branch whose two ways are one block is not a uniform diamond");
+    assert_eq!(
+        error,
+        ShaderError::Malformed {
+            pc: 1,
+            what: "a conditional branch whose two ways are one block",
+        }
+    );
+}
+
+#[test]
+fn an_scc_producer_other_than_the_compare_is_refused() {
+    // A well-formed diamond, but SCC comes from `s_and_b32` rather than `s_cmp_eq_u32`.
+    let instrs = vec![
+        sop2(Opcode::SAndB32, 0, 0, 1),
+        cbranch(Opcode::SCbranchScc1, 3),
+        mov_v(0, 128),
+        s_branch(2),
+        mov_v(1, 128), // never decoded: the arm's branch skips it
+        mov_v(1, 128),
+        mov_v(2, 128),
+        mov_v(3, 128),
+        global(Opcode::GlobalStoreDword, 2, 0),
+        end(),
+    ];
+    let code: Vec<u32> = instrs.iter().flat_map(encode).collect();
+    let error = translate_compute(&code, &iface(8))
+        .expect_err("only s_cmp_eq_u32 may produce the uniform diamond's SCC");
+    assert_eq!(
+        error,
+        ShaderError::Unsupported {
+            pc: 0,
+            mnemonic: "s_and_b32",
+        }
+    );
+}
+
+#[test]
+fn a_branch_back_inside_an_arm_is_refused() {
+    // The fall-through arm loops back to its own first instruction instead of reaching the
+    // join: a loop, not the forward diamond.
+    let instrs = vec![
+        s_cmp_eq_u32(0, 1),
+        cbranch(Opcode::SCbranchScc1, 3),
+        mov_v(6, 2),
+        s_cmp_eq_u32(2, 3),
+        cbranch(Opcode::SCbranchScc1, -3),
+        mov_v(6, 2),
+        mov_v(2, 3),
+        mov_v(4, 128),
+        mov_v(5, 128),
+        global(Opcode::GlobalStoreDword, 4, 2),
+        end(),
+    ];
+    let code: Vec<u32> = instrs.iter().flat_map(encode).collect();
+    let error = translate_compute(&code, &iface(8))
+        .expect_err("a back edge inside an arm is not the forward diamond");
+    assert_eq!(
+        error,
+        ShaderError::Unsupported {
+            pc: 4,
+            mnemonic: "s_cbranch_scc1",
+        }
+    );
 }

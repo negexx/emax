@@ -1,12 +1,17 @@
 // Ported from VIctory (github.com/fxceless/victory-fork, GPL-3.0-or-later), crates/victory-shader/src/emit/shader.rs @ 4c60466140f4. Changes: the container scaffold reduced to the C3 straight-line compute subset, user data as root constants at b0 space 0, buffers through the resource descriptor heap, and the SFI0 flags written from emax's `usage` scan.
 
-//! The C3 lowering: straight-line compute programs to DXIL.
+//! The C3 lowering: straight-line compute programs and the uniform SCC diamond to DXIL.
 //!
 //! A program is decoded, put in SSA ([`crate::ir`]) and lowered one instruction at a time. The
 //! subset is exact: the scalar and vector ALU instructions of a straight-line compute shader,
 //! dword loads and stores through the resource descriptor heap, `s_waitcnt` (dropped as a
 //! scheduling hint) and `s_endpgm` (the end of the module). Anything else is refused with
 //! [`ShaderError::Unsupported`] at the instruction that needs it; nothing is emitted.
+//!
+//! One multi-block shape is accepted: the uniform SCC diamond the `control_flow` pass proves (a
+//! `s_cmp_eq_u32` of uniform values, `s_cbranch_scc0`/`s_cbranch_scc1`, two forward arms and one
+//! join ending in `s_endpgm`). Every other multi-block program is refused at the instruction
+//! that leaves the shape.
 //!
 //! Binding (spec decision 3): user SGPRs `s0..s{n-1}` arrive as root constants, a CBV at `b0`
 //! in space 0. A 64-bit global address splits into window = high 32 bits and offset = low
@@ -19,6 +24,7 @@
 //! lane-independent: no EXEC mask is consulted and no `[WaveSize]` attribute is emitted. WARP
 //! refuses `[WaveSize(64)]` (ADR 0004); wave-size-dependent lowering is C6.
 
+mod control_flow;
 mod memory;
 mod salu;
 mod valu;
@@ -55,14 +61,15 @@ pub struct Translated {
     pub instruction_count: usize,
 }
 
-/// Translates one straight-line compute program to a DXIL container.
+/// Translates one compute program to a DXIL container.
 ///
 /// The subset is exact for the instructions that must lower: anything else that reaches the
 /// lowering is [`ShaderError::Unsupported`]. The IR removes data-free scheduling hints before
 /// the lowering (`s_waitcnt`, `s_nop`, `s_clause`, `s_inst_prefetch`, `s_sleep`,
 /// `s_ttracedata`, `v_nop`, ...), so a program containing them is accepted and they produce no
-/// DXIL. A program with more than one block, or with a terminator other than `s_endpgm`, is
-/// refused at that terminator.
+/// DXIL. A single block must end in `s_endpgm`; the one accepted multi-block shape is the
+/// uniform SCC diamond the `control_flow` pass proves, and any other terminator or extra block
+/// is refused at the instruction that leaves the shape.
 pub fn translate_compute(
     code: &[u32],
     iface: &ComputeInterface,
@@ -104,6 +111,9 @@ pub(crate) fn build(
     function: &ir::Function,
     iface: &ComputeInterface,
 ) -> Result<Built, ShaderError> {
+    if let Some(built) = control_flow::try_build(function, iface)? {
+        return Ok(built);
+    }
     straight_line(function)?;
     if function.blocks.is_empty() {
         return Err(ShaderError::internal("a function without a block"));
@@ -239,7 +249,7 @@ pub(crate) struct Types {
 }
 
 impl Lowerer {
-    fn new(iface: &ComputeInterface) -> Self {
+    pub(super) fn new(iface: &ComputeInterface) -> Self {
         let mut m = Module::default();
         let void = m.void();
         let i8 = m.int(8);
@@ -385,7 +395,7 @@ impl Lowerer {
     }
 
     /// Lowers one instruction of the C3 subset.
-    fn lower_inst(&mut self, inst: &ir::Inst) -> Result<(), ShaderError> {
+    pub(super) fn lower_inst(&mut self, inst: &ir::Inst) -> Result<(), ShaderError> {
         match inst.name() {
             "s_mov_b32" | "s_add_u32" | "s_sub_u32" | "s_and_b32" | "s_or_b32" | "s_xor_b32"
             | "s_lshl_b32" | "s_lshr_b32" | "s_mul_i32" => salu::lower(self, inst),
@@ -406,7 +416,11 @@ impl Lowerer {
     }
 
     /// The value of `value`, loading an unmodified user SGPR from the root constants.
-    fn value(&mut self, inst: &ir::Inst, value: ir::Value) -> Result<Typed, ShaderError> {
+    pub(super) fn value(
+        &mut self,
+        inst: &ir::Inst,
+        value: ir::Value,
+    ) -> Result<Typed, ShaderError> {
         if let Some(&typed) = self.values.get(&value) {
             return Ok(typed);
         }
@@ -426,7 +440,7 @@ impl Lowerer {
     }
 
     /// User SGPR `index` as a root constant: dword `index` of the CBV at `b0` space 0.
-    fn user_dword(&mut self, index: u8) -> Result<V, ShaderError> {
+    pub(super) fn user_dword(&mut self, index: u8) -> Result<V, ShaderError> {
         let handle = self.user_data_handle()?;
         let row = self.m.i32(u32::from(index) / 4);
         let r = self.op(
@@ -512,7 +526,7 @@ impl Lowerer {
         inst.reads.iter().find(|(r, _)| *r == reg).map(|&(_, v)| v)
     }
 
-    fn finish(mut self) -> Result<Built, ShaderError> {
+    pub(super) fn finish(mut self) -> Result<Built, ShaderError> {
         let block = self.block;
         self.m.terminate(block, Term::Ret)?;
         optimise(&mut self.m, OptProfile::Safe);
