@@ -8,10 +8,12 @@
 //! scheduling hint) and `s_endpgm` (the end of the module). Anything else is refused with
 //! [`ShaderError::Unsupported`] at the instruction that needs it; nothing is emitted.
 //!
-//! One multi-block shape is accepted: the uniform SCC diamond the `control_flow` pass proves (a
-//! `s_cmp_eq_u32` of uniform values, `s_cbranch_scc0`/`s_cbranch_scc1`, two forward arms and one
-//! join ending in `s_endpgm`). Every other multi-block program is refused at the instruction
-//! that leaves the shape.
+//! Two multi-block shapes are accepted, both proved by the `control_flow` pass: the uniform SCC
+//! diamond (a `s_cmp_eq_u32` of uniform values, `s_cbranch_scc0`/`s_cbranch_scc1`, two forward
+//! arms and one join ending in `s_endpgm`) and the canonical EXEC `if/else` (a saved mask, a
+//! per-lane `v_cmpx_eq_u32`, `s_cbranch_execz`, a complementary mask at the transition and a
+//! restore at the join). Every other multi-block program is refused at the instruction that
+//! leaves the shape.
 //!
 //! Binding (spec decision 3): user SGPRs `s0..s{n-1}` arrive as root constants, a CBV at `b0`
 //! in space 0. A 64-bit global address splits into window = high 32 bits and offset = low
@@ -396,18 +398,14 @@ impl Lowerer {
 
     /// Lowers one instruction of the C3 subset.
     pub(super) fn lower_inst(&mut self, inst: &ir::Inst) -> Result<(), ShaderError> {
-        match inst.name() {
-            "s_mov_b32" | "s_add_u32" | "s_sub_u32" | "s_and_b32" | "s_or_b32" | "s_xor_b32"
-            | "s_lshl_b32" | "s_lshr_b32" | "s_mul_i32" => salu::lower(self, inst),
-            "v_mov_b32" | "v_add_nc_u32" | "v_sub_nc_u32" | "v_and_b32" | "v_or_b32"
-            | "v_xor_b32" | "v_lshlrev_b32" | "v_lshrrev_b32" | "v_mul_lo_u32" | "v_add_f32"
-            | "v_sub_f32" | "v_mul_f32" | "v_fma_f32" | "v_cvt_f32_u32" | "v_cvt_u32_f32" => {
-                valu::lower(self, inst)
-            }
+        let name = inst.name();
+        match name {
             "global_load_dword" | "global_store_dword" => memory::lower(self, inst),
             // The IR drops `s_waitcnt`; kept here in case that list changes.
             "s_waitcnt" => Ok(()),
             "s_endpgm" => Ok(()),
+            name if is_scalar_alu(name) => salu::lower(self, inst),
+            name if is_vector_alu(name) => valu::lower(self, inst),
             mnemonic => Err(ShaderError::Unsupported {
                 pc: inst.pc,
                 mnemonic,
@@ -666,20 +664,8 @@ pub(crate) fn unsupported(inst: &ir::Inst) -> ShaderError {
     }
 }
 
-fn is_call(m: &Module, i: u32, name: &str) -> bool {
-    match m.insts.get(i as usize).map(|inst| &inst.op) {
-        Some(Op::Call(f, _)) => m
-            .funcs
-            .get(*f as usize)
-            .is_some_and(|func| func.name == name),
-        _ => false,
-    }
-}
-
-/// The subset, for the test cases and the report. Every entry has an arm in
-/// [`Lowerer::lower_inst`], except `s_waitcnt`, which the IR drops before the lowering.
-#[cfg(test)]
-const SUBSET: &[&str] = &[
+/// The scalar ALU instructions of the C3 subset.
+pub(super) const SCALAR_ALU: &[&str] = &[
     "s_mov_b32",
     "s_add_u32",
     "s_sub_u32",
@@ -689,6 +675,10 @@ const SUBSET: &[&str] = &[
     "s_lshl_b32",
     "s_lshr_b32",
     "s_mul_i32",
+];
+
+/// The vector ALU instructions of the C3 subset.
+pub(super) const VECTOR_ALU: &[&str] = &[
     "v_mov_b32",
     "v_add_nc_u32",
     "v_sub_nc_u32",
@@ -704,11 +694,42 @@ const SUBSET: &[&str] = &[
     "v_fma_f32",
     "v_cvt_f32_u32",
     "v_cvt_u32_f32",
-    "global_load_dword",
-    "global_store_dword",
-    "s_waitcnt",
-    "s_endpgm",
 ];
+
+/// Whether `name` is one of the scalar ALU instructions C3 lowers.
+pub(super) fn is_scalar_alu(name: &str) -> bool {
+    SCALAR_ALU.contains(&name)
+}
+
+/// Whether `name` is one of the vector ALU instructions C3 lowers.
+pub(super) fn is_vector_alu(name: &str) -> bool {
+    VECTOR_ALU.contains(&name)
+}
+
+fn is_call(m: &Module, i: u32, name: &str) -> bool {
+    match m.insts.get(i as usize).map(|inst| &inst.op) {
+        Some(Op::Call(f, _)) => m
+            .funcs
+            .get(*f as usize)
+            .is_some_and(|func| func.name == name),
+        _ => false,
+    }
+}
+
+/// The subset, for the test cases and the report. Every entry has an arm in
+/// [`Lowerer::lower_inst`], except `s_waitcnt`, which the IR drops before the lowering.
+#[cfg(test)]
+fn subset() -> Vec<&'static str> {
+    let mut names = SCALAR_ALU.to_vec();
+    names.extend(VECTOR_ALU);
+    names.extend([
+        "global_load_dword",
+        "global_store_dword",
+        "s_waitcnt",
+        "s_endpgm",
+    ]);
+    names
+}
 
 #[cfg(test)]
 pub(crate) mod test_support {
@@ -1056,11 +1077,12 @@ mod tests {
 
     #[test]
     fn each_subset_instruction_lowers_to_a_valid_module() {
-        assert_eq!(SUBSET.len(), 28, "the subset table and the plan agree");
-        for name in SUBSET {
+        let subset = subset();
+        assert_eq!(subset.len(), 28, "the subset table and the plan agree");
+        for name in subset {
             let instrs = case(name);
             assert!(
-                instrs.iter().any(|i| i.opcode.mnemonic() == *name),
+                instrs.iter().any(|i| i.opcode.mnemonic() == name),
                 "the case for {name} contains it"
             );
             let out = translated(&instrs, &iface());

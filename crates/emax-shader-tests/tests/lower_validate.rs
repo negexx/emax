@@ -6,9 +6,10 @@
 #![cfg(feature = "shader-oracle")]
 
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 
 use emax_shader::error::ShaderError;
-use emax_shader::generated::Opcode;
+use emax_shader::generated::{Encoding, Opcode};
 use emax_shader::isa::{Instr, encode};
 use emax_shader::lower::{ComputeInterface, translate_compute};
 use emax_shader_tests::oracle::disasm;
@@ -398,4 +399,197 @@ fn a_branch_back_inside_an_arm_is_refused() {
             mnemonic: "s_cbranch_scc1",
         }
     );
+}
+
+/// A compute interface for the EXEC fixture: one group of eight invocations, as the design's
+/// lane-preservation evidence requires.
+fn exec_iface(wave64: bool) -> ComputeInterface {
+    ComputeInterface {
+        wave64,
+        vgprs: 8,
+        user_sgprs: 4,
+        threads: [8, 1, 1],
+    }
+}
+
+/// One instruction and its dword width, while the EXEC fixture's branch targets are patched.
+#[derive(Default)]
+struct Asm {
+    instrs: Vec<Instr>,
+    patches: Vec<(usize, &'static str)>,
+}
+
+impl Asm {
+    fn push(&mut self, instr: Instr) {
+        self.instrs.push(instr);
+    }
+
+    /// A conditional branch whose target label is resolved by [`Asm::finish`].
+    fn branch(&mut self, opcode: Opcode, label: &'static str) {
+        let index = self.instrs.len();
+        let mut instr = Instr::canonical(opcode);
+        assert!(instr.fields.set("SIMM16", 0));
+        self.instrs.push(instr);
+        self.patches.push((index, label));
+    }
+
+    fn finish(mut self, labels: &HashMap<&'static str, usize>) -> Vec<Instr> {
+        let mut pcs = Vec::with_capacity(self.instrs.len());
+        let mut pc = 0usize;
+        for instr in &self.instrs {
+            pcs.push(pc);
+            pc += usize::from(instr.len);
+        }
+        for (index, label) in self.patches {
+            let target = pcs[*labels
+                .get(label)
+                .unwrap_or_else(|| panic!("the fixture defines `{label}`"))];
+            let delta = target as i64 - (pcs[index] as i64 + 1);
+            let delta =
+                i16::try_from(delta).unwrap_or_else(|_| panic!("the `{label}` branch offset fits"));
+            assert!(
+                self.instrs[index]
+                    .fields
+                    .set("SIMM16", u32::from(delta as u16))
+            );
+        }
+        self.instrs
+    }
+}
+
+fn global_offset(opcode: Opcode, addr: u8, data: u8, offset: u32) -> Instr {
+    instr(
+        opcode,
+        &[
+            ("ADDR", u32::from(addr)),
+            ("DATA", u32::from(data)),
+            ("SADDR", 125),
+            ("OFFSET", offset),
+        ],
+    )
+}
+
+/// `v_cmpx_eq_u32` against zero: the VOPC form carries the constant in the 9-bit source and the
+/// lane value in the 8-bit VGPR field; the VOP3 form uses its encoded VDST only to prove it is
+/// ignored.
+fn exec_compare(vop3: bool, lane: u8) -> Instr {
+    if vop3 {
+        instr(
+            Opcode::VCmpxEqU32,
+            &[
+                ("VDST", 106),
+                ("SRC0", 256 + u32::from(lane)),
+                ("SRC1", 128),
+            ],
+        )
+    } else {
+        let mut instr = Instr::new(Opcode::VCmpxEqU32, Encoding::Vopc);
+        assert!(instr.fields.set("SRC0", 128));
+        assert!(instr.fields.set("VSRC1", u32::from(lane)));
+        instr
+    }
+}
+
+/// The canonical EXEC `if/else` from the design, for eight invocations: a window-0 load is the
+/// predicate source, the result VGPR `v1` is preinitialized in the entry and overwritten on the
+/// then path only, each arm stores to its own window-1 range, and the joined result is stored
+/// after the restore. The saved mask is b32 in wave32 and b64 in wave64.
+fn exec_diamond(wave64: bool, vop3: bool, branches: bool) -> Vec<Instr> {
+    let mov = if wave64 {
+        Opcode::SMovB64
+    } else {
+        Opcode::SMovB32
+    };
+    let andn2 = if wave64 {
+        Opcode::SAndn2B64
+    } else {
+        Opcode::SAndn2B32
+    };
+    let mut asm = Asm::default();
+    let mut labels = HashMap::new();
+
+    // Entry: local X, the preinitialized result, the saved mask, a window-0 input load, the
+    // per-lane predicate and the skip of the then arm.
+    asm.push(vop2(Opcode::VLshlrevB32, 2, 130, 0)); // v2 = 4 * local X
+    asm.push(mov_v(1, 130)); // v1 = 2
+    asm.push(instr(mov, &[("SDST", 8), ("SSRC0", 126)])); // s8 = exec
+    asm.push(mov_v(3, 128)); // window 0
+    asm.push(global(Opcode::GlobalLoadDword, 2, 4)); // v4 = input[local X]
+    asm.push(exec_compare(vop3, 4));
+    asm.branch(Opcode::SCbranchExecz, "C");
+
+    // Then: the result is overwritten; a disjoint window-1 store.
+    asm.push(mov_v(1, 133)); // v1 = 5
+    asm.push(mov_v(4, 129)); // data 1
+    asm.push(vop2(Opcode::VAddNcU32, 5, 128, 2)); // address = 4 * local X
+    asm.push(mov_v(6, 129)); // window 1
+    asm.push(global(Opcode::GlobalStoreDword, 5, 4));
+    if branches {
+        asm.branch(Opcode::SBranch, "C");
+    }
+
+    // Transition: the complementary lanes, and the skip of the else arm.
+    labels.insert("C", asm.instrs.len());
+    asm.push(instr(andn2, &[("SDST", 126), ("SSRC0", 8), ("SSRC1", 126)]));
+    asm.branch(Opcode::SCbranchExecz, "E");
+
+    // Else: leaves `v1` intact and reads it through the transition phi; its own store slot.
+    labels.insert("D", asm.instrs.len());
+    asm.push(mov_v(6, 129));
+    asm.push(vop2(Opcode::VAddNcU32, 5, 160, 2)); // address = 4 * local X + 32
+    asm.push(global(Opcode::GlobalStoreDword, 5, 1));
+    if branches {
+        asm.branch(Opcode::SBranch, "E");
+    }
+
+    // Join: the restore, then the joined result's store.
+    labels.insert("E", asm.instrs.len());
+    asm.push(instr(mov, &[("SDST", 126), ("SSRC0", 8)]));
+    asm.push(mov_v(3, 129)); // window 1
+    asm.push(global_offset(Opcode::GlobalStoreDword, 2, 1, 64));
+    asm.push(end());
+
+    asm.finish(&labels)
+}
+
+#[test]
+fn exec_diamond_validates_with_a_preserved_lane_value() {
+    for (wave64, vop3, branches, what) in [
+        (false, false, false, "wave32 VOPC, fall-through arms"),
+        (false, true, true, "wave32 VOP3, explicit branches"),
+        (true, false, true, "wave64 VOPC, explicit branches"),
+        (true, true, false, "wave64 VOP3, fall-through arms"),
+    ] {
+        let instrs = exec_diamond(wave64, vop3, branches);
+        let code: Vec<u32> = instrs.iter().flat_map(encode).collect();
+        let translated = translate_compute(&code, &exec_iface(wave64))
+            .unwrap_or_else(|error| panic!("{what}: the program translates: {error}"));
+        assert_eq!(&translated.dxil[..4], b"DXBC", "{what}: a container");
+        let signed = validate(&translated.dxil).unwrap_or_else(|error| {
+            panic!("{what}: the pinned dxil.dll rejected the module: {error}")
+        });
+        let text = disasm::disassemble(&signed)
+            .unwrap_or_else(|error| panic!("{what}: the container disassembles: {error}"));
+
+        assert!(
+            !text.contains("WaveSize"),
+            "{what}: the EXEC form asks for no wave width\n{text}"
+        );
+        assert_eq!(
+            text.matches("call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32")
+                .count(),
+            1,
+            "{what}: the entry's window-0 load\n{text}"
+        );
+        assert_eq!(
+            text.matches("call void @dx.op.rawBufferStore.i32").count(),
+            3,
+            "{what}: one store per arm and one after the join\n{text}"
+        );
+        assert_eq!(
+            text.matches("br i1 ").count(),
+            1,
+            "{what}: the per-lane diamond has one conditional branch\n{text}"
+        );
+    }
 }
