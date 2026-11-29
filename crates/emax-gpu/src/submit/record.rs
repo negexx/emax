@@ -353,26 +353,14 @@ fn run(request: Request, pools: &Pools) {
                 let closed = list.clone();
                 Ok((closed, allocator))
             }
-            Err(cause) => {
-                // Return the pair before the caller can observe the failure. The test hook
-                // checks the free pool immediately after the reply, so the drop must precede it.
-                drop(allocator);
-                Err(GpuError::Record(format!(
-                    "closing the command list failed: {cause}"
-                )))
-            }
+            Err(cause) => Err(GpuError::Record(format!(
+                "closing the command list failed: {cause}"
+            ))),
         },
-        Ok(Err(GpuError::Record(message))) => {
-            drop(allocator);
-            Err(GpuError::Record(message))
-        }
-        Ok(Err(cause)) => {
-            drop(allocator);
-            Err(GpuError::Record(cause.to_string()))
-        }
+        Ok(Err(GpuError::Record(message))) => Err(GpuError::Record(message)),
+        Ok(Err(cause)) => Err(GpuError::Record(cause.to_string())),
         Err(payload) => {
             let message = panic_message(&*payload);
-            drop(allocator);
             error!(queue = ?queue, %message, "a recording job panicked");
             Err(GpuError::Record(message))
         }
