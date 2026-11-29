@@ -3,6 +3,8 @@
 #![allow(clippy::expect_used)]
 
 use std::mem::ManuallyDrop;
+use std::sync::mpsc;
+use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
 use emax_core::switches::TestAdapter;
@@ -364,14 +366,38 @@ fn failed_and_panicked_jobs_return_their_pairs() {
         "a fresh recorder has no free pairs"
     );
 
+    // Both jobs must hold their pair before either finishes. A pair released early goes back to
+    // the pool and can be reused by the other job, and then only one pair ever exists.
+    let gate = Arc::new(Barrier::new(3));
+    let (started, started_rx) = mpsc::channel();
+    let failing_gate = Arc::clone(&gate);
+    let test_gate = Arc::clone(&gate);
+    let failing_started = started.clone();
     let failing = recorder.record(
         QueueKind::Direct,
-        Box::new(|_| Err(GpuError::Record("the job refused".to_owned()))),
+        Box::new(move |_| {
+            failing_started
+                .send(())
+                .expect("the test waits for both jobs");
+            failing_gate.wait();
+            Err(GpuError::Record("the job refused".to_owned()))
+        }),
     );
     let panicking = recorder.record(
         QueueKind::Direct,
-        Box::new(|_| panic!("the job panicked on purpose")),
+        Box::new(move |_| {
+            started.send(()).expect("the test waits for both jobs");
+            gate.wait();
+            panic!("the job panicked on purpose")
+        }),
     );
+    for _ in 0..2 {
+        started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("both jobs must reach their gate");
+    }
+    test_gate.wait();
+
     assert_eq!(
         record_error(failing),
         "the job refused",
@@ -381,17 +407,9 @@ fn failed_and_panicked_jobs_return_their_pairs() {
         record_error(panicking).contains("the job panicked on purpose"),
         "a caught panic must become a recording error"
     );
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let mut free = recorder.free_pairs(QueueKind::Direct);
-    while free != 2 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for both failed pairs to return to the pool; free={free}"
-        );
-        std::thread::sleep(Duration::from_millis(2));
-        free = recorder.free_pairs(QueueKind::Direct);
-    }
+    wait_until("both failed pairs to return to the pool", || {
+        recorder.free_pairs(QueueKind::Direct) == 2
+    });
     assert_eq!(
         recorder.free_pairs(QueueKind::Direct),
         2,
