@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 use emax_core::TitleVa;
 use emax_core::switches::TestAdapter;
 use emax_gpu::memory::{
-    Backing, Event, GpuObject, MAX_WINDOW_BYTES, MAX_WINDOWS, ObjectChange, ReleaseObserver,
-    TestTitleMemory, TitleMemory, TitleRange, WindowKind, WindowPolicy, WindowTable,
+    Backing, BufferLease, Event, GpuObject, MAX_WINDOW_BYTES, MAX_WINDOWS, ObjectChange,
+    ReleaseObserver, TestTitleMemory, TitleMemory, TitleRange, WindowKind, WindowPolicy,
+    WindowTable,
 };
 use emax_gpu::ownership::QueueKind;
 use emax_gpu::submit::{Item, Spine, SpineConfig, TitleFence};
@@ -94,6 +95,33 @@ fn wait_for_unpins(memory: &TestTitleMemory, va: TitleVa, times: usize) {
     }
 }
 
+/// Runs `f` with the window's buffer. A lease only lends its resource, so the test adapter
+/// captures the result here instead of letting it out of [`BufferLease::with_resource`].
+fn with_buffer<T>(buffer: &BufferLease, f: impl FnOnce(&ID3D12Resource) -> T) -> T {
+    let mut out = None;
+    buffer.with_resource(|resource| out = Some(f(resource)));
+    out.expect("a lease lends its buffer once")
+}
+
+/// Waits until the release log reports `times` releases of `object` at `va`.
+fn wait_for_object(
+    releases: &ReleaseLog,
+    va: TitleVa,
+    object: GpuObject,
+    change: ObjectChange,
+    times: usize,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while releases.count(va, object, change) < times {
+        assert!(
+            Instant::now() < deadline,
+            "the window at {:#x} must report {times} {change:?} events for its {object:?}",
+            va.get()
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 /// Every acquire or release recorded for `va` after the first `seen` events, in order. A freed
 /// allocation's address can be handed out again, so a scenario must not read an earlier one's
 /// events.
@@ -126,6 +154,19 @@ impl ReleaseLog {
             .count()
     }
 
+    /// Every object event recorded for `va`, in the order the table reported it.
+    fn changes_for(&self, va: TitleVa) -> Vec<(GpuObject, ObjectChange)> {
+        let events = match self.events.lock() {
+            Ok(events) => events,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        events
+            .iter()
+            .filter(|(at, _, _)| *at == va)
+            .map(|(_, object, change)| (*object, *change))
+            .collect()
+    }
+
     fn violates(&self, message: String) {
         let mut violations = match self.violations.lock() {
             Ok(violations) => violations,
@@ -154,7 +195,7 @@ impl ReleaseObserver for ReleaseLog {
 
 /// A [`TitleMemory`] that checks, at the moment of a release, that every GPU object the open
 /// made over that range has already been released. A regression that dropped the pin before
-/// the heap or G1's view would be recorded as a violation.
+/// the buffer, the heap or G1's view would be recorded as a violation.
 struct OrderingMemory {
     inner: Arc<TestTitleMemory>,
     releases: Arc<ReleaseLog>,
@@ -168,7 +209,7 @@ unsafe impl TitleMemory for OrderingMemory {
     }
 
     unsafe fn unpin(&self, range: &TitleRange) {
-        for object in [GpuObject::Heap, GpuObject::View] {
+        for object in [GpuObject::Buffer, GpuObject::Heap, GpuObject::View] {
             let created = self.releases.count(range.va, object, ObjectChange::Created);
             let released = self
                 .releases
@@ -390,7 +431,7 @@ fn whole_window_round_trips_a_copy() {
         .expect("a whole window must open");
     let buffer = table.buffer(id).expect("the window must have a buffer");
 
-    let readback = gpu_copy(&dev, &buffer, COPY_OFFSET);
+    let readback = with_buffer(&buffer, |resource| gpu_copy(&dev, resource, COPY_OFFSET));
     assert_eq!(readback, pattern(), "the readback must hold the pattern");
     assert_eq!(
         title_bytes(TitleVa::new(va.get() + COPY_OFFSET), COPY_BYTES),
@@ -421,8 +462,7 @@ fn translate_stays_inside_one_window() {
         .open(va, TEST_WINDOW_BYTES)
         .expect("a whole window must open");
     let buffer = table.buffer(id).expect("the window must have a buffer");
-    // SAFETY: the buffer is live; the call only reads its GPU virtual address.
-    let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+    let gpu_va = buffer.gpu_va();
 
     assert_eq!(table.translate(va, 4096), Some(gpu_va));
     assert_eq!(
@@ -510,7 +550,7 @@ fn part_and_section_windows_round_trip_or_report_device13() {
             let buffer = table
                 .buffer(id)
                 .expect("the part window must have a buffer");
-            let readback = gpu_copy(&dev, &buffer, COPY_OFFSET);
+            let readback = with_buffer(&buffer, |resource| gpu_copy(&dev, resource, COPY_OFFSET));
             assert_eq!(
                 readback,
                 pattern(),
@@ -536,7 +576,7 @@ fn part_and_section_windows_round_trip_or_report_device13() {
             let buffer = table
                 .buffer(id)
                 .expect("the section window must have a buffer");
-            let readback = gpu_copy(&dev, &buffer, COPY_OFFSET);
+            let readback = with_buffer(&buffer, |resource| gpu_copy(&dev, resource, COPY_OFFSET));
             assert_eq!(
                 readback,
                 pattern(),
@@ -1085,6 +1125,100 @@ fn close_unpins_the_range() {
 
     drop(spine);
     drop(table);
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    assert!(errors.is_empty(), "validation errors: {errors:#?}");
+}
+
+#[test]
+fn a_held_lease_keeps_the_range_pinned_past_close() {
+    let dev = device();
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+    let memory = Arc::new(TestTitleMemory::new());
+    let releases = Arc::new(ReleaseLog::default());
+    let observer: Arc<dyn ReleaseObserver> = releases.clone();
+    let ordered: Arc<dyn TitleMemory> = Arc::new(OrderingMemory {
+        inner: Arc::clone(&memory),
+        releases: Arc::clone(&releases),
+    });
+    let va = memory.alloc_whole(MIB).expect("a whole allocation");
+    let table = WindowTable::new(&dev, ordered, WindowPolicy::SHIPPING);
+    table.observe_releases_for_test(Arc::clone(&observer));
+    let spine = Spine::new(&dev, SpineConfig::default()).expect("the spine must start");
+    let fence = TitleFence::new(&dev).expect("the title fence must be created");
+
+    let seen = memory.events().len();
+    let id = table.open(va, MIB).expect("a whole window must open");
+    let buffer = table
+        .buffer(id)
+        .expect("the open window must have a buffer");
+    assert_ne!(
+        buffer.gpu_va(),
+        0,
+        "the placed buffer must have a GPU address"
+    );
+    assert_eq!(
+        memory.pinned_len(),
+        1,
+        "the window's acquire must hold its range"
+    );
+
+    // Block the window's retirement behind a title fence, then close it: the window's own buffer
+    // and heap are released only after the fence, while the lease still holds the buffer.
+    let blocked = spine
+        .submit(QueueKind::Direct, vec![Item::Wait(fence.clone(), 1)])
+        .expect("the blocked submission must be accepted");
+    table.close(id, &spine);
+    let signal = spine
+        .submit(QueueKind::Compute, vec![Item::Signal(fence.clone(), 1)])
+        .expect("the signal must be accepted");
+    wait_for_values(&spine, &[blocked, signal]);
+    wait_for_object(&releases, va, GpuObject::Buffer, ObjectChange::Released, 1);
+    wait_for_object(&releases, va, GpuObject::Heap, ObjectChange::Released, 1);
+    std::thread::sleep(Duration::from_millis(200));
+
+    assert_eq!(
+        releases.changes_for(va),
+        vec![
+            (GpuObject::Heap, ObjectChange::Created),
+            (GpuObject::Buffer, ObjectChange::Created),
+            (GpuObject::Buffer, ObjectChange::Released),
+            (GpuObject::Heap, ObjectChange::Released),
+        ],
+        "the window's teardown must release its buffer before its heap"
+    );
+    assert_eq!(
+        events_after(&memory, seen, va),
+        vec![Event::Pinned],
+        "the lease must keep the range pinned after the window's teardown"
+    );
+    assert_eq!(
+        memory.pinned_len(),
+        1,
+        "the lease's share must be the range's only hold"
+    );
+
+    drop(buffer);
+    wait_for_unpinned(&memory, va);
+    assert_eq!(
+        events_after(&memory, seen, va),
+        vec![Event::Pinned, Event::Unpinned],
+        "dropping the lease must release the range exactly once"
+    );
+    assert_eq!(
+        releases.violations(),
+        Vec::<String>::new(),
+        "the buffer and the heap must be released before the range"
+    );
+
+    drop(spine);
+    drop(table);
+    assert!(
+        memory.free_whole(va),
+        "the last release must let the title free the allocation"
+    );
     let errors = dev
         .validation_errors()
         .expect("the info queue must be available");

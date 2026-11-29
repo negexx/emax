@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use emax_core::TitleVa;
 use emax_core::switches::TestAdapter;
-use emax_gpu::memory::{Event, TestTitleMemory, WindowPolicy, WindowTable};
+use emax_gpu::memory::{BufferLease, Event, TestTitleMemory, WindowPolicy, WindowTable};
 use emax_gpu::ownership::{Home, QueueKind};
 use emax_gpu::probe::commit_status;
 use emax_gpu::submit::test_support::raw;
@@ -232,6 +232,14 @@ fn title_bytes(va: TitleVa) -> Vec<u8> {
     // SAFETY: `va` lies inside memory the test double allocated and keeps mapped for the whole
     // test, and every call happens after the fence that covers the GPU writes to it.
     unsafe { std::slice::from_raw_parts(va.get() as usize as *const u8, COPY_BYTES) }.to_vec()
+}
+
+/// Runs `f` with the window's buffer. A lease only lends its resource, so the test adapter
+/// captures the result here instead of letting it out of [`BufferLease::with_resource`].
+fn with_buffer<T>(buffer: &BufferLease, f: impl FnOnce(&ID3D12Resource) -> T) -> T {
+    let mut out = None;
+    buffer.with_resource(|resource| out = Some(f(resource)));
+    out.expect("a lease lends its buffer once")
 }
 
 fn unpinned(memory: &TestTitleMemory, va: TitleVa) -> bool {
@@ -498,7 +506,9 @@ fn unpinned_waits_for_the_last_use_on_every_queue() {
 
     // The direct queue writes the pattern into the window; the compute queue only reads it, so
     // no two queues ever write the same buffer.
-    let write = record_copy(&spine, QueueKind::Direct, &buffer, &upload);
+    let write = with_buffer(&buffer, |resource| {
+        record_copy(&spine, QueueKind::Direct, resource, &upload)
+    });
     let direct = spine
         .submit(
             QueueKind::Direct,
@@ -515,7 +525,9 @@ fn unpinned_waits_for_the_last_use_on_every_queue() {
         D3D12_RESOURCE_STATE_COPY_DEST,
         COPY_BYTES as u64,
     );
-    let read = record_read_copy(&spine, QueueKind::Compute, &readback, &buffer);
+    let read = with_buffer(&buffer, |resource| {
+        record_read_copy(&spine, QueueKind::Compute, &readback, resource)
+    });
     let compute = spine
         .submit(
             QueueKind::Compute,
@@ -526,6 +538,9 @@ fn unpinned_waits_for_the_last_use_on_every_queue() {
         )
         .expect("the blocked read must be accepted");
 
+    // Both recordings clone the buffer into their closures; the lease is dropped before the
+    // close so the window's release, not the test, is the one that unpins the range.
+    drop(buffer);
     table.close(id, &spine);
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(
@@ -604,11 +619,13 @@ fn window_open_close_cycles_return_commit() {
             .open(va, TEST_WINDOW_BYTES)
             .expect("a whole 256 MiB window must open");
         let upload = filled_upload(&dev);
-        // The buffer clone must not outlive the close: a placed resource keeps its heap alive,
-        // and a heap opened from an address keeps the allocation's pages from being freed.
+        // The lease must not outlive the close: it keeps the window's range pinned, so the
+        // allocation could not be freed while the cycle's window retires.
         let recorded = {
             let buffer = table.buffer(id).expect("the window must have a buffer");
-            record_copy(&spine, QueueKind::Direct, &buffer, &upload)
+            with_buffer(&buffer, |resource| {
+                record_copy(&spine, QueueKind::Direct, resource, &upload)
+            })
         };
         last.push(
             spine
