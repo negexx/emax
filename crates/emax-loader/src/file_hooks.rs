@@ -775,6 +775,20 @@ mod tests {
         FileHooks::new(overlay)
     }
 
+    /// Polls the membership registry until `key` is absent, or the bounded wait expires.
+    fn wait_for_registry_removal(hooks: &FileHooks, key: HandleKey, bound: Duration) -> bool {
+        let deadline = Instant::now() + bound;
+        loop {
+            if !lock(&hooks.registry).contains_key(&key) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn file_hooks_dispositions_and_access() {
         let tree = TempTree::new("file-hooks-access");
@@ -1223,60 +1237,64 @@ mod tests {
         hooks.stall_next_io(stall);
         let key = HandleKey::of(handle);
 
-        let (close_waited, read_result, close_result) = thread::scope(|scope| {
-            let reader_hooks = &hooks;
-            let reader = scope.spawn(move || {
-                let handle = key.handle();
-                let mut buffer = [0u8; 4];
-                let mut count = 0u32;
-                // SAFETY: the buffer and count are live for the call.
-                let ok = unsafe {
-                    reader_hooks.read_file(
-                        handle,
-                        buffer.as_mut_ptr(),
-                        4,
-                        &mut count,
-                        ptr::null_mut(),
-                    )
-                };
-                (ok, count, buffer)
+        let (admitted, registry_removed, close_waited, lease_held, read_result, close_result) =
+            thread::scope(|scope| {
+                let reader_hooks = &hooks;
+                let reader = scope.spawn(move || {
+                    let handle = key.handle();
+                    let mut buffer = [0u8; 4];
+                    let mut count = 0u32;
+                    // SAFETY: the buffer and count are live for the call.
+                    let ok = unsafe {
+                        reader_hooks.read_file(
+                            handle,
+                            buffer.as_mut_ptr(),
+                            4,
+                            &mut count,
+                            ptr::null_mut(),
+                        )
+                    };
+                    (ok, count, buffer)
+                });
+                let admitted = control.reached.recv_timeout(HOLD_BOUND).is_ok();
+                let (done_tx, done_rx) = mpsc::channel();
+                let closer_hooks = &hooks;
+                let closer = scope.spawn(move || {
+                    let handle = key.handle();
+                    let result = closer_hooks.close_handle(handle);
+                    let _ = done_tx.send(());
+                    result
+                });
+                let registry_removed =
+                    admitted && wait_for_registry_removal(reader_hooks, key, HOLD_BOUND);
+                let close_waited = registry_removed
+                    && done_rx.recv_timeout(CLOSE_WAIT) == Err(RecvTimeoutError::Timeout);
+                let lease_held = registry_removed
+                    && matches!(
+                        session.try_write_lease(&parse("HELD.bin")),
+                        Err(OverlayError::Busy { .. })
+                    );
+                let _ = control.release.send(());
+                let read_result = reader.join().ok();
+                let close_result = closer.join().ok();
+                (
+                    admitted,
+                    registry_removed,
+                    close_waited,
+                    lease_held,
+                    read_result,
+                    close_result,
+                )
             });
-            control
-                .reached
-                .recv_timeout(HOLD_BOUND)
-                .expect("the read must be admitted before it stalls");
-            let (started_tx, started_rx) = mpsc::channel();
-            let (done_tx, done_rx) = mpsc::channel();
-            let closer_hooks = &hooks;
-            let closer = scope.spawn(move || {
-                let handle = key.handle();
-                started_tx.send(()).expect("the closer reports its start");
-                let result = closer_hooks.close_handle(handle);
-                let _ = done_tx.send(());
-                result
-            });
-            started_rx
-                .recv_timeout(HOLD_BOUND)
-                .expect("the closer must start");
-            let close_waited = done_rx.recv_timeout(CLOSE_WAIT) == Err(RecvTimeoutError::Timeout);
-            let lease = session.try_write_lease(&parse("HELD.bin"));
-            assert!(
-                matches!(lease, Err(OverlayError::Busy { .. })),
-                "the admitted read holds the logical lease"
-            );
-            control
-                .release
-                .send(())
-                .expect("the stalled read must still be waiting");
-            (
-                close_waited,
-                reader.join().expect("the reader did not panic"),
-                closer.join().expect("the closer did not panic"),
-            )
-        });
+        assert!(admitted, "the read must be admitted before it stalls");
+        assert!(
+            registry_removed,
+            "CloseHandle must remove the registry entry before it waits for admitted I/O"
+        );
         assert!(close_waited, "CloseHandle must wait for admitted I/O");
-        assert_eq!(read_result, (1, 4, *b"held"));
-        assert_eq!(close_result, 1);
+        assert!(lease_held, "the admitted read holds the logical lease");
+        assert_eq!(read_result, Some((1, 4, *b"held")));
+        assert_eq!(close_result, Some(1));
         assert!(
             session.try_write_lease(&parse("held.bin")).is_ok(),
             "the close releases the logical lease"
