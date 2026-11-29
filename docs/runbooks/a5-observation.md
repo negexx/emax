@@ -4,14 +4,14 @@
 
 **Status** Implementation documentation for one local A5b observation. The real-title attempt is a separate operator action; this page does not authorize it.
 
-**Verification** partial: the filtered `test_title` suite is 21/22 at `4031acc`; the one failure is the pending inspect snapshot. The synthetic gate is not green until the owner reviews it. See [Verification](#verification).
+**Verification** active: the owner accepted the inspect v2 snapshot in `b3085c9`, and the filtered `test_title` suite is 22/22 at `bf39f82`. The earlier `4031acc` 21/22 result is retained as dated history. See [Verification](#verification).
 
 ## Prerequisites
 
 - One supplied x64 title EXE, already on disk and readable. This runbook does not acquire, extract, decrypt or copy a title; it consumes a file the operator already has. The EXE must sit directly under the title root: `--exe` takes a bare file name at the title root, and a nested EXE is not selectable.
 - A launch account with read-only access to the title directory, including create, write and delete denial, and the same for any copy used. The release binaries are built first in the operator account; the launch account only reads the workspace and `target\release`, and must not run `cargo` or write `target\`. Run the entire launch PowerShell session as that account, without elevation, and use the same identity for `inspect` and `run`; the checks below are only meaningful under the identity that runs the launcher. The account needs write access only to the evidence and scratch directories.
 - Two writable private directories under `%LOCALAPPDATA%`, outside the repository and the title directory: one for evidence and one for scratch. `%LOCALAPPDATA%` is per-user; if its ACLs allow other accounts, restrict both directories to the launch account before use. Do not use a share, a mapped drive, a repository subdirectory or a title subdirectory.
-- Windows 11 x64, Rust stable with the MSVC x64 toolchain, PowerShell 7+, `cargo-nextest` and `cargo-insta`, and a tree at `4031acc` or later with the A5b implementation. A pending snapshot must be owner-reviewed before the synthetic gate is green; do not start the real attempt on a gate with a pending snapshot.
+- Windows 11 x64, Rust stable with the MSVC x64 toolchain, PowerShell 7+, `cargo-nextest` and `cargo-insta`, and a tree at `bf39f82` or later with the A5b implementation and the accepted inspect v2 snapshot (`b3085c9`). Do not start the real attempt on a gate with a pending snapshot.
 - Evidence, logs and scratch stay local. No game data, raw report, path or import list enters the repository, an issue, a chat or a CI artifact.
 
 ## Select the EXE
@@ -313,7 +313,7 @@ cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)' --no-te
 
 A loader refusal is not a generated-title mode in this filtered suite. The inspect readiness stop rule above covers the static refusal path; the ordinary suite's bad-image tests cover the unconfirmed path.
 
-The filtered suite is 21/22 at `4031acc`: `inspect_test_title_matches_snapshot` fails on the pending v2 snapshot. See [Verification](#verification). A pending snapshot leaves the gate not green; leave `.snap.new` files for the owner's `cargo insta review` and never accept one. Run the gate on Windows with the default WARP adapter; the A5 loader path does not need the hardware adapter.
+The filtered suite is 22/22 at `bf39f82`, with the inspect v2 snapshot accepted in `b3085c9`. See [Verification](#verification). A pending snapshot would leave the gate not green; leave `.snap.new` files for the owner's `cargo insta review` and never accept one. Run the gate on Windows with the default WARP adapter; the A5 loader path does not need the hardware adapter.
 
 A manual rehearsal of the operator commands against the generated title is optional and uses the writable `target\` title for command shape only; it is exempt from the real title's read-only prerequisite. A bare run takes the fixture's default happy path and returns `0x45` without an unresolved import, so it records `D6 open, return observed`; it proves only the `inspect` → `run` → `summarize` shape and the off-tree paths. To select a mode manually, pass it after `--`, for example `run ... -- --emax-mode=trap-entry`; the fixture parses after the host's ` -- `. Use the filtered selection for the authoritative trap, timeout and TLS coverage.
 
@@ -335,18 +335,20 @@ The summary is constructed from fixed labels and numeric aggregates. Read it loc
 
 ## Verification
 
-Measured on 2026-11-28 at code HEAD `4031acc`. The branch head later contains the user's concurrent A3 commits, which are out of scope. The full-gate result is recorded here.
+Active result: measured on 2026-11-29 at code HEAD `bf39f82`. The owner-accepted inspect v2 snapshot is committed in `b3085c9`; the branch head later contains the user's concurrent A3 commits, which are out of scope for the A5 slice.
 
 | Gate | Result |
 |---|---|
 | `cargo check --workspace --all-targets` | pass |
-| `cargo nextest run --workspace` | 898/898 passed, 30 skipped; the first run had one environmental `g1_spine window_open_close_cycles_return_commit` system-commit flake, and both the isolated rerun and the full rerun passed |
+| `cargo nextest run --workspace` | 961/961 passed, 30 skipped |
 | `cargo test --doc --workspace` | pass |
 | `cargo clippy --workspace --all-targets -- -D warnings` | pass |
 | `cargo fmt --all -- --check` | pass |
 | `cargo xtask policy` | `0 finding(s)` |
 | `cargo xtask gen-test-title` | pass; wrote `target\test-titles\basic\basic.exe` |
-| filtered `test_title` | 21/22; only `inspect_test_title_matches_snapshot` fails on the pending `.snap.new` |
+| filtered `test_title` | 22/22 passed, 969 skipped |
+
+Dated history: the earlier measurement on 2026-11-28 at code HEAD `4031acc` was 898/898 workspace tests and 21/22 filtered, with the one failure being the then-pending inspect v2 snapshot. That snapshot was later accepted in `b3085c9`; the 22/22 result above supersedes the 21/22 history.
 
 The synthetic commands were:
 
@@ -355,7 +357,7 @@ cargo xtask gen-test-title
 cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)' --no-tests=fail
 ```
 
-The filtered result was exit `100`; `22 tests run: 21 passed, 1 failed, 906 skipped`. The failure is `emax-launcher::inspect_test_title inspect_test_title_matches_snapshot`; insta wrote `crates\emax-launcher\tests\snapshots\inspect_test_title__inspect_test_title_matches_snapshot.snap.new`. Manual rehearsals with the same dev-profile binaries: `-- --emax-mode=trap-entry` produced `outcome: "trapped"`, `first_trap.kind: "unresolved_import"`, `exit_code`/`child_exit_code` `0xE0A00002`, and `$d6 = True`; a bare run produced `outcome: "returned"` and exit `0x45`.
+Dated history at `4031acc`: the filtered result was exit `100`; `22 tests run: 21 passed, 1 failed, 906 skipped`, with `emax-launcher::inspect_test_title inspect_test_title_matches_snapshot` pending. That snapshot was accepted in `b3085c9`; the active result above is 22/22. Manual rehearsals with the same dev-profile binaries: `-- --emax-mode=trap-entry` produced `outcome: "trapped"`, `first_trap.kind: "unresolved_import"`, `exit_code`/`child_exit_code` `0xE0A00002`, and `$d6 = True`; a bare run produced `outcome: "returned"` and exit `0x45`.
 
 The committed Task 7 evidence records the stub-traffic measurement:
 
@@ -368,4 +370,4 @@ The difference between the two workloads is exactly 99,999 calls. The manifest r
 
 All synthetic results, including the manual rehearsals, use the test/dev-profile binaries; no release binary was run in this verification. The release binaries are built separately for the real attempt. Only the trap-mode fixtures satisfy D6; every negative fixture leaves D6 open.
 
-The `.snap.new` is pending owner review. It was not accepted. **The synthetic gate is not green** until the owner reviews and accepts it.
+The inspect v2 snapshot was reviewed and accepted by the owner in `b3085c9`; no `.snap.new` is outstanding for the active `bf39f82` result.
