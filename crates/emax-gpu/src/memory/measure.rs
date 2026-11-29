@@ -332,10 +332,16 @@ pub fn aligned_window(dev: &GpuDevice, window_bytes: u64) -> Result<Measurements
     let buffer = table
         .buffer(id)
         .ok_or(GpuError::Unsupported("the window has no buffer"))?;
-    if let Err(failure) = gpu_fill(dev, &buffer, WINDOW_COPY_BYTES) {
+    let mut failure = None;
+    buffer.with_resource(|resource| {
+        if let Err(err) = gpu_fill(dev, resource, WINDOW_COPY_BYTES) {
+            failure = Some(err);
+        }
+    });
+    if let Some(failure) = failure {
         if failure.gpu_busy {
             // The GPU may still be writing the window's first `WINDOW_COPY_BYTES`. The window
-            // allocation, the table that pins it, the buffer clone and the title-memory double
+            // allocation, the table that pins it, the buffer lease and the title-memory double
             // are leaked rather than released under the running copy.
             std::mem::forget((buffer, table, concrete, stride));
         }

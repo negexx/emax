@@ -38,9 +38,21 @@ fn parses_generated_test_title() {
         .expect("test title has TLS");
     assert!(!tls.callbacks.is_empty());
     assert_eq!(tls.template_raw_size, 16);
-    assert_eq!(tls.zero_fill, 0);
-    assert_eq!(tls.total_size(), Some(16));
+    assert_eq!(
+        tls.zero_fill, 32,
+        "the fixture's checked zero-filled tail after the template"
+    );
+    assert_eq!(
+        tls.total_size(),
+        Some(48),
+        "the per-thread block the carrier carries"
+    );
     assert_ne!(tls.index_va.get(), 0);
+    assert!(
+        tls.total_size()
+            .is_some_and(|size| size <= emax_pe::MAX_TLS_BLOCK_BYTES),
+        "the block stays inside the loader's 1 MiB cap"
+    );
 
     assert!(image.relocations().expect("relocations parse").dir64 > 0);
     image.delay_imports().expect("delay imports parse");

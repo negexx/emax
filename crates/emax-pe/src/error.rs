@@ -26,6 +26,10 @@ pub enum PeError {
     RvaOutOfBounds { rva: u32 },
     /// A table has more entries than the parser accepts.
     TooManyEntries { what: &'static str, limit: usize },
+    /// A parse would spend more aggregate work than its budget allows.
+    WorkBudgetExceeded { what: &'static str, limit: usize },
+    /// A bounded table's fallible allocation was refused.
+    Allocate { what: &'static str, bytes: usize },
     /// A structure is internally inconsistent.
     Malformed { what: &'static str, offset: usize },
 }
@@ -69,6 +73,12 @@ impl fmt::Display for PeError {
                 write!(f, "RVA {rva:#x} is not mapped by any section or header")
             }
             Self::TooManyEntries { what, limit } => write!(f, "more than {limit} {what}"),
+            Self::WorkBudgetExceeded { what, limit } => {
+                write!(f, "{what} exceeds the {limit} work budget")
+            }
+            Self::Allocate { what, bytes } => {
+                write!(f, "could not allocate {bytes} bytes for {what}")
+            }
             Self::Malformed { what, offset } => {
                 write!(f, "malformed {what} at offset {offset:#x}")
             }

@@ -1,25 +1,37 @@
-//! Command-line front end: `emax-launcher inspect <title-dir> [--out <path>]` and
-//! `emax-launcher run <title-dir> [--exe <file>] [--out <path>] [--relocate]`.
+//! Command-line front end: `emax-launcher inspect <title-dir> [--out <path>]`,
+//! `emax-launcher run <title-dir> [--exe <file>] [--out <path>] [--require-preferred] [--timeout <seconds>] [--relocate] [-- <title args...>]`
+//! and `emax-launcher summarize <run-report.json> [--out <path>]`.
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use emax_loader::BasePolicy;
+use serde::Serialize;
 
 use crate::inspect::{self, InspectError};
-use crate::run::{self, RunError};
+use crate::run::{self, DEFAULT_TIMEOUT, RunError, RunReport};
+use crate::summary::{self, SummaryError};
 
 const USAGE: &str = "usage: emax-launcher inspect <title-dir> [--out <path>]\n       \
-emax-launcher run <title-dir> [--exe <file>] [--out <path>] [--relocate]";
+emax-launcher run <title-dir> [--exe <file>] [--out <path>] [--require-preferred] [--timeout <seconds>] [--relocate] [-- <title args...>]\n       \
+emax-launcher summarize <run-report.json> [--out <path>]";
 const DEFAULT_INSPECT_OUT: &str = "report.json";
 const DEFAULT_RUN_OUT: &str = "run-report.json";
+const DEFAULT_SUMMARY_OUT: &str = "a5-summary.json";
+/// The cap on a persisted run report: the same 64 MiB the summarizer reads.
+pub const RUN_REPORT_LIMIT: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum CliError {
     Usage(String),
     Inspect(InspectError),
     Run(RunError),
+    Summarize(SummaryError),
     Write {
         path: PathBuf,
         source: std::io::Error,
@@ -31,16 +43,14 @@ pub enum CliError {
 impl CliError {
     /// The launcher's own process exit code for a failed command.
     ///
-    /// `2` is a usage error and `1` is a launcher-side failure (I/O, protocol, exit-code mismatch). A loader failure
-    /// is different: the host already ended with one of `emax_loader::ExitCode`'s reserved values, and the spec makes
-    /// the launcher pass that code through, so `RunError::LoaderFailed`'s code is the launcher's too. A run that
-    /// produced a report is not an error at all: its code is [`run`]'s `Ok` value.
+    /// `2` is a usage error and `1` is a launcher-side failure (I/O, spawn, descriptor). A run that produced a report
+    /// is not an error at all: its code is [`run`]'s `Ok` value, and every unconfirmed run is a report with code `1`.
     pub fn exit_code(&self) -> u32 {
         match self {
             Self::Usage(_) => 2,
-            Self::Run(RunError::LoaderFailed { code, .. }) => *code,
             Self::Inspect(_)
             | Self::Run(_)
+            | Self::Summarize(_)
             | Self::Write { .. }
             | Self::Stdout(_)
             | Self::Serialize(_) => 1,
@@ -54,6 +64,7 @@ impl fmt::Display for CliError {
             Self::Usage(message) => f.write_str(message),
             Self::Inspect(err) => write!(f, "{err}"),
             Self::Run(err) => write!(f, "{err}"),
+            Self::Summarize(err) => write!(f, "{err}"),
             Self::Write { path, source } => write!(f, "cannot write {}: {source}", path.display()),
             Self::Stdout(source) => write!(f, "cannot write output: {source}"),
             Self::Serialize(err) => write!(f, "cannot serialise report: {err}"),
@@ -67,6 +78,7 @@ impl std::error::Error for CliError {
             Self::Usage(_) => None,
             Self::Inspect(err) => Some(err),
             Self::Run(err) => Some(err),
+            Self::Summarize(err) => Some(err),
             Self::Write { source, .. } | Self::Stdout(source) => Some(source),
             Self::Serialize(err) => Some(err),
         }
@@ -75,9 +87,21 @@ impl std::error::Error for CliError {
 
 /// Runs the launcher's command line and returns the code the process must end with.
 ///
-/// `inspect` and `help` return `0`; a run returns the report's own `exit_code`, so a title's `0x46` or a trap's
-/// `0xE0A0_0002` is the launcher's code too. Errors carry theirs through [`CliError::exit_code`].
+/// `inspect` and `help` return `0`; a run returns the report's own `exit_code`, so a title's `0x46`, a trap's
+/// `0xE0A0_0002`, a parent timeout's `0xE0A0_0004` or an unconfirmed run's `1` is the launcher's code too. Errors
+/// carry theirs through [`CliError::exit_code`].
 pub fn run<W: Write>(args: &[OsString], stdout: &mut W) -> Result<u32, CliError> {
+    let mut stderr = std::io::stderr();
+    run_with(args, stdout, &mut stderr)
+}
+
+/// [`run`] with both output streams injected, so the host diagnostic a run repeats can be asserted without touching
+/// the test process's stderr.
+pub fn run_with<W: Write, E: Write>(
+    args: &[OsString],
+    stdout: &mut W,
+    stderr: &mut E,
+) -> Result<u32, CliError> {
     match parse_args(args)? {
         Command::Help => {
             writeln!(stdout, "{USAGE}").map_err(CliError::Stdout)?;
@@ -90,8 +114,165 @@ pub fn run<W: Write>(args: &[OsString], stdout: &mut W) -> Result<u32, CliError>
             title_dir,
             exe,
             out,
-            relocate,
-        }) => run_title(&title_dir, exe.as_deref(), &out, relocate, stdout),
+            base_policy,
+            timeout,
+            title_args,
+        }) => run_title(
+            &title_dir,
+            exe.as_deref(),
+            &out,
+            run::RunOptions {
+                base_policy,
+                timeout,
+                title_args: &title_args,
+            },
+            stdout,
+            stderr,
+        ),
+        Command::Summarize(SummarizeArgs { input, out }) => {
+            summarize_report(&input, out.as_deref(), stdout).map(|()| 0)
+        }
+    }
+}
+
+/// Reads one persisted run report and writes its bounded, sanitized summary.
+fn summarize_report<W: Write>(
+    input: &Path,
+    out: Option<&Path>,
+    stdout: &mut W,
+) -> Result<(), CliError> {
+    let out = out.map_or_else(|| default_summary_out(input), Path::to_path_buf);
+    // The alias check runs before the report is read or anything is written, so a summary can never replace the
+    // evidence it summarizes.
+    check_summary_alias(input, &out)?;
+    let file =
+        fs::File::open(input).map_err(|source| CliError::Summarize(SummaryError::Read(source)))?;
+    let summary = summary::summarize(file).map_err(CliError::Summarize)?;
+    summary::write_summary(&out, &summary).map_err(CliError::Summarize)?;
+    writeln!(stdout, "{}", summary.line()).map_err(CliError::Stdout)?;
+    Ok(())
+}
+
+/// The default summary path: `a5-summary.json` beside the input report, never in the working directory.
+fn default_summary_out(input: &Path) -> PathBuf {
+    let parent = match input.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    parent.join(DEFAULT_SUMMARY_OUT)
+}
+
+/// Refuses an output path that is the input report. Both sides are canonicalised — symlinks and `..` resolved — and
+/// the comparison is case-insensitive on Windows, where the file system is. When the output already exists its file
+/// identity is compared too: an NTFS hard link has its own canonical path but names the input's very file, so the
+/// path check alone would let the write truncate the report it is meant to summarise.
+fn check_summary_alias(input: &Path, out: &Path) -> Result<(), CliError> {
+    let input_path = fs::canonicalize(input)
+        .map_err(|source| CliError::Summarize(SummaryError::Read(source)))?;
+    let out_path = canonical_allow_missing(out).map_err(|source| {
+        CliError::Summarize(SummaryError::Output {
+            path: out.to_path_buf(),
+            source,
+        })
+    })?;
+    if same_path(&input_path, &out_path) {
+        return Err(summary_alias_error(out));
+    }
+    #[cfg(windows)]
+    {
+        let input_identity = file_identity(input)
+            .map_err(|source| CliError::Summarize(SummaryError::Read(source)))?;
+        match file_identity(&out_path) {
+            Ok(out_identity) if out_identity == input_identity => {
+                return Err(summary_alias_error(out));
+            }
+            // A destination that does not exist yet cannot alias the input.
+            Ok(_) => {}
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(CliError::Summarize(SummaryError::Output {
+                    path: out.to_path_buf(),
+                    source,
+                }));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn summary_alias_error(out: &Path) -> CliError {
+    CliError::Usage(format!(
+        "refusing to overwrite the input report: {}",
+        out.display()
+    ))
+}
+
+/// The identity Windows gives one file: the volume serial and the 64-bit file index. Two names for the same file —
+/// a hard link, or a second path to it — share both even when their canonical paths differ.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    volume_serial: u32,
+    file_index: u64,
+}
+
+/// The identity of the file `path` currently names, read from an opened handle rather than the path's spelling.
+#[cfg(windows)]
+fn file_identity(path: &Path) -> std::io::Result<FileIdentity> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    let file = fs::File::open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle stays open for as long as `file` lives, and `info` is a live writable structure of the
+    // exact type GetFileInformationByHandle writes.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(|error| std::io::Error::from_raw_os_error(win32_code(&error)))?;
+    Ok(FileIdentity {
+        volume_serial: info.dwVolumeSerialNumber,
+        file_index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    })
+}
+
+/// The Win32 error inside a `windows` error, which wraps Win32 codes as `HRESULT_FROM_WIN32`.
+#[cfg(windows)]
+fn win32_code(error: &windows::core::Error) -> i32 {
+    let hresult = error.code().0 as u32;
+    if hresult & 0xFFFF_0000 == 0x8007_0000 {
+        (hresult & 0xFFFF) as i32
+    } else {
+        hresult as i32
+    }
+}
+
+/// `path` canonicalised even when it does not exist yet: the parent is resolved and the missing final name appended.
+fn canonical_allow_missing(path: &Path) -> std::io::Result<PathBuf> {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return Ok(canonical);
+    }
+    let absolute = std::path::absolute(path)?;
+    let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) else {
+        return Ok(absolute);
+    };
+    Ok(fs::canonicalize(parent)?.join(name))
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        false
     }
 }
 
@@ -111,12 +292,13 @@ fn inspect_title<W: Write>(title_dir: &Path, out: &Path, stdout: &mut W) -> Resu
     Ok(())
 }
 
-fn run_title<W: Write>(
+fn run_title<W: Write, E: Write>(
     title_dir: &Path,
     exe: Option<&str>,
     out: &Path,
-    relocate: bool,
+    options: run::RunOptions<'_>,
     stdout: &mut W,
+    stderr: &mut E,
 ) -> Result<u32, CliError> {
     if !title_dir.is_dir() {
         return Err(CliError::Usage(format!(
@@ -127,39 +309,67 @@ fn run_title<W: Write>(
     check_out(title_dir, out)?;
     let scratch = scratch_dir();
     let host = host_path()?;
-    let report =
-        run::run_title(title_dir, exe, &host, &scratch, relocate).map_err(CliError::Run)?;
-    finish_run(report, out, stdout)
+    let report = run::run_title(title_dir, exe, &host, &scratch, options).map_err(CliError::Run)?;
+    finish_run(report, out, stdout, stderr)
 }
 
-/// Writes `report` and its summary, then returns the code the launcher ends with: the run's own.
+/// Writes `report` and its summary, then returns the code the launcher ends with: the run's own, unless the complete
+/// encoding would cross the report budget, which is a launcher-side failure.
 ///
 /// A produced report is not an error: whatever the title returned (or the host's reserved code when the title
 /// trapped) is the launcher's process exit code, so a caller can read the run's result from the exit status alone.
-fn finish_run<W: Write>(
-    report: run::RunReport,
+/// When the budget overruns, the summary describes the small report that was actually written and this returns `1`.
+fn finish_run<W: Write, E: Write>(
+    report: RunReport,
     out: &Path,
     stdout: &mut W,
+    stderr: &mut E,
 ) -> Result<u32, CliError> {
-    write_json(out, &report)?;
-    writeln!(
-        stdout,
-        "{}: exit {:#04x}, {} imports, {} stub imports called, {} traps",
-        report.title_exe,
-        report.exit_code,
-        report.imports.len(),
-        report.stub_calls.len(),
-        report.traps.len()
-    )
-    .map_err(CliError::Stdout)?;
+    finish_run_with_budget(report, out, stdout, stderr, RUN_REPORT_LIMIT)
+}
+
+/// [`finish_run`] with the report budget injected, so the overrun summary is testable without a 64 MiB report.
+fn finish_run_with_budget<W: Write, E: Write>(
+    report: RunReport,
+    out: &Path,
+    stdout: &mut W,
+    stderr: &mut E,
+    budget: u64,
+) -> Result<u32, CliError> {
+    let persisted = write_run_report_with_budget(out, &report, budget)?;
+    if let Some(limit) = persisted.over_budget {
+        writeln!(
+            stdout,
+            "{}: {} exit {:#04x}, report over its {limit} byte budget; wrote the incomplete report",
+            report.title_exe, report.outcome, persisted.code,
+        )
+        .map_err(CliError::Stdout)?;
+    } else {
+        writeln!(
+            stdout,
+            "{}: {} exit {:#04x}, {} imports, {} stub imports called, {} traps",
+            report.title_exe,
+            report.outcome,
+            persisted.code,
+            report.imports.len(),
+            report.stub_calls.len(),
+            report.traps.len()
+        )
+        .map_err(CliError::Stdout)?;
+    }
     for trap in &report.traps {
         writeln!(stdout, "trap: {trap}").map_err(CliError::Stdout)?;
     }
-    Ok(report.exit_code)
+    // The host's one-line diagnostic is repeated on the launcher's stderr, including for a run that was not
+    // confirmed; the report keeps the same bounded line.
+    if let Some(message) = &report.host_diagnostic {
+        writeln!(stderr, "{message}").map_err(CliError::Stdout)?;
+    }
+    Ok(persisted.code)
 }
 
 /// Writes `value` as pretty JSON with a trailing newline, so the file ends where a reader expects.
-fn write_json<T: serde::Serialize>(out: &Path, value: &T) -> Result<(), CliError> {
+pub(crate) fn write_json<T: serde::Serialize>(out: &Path, value: &T) -> Result<(), CliError> {
     let mut json = serde_json::to_string_pretty(value).map_err(CliError::Serialize)?;
     json.push('\n');
     fs::write(out, json).map_err(|source| CliError::Write {
@@ -168,17 +378,253 @@ fn write_json<T: serde::Serialize>(out: &Path, value: &T) -> Result<(), CliError
     })
 }
 
-/// The scratch directory one run owns: `<system temp>/emax-run/<launcher pid>/`.
+/// Writes `value` as pretty JSON with a trailing newline, publishing it through a temporary file in `out`'s parent
+/// directory that is renamed over `out` once it is complete.
+///
+/// The destination is never opened for writing, so an output that still aliases the input — a link a check missed,
+/// or one created after it — cannot truncate the input in place: replacing the destination's name installs the new
+/// file under that name and leaves every other name of the original file untouched.
+pub(crate) fn write_json_replacing<T: serde::Serialize + ?Sized>(
+    out: &Path,
+    value: &T,
+) -> Result<(), CliError> {
+    let mut json = serde_json::to_string_pretty(value).map_err(CliError::Serialize)?;
+    json.push('\n');
+    write_replacing(out, json.as_bytes()).map_err(|source| CliError::Write {
+        path: out.to_path_buf(),
+        source,
+    })
+}
+
+fn write_replacing(out: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let (temp_path, mut file) = create_temp_beside(out)?;
+    let temp = TempOutput(temp_path);
+    file.write_all(bytes)?;
+    file.flush()?;
+    drop(file);
+    fs::rename(&temp.0, out)
+}
+
+/// Removes the temporary path when the write that created it does not reach its rename. A successful rename leaves
+/// nothing at the temporary path, so the removal after it is a harmless no-op.
+struct TempOutput(PathBuf);
+
+impl Drop for TempOutput {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Creates a fresh, empty temporary file in `out`'s parent directory, so the replacing rename stays on one volume.
+fn create_temp_beside(out: &Path) -> std::io::Result<(PathBuf, fs::File)> {
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = match out.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    for _ in 0..64 {
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(
+            ".emax-summary-{}-{nonce}-{counter}.tmp",
+            std::process::id()
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "cannot create a unique temporary file",
+    ))
+}
+
+/// The code the launcher returns and whether the persisted report is the small budget fallback.
+struct Persisted {
+    code: u32,
+    /// The cap the complete encoding crossed, when it did.
+    over_budget: Option<u64>,
+}
+
+/// Persists a run report under [`RUN_REPORT_LIMIT`]. A complete encoding that would cross the cap is replaced by a
+/// small explicit incomplete report that keeps the outcome and the budget reason.
+///
+/// The code and the budget outcome are returned together so the summary never reports a different status from the
+/// file that was written.
+fn write_run_report_with_budget(
+    out: &Path,
+    report: &RunReport,
+    budget: u64,
+) -> Result<Persisted, CliError> {
+    match write_bounded(out, report, budget) {
+        Ok(()) => Ok(Persisted {
+            code: report.exit_code,
+            over_budget: None,
+        }),
+        Err(BoundedWrite::OverBudget) => {
+            let small = IncompleteReport::new(report, budget);
+            write_bounded(out, &small, budget)
+                .map_err(|failure| failure.into_error(out.to_path_buf()))?;
+            Ok(Persisted {
+                code: 1,
+                over_budget: Some(budget),
+            })
+        }
+        Err(failure) => Err(failure.into_error(out.to_path_buf())),
+    }
+}
+
+/// The small report written when the complete one does not fit the budget. It keeps the fields a reader needs to know
+/// what happened and deliberately omits the import rows that caused the overrun.
+#[derive(Serialize)]
+struct IncompleteReport<'a> {
+    schema_version: u32,
+    title_exe: &'a str,
+    outcome: &'a str,
+    refusal: &'a Option<String>,
+    damage: &'a Option<String>,
+    exit_code: u32,
+    child_exit_code: Option<u32>,
+    timed_out: bool,
+    exception_like_exit: bool,
+    protocol_complete: bool,
+    host_diagnostic: &'a Option<String>,
+    incomplete: IncompleteMarker,
+}
+
+#[derive(Serialize)]
+struct IncompleteMarker {
+    reason: &'static str,
+    limit: Option<u64>,
+}
+
+impl<'a> IncompleteReport<'a> {
+    fn new(report: &'a RunReport, budget: u64) -> Self {
+        Self {
+            schema_version: crate::protocol::RUN_REPORT_SCHEMA_VERSION,
+            title_exe: &report.title_exe,
+            outcome: &report.outcome,
+            refusal: &report.refusal,
+            damage: &report.damage,
+            exit_code: 1,
+            child_exit_code: report.child_exit_code,
+            timed_out: report.timed_out,
+            exception_like_exit: report.exception_like_exit,
+            protocol_complete: report.protocol_complete,
+            host_diagnostic: &report.host_diagnostic,
+            incomplete: IncompleteMarker {
+                reason: "report_budget",
+                limit: Some(budget),
+            },
+        }
+    }
+}
+
+/// The two ways one bounded write can fail.
+enum BoundedWrite {
+    OverBudget,
+    Io(std::io::Error),
+}
+
+impl BoundedWrite {
+    fn into_error(self, path: PathBuf) -> CliError {
+        match self {
+            Self::OverBudget => CliError::Write {
+                path,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::FileTooLarge,
+                    "the report is over its budget",
+                ),
+            },
+            Self::Io(source) => CliError::Write { path, source },
+        }
+    }
+}
+
+/// Serialises `value` as pretty JSON with a trailing newline, refusing to write more than `budget` bytes.
+fn write_bounded<T: serde::Serialize + ?Sized>(
+    out: &Path,
+    value: &T,
+    budget: u64,
+) -> Result<(), BoundedWrite> {
+    let file = fs::File::create(out).map_err(BoundedWrite::Io)?;
+    let mut writer = BudgetWriter {
+        file,
+        written: 0,
+        budget,
+    };
+    match serde_json::to_writer_pretty(&mut writer, value) {
+        Ok(()) => {}
+        Err(error) if error.io_error_kind() == Some(std::io::ErrorKind::FileTooLarge) => {
+            return Err(BoundedWrite::OverBudget);
+        }
+        Err(error) => {
+            return Err(BoundedWrite::Io(std::io::Error::other(error)));
+        }
+    }
+    writer
+        .write_all(b"\n")
+        .and_then(|()| writer.flush())
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::FileTooLarge {
+                BoundedWrite::OverBudget
+            } else {
+                BoundedWrite::Io(error)
+            }
+        })
+}
+
+/// A file writer that fails with `FileTooLarge` at the budget, before it writes the byte that would cross it.
+struct BudgetWriter {
+    file: fs::File,
+    written: u64,
+    budget: u64,
+}
+
+impl Write for BudgetWriter {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        if self.written.saturating_add(buffer.len() as u64) > self.budget {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                "the report is over its budget",
+            ));
+        }
+        self.file.write_all(buffer)?;
+        self.written = self.written.saturating_add(buffer.len() as u64);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// The scratch directory one run owns: `<system temp>/emax-run/<launcher pid>-<nonce>-<counter>/`.
 ///
 /// Never relative to the working directory: the launcher may be started from inside the title folder, whose tree must
 /// stay byte-identical, and a relative scratch would put the host's TLS carrier there. `run::run_title` also refuses
 /// any scratch that resolves inside the title folder, so a `TEMP` pointing there fails the run instead of writing.
-/// Per process, because the host writes its TLS carrier under a fixed name into it: two runs sharing one directory
-/// could load each other's carrier.
+///
+/// The nonce is this invocation's start time in nanoseconds and the counter is process-local, so two invocations in
+/// one process or with a reused pid never share a directory. A pid alone is not unique over time: a stale directory
+/// from a crashed launcher whose pid was reused would hold an `emax-boot.json` the next run refuses to replace.
 fn scratch_dir() -> PathBuf {
+    static RUN_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let counter = RUN_COUNTER.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir()
         .join("emax-run")
-        .join(std::process::id().to_string())
+        .join(format!("{}-{nonce}-{counter}", std::process::id()))
 }
 
 /// `emax-host.exe`, beside this executable.
@@ -197,6 +643,7 @@ enum Command {
     Help,
     Inspect(InspectArgs),
     Run(RunArgs),
+    Summarize(SummarizeArgs),
 }
 
 #[derive(Debug)]
@@ -210,7 +657,15 @@ struct RunArgs {
     title_dir: PathBuf,
     exe: Option<String>,
     out: PathBuf,
-    relocate: bool,
+    base_policy: BasePolicy,
+    timeout: Duration,
+    title_args: Vec<OsString>,
+}
+
+#[derive(Debug)]
+struct SummarizeArgs {
+    input: PathBuf,
+    out: Option<PathBuf>,
 }
 
 fn parse_args(args: &[OsString]) -> Result<Command, CliError> {
@@ -222,6 +677,7 @@ fn parse_args(args: &[OsString]) -> Result<Command, CliError> {
     match first {
         Some(command) if command == OsStr::new("inspect") => parse_inspect(&args[1..]),
         Some(command) if command == OsStr::new("run") => parse_run(&args[1..]),
+        Some(command) if command == OsStr::new("summarize") => parse_summarize(&args[1..]),
         _ => Err(usage()),
     }
 }
@@ -267,7 +723,87 @@ fn parse_run(args: &[OsString]) -> Result<Command, CliError> {
     let mut title_dir = None;
     let mut exe = None;
     let mut out = None;
+    let mut require_preferred = false;
     let mut relocate = false;
+    let mut timeout = DEFAULT_TIMEOUT;
+    let mut title_args: Vec<OsString> = Vec::new();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if arg == "--" {
+            // Everything after `--` belongs to the title's own command line, never to the launcher.
+            title_args.extend(rest.by_ref().cloned());
+            break;
+        }
+        if arg == "-h" || arg == "--help" {
+            return Ok(Command::Help);
+        }
+        if arg == "--exe" {
+            let value = rest.next().ok_or_else(usage)?;
+            let name = value.to_str().ok_or_else(usage)?;
+            if exe.replace(name.to_owned()).is_some() {
+                return Err(usage());
+            }
+            continue;
+        }
+        if arg == "--out" {
+            let value = rest.next().ok_or_else(usage)?;
+            if out.replace(PathBuf::from(value)).is_some() {
+                return Err(usage());
+            }
+            continue;
+        }
+        if arg == "--require-preferred" {
+            require_preferred = true;
+            continue;
+        }
+        if arg == "--relocate" {
+            relocate = true;
+            continue;
+        }
+        if arg == "--timeout" {
+            let value = rest.next().ok_or_else(usage)?;
+            let seconds: u64 = value
+                .to_str()
+                .and_then(|value| value.parse().ok())
+                .ok_or_else(usage)?;
+            let millis = seconds.checked_mul(1000).ok_or_else(usage)?;
+            if seconds == 0 || u32::try_from(millis).is_err() {
+                return Err(usage());
+            }
+            timeout = Duration::from_secs(seconds);
+            continue;
+        }
+        if arg.to_string_lossy().starts_with('-') {
+            return Err(usage());
+        }
+        if title_dir.replace(PathBuf::from(arg)).is_some() {
+            return Err(usage());
+        }
+    }
+    if require_preferred && relocate {
+        return Err(usage());
+    }
+    let base_policy = if require_preferred {
+        BasePolicy::RequirePreferred
+    } else if relocate {
+        BasePolicy::ForceRelocate
+    } else {
+        BasePolicy::AllowRelocate
+    };
+    Ok(Command::Run(RunArgs {
+        title_dir: title_dir.ok_or_else(usage)?,
+        exe,
+        out: out.unwrap_or_else(|| PathBuf::from(DEFAULT_RUN_OUT)),
+        base_policy,
+        timeout,
+        title_args,
+    }))
+}
+
+fn parse_summarize(args: &[OsString]) -> Result<Command, CliError> {
+    let usage = || CliError::Usage(USAGE.to_string());
+    let mut input = None;
+    let mut out = None;
     let mut positional_only = false;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
@@ -279,14 +815,6 @@ fn parse_run(args: &[OsString]) -> Result<Command, CliError> {
             if arg == "-h" || arg == "--help" {
                 return Ok(Command::Help);
             }
-            if arg == "--exe" {
-                let value = rest.next().ok_or_else(usage)?;
-                let name = value.to_str().ok_or_else(usage)?;
-                if exe.replace(name.to_owned()).is_some() {
-                    return Err(usage());
-                }
-                continue;
-            }
             if arg == "--out" {
                 let value = rest.next().ok_or_else(usage)?;
                 if out.replace(PathBuf::from(value)).is_some() {
@@ -294,23 +822,17 @@ fn parse_run(args: &[OsString]) -> Result<Command, CliError> {
                 }
                 continue;
             }
-            if arg == "--relocate" {
-                relocate = true;
-                continue;
-            }
             if arg.to_string_lossy().starts_with('-') {
                 return Err(usage());
             }
         }
-        if title_dir.replace(PathBuf::from(arg)).is_some() {
+        if input.replace(PathBuf::from(arg)).is_some() {
             return Err(usage());
         }
     }
-    Ok(Command::Run(RunArgs {
-        title_dir: title_dir.ok_or_else(usage)?,
-        exe,
-        out: out.unwrap_or_else(|| PathBuf::from(DEFAULT_RUN_OUT)),
-        relocate,
+    Ok(Command::Summarize(SummarizeArgs {
+        input: input.ok_or_else(usage)?,
+        out,
     }))
 }
 
@@ -544,7 +1066,7 @@ mod tests {
         assert_eq!(args.title_dir, PathBuf::from("some/title"));
         assert_eq!(args.exe.as_deref(), Some("game.exe"));
         assert_eq!(args.out, PathBuf::from("r.json"));
-        assert!(args.relocate);
+        assert_eq!(args.base_policy, BasePolicy::ForceRelocate);
     }
 
     #[test]
@@ -555,7 +1077,60 @@ mod tests {
 
         assert_eq!(args.exe, None);
         assert_eq!(args.out, PathBuf::from(DEFAULT_RUN_OUT));
-        assert!(!args.relocate);
+        assert_eq!(args.base_policy, BasePolicy::AllowRelocate);
+        assert_eq!(args.timeout, DEFAULT_TIMEOUT);
+        assert!(args.title_args.is_empty());
+    }
+
+    #[test]
+    fn run_parses_the_preferred_mode_timeout_and_title_arguments() {
+        let Command::Run(args) = parse(&[
+            "run",
+            "some/title",
+            "--require-preferred",
+            "--timeout",
+            "7",
+            "--",
+            "",
+            "a b",
+            "--not-a-launcher-switch",
+        ])
+        .expect("the run command parses") else {
+            panic!("expected a run command");
+        };
+
+        assert_eq!(args.base_policy, BasePolicy::RequirePreferred);
+        assert_eq!(args.timeout, Duration::from_secs(7));
+        assert_eq!(
+            args.title_args,
+            vec![
+                OsString::from(""),
+                OsString::from("a b"),
+                OsString::from("--not-a-launcher-switch"),
+            ]
+        );
+    }
+
+    #[test]
+    fn conflicting_relocation_modes_and_bad_timeouts_are_usage_errors() {
+        for args in [
+            vec!["run", "some/title", "--require-preferred", "--relocate"],
+            vec!["run", "some/title", "--timeout", "0"],
+            vec!["run", "some/title", "--timeout", "-1"],
+            vec!["run", "some/title", "--timeout", "nope"],
+            vec!["run", "some/title", "--timeout", "4294968"],
+            vec!["run", "some/title", "--timeout"],
+        ] {
+            let error = parse(&args).expect_err("a bad run command is a usage error");
+            assert!(matches!(error, CliError::Usage(_)), "{args:?}");
+            assert_eq!(error.exit_code(), 2, "{args:?}");
+        }
+
+        // The largest timeout whose millisecond form still fits the wait API is accepted.
+        assert!(
+            parse(&["run", "some/title", "--timeout", "4294967"]).is_ok(),
+            "u32::MAX milliseconds is a legal timeout"
+        );
     }
 
     #[test]
@@ -574,8 +1149,9 @@ mod tests {
     }
 
     #[test]
-    fn the_scratch_directory_is_absolute_and_this_process_own() {
+    fn the_scratch_directory_is_absolute_and_unique_per_run() {
         let scratch = scratch_dir();
+        let other = scratch_dir();
 
         assert!(scratch.is_absolute(), "{scratch:?}");
         assert!(
@@ -586,10 +1162,25 @@ mod tests {
             scratch.parent().and_then(Path::file_name),
             Some(OsStr::new("emax-run"))
         );
-        assert_eq!(
-            scratch.file_name(),
-            Some(OsStr::new(&std::process::id().to_string()))
+        let name = scratch
+            .file_name()
+            .and_then(OsStr::to_str)
+            .expect("the scratch name is text");
+        assert!(
+            name.starts_with(&format!("{}-", std::process::id())),
+            "{name} does not start with this process's id"
         );
+        assert_ne!(
+            scratch, other,
+            "two invocations must not share a descriptor and carrier directory"
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..100 {
+            assert!(
+                seen.insert(scratch_dir()),
+                "a hundred invocations must not repeat a directory"
+            );
+        }
     }
 
     #[test]
@@ -640,16 +1231,21 @@ mod tests {
             "\"result\": ",
             "\"path\": ",
             "\"machine\": ",
+            "\"characteristics\": ",
+            "\"dll_characteristics\": ",
             "\"image_base\": ",
             "\"entry_rva\": ",
             "\"subsystem\": ",
+            "\"layout\": ",
             "\"sections\": ",
             "\"imports\": ",
             "\"delay_imports\": ",
             "\"exports\": ",
             "\"tls\": ",
             "\"relocations\": ",
-            "\"exception_functions\": ",
+            "\"exception_table\": ",
+            "\"load_config\": ",
+            "\"loader_readiness\": ",
         ];
         let positions: Vec<usize> = image_keys.iter().map(|key| at(key)).collect();
         assert!(
@@ -677,28 +1273,36 @@ mod tests {
     }
 
     #[test]
+    fn summarize_help_and_usage_name_the_summarize_command() {
+        assert!(
+            USAGE.contains("emax-launcher summarize <run-report.json> [--out <path>]"),
+            "{USAGE}"
+        );
+        let owned = [OsString::from("summarize"), OsString::from("--help")];
+        let mut stdout = Vec::new();
+
+        let code = run(&owned, &mut stdout).expect("summarize help succeeds");
+
+        assert_eq!(code, 0);
+        assert!(String::from_utf8_lossy(&stdout).starts_with("usage: emax-launcher inspect"));
+    }
+
+    #[test]
     fn run_usage_error_names_the_run_command() {
         assert!(USAGE.contains("emax-launcher run <title-dir>"), "{USAGE}");
         assert!(USAGE.contains("--exe <file>"), "{USAGE}");
         assert!(USAGE.contains("--relocate"), "{USAGE}");
+        assert!(USAGE.contains("--require-preferred"), "{USAGE}");
+        assert!(USAGE.contains("--timeout <seconds>"), "{USAGE}");
+        assert!(USAGE.contains("[-- <title args...>]"), "{USAGE}");
     }
 
     #[test]
-    fn exit_codes_pass_a_loader_failure_through_and_keep_launcher_failures_at_one() {
-        let loader = CliError::Run(RunError::LoaderFailed {
-            code: 0xE0A0_0002,
-            message: "emax-host: the title called an unresolved import".to_owned(),
-        });
-        assert_eq!(
-            loader.exit_code(),
-            emax_loader::ExitCode::UnresolvedImport as u32,
-            "the launcher ends with the host's own reserved code"
-        );
-
+    fn launcher_failures_exit_one_and_usage_errors_exit_two() {
         for launcher in [
-            CliError::Run(RunError::Protocol {
-                line: "not an event".to_owned(),
-            }),
+            CliError::Run(RunError::Boot(crate::boot::BootError::Invalid {
+                what: "x",
+            })),
             CliError::Run(RunError::Io {
                 path: PathBuf::from("emax-host.exe"),
                 source: std::io::Error::other("not found"),
@@ -721,18 +1325,11 @@ mod tests {
         for code in [0x46, 0xE0A0_0002] {
             let out = dir.path().join(format!("run-report-{code:08x}.json"));
             let mut stdout = Vec::new();
-            let report = run::RunReport {
-                title_exe: "basic.exe".to_owned(),
-                preferred_base: 0x1_4000_0000,
-                actual_base: 0x1_4000_0000,
-                relocated: false,
-                exit_code: code,
-                imports: Vec::new(),
-                stub_calls: BTreeMap::new(),
-                traps: Vec::new(),
-            };
+            let mut stderr = Vec::new();
+            let mut report = sample_report();
+            report.exit_code = code;
 
-            let returned = finish_run(report, &out, &mut stdout)
+            let returned = finish_run(report, &out, &mut stdout, &mut stderr)
                 .expect("the report is written and its code returned");
 
             assert_eq!(returned, code, "the launcher returns the report's own code");
@@ -740,5 +1337,145 @@ mod tests {
             let summary = String::from_utf8(stdout).expect("the summary is UTF-8");
             assert!(summary.contains(&format!("exit {code:#04x}")), "{summary}");
         }
+    }
+
+    /// A confirmed-return report for the persistence tests.
+    fn sample_report() -> run::RunReport {
+        run::RunReport {
+            schema_version: run::RUN_REPORT_SCHEMA_VERSION,
+            title_exe: "basic.exe".to_owned(),
+            outcome: "returned".to_owned(),
+            refusal: None,
+            damage: None,
+            exit_code: 0x45,
+            child_exit_code: Some(0x45),
+            timed_out: false,
+            exception_like_exit: false,
+            protocol_complete: true,
+            protocol_fault: None,
+            host_diagnostic: None,
+            startup_frames: 3,
+            wire_bytes: 100,
+            retained_bytes: 10,
+            mapped: true,
+            preferred_base: 0x1_4000_0000,
+            actual_base: 0x1_4000_0000,
+            relocated: false,
+            import_count: Some(0),
+            imports: Vec::new(),
+            stub_total: 0,
+            stub_calls: BTreeMap::new(),
+            saturation_possible: false,
+            first_trap: None,
+            traps: Vec::new(),
+            incomplete: None,
+        }
+    }
+
+    #[test]
+    fn oversized_persisted_report_is_explicitly_incomplete() {
+        let dir = ScratchDir::new("oversized-report");
+        let out = dir.path().join("run-report.json");
+        let mut report = sample_report();
+        report.imports = (0..1024)
+            .map(|index| run::ImportRow {
+                id: index,
+                dll: "d".repeat(256),
+                import: "i".repeat(256),
+                rule: "stub".to_owned(),
+                calls: 1,
+            })
+            .collect();
+
+        let persisted = write_run_report_with_budget(&out, &report, 4096)
+            .expect("an over-budget report is replaced by a small one");
+
+        assert_eq!(
+            persisted.code, 1,
+            "a launcher-side budget failure is its own status"
+        );
+        assert_eq!(persisted.over_budget, Some(4096));
+        let raw = std::fs::read_to_string(&out).expect("the incomplete report is written");
+        assert!(raw.len() <= 4096, "{} bytes is over the budget", raw.len());
+        let value: serde_json::Value =
+            serde_json::from_str(&raw).expect("the incomplete report is JSON");
+        assert_eq!(value["incomplete"]["reason"], "report_budget");
+        assert_eq!(value["outcome"], "returned");
+        assert_eq!(value["exit_code"], 1);
+        assert_eq!(value["schema_version"], 2);
+        assert!(
+            value.get("imports").is_none(),
+            "the incomplete report does not carry the over-budget rows"
+        );
+
+        // A report inside the budget is written whole and keeps the run's own status.
+        let small_out = dir.path().join("small.json");
+        let persisted = write_run_report_with_budget(&small_out, &sample_report(), 64 * 1024)
+            .expect("a small report is written");
+        assert_eq!(persisted.code, 0x45);
+        assert_eq!(persisted.over_budget, None);
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&small_out).expect("read the report"))
+                .expect("the small report is JSON");
+        assert_eq!(value["outcome"], "returned");
+        assert!(value.get("incomplete").is_none() || value["incomplete"].is_null());
+    }
+
+    #[test]
+    fn the_overrun_summary_reports_the_persisted_code_and_budget() {
+        let dir = ScratchDir::new("overrun-summary");
+        let out = dir.path().join("run-report.json");
+        let mut report = sample_report();
+        report.imports = (0..1024)
+            .map(|index| run::ImportRow {
+                id: index,
+                dll: "d".repeat(256),
+                import: "i".repeat(256),
+                rule: "stub".to_owned(),
+                calls: 1,
+            })
+            .collect();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let returned = finish_run_with_budget(report, &out, &mut stdout, &mut stderr, 4096)
+            .expect("the small report is written");
+
+        assert_eq!(returned, 1, "the summary and the file agree on the status");
+        let summary = String::from_utf8(stdout).expect("the summary is UTF-8");
+        assert!(summary.contains("exit 0x01"), "{summary}");
+        assert!(summary.contains("4096 byte budget"), "{summary}");
+        assert!(summary.contains("wrote the incomplete report"), "{summary}");
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out).expect("read the report"))
+                .expect("the small report is JSON");
+        assert_eq!(value["exit_code"], 1);
+        assert_eq!(value["incomplete"]["reason"], "report_budget");
+    }
+
+    #[test]
+    fn the_hosts_diagnostic_is_repeated_on_the_launcher_stderr() {
+        let dir = ScratchDir::new("host-diagnostic");
+        let out = dir.path().join("run-report.json");
+        let mut report = sample_report();
+        report.outcome = "protocol_damage".to_owned();
+        report.damage = Some("manifest_fault".to_owned());
+        report.exit_code = 1;
+        report.incomplete = Some(run::ReportIncomplete {
+            reason: "manifest_fault".to_owned(),
+            limit: None,
+        });
+        report.host_diagnostic = Some("emax-host: cannot parse the image".to_owned());
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let returned =
+            finish_run(report, &out, &mut stdout, &mut stderr).expect("the report is written");
+
+        assert_eq!(returned, 1);
+        assert_eq!(
+            String::from_utf8(stderr).expect("stderr is UTF-8"),
+            "emax-host: cannot parse the image\n"
+        );
     }
 }

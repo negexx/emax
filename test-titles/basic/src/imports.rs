@@ -30,6 +30,17 @@ unsafe extern "system" {
 
     // source: public Win32 docs, WaitForSingleObject (learn.microsoft.com); INFINITE is 0xFFFF_FFFF.
     pub fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+
+    // source: public Win32 docs, GetCommandLineW (learn.microsoft.com); the string is the process's own,
+    // NUL-terminated and valid for the process lifetime.
+    pub fn GetCommandLineW() -> *mut u16;
+
+    // source: public Win32 docs, GetCurrentDirectoryW (learn.microsoft.com); the buffer receives at most its length
+    // in UTF-16 units and the return is the length written, or the required size when the buffer was too small.
+    pub fn GetCurrentDirectoryW(buffer_length: u32, buffer: *mut u16) -> u32;
+
+    // source: public Win32 docs, Sleep (learn.microsoft.com); a bounded wait in milliseconds.
+    pub fn Sleep(milliseconds: u32);
 }
 
 // The audit lists XGameRuntime as passed through to the PC's own library.
@@ -59,6 +70,15 @@ unsafe extern "system" {
 unsafe extern "system" {
     #[link_ordinal(1)]
     pub fn synthetic_ordinal_1() -> u32;
+
+    // Deliberately missing from the rule table: the trap modes call one of these and the loader must end the
+    // process with its unresolved-import status. #2 is called from the entry point, #3 from a forwarded thread
+    // attach, so the two traps are distinguishable by the row the terminal word names.
+    #[link_ordinal(2)]
+    pub fn synthetic_ordinal_2() -> u32;
+
+    #[link_ordinal(3)]
+    pub fn synthetic_ordinal_3() -> u32;
 
     #[link_ordinal(7)]
     pub fn synthetic_ordinal_7(value: u32) -> u32;

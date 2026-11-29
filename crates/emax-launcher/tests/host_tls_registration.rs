@@ -146,3 +146,37 @@ fn u32_at(bytes: &[u8], offset: usize) -> u32 {
 fn u16_at(bytes: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes(bytes[offset..offset + 2].try_into().expect("two bytes"))
 }
+
+/// The generated title's TLS directory: the loader calls the callbacks it names through the host's registered
+/// forward, so a callback outside executable code is exactly the fault the corresponding run test would blame on
+/// forwarding. `#[ignore]`d because `cargo xtask gen-test-title` must run first, and named with `test_title` so the
+/// hosted selection picks it up.
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn the_generated_test_title_has_a_callable_tls_callback() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/test-titles/basic/basic.exe");
+    let bytes = std::fs::read(&path)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+    let pe = PeImage::parse(&bytes).expect("the generated title is a PE image");
+    let tls = pe
+        .tls()
+        .expect("the title's TLS directory parses")
+        .expect("the title has a TLS directory");
+
+    assert_eq!(tls.template_raw_size, 16, "the title's template");
+    assert_eq!(
+        tls.zero_fill, 32,
+        "the zero-filled tail the fixture checks after the template"
+    );
+    assert!(
+        !tls.callbacks.is_empty(),
+        "a thread-attach trap needs a callback the host's forward can call"
+    );
+    let base = pe.headers().preferred_base.get();
+    for &callback in &tls.callbacks {
+        let rva =
+            u32::try_from(callback.get() - base).expect("a callback at or above the image base");
+        assert_executable(&pe, rva);
+    }
+}

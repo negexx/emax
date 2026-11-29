@@ -35,10 +35,19 @@ pub enum LoaderError {
     UnsupportedRelocation { rva: u32, kind: u8 },
     /// Setting the protection of the section at `rva` failed.
     Protect { rva: u32, code: i32 },
+    /// Making the unwind table or unwind metadata pages read-only failed.
+    MetadataProtect { rva: u32, code: i32 },
     /// Giving the title its static TLS slot through the carrier DLL failed.
     Carrier(CarrierError),
     /// Binding the import table failed.
     Bind(BindError),
+    /// The image's structurally valid load config asks for a feature this loader does not support.
+    LoadConfig(emax_pe::UnsupportedLoadConfig),
+    /// The mapped table or unwind bytes no longer match the metadata validated before preparation (for example after a
+    /// relocation fixup wrote into them).
+    UnwindChanged { rva: u32 },
+    /// `RtlAddFunctionTable` refused the validated table (`code` is that call's Win32 error).
+    UnwindRegister { code: i32 },
 }
 
 /// Why installing the TLS carrier failed. The carrier is written into the scratch directory and loaded with
@@ -76,6 +85,13 @@ pub enum BindError {
     IatOutOfRange { rva: u32 },
     /// The normal and delay-import rows together exceed the binder's cap. Nothing was written.
     TooManyImports { count: usize, limit: usize },
+    /// The metadata the plan would retain — rows, names and the copies a thunk needs — is over its cap. Nothing was
+    /// cloned or allocated for the plan.
+    ManifestOverBudget { retained: usize, limit: usize },
+    /// A fallible reservation for the plan failed. `size` is the plan's own byte estimate for that step, not a
+    /// measurement from the allocator; the metadata budget was already checked, so this is the allocator refusing, not
+    /// a size limit.
+    Allocate { size: usize },
 }
 
 impl fmt::Display for LoaderError {
@@ -122,8 +138,22 @@ impl fmt::Display for LoaderError {
                 f,
                 "cannot set the protection of the section at RVA {rva:#x} (Win32 error {code})"
             ),
+            Self::MetadataProtect { rva, code } => write!(
+                f,
+                "cannot make the unwind metadata at RVA {rva:#x} read-only (Win32 error {code})"
+            ),
             Self::Carrier(error) => write!(f, "cannot install the TLS carrier: {error}"),
             Self::Bind(error) => write!(f, "cannot bind the imports: {error}"),
+            Self::LoadConfig(error) => {
+                write!(f, "the image's load config is unsupported: {error}")
+            }
+            Self::UnwindChanged { rva } => write!(
+                f,
+                "the mapped unwind metadata at RVA {rva:#x} changed after validation"
+            ),
+            Self::UnwindRegister { code } => {
+                write!(f, "cannot register the unwind table (Win32 error {code})")
+            }
         }
     }
 }
@@ -155,6 +185,13 @@ impl fmt::Display for BindError {
                     "{count} normal and delay imports exceeds the limit of {limit}"
                 )
             }
+            Self::ManifestOverBudget { retained, limit } => write!(
+                f,
+                "the bind plan would retain {retained} bytes of rows and names, over the {limit}-byte limit"
+            ),
+            Self::Allocate { size } => {
+                write!(f, "cannot allocate {size:#x} bytes for the bind plan")
+            }
         }
     }
 }
@@ -180,6 +217,7 @@ impl Error for LoaderError {
             Self::Parse(error) => Some(error),
             Self::Carrier(error) => Some(error),
             Self::Bind(error) => Some(error),
+            Self::LoadConfig(error) => Some(error),
             Self::AlreadyBooted
             | Self::FileTooLarge { .. }
             | Self::Allocate { .. }
@@ -187,7 +225,10 @@ impl Error for LoaderError {
             | Self::Reserve { .. }
             | Self::PreferredBaseUnavailable { .. }
             | Self::UnsupportedRelocation { .. }
-            | Self::Protect { .. } => None,
+            | Self::Protect { .. }
+            | Self::MetadataProtect { .. }
+            | Self::UnwindChanged { .. }
+            | Self::UnwindRegister { .. } => None,
         }
     }
 }
@@ -200,7 +241,9 @@ impl Error for BindError {
             | Self::ThunkPage(_)
             | Self::ThunkSetTooLarge { .. }
             | Self::IatOutOfRange { .. }
-            | Self::TooManyImports { .. } => None,
+            | Self::TooManyImports { .. }
+            | Self::ManifestOverBudget { .. }
+            | Self::Allocate { .. } => None,
         }
     }
 }
@@ -249,6 +292,12 @@ mod tests {
             "a carrier write failure keeps the I/O detail"
         );
         assert!(
+            LoaderError::LoadConfig(emax_pe::UnsupportedLoadConfig::DynamicRelocations)
+                .source()
+                .is_some(),
+            "an unsupported load-config feature keeps the readiness detail"
+        );
+        assert!(
             CarrierError::Write(std::io::Error::other("disk full"))
                 .source()
                 .is_some()
@@ -289,6 +338,15 @@ mod tests {
                 .is_none()
         );
         assert!(
+            BindError::ManifestOverBudget {
+                retained: 0x800_0000,
+                limit: 0x400_0000,
+            }
+            .source()
+            .is_none()
+        );
+        assert!(BindError::Allocate { size: 0x1000 }.source().is_none());
+        assert!(
             BindError::SystemDll {
                 dll: "xaudio2_9.dll".to_owned(),
                 code: 2,
@@ -320,6 +378,12 @@ mod tests {
                 rva: 0x1000,
                 code: 5,
             },
+            LoaderError::MetadataProtect {
+                rva: 0x2000,
+                code: 5,
+            },
+            LoaderError::UnwindChanged { rva: 0x2000 },
+            LoaderError::UnwindRegister { code: 5 },
         ] {
             assert!(error.source().is_none(), "{error:?}");
         }
@@ -367,6 +431,22 @@ mod tests {
         assert!(file.to_string().contains("0x80000001"), "{file}");
         let changed = LoaderError::ImageChanged;
         assert!(changed.to_string().contains("changed"), "{changed}");
+        let metadata = LoaderError::MetadataProtect {
+            rva: 0x2000,
+            code: 5,
+        };
+        assert!(metadata.to_string().contains("0x2000"), "{metadata}");
+        assert!(metadata.to_string().contains("read-only"), "{metadata}");
+        let unwind_changed = LoaderError::UnwindChanged { rva: 0x2000 };
+        assert!(
+            unwind_changed.to_string().contains("0x2000"),
+            "{unwind_changed}"
+        );
+        let register = LoaderError::UnwindRegister { code: 5 };
+        assert!(register.to_string().contains('5'), "{register}");
+        let config =
+            LoaderError::LoadConfig(emax_pe::UnsupportedLoadConfig::GuardFlags { flags: 0x100 });
+        assert!(config.to_string().contains("guard flags"), "{config}");
     }
 
     #[test]
@@ -456,6 +536,14 @@ mod tests {
             limit: 262_144,
         };
         assert!(rows.to_string().contains("262145"), "{rows}");
+        let retained = BindError::ManifestOverBudget {
+            retained: 0x800_0000,
+            limit: 0x400_0000,
+        };
+        assert!(retained.to_string().contains("134217728"), "{retained}");
+        assert!(retained.to_string().contains("67108864"), "{retained}");
+        let plan = BindError::Allocate { size: 0x1000 };
+        assert!(plan.to_string().contains("0x1000"), "{plan}");
     }
 
     #[test]

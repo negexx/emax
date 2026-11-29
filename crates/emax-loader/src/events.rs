@@ -3,8 +3,15 @@
 //! The launcher folds these lines into `run-report.json`, so the shape here is a schema: the `event` tag is the
 //! variant name in snake case, and the field names are fixed. Strings are escaped by hand, because `emax-loader` does
 //! not depend on `serde` and A1 adds no dependency for five event types.
+//!
+//! The same module carries the two ways a run ends: the legacy `ExitProcess` after a diagnostic, and the fatal
+//! [`terminate_without_detach`], which writes nothing and runs no DLL detach.
 
 use std::io::Write;
+
+use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+
+use crate::exit::{ExitCode, RuntimeCounters, TerminalKind, TerminalRecord, TerminalWord};
 
 /// `reason` of a [`Event::Trap`]: the import had no rule, so the host exits with
 /// [`crate::ExitCode::UnresolvedImport`].
@@ -18,7 +25,8 @@ pub const TRAP_PANIC: &str = "panic";
 pub const WIRE_VERSION: u32 = 2;
 /// The cap on one encoded manifest frame, excluding its newline.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
-/// The cap on the whole manifest stream, including newlines.
+/// The cap on the whole manifest stream, including newlines. The host's sink charges each frame against it before the
+/// bytes are written, so the decoder's own check can only ever confirm a stream the sender already kept inside.
 pub const MAX_WIRE_BYTES: u64 = 64 * 1024 * 1024;
 /// The cap on what a decoder may retain as evidence from one stream.
 pub const MAX_RETAINED_BYTES: usize = 64 * 1024 * 1024;
@@ -28,6 +36,11 @@ pub const MAX_IMPORT_ROWS: usize = 262_144;
 pub const MAX_DLL_BYTES: usize = 4096;
 /// The cap on an import name in a manifest row, matching the PE import parser's name cap.
 pub const MAX_IMPORT_NAME_BYTES: usize = 4096;
+/// The cap on what the binder retains for one manifest plan: the frozen rows, the plan entries, and the two name
+/// copies each row's stub or trap thunk would hold. [`MAX_IMPORT_ROWS`] says nothing about this: the same row count
+/// can retain far past this cap when the DLL and import names are long, which is why the binder charges the names
+/// before it clones one.
+pub const MAX_BIND_RETAINED_BYTES: usize = 64 * 1024 * 1024;
 
 /// The zero-based manifest index of one import. The counter bank and every terminal trap payload use this id, so a
 /// stub call never needs to name a DLL or an import string.
@@ -105,6 +118,9 @@ pub enum RefusalReason {
     MappingFailed,
     /// Resolving and writing the import plan failed.
     BindingFailed,
+    /// The startup manifest could not be published whole inside the wire budget, so the host refused before any title
+    /// code rather than run behind evidence the launcher would reject.
+    ManifestOverBudget,
 }
 
 impl RefusalReason {
@@ -119,6 +135,7 @@ impl RefusalReason {
             Self::PrefixChanged => "prefix_changed",
             Self::MappingFailed => "mapping_failed",
             Self::BindingFailed => "binding_failed",
+            Self::ManifestOverBudget => "manifest_over_budget",
         }
     }
 
@@ -134,6 +151,7 @@ impl RefusalReason {
             "prefix_changed" => Some(Self::PrefixChanged),
             "mapping_failed" => Some(Self::MappingFailed),
             "binding_failed" => Some(Self::BindingFailed),
+            "manifest_over_budget" => Some(Self::ManifestOverBudget),
             _ => None,
         }
     }
@@ -280,6 +298,172 @@ fn check_len(field: &'static str, value: &str, cap: usize) -> Result<(), WireErr
     Ok(())
 }
 
+/// One row of the frozen bind manifest: the import at its zero-based manifest index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestEntry {
+    pub id: ImportId,
+    pub dll: String,
+    pub import: String,
+    pub rule: BindRule,
+}
+
+impl ManifestEntry {
+    /// This row as the wire frame the host writes.
+    pub fn frame(&self) -> ManifestFrame {
+        ManifestFrame::Bound {
+            id: self.id,
+            dll: self.dll.clone(),
+            import: self.import.clone(),
+            rule: self.rule,
+        }
+    }
+}
+
+/// The bind manifest after it was numbered and frozen.
+///
+/// Only the binder can build one ([`ManifestBuilder`] is crate-private) and every accessor borrows, so a later stage
+/// can publish the final `Mapped` frame knowing the rows and their count cannot change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrozenManifest {
+    entries: Vec<ManifestEntry>,
+}
+
+impl FrozenManifest {
+    /// Every row, in wire order.
+    pub fn entries(&self) -> &[ManifestEntry] {
+        &self.entries
+    }
+
+    /// The row at its manifest index.
+    pub fn entry(&self, id: ImportId) -> Option<&ManifestEntry> {
+        self.entries.get(id.index())
+    }
+
+    /// The row count the final `Mapped` frame must declare.
+    pub fn import_count(&self) -> u32 {
+        u32::try_from(self.entries.len()).unwrap_or(u32::MAX)
+    }
+
+    /// The `Bound` frames in manifest order.
+    pub fn frames(&self) -> impl Iterator<Item = ManifestFrame> + '_ {
+        self.entries.iter().map(ManifestEntry::frame)
+    }
+}
+
+/// Builds the manifest while the binder decides rows. The binder owns the only instance; [`Self::freeze`] consumes it,
+/// so no unfrozen row set can reach the wire.
+#[derive(Debug, Default)]
+pub(crate) struct ManifestBuilder {
+    entries: Vec<ManifestEntry>,
+}
+
+impl ManifestBuilder {
+    #[cfg(test)]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// A builder that reserves room for `rows` in one fallible allocation, so the plan's retained charge is the rows
+    /// it actually holds rather than a doubling vector's slack.
+    pub(crate) fn with_capacity(rows: usize) -> Result<Self, std::collections::TryReserveError> {
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(rows)?;
+        Ok(Self { entries })
+    }
+
+    /// Appends one row at the next zero-based index and returns that id. `None` when the combined row cap is reached,
+    /// which the binder's own cap check makes a defensive case rather than a live one.
+    pub(crate) fn push(&mut self, dll: String, import: String, rule: BindRule) -> Option<ImportId> {
+        if self.entries.len() >= MAX_IMPORT_ROWS {
+            return None;
+        }
+        let id = ImportId::new(u32::try_from(self.entries.len()).ok()?);
+        self.entries.push(ManifestEntry {
+            id,
+            dll,
+            import,
+            rule,
+        });
+        Some(id)
+    }
+
+    /// Freezes the rows. The manifest is read-only from here on.
+    pub(crate) fn freeze(self) -> FrozenManifest {
+        FrozenManifest {
+            entries: self.entries,
+        }
+    }
+}
+
+/// The runtime telemetry attached to a bind: the fixed counter bank and terminal word, or nothing for the legacy
+/// stdout host.
+///
+/// With a bank attached, a stub invocation is one saturating counter update and the thunk emits no event, allocation or
+/// I/O. Without one, [`Self::record_call`] is a no-op and the thunk's legacy `stub_called` event is unchanged.
+/// [`Self::publish_terminal`] is the one first-writer claim: competing paths all leave with the winner's status.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Telemetry {
+    counters: Option<RuntimeCounters<'static>>,
+}
+
+impl Telemetry {
+    /// No fixed mapping: the legacy stdout host.
+    pub const fn detached() -> Self {
+        Self { counters: None }
+    }
+
+    /// Attaches the host's fixed counter bank. The bank is the process-lifetime mapping every thunk can reach.
+    pub fn attach(counters: RuntimeCounters<'static>) -> Self {
+        Self {
+            counters: Some(counters),
+        }
+    }
+
+    /// True when stub calls are counted instead of reported one event per call.
+    pub fn is_attached(&self) -> bool {
+        self.counters.is_some()
+    }
+
+    /// Counts one stub invocation of `id` and returns the new count; `None` when detached. No allocation, no
+    /// formatting, no I/O.
+    pub fn record_call(&self, id: ImportId) -> Option<u64> {
+        self.counters?.bump(id)
+    }
+
+    /// Claims the single terminal word for `kind` and returns the exit status the host must use: its own status when
+    /// the claim wins, otherwise the status of the path that already won. Detached, it returns the path's own status
+    /// without claiming, which is the legacy host's behavior.
+    pub fn publish_terminal(&self, kind: TerminalKind, payload: u32) -> u32 {
+        let own = terminal_status(kind, payload);
+        let Some(counters) = self.counters else {
+            return own;
+        };
+        if counters.claim(kind, payload) {
+            return own;
+        }
+        match counters.terminal() {
+            TerminalRecord::Claimed(winner) => terminal_status(winner.kind(), winner.payload()),
+            TerminalRecord::Unclaimed | TerminalRecord::Unknown { .. } => own,
+        }
+    }
+
+    /// The kind of the terminal word a path has claimed, or `None` when nothing has claimed it or this host has no
+    /// bank. A read only: the claim itself stays [`Self::publish_terminal`]'s, so a caller can tell which path won
+    /// without touching the mapping.
+    pub fn claimed_kind(&self) -> Option<TerminalKind> {
+        self.counters?.terminal().claimed().map(TerminalWord::kind)
+    }
+}
+
+/// The process status one terminal kind implies.
+fn terminal_status(kind: TerminalKind, payload: u32) -> u32 {
+    match kind {
+        TerminalKind::EntryReturn => payload,
+        TerminalKind::UnresolvedImport => ExitCode::UnresolvedImport as u32,
+        TerminalKind::StubPanic => ExitCode::LoaderFailed as u32,
+    }
+}
+
 /// One decision the host made about the title.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
@@ -391,6 +575,25 @@ pub(crate) fn flush_stdout() {
     let _ = std::io::stdout().flush();
 }
 
+/// Ends the process with `status` without writing a diagnostic and without running any DLL detach.
+///
+/// `ExitProcess` gives every loaded module its `DLL_PROCESS_DETACH` notification, and a fatal trap or stub panic
+/// usually runs inside a TLS callback, where the loader lock is held: a detach notification there is the hang this
+/// path exists to avoid. The caller has already claimed the terminal word, so the parent still reads the run's
+/// outcome from the snapshot after the process is confirmed gone; there is nothing left to report.
+///
+/// A refused termination cannot be reported — the terminal word has no error vocabulary — and `ExitProcess` would
+/// run exactly the detach this path must skip, so the fallback is [`std::process::abort`], which ends every thread
+/// without notifications as well.
+pub(crate) fn terminate_without_detach(status: u32) -> ! {
+    // SAFETY: `GetCurrentProcess` returns this process's own pseudo-handle, which carries full access to it, and
+    // `TerminateProcess` accepts any exit code. A pseudo-handle must not be closed, and this never closes it.
+    let _ = unsafe { TerminateProcess(GetCurrentProcess(), status) };
+    // `TerminateProcess` against this process does not return once it succeeds; reaching here means no termination
+    // happened, and returning into the title after a fatal trap is the one thing this path must never do.
+    std::process::abort()
+}
+
 /// Appends `value` as a JSON string. Control characters become `\u00xx`, never raw bytes, so an event is always one
 /// line.
 fn push_string(line: &mut String, value: &str) {
@@ -442,7 +645,13 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicU64;
+
     use super::*;
+
+    use crate::exit::{
+        ExitCode, RuntimeCounters, SNAPSHOT_WORDS, TerminalKind, TerminalRecord, TerminalWord,
+    };
 
     #[test]
     fn each_event_is_one_json_object_on_one_line() {
@@ -641,6 +850,7 @@ mod tests {
             RefusalReason::PrefixChanged,
             RefusalReason::MappingFailed,
             RefusalReason::BindingFailed,
+            RefusalReason::ManifestOverBudget,
         ] {
             assert_eq!(RefusalReason::parse(reason.as_str()), Some(reason));
         }
@@ -654,5 +864,209 @@ mod tests {
         let sink: &'static dyn EventSink = &StdoutSink;
 
         assert_eq!(std::mem::size_of_val(sink), 0);
+    }
+
+    fn bank() -> RuntimeCounters<'static> {
+        let words: &'static [AtomicU64] = Box::leak(
+            (0..SNAPSHOT_WORDS)
+                .map(|_| AtomicU64::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        RuntimeCounters::new(words).expect("the fixed mapping")
+    }
+
+    #[test]
+    fn telemetry_counts_stub_calls_only_when_attached() {
+        let counters = bank();
+        let telemetry = Telemetry::attach(counters);
+
+        assert!(telemetry.is_attached());
+        assert_eq!(telemetry.record_call(ImportId::new(7)), Some(1));
+        assert_eq!(telemetry.record_call(ImportId::new(7)), Some(2));
+        assert_eq!(counters.count(ImportId::new(7)), Some(2));
+        assert_eq!(counters.count(ImportId::new(8)), Some(0));
+        assert_eq!(
+            counters.terminal(),
+            TerminalRecord::Unclaimed,
+            "a call is not a terminal event"
+        );
+
+        let legacy = Telemetry::detached();
+        assert!(!legacy.is_attached());
+        assert_eq!(legacy.record_call(ImportId::new(7)), None);
+    }
+
+    #[test]
+    fn a_terminal_claim_names_its_kind_and_payload() {
+        for (kind, payload, status) in [
+            (TerminalKind::EntryReturn, 0, 0),
+            (TerminalKind::EntryReturn, 0x45, 0x45),
+            (
+                TerminalKind::UnresolvedImport,
+                7,
+                ExitCode::UnresolvedImport as u32,
+            ),
+            (TerminalKind::StubPanic, 9, ExitCode::LoaderFailed as u32),
+        ] {
+            let counters = bank();
+            let telemetry = Telemetry::attach(counters);
+
+            assert_eq!(telemetry.publish_terminal(kind, payload), status);
+            assert_eq!(
+                counters.terminal(),
+                TerminalRecord::Claimed(TerminalWord::new(kind, payload))
+            );
+        }
+
+        // The detached host returns the path's own status and claims nothing.
+        assert_eq!(
+            Telemetry::detached().publish_terminal(TerminalKind::UnresolvedImport, 7),
+            ExitCode::UnresolvedImport as u32
+        );
+        assert_eq!(
+            Telemetry::detached().publish_terminal(TerminalKind::EntryReturn, 0x45),
+            0x45
+        );
+    }
+
+    #[test]
+    fn the_claimed_kind_names_the_path_that_won_and_nothing_before_it() {
+        let counters = bank();
+        let telemetry = Telemetry::attach(counters);
+        assert_eq!(
+            telemetry.claimed_kind(),
+            None,
+            "nothing has claimed the word yet"
+        );
+
+        assert!(counters.claim(TerminalKind::StubPanic, 9));
+        assert_eq!(telemetry.claimed_kind(), Some(TerminalKind::StubPanic));
+
+        // A later claim loses and leaves what the read reports unchanged.
+        telemetry.publish_terminal(TerminalKind::EntryReturn, 0x45);
+        assert_eq!(
+            telemetry.claimed_kind(),
+            Some(TerminalKind::StubPanic),
+            "the read names the winner, not the last caller"
+        );
+
+        assert_eq!(
+            Telemetry::detached().claimed_kind(),
+            None,
+            "the detached host has no terminal word"
+        );
+    }
+
+    #[test]
+    fn terminal_claims_have_one_winner_under_contention() {
+        use std::collections::BTreeSet;
+
+        let counters = bank();
+        let telemetry = Telemetry::attach(counters);
+        let claims = [
+            (TerminalKind::EntryReturn, 0),
+            (TerminalKind::UnresolvedImport, 3),
+            (TerminalKind::StubPanic, 9),
+        ];
+        let statuses = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..12)
+                .map(|index| {
+                    let (kind, payload) = claims[index % claims.len()];
+                    scope.spawn(move || telemetry.publish_terminal(kind, payload))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("a claim thread did not panic"))
+                .collect::<Vec<u32>>()
+        });
+
+        let distinct: BTreeSet<u32> = statuses.iter().copied().collect();
+        assert_eq!(
+            distinct.len(),
+            1,
+            "every competing path exits with the winner's status: {statuses:?}"
+        );
+        let TerminalRecord::Claimed(word) = counters.terminal() else {
+            panic!("one claim must win: {:?}", counters.terminal());
+        };
+        let winner = match word.kind() {
+            TerminalKind::EntryReturn => word.payload(),
+            TerminalKind::UnresolvedImport => ExitCode::UnresolvedImport as u32,
+            TerminalKind::StubPanic => ExitCode::LoaderFailed as u32,
+        };
+        assert_eq!(distinct.first().copied(), Some(winner));
+    }
+
+    #[test]
+    fn the_manifest_is_numbered_in_order_and_frozen() {
+        let mut builder = ManifestBuilder::new();
+        assert_eq!(
+            builder.push("a.dll".to_owned(), "First".to_owned(), BindRule::Hle),
+            Some(ImportId::new(0))
+        );
+        assert_eq!(
+            builder.push("b.dll".to_owned(), "Second".to_owned(), BindRule::Stub),
+            Some(ImportId::new(1))
+        );
+        let manifest = builder.freeze();
+
+        assert_eq!(manifest.import_count(), 2);
+        let entries = manifest.entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].id, ImportId::new(0));
+        assert_eq!(entries[0].dll, "a.dll");
+        assert_eq!(entries[0].import, "First");
+        assert_eq!(entries[0].rule, BindRule::Hle);
+        assert_eq!(entries[1].id, ImportId::new(1));
+        assert_eq!(entries[1].rule, BindRule::Stub);
+        assert_eq!(
+            manifest
+                .entry(ImportId::new(1))
+                .map(|entry| entry.import.as_str()),
+            Some("Second")
+        );
+        assert!(manifest.entry(ImportId::new(2)).is_none());
+
+        let frames: Vec<ManifestFrame> = manifest.frames().collect();
+        assert_eq!(
+            frames,
+            [
+                ManifestFrame::Bound {
+                    id: ImportId::new(0),
+                    dll: "a.dll".to_owned(),
+                    import: "First".to_owned(),
+                    rule: BindRule::Hle,
+                },
+                ManifestFrame::Bound {
+                    id: ImportId::new(1),
+                    dll: "b.dll".to_owned(),
+                    import: "Second".to_owned(),
+                    rule: BindRule::Stub,
+                },
+            ]
+        );
+        for frame in frames {
+            assert!(frame.to_json_line().is_ok());
+        }
+    }
+
+    #[test]
+    fn the_manifest_builder_stops_at_the_row_cap() {
+        let mut builder = ManifestBuilder::new();
+        for _ in 0..MAX_IMPORT_ROWS {
+            assert!(
+                builder
+                    .push("d.dll".to_owned(), "f".to_owned(), BindRule::Stub)
+                    .is_some()
+            );
+        }
+
+        assert_eq!(
+            builder.push("d.dll".to_owned(), "f".to_owned(), BindRule::Stub),
+            None
+        );
+        assert_eq!(builder.freeze().import_count() as usize, MAX_IMPORT_ROWS);
     }
 }

@@ -46,8 +46,10 @@ pub enum WindowKind {
 /// Implementations must be cheap and non-blocking, and must not call back into `emax-gpu`:
 /// [`TitleMemory::unpin`] runs from the spine's retirement, so reentering the spine from either
 /// method would deadlock it. `unpin` may run on the `emax-gpu-open` worker (a gated or failed
-/// open), on the spine's completion thread (retirement), or on the thread that drops the last
-/// window.
+/// open), on the spine's completion thread (retirement), or on any thread that drops the last
+/// owner of the range: the window's retirement, or the final
+/// [`BufferLease`](crate::memory::BufferLease) drop, before or after retirement. The trait is
+/// `Send + Sync`; no thread affinity is promised.
 ///
 /// # Safety
 ///
