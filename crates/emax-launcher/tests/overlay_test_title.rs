@@ -244,27 +244,21 @@ fn assert_acl_denies_mutation(install: &Path) {
     );
 }
 
-/// Every file under `root`, by forward-slash relative path, with its bytes.
-fn manifest(root: &Path) -> BTreeMap<String, Vec<u8>> {
-    let mut files = Vec::new();
-    collect_files(root, "", &mut files);
-    files
-        .into_iter()
-        .map(|(relative, path)| {
-            let bytes = fs::read(&path)
-                .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
-            (relative, bytes)
-        })
-        .collect()
+/// Every entry under `root`, by forward-slash relative path: `None` for a directory, `Some(bytes)` for a file.
+/// Directories are recorded so an unexpected empty one changes the manifest; the root itself is not.
+fn manifest(root: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
+    let mut entries = BTreeMap::new();
+    collect_entries(root, "", &mut entries);
+    entries
 }
 
-fn collect_files(dir: &Path, prefix: &str, files: &mut Vec<(String, PathBuf)>) {
-    let mut entries: Vec<_> = fs::read_dir(dir)
+fn collect_entries(dir: &Path, prefix: &str, entries: &mut BTreeMap<String, Option<Vec<u8>>>) {
+    let mut children: Vec<_> = fs::read_dir(dir)
         .expect("read a fixture directory")
         .collect::<Result<_, _>>()
         .expect("read a fixture entry");
-    entries.sort_by_key(fs::DirEntry::file_name);
-    for entry in entries {
+    children.sort_by_key(fs::DirEntry::file_name);
+    for entry in children {
         let name = entry.file_name().to_string_lossy().into_owned();
         let relative = if prefix.is_empty() {
             name
@@ -277,9 +271,12 @@ fn collect_files(dir: &Path, prefix: &str, files: &mut Vec<(String, PathBuf)>) {
             .expect("a fixture entry has a type")
             .is_dir()
         {
-            collect_files(&path, &relative, files);
+            entries.insert(relative.clone(), None);
+            collect_entries(&path, &relative, entries);
         } else {
-            files.push((relative, path));
+            let bytes = fs::read(&path)
+                .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+            entries.insert(relative, Some(bytes));
         }
     }
 }
@@ -366,6 +363,39 @@ fn kernelbase_row<'a>(report: &'a Value, import: &str) -> Option<&'a Value> {
     })
 }
 
+/// An unexpected empty directory changes the manifest: a file-only record would hide it.
+#[test]
+fn manifest_records_an_unexpected_empty_directory() {
+    let fixture = Fixture::new("manifest");
+    fs::write(fixture.install.join("base.dat"), b"BASE").expect("write a base file");
+
+    let before = manifest(&fixture.install);
+    assert_eq!(
+        before.len(),
+        1,
+        "the install starts with one file: {before:?}"
+    );
+
+    let unexpected = fixture.install.join("unexpected");
+    fs::create_dir(&unexpected).expect("create an unexpected empty directory");
+    let after_create = manifest(&fixture.install);
+    assert_ne!(
+        after_create, before,
+        "an empty directory changes the manifest: {after_create:?}"
+    );
+    assert!(
+        matches!(after_create.get("unexpected"), Some(None)),
+        "the empty directory is a directory entry, not a file: {after_create:?}"
+    );
+
+    fs::remove_dir(&unexpected).expect("remove the unexpected directory");
+    assert_eq!(
+        manifest(&fixture.install),
+        before,
+        "removing the directory restores the manifest"
+    );
+}
+
 #[test]
 #[ignore = "needs cargo xtask gen-test-title"]
 fn run_test_title_overlay_persists_with_read_only_install() {
@@ -407,12 +437,14 @@ fn run_test_title_overlay_persists_with_read_only_install() {
     assert!(
         overlay_state
             .values()
+            .flatten()
             .any(|bytes| bytes.as_slice() == b"XYCD"),
         "the copy-up holds the updated bytes: {overlay_state:?}"
     );
     assert!(
         overlay_state
             .values()
+            .flatten()
             .any(|bytes| bytes.as_slice() == b"NEW"),
         "the created file is in the overlay: {overlay_state:?}"
     );
