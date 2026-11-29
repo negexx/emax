@@ -350,11 +350,17 @@ fn strip_verbatim(units: &[u16]) -> Vec<u16> {
 }
 
 /// Whether an ancestor directory of `path` is a reparse point, returned so the caller can name it in the error.
+///
+/// Components are checked root-to-leaf. Leaf-to-root would report a missing descendant before seeing a reparse
+/// point closer to the root, turning a typed link refusal into an absence or I/O error.
 fn reparse_ancestor(path: &Path) -> Result<Option<PathBuf>, OverlayError> {
-    for ancestor in path.ancestors().skip(1) {
-        if ancestor.as_os_str().is_empty() {
-            break;
-        }
+    let mut ancestors: Vec<&Path> = path
+        .ancestors()
+        .skip(1)
+        .filter(|ancestor| !ancestor.as_os_str().is_empty())
+        .collect();
+    ancestors.reverse();
+    for ancestor in ancestors {
         if path_attributes(ancestor)? & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
             return Ok(Some(ancestor.to_path_buf()));
         }
@@ -712,6 +718,10 @@ mod tests {
             (
                 r"dir\linkdir\sentinel.txt",
                 "a junction below a traversed component",
+            ),
+            (
+                r"linkdir\missing\child.txt",
+                "a missing descendant below a junction",
             ),
         ] {
             match refused(roots.open_base(&parse(path)), case) {

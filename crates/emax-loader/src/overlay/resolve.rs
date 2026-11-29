@@ -98,6 +98,11 @@ impl Read for OverlayFile {
 impl Write for OverlayFile {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         self.require_writable()?;
+        if self.access == FileAccess::Append {
+            // An append handle may seek and read; every write still belongs at EOF. The exclusive
+            // lease taken by `open_write` keeps another writer from changing that EOF underneath us.
+            self.file.seek(SeekFrom::End(0))?;
+        }
         self.file.write(buffer)
     }
 
@@ -517,6 +522,26 @@ mod tests {
         match refused(&overlay, "linked.bin") {
             OverlayError::ReparseEntry { .. } => {}
             other => panic!("a reparse in the overlay must not fall back to the base, got {other}"),
+        }
+        for (input, case) in [
+            (
+                r"linked.bin\missing\child.bin",
+                "a data-layer reparse before a missing descendant",
+            ),
+            (
+                r"junction-marker.bin\missing\child.bin",
+                "a whiteout-layer reparse before a missing descendant",
+            ),
+        ] {
+            match refused(&overlay, input) {
+                OverlayError::ReparseEntry { .. } => {}
+                other => panic!("{case} must stay a reparse refusal, got {other}"),
+            }
+        }
+        match overlay.list_dir(&parse(r"linked.bin\missing\child.bin")) {
+            Err(OverlayError::ReparseEntry { .. }) => {}
+            Ok(_) => panic!("a listing below a reparse must not succeed"),
+            Err(error) => panic!("a listing below a reparse must stay typed, got {error}"),
         }
         match refused(&overlay, "collide/child.bin") {
             OverlayError::NotADirectory { path } => {
