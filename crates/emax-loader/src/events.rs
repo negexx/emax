@@ -121,6 +121,9 @@ pub enum RefusalReason {
     /// The startup manifest could not be published whole inside the wire budget, so the host refused before any title
     /// code rather than run behind evidence the launcher would reject.
     ManifestOverBudget,
+    /// The boot opted into an overlay and the mount, or the publication of its file hooks, failed before any title
+    /// code.
+    OverlayUnavailable,
 }
 
 impl RefusalReason {
@@ -136,6 +139,7 @@ impl RefusalReason {
             Self::MappingFailed => "mapping_failed",
             Self::BindingFailed => "binding_failed",
             Self::ManifestOverBudget => "manifest_over_budget",
+            Self::OverlayUnavailable => "overlay_unavailable",
         }
     }
 
@@ -152,6 +156,7 @@ impl RefusalReason {
             "mapping_failed" => Some(Self::MappingFailed),
             "binding_failed" => Some(Self::BindingFailed),
             "manifest_over_budget" => Some(Self::ManifestOverBudget),
+            "overlay_unavailable" => Some(Self::OverlayUnavailable),
             _ => None,
         }
     }
@@ -851,6 +856,7 @@ mod tests {
             RefusalReason::MappingFailed,
             RefusalReason::BindingFailed,
             RefusalReason::ManifestOverBudget,
+            RefusalReason::OverlayUnavailable,
         ] {
             assert_eq!(RefusalReason::parse(reason.as_str()), Some(reason));
         }

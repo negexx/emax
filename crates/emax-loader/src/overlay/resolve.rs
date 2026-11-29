@@ -7,7 +7,6 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-#[cfg(test)]
 use std::os::windows::io::{AsHandle, BorrowedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -81,13 +80,11 @@ impl OverlayFile {
     }
 
     /// A borrowed native handle to the open file; the owner cannot close or move while the borrow lives.
-    #[cfg(test)] // Consumed by the file-hook bridge before this gate is removed.
     pub(crate) fn raw_handle(&self) -> BorrowedHandle<'_> {
         self.file.as_handle()
     }
 
     /// Whether this handle accepts writes.
-    #[cfg(test)] // Consumed by the file-hook bridge before this gate is removed.
     pub(crate) fn writable(&self) -> bool {
         self.access != FileAccess::Read
     }

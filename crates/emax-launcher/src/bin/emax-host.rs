@@ -28,7 +28,7 @@ use emax_launcher::spawn::{
 };
 use emax_loader::events::{Event, Telemetry};
 use emax_loader::exit::RuntimeCounters;
-use emax_loader::run::{BootChannels, ManifestSink, boot_with_channels};
+use emax_loader::run::{BootChannels, ManifestSink, boot_with_channels_and_overlay};
 use emax_loader::tls::{TlsCallback, forward_tls_callback};
 use emax_loader::{BasePolicy, BootOptions, EventSink, ExitCode, StdoutSink, boot};
 
@@ -120,12 +120,6 @@ fn run_direct(args: DirectArgs) -> ! {
 
 /// The launcher's launch: the fixed mapping, the dedicated manifest pipe, and no event I/O from a stub or a trap.
 fn run_bootstrap(descriptor: BootDescriptor, title_args: &[std::ffi::OsString]) -> ! {
-    // An opted-in overlay is not mounted yet in this build. Refusing here keeps title code from running against the
-    // read-only install; Task 3 replaces this with the mount and the structured `overlay_unavailable` refusal.
-    if descriptor.overlay_root.is_some() {
-        let _ = writeln!(std::io::stderr(), "emax-host: overlay unavailable");
-        std::process::exit(ExitCode::LoaderFailed as u32 as i32);
-    }
     #[cfg(debug_assertions)]
     if title_args
         .first()
@@ -165,12 +159,14 @@ fn run_bootstrap(descriptor: BootDescriptor, title_args: &[std::ffi::OsString]) 
         base_policy: descriptor.base_policy,
     };
     // SAFETY: as `run_direct`; the descriptor names the one supplied title this disposable host was started for, and
-    // the channels are the launcher's process-lifetime objects inherited through the handle list.
+    // the channels are the launcher's process-lifetime objects inherited through the handle list. An overlay root, when
+    // present, is the operator's private profile directory this boot claims for the title's life.
     match unsafe {
-        boot_with_channels(
+        boot_with_channels_and_overlay(
             options,
             &DISCARDING,
             BootChannels::attach(Telemetry::attach(counters), manifest),
+            descriptor.overlay_root.as_deref(),
         )
     } {
         Ok(never) => match never {},

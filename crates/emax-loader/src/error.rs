@@ -41,6 +41,9 @@ pub enum LoaderError {
     Carrier(CarrierError),
     /// Binding the import table failed.
     Bind(BindError),
+    /// A boot opted into an overlay and the mount, or the publication of its file hooks, failed. The inner error keeps
+    /// the typed detail; [`Display`](fmt::Display) names the failure kind without the operator's path.
+    Overlay(crate::overlay::OverlayError),
     /// The image's structurally valid load config asks for a feature this loader does not support.
     LoadConfig(emax_pe::UnsupportedLoadConfig),
     /// The mapped table or unwind bytes no longer match the metadata validated before preparation (for example after a
@@ -144,6 +147,13 @@ impl fmt::Display for LoaderError {
             ),
             Self::Carrier(error) => write!(f, "cannot install the TLS carrier: {error}"),
             Self::Bind(error) => write!(f, "cannot bind the imports: {error}"),
+            Self::Overlay(error) => {
+                write!(
+                    f,
+                    "cannot mount the title overlay: {}",
+                    overlay_fault(error)
+                )
+            }
             Self::LoadConfig(error) => {
                 write!(f, "the image's load config is unsupported: {error}")
             }
@@ -217,6 +227,7 @@ impl Error for LoaderError {
             Self::Parse(error) => Some(error),
             Self::Carrier(error) => Some(error),
             Self::Bind(error) => Some(error),
+            Self::Overlay(error) => Some(error),
             Self::LoadConfig(error) => Some(error),
             Self::AlreadyBooted
             | Self::FileTooLarge { .. }
@@ -230,6 +241,51 @@ impl Error for LoaderError {
             | Self::UnwindChanged { .. }
             | Self::UnwindRegister { .. } => None,
         }
+    }
+}
+
+/// The bounded, path-free name of an overlay mount failure, for the host's single diagnostic line.
+fn overlay_fault(error: &crate::overlay::OverlayError) -> &'static str {
+    use crate::overlay::{BackingFault, OverlayError, PathFault};
+    match error {
+        OverlayError::InvalidPath {
+            fault: PathFault::TooLong,
+            ..
+        } => "a title path is longer than Win32 accepts",
+        OverlayError::InvalidPath { .. } => "a title path is not a title-relative path",
+        OverlayError::UnsupportedName { .. } => {
+            "a title path has a name the overlay cannot represent"
+        }
+        OverlayError::ShortNameAlias { .. } => "a title path resolves to a different long name",
+        OverlayError::RootOverlap { .. } => {
+            "the base and overlay roots are the same directory or overlap"
+        }
+        OverlayError::UnsupportedBacking {
+            fault: BackingFault::NotDirectory,
+            ..
+        } => "a base or overlay root is not a directory",
+        OverlayError::UnsupportedBacking {
+            fault: BackingFault::ReparsePoint,
+            ..
+        } => "a base or overlay root traverses a reparse point",
+        OverlayError::UnsupportedBacking {
+            fault: BackingFault::CaseSensitive,
+            ..
+        } => "a base or overlay root is case-sensitive",
+        OverlayError::Busy { .. } => "another session or lease holds the overlay",
+        OverlayError::NotFound { .. } => "a title name is not visible in the overlay",
+        OverlayError::AlreadyExists { .. } => "a title name already exists in the overlay",
+        OverlayError::NotADirectory { .. } => "a title path component is a regular file",
+        OverlayError::NotAFile { .. } => "a title path names a directory, not a file",
+        OverlayError::Unsupported { .. } => "the requested overlay operation is not supported",
+        OverlayError::BaseMismatch { .. } => "the overlay was created for a different base",
+        OverlayError::UnsupportedFormat { .. } => "the overlay root is not this format",
+        OverlayError::ReparseEntry { .. } => "a title path traverses a reparse point",
+        OverlayError::MultiLink { .. } => "a file has more than one hard link",
+        OverlayError::StagingEntry { .. } => {
+            "the staging area holds an object this format cannot identify"
+        }
+        OverlayError::Io { .. } => "a filesystem operation failed",
     }
 }
 
@@ -495,6 +551,32 @@ mod tests {
         let message = directory.to_string();
         assert!(message.contains("title"), "{message}");
         assert!(!message.contains("games"), "{message}");
+    }
+
+    #[test]
+    fn an_overlay_mount_failure_is_one_bounded_line_without_the_root() {
+        // The host prints exactly this one line, so it must name the failure kind without repeating the operator's
+        // path (the run report and stderr must not carry private locations).
+        let error = LoaderError::Overlay(crate::overlay::OverlayError::Busy {
+            path: std::path::PathBuf::from(r"C:\private\operator\overlay"),
+        });
+
+        let message = error.to_string();
+        assert!(message.contains("overlay"), "{message}");
+        assert!(
+            message.contains("holds the overlay") || message.contains("session"),
+            "{message}"
+        );
+        assert!(!message.contains("private"), "{message}");
+        assert!(!message.contains(r"C:\"), "{message}");
+        assert!(
+            !message.contains('\n'),
+            "the diagnostic is one line: {message}"
+        );
+        assert!(
+            error.source().is_some(),
+            "the typed overlay failure stays the source for callers"
+        );
     }
 
     #[test]
