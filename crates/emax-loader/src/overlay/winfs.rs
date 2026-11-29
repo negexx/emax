@@ -38,6 +38,18 @@ const ERROR_GEN_FAILURE: i32 = 31;
 const SEPARATOR: u16 = b'\\' as u16;
 const ALT_SEPARATOR: u16 = b'/' as u16;
 const VERBATIM_PREFIX: [u16; 4] = [SEPARATOR, SEPARATOR, b'?' as u16, SEPARATOR];
+/// `\\?\UNC\`: the verbatim form of a UNC root. Stripping only [`VERBATIM_PREFIX`] would leave the relative
+/// `UNC\server\share`, so the double separator must be restored in its place.
+const VERBATIM_UNC_PREFIX: [u16; 8] = [
+    SEPARATOR,
+    SEPARATOR,
+    b'?' as u16,
+    SEPARATOR,
+    b'U' as u16,
+    b'N' as u16,
+    b'C' as u16,
+    SEPARATOR,
+];
 
 /// The identity of one directory: the volume serial and the 64-bit file ID a handle reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -342,7 +354,12 @@ fn comparable_path(path: &Path) -> Vec<u16> {
 }
 
 fn strip_verbatim(units: &[u16]) -> Vec<u16> {
-    if units.starts_with(&VERBATIM_PREFIX) {
+    if units.starts_with(&VERBATIM_UNC_PREFIX) {
+        let mut path = Vec::with_capacity(units.len());
+        path.extend_from_slice(&[SEPARATOR, SEPARATOR]);
+        path.extend_from_slice(&units[VERBATIM_UNC_PREFIX.len()..]);
+        path
+    } else if units.starts_with(&VERBATIM_PREFIX) {
         units[VERBATIM_PREFIX.len()..].to_vec()
     } else {
         units.to_vec()
@@ -518,6 +535,22 @@ mod tests {
             panic!("reading the opened entry failed: {error}");
         }
         bytes
+    }
+
+    #[test]
+    fn verbatim_unc_prefixes_restore_the_unc_root() {
+        let wide = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+
+        assert_eq!(
+            strip_verbatim(&wide(r"\\?\UNC\server\share\base")),
+            wide(r"\\server\share\base")
+        );
+        assert_eq!(
+            strip_verbatim(&wide(r"\\?\UNC\server\share")),
+            wide(r"\\server\share")
+        );
+        assert_eq!(strip_verbatim(&wide(r"\\?\C:\base")), wide(r"C:\base"));
+        assert_eq!(strip_verbatim(&wide(r"C:\base")), wide(r"C:\base"));
     }
 
     #[test]
