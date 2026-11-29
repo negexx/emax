@@ -154,18 +154,28 @@ pub struct CommitStatus {
 
 /// Reads the system commit figures; `None` if either query fails.
 pub fn commit_status() -> Option<CommitStatus> {
+    let (total_bytes, limit_bytes) = commit_totals().ok()?;
+    Some(CommitStatus {
+        free_bytes: commit_headroom()?,
+        total_bytes,
+        limit_bytes,
+    })
+}
+
+/// System commit charge and limit from one performance snapshot, independent
+/// of the process's available commit.
+pub(super) fn commit_totals() -> windows::core::Result<(u64, u64)> {
     let mut info = PERFORMANCE_INFORMATION {
         cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
         ..Default::default()
     };
     // SAFETY: `info` is a valid out slot and `cb` is its size, as the call requires.
-    unsafe { GetPerformanceInfo(&mut info, info.cb) }.ok()?;
+    unsafe { GetPerformanceInfo(&mut info, info.cb) }?;
     let page = info.PageSize as u64;
-    Some(CommitStatus {
-        free_bytes: commit_headroom()?,
-        total_bytes: info.CommitTotal as u64 * page,
-        limit_bytes: info.CommitLimit as u64 * page,
-    })
+    Ok((
+        info.CommitTotal as u64 * page,
+        info.CommitLimit as u64 * page,
+    ))
 }
 
 /// Records the system commit figures under `commit_free_<label>`, `commit_total_<label>` and

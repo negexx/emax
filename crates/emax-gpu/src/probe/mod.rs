@@ -22,6 +22,7 @@ pub(crate) mod heap_common;
 mod heap_from_address;
 mod heap_from_file_mapping;
 mod memory;
+pub mod memory_budget;
 mod outcome;
 mod runtime;
 mod start_failure;
