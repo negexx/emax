@@ -608,7 +608,7 @@ mod tests {
     use crate::overlay::path::OverlayPath;
     use crate::overlay::resolve::{ResolvedEntry, resolve};
     use crate::overlay::store::Overlay;
-    use crate::overlay::test_support::{TempTree, manifest};
+    use crate::overlay::test_support::{TempTree, manifest, short_path};
 
     use super::seams::{CopyStall, fail_after, reset, stall_next, stats};
     use super::{OverlayFile, WriteAccess, WriteDisposition, publish_staged};
@@ -847,6 +847,51 @@ mod tests {
             tree.read("overlay/data/append-published.bin"),
             b"published head added",
             "an already-published append handle also writes at EOF"
+        );
+    }
+
+    #[test]
+    fn create_new_under_a_short_name_ancestor_is_refused() {
+        let _serial = serial();
+        let tree = TempTree::new("write-short-ancestor");
+        let base = tree.dir("base");
+        let long_dir = tree.dir("base/LongDirectoryName");
+        let Some(short_dir) = short_path(&long_dir) else {
+            return;
+        };
+        let Some(short_base) = short_path(&base) else {
+            return;
+        };
+        let Ok(short_relative) = short_dir.strip_prefix(&short_base) else {
+            return;
+        };
+        if short_relative == Path::new("LongDirectoryName") {
+            return;
+        }
+        let target = short_relative.join("new.bin");
+        let input = target.to_string_lossy().into_owned();
+        let overlay_dir = tree.dir("overlay");
+        let overlay = open(&base, &overlay_dir);
+        let base_before = tree.manifest("base");
+
+        match writable(
+            &overlay,
+            &input,
+            WriteDisposition::CreateNew,
+            WriteAccess::ReadWrite,
+        ) {
+            Err(OverlayError::ShortNameAlias { .. }) => {}
+            Ok(_) => panic!("a create under a short-name ancestor must be refused"),
+            Err(error) => panic!("a short-name ancestor must be a typed refusal, got {error}"),
+        }
+        assert!(
+            !tree.join("overlay/data").join(short_relative).exists(),
+            "a refused create must not materialize the alias directory"
+        );
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "a refused create must not change the base"
         );
     }
 
