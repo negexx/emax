@@ -26,9 +26,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2,
-    IDXGISwapChain1, IDXGISwapChain3,
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_DEBUG, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
+    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory2, IDXGISwapChain1, IDXGISwapChain3,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -438,8 +438,8 @@ impl WindowedTarget {
     fn create(device: GpuDevice, spine: Spine) -> Result<Self, FirstFrameFailure> {
         let window = Window::create()
             .map_err(|cause| SetupFailure::new(FirstFrameOperation::CreateWindow, cause).at(0))?;
-        let swap_chain = create_swap_chain(&device, spine.presentation_queue(), window.hwnd)
-            .map_err(|cause| {
+        let swap_chain =
+            create_swap_chain(spine.presentation_queue(), window.hwnd).map_err(|cause| {
                 SetupFailure::new(FirstFrameOperation::CreateSwapChain, cause).at(0)
             })?;
         let buffers = create_buffers(&device, &swap_chain).map_err(|cause| {
@@ -658,15 +658,13 @@ unsafe extern "system" fn window_proc(
 }
 
 fn create_swap_chain(
-    device: &GpuDevice,
     queue: &ID3D12CommandQueue,
     hwnd: HWND,
 ) -> Result<IDXGISwapChain3, FirstFrameCause> {
-    let dxgi_device: IDXGIDevice = device.device.cast().map_err(FirstFrameCause::Win32)?;
-    // SAFETY: the device is live and implements IDXGIDevice.
-    let adapter = unsafe { dxgi_device.GetAdapter() }.map_err(FirstFrameCause::Win32)?;
-    // SAFETY: the adapter is live and was created by its parent factory.
-    let factory: IDXGIFactory2 = unsafe { adapter.GetParent() }.map_err(FirstFrameCause::Win32)?;
+    // SAFETY: plain factory creation with a flags value; no pointers are passed. The debug flag
+    // is available because `create_device` enabled the DXGI debug layer before the device existed.
+    let factory: IDXGIFactory2 =
+        unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_DEBUG) }.map_err(FirstFrameCause::Win32)?;
     let desc = DXGI_SWAP_CHAIN_DESC1 {
         Width: WIDTH,
         Height: HEIGHT,
