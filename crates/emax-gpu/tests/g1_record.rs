@@ -382,9 +382,16 @@ fn failed_and_panicked_jobs_return_their_pairs() {
         "a caught panic must become a recording error"
     );
 
-    wait_until("both failed pairs to return to the pool", || {
-        recorder.free_pairs(QueueKind::Direct) == 2
-    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut free = recorder.free_pairs(QueueKind::Direct);
+    while free != 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for both failed pairs to return to the pool; free={free}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+        free = recorder.free_pairs(QueueKind::Direct);
+    }
     assert_eq!(
         recorder.free_pairs(QueueKind::Direct),
         2,
