@@ -18,3 +18,12 @@ windows = { workspace = true, features = [
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# The integration test drives a real D3D12 device, an in-place window and one upload buffer, so the
+# dev build enables the D3D12 and DXGI namespaces the production forwarders do not call.
+windows = { workspace = true, features = [
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }

@@ -610,6 +610,55 @@ mod tests {
     }
 
     #[test]
+    fn binding_writes_all_three_kernelx_memory_entry_points() {
+        let sink = sink();
+        // The production IAT target, not just the rule table: each slot must hold the address of the
+        // forward the HLE rule names, because that address is what a title's call actually lands on.
+        let entries = [
+            (
+                "VirtualAlloc",
+                emax_hle::kernelx::VirtualAlloc as *const () as usize as u64,
+            ),
+            (
+                "VirtualFree",
+                emax_hle::kernelx::VirtualFree as *const () as usize as u64,
+            ),
+            (
+                "VirtualProtect",
+                emax_hle::kernelx::VirtualProtect as *const () as usize as u64,
+            ),
+        ];
+
+        for (name, expected) in entries {
+            let bytes = import_image("kernelx.dll", name, 0x2050);
+            let pe = PeImage::parse(&bytes).expect("the fixture parses");
+            let image = map(&pe, true).expect("the fixture maps elsewhere");
+
+            bind_imports(&pe, &image, sink)
+                .expect("a kernelx memory import binds through the shipped table");
+
+            // SAFETY: `0x2050` is inside the mapping and binding has just written this import's
+            // address-table slot.
+            assert_eq!(
+                unsafe { read_slot(&image, 0x2050) },
+                expected,
+                "kernelx!{name} must bind the production forward itself"
+            );
+        }
+
+        let bound = sink.events();
+        for (name, _) in entries {
+            assert!(
+                bound.iter().any(|event| matches!(
+                    event,
+                    Event::Bound { import, rule: "hle", .. } if import == name
+                )),
+                "kernelx!{name} must be reported as an HLE binding: {bound:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_failed_bind_leaves_every_slot_unchanged() {
         let sink = sink();
         // The normal module is writable; the delay descriptor's address table is RVA 0, which is rejected after the
