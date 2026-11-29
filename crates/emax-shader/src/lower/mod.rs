@@ -1,6 +1,7 @@
 // Ported from VIctory (github.com/fxceless/victory-fork, GPL-3.0-or-later), crates/victory-shader/src/emit/shader.rs @ 4c60466140f4. Changes: the container scaffold reduced to the C3 straight-line compute subset, user data as root constants at b0 space 0, buffers through the resource descriptor heap, and the SFI0 flags written from emax's `usage` scan.
 
-//! The C3 lowering: straight-line compute programs and the uniform SCC diamond to DXIL.
+//! The compute lowering: C3's straight-line programs, and C4's uniform SCC diamond and
+//! canonical EXEC `if/else`, to DXIL.
 //!
 //! A program is decoded, put in SSA ([`crate::ir`]) and lowered one instruction at a time. The
 //! subset is exact: the scalar and vector ALU instructions of a straight-line compute shader,
@@ -69,9 +70,9 @@ pub struct Translated {
 /// lowering is [`ShaderError::Unsupported`]. The IR removes data-free scheduling hints before
 /// the lowering (`s_waitcnt`, `s_nop`, `s_clause`, `s_inst_prefetch`, `s_sleep`,
 /// `s_ttracedata`, `v_nop`, ...), so a program containing them is accepted and they produce no
-/// DXIL. A single block must end in `s_endpgm`; the one accepted multi-block shape is the
-/// uniform SCC diamond the `control_flow` pass proves, and any other terminator or extra block
-/// is refused at the instruction that leaves the shape.
+/// DXIL. A single block must end in `s_endpgm`; the two accepted multi-block shapes are the
+/// uniform SCC diamond and the canonical EXEC `if/else` the `control_flow` pass proves, and any
+/// other terminator or extra block is refused at the instruction that leaves the shape.
 pub fn translate_compute(
     code: &[u32],
     iface: &ComputeInterface,

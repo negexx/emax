@@ -217,7 +217,7 @@ impl Harness {
         input: &[u32],
         roots: &[u32],
     ) -> Result<(Vec<u32>, Vec<u32>), HarnessError> {
-        // The validation stays ahead of source generation, as it was before the two paths
+        // The input checks stay ahead of source generation, as they were before the two paths
         // shared `run_with_hlsl`.
         Self::validate_input(iface, input, roots)?;
         let source = hlsl::program(

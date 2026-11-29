@@ -3,8 +3,8 @@
 //! C3 lowers one straight-line block. The uniform diamond is a branch every invocation takes
 //! together: `s_cmp_eq_u32` on literals or proven-uniform scalar values, `s_cbranch_scc0`/
 //! `s_cbranch_scc1`, two arms that both reach the same forward join, and an `s_endpgm`. Inside
-//! an arm the instructions are still C3's exact subset; what the diamond adds is the block
-//! structure, the dominating entry values and the dword merge at the join.
+//! an arm the instructions are still the plain forms of C3's vector ALU; what the diamond adds
+//! is the block structure, the dominating entry values and the dword merge at the join.
 //!
 //! The EXEC diamond is a per-lane `if/else`: the entry saves EXEC, computes one predicate with
 //! `v_cmpx_eq_u32` and skips the then arm with `s_cbranch_execz`; the transition complements the
@@ -253,7 +253,7 @@ fn build(
     let entry_insts = &function.blocks[0].insts;
     let compare_index = entry_insts.len() - 2;
     for inst in &entry_insts[..compare_index] {
-        lowerer.lower_inst(inst)?;
+        lower_checked(&mut lowerer, inst)?;
     }
     let condition = lower_compare(&mut lowerer, &entry_insts[compare_index])?;
     let condition = if diamond.when_zero {
@@ -331,7 +331,7 @@ fn build(
 
     lowerer.block = join_dx;
     for inst in &join_block.insts {
-        lowerer.lower_inst(inst)?;
+        lower_checked(&mut lowerer, inst)?;
     }
     Ok(lowerer)
 }
@@ -407,12 +407,12 @@ fn lower_arm(
     match arm_block.insts.last() {
         Some(last) if last.name() == "s_branch" => {
             for inst in &arm_block.insts[..arm_block.insts.len() - 1] {
-                lowerer.lower_inst(inst)?;
+                lower_checked(lowerer, inst)?;
             }
         }
         Some(_) => {
             for inst in &arm_block.insts {
-                lowerer.lower_inst(inst)?;
+                lower_checked(lowerer, inst)?;
             }
         }
         None => {
@@ -677,7 +677,7 @@ fn recognize_exec(
         saved,
         joins: Vec::new(),
     };
-    prove_mask(function, &diamond)?;
+    prove_mask(function, iface, &diamond)?;
     prove_bookkeeping(function, iface, &diamond)?;
     prove_inputs(function, iface)?;
     let joins = prove_values(function, iface, &diamond)?;
@@ -800,8 +800,12 @@ fn arm_body(function: &ir::Function, block: usize) -> Result<&[ir::Inst], Shader
 
 /// Refuses every EXEC/VCC observation and every write outside the four bookkeeping points, and
 /// every use of the saved register outside the save, the `s_andn2` and the restore.
-fn prove_mask(function: &ir::Function, diamond: &ExecDiamond) -> Result<(), ShaderError> {
-    let needed = 1 + usize::from(function.wave64);
+fn prove_mask(
+    function: &ir::Function,
+    iface: &ComputeInterface,
+    diamond: &ExecDiamond,
+) -> Result<(), ShaderError> {
+    let needed = 1 + usize::from(iface.wave64);
     let saved: Vec<u8> = (0..needed as u8).map(|i| diamond.saved + i).collect();
     let saved = |reg: Reg| matches!(reg, Reg::S(code) if saved.contains(&code));
     for (b, block) in function.blocks.iter().enumerate() {
@@ -1254,7 +1258,7 @@ fn build_exec(
         if index == diamond.save {
             continue;
         }
-        lowerer.lower_inst(inst)?;
+        lower_checked(&mut lowerer, inst)?;
     }
     let compare = &entry_block.insts[diamond.compare];
     let (a, b) = compare_operands(compare)?;
@@ -1345,7 +1349,7 @@ fn build_exec(
     lowerer.values = suffix;
     let join_block = &function.blocks[diamond.join];
     for inst in &join_block.insts[1..join_block.insts.len() - 1] {
-        lowerer.lower_inst(inst)?;
+        lower_checked(&mut lowerer, inst)?;
     }
     Ok(lowerer)
 }
@@ -1379,7 +1383,39 @@ fn lower_arm_instructions(
     block: usize,
 ) -> Result<(), ShaderError> {
     for inst in arm_body(function, block)? {
-        lowerer.lower_inst(inst)?;
+        lower_checked(lowerer, inst)?;
+    }
+    Ok(())
+}
+
+/// Lowers one instruction of one of the two C4 shapes, refusing a VALU operand mode the shape
+/// does not model before anything is emitted for it.
+fn lower_checked(lowerer: &mut Lowerer, inst: &ir::Inst) -> Result<(), ShaderError> {
+    if super::is_vector_alu(inst.name()) {
+        plain_operands(inst)?;
+    }
+    lowerer.lower_inst(inst)
+}
+
+/// The plain VOP1/VOP2/VOP3 forms only: no SDWA/DPP/SDST encoding and no `ABS`, `CLAMP`, `NEG`,
+/// `OMOD` or `OP_SEL` modifier, so a lowered instruction is exactly the unmodified operation its
+/// mnemonic names. C3's straight-line path predates this check and does not run it.
+fn plain_operands(inst: &ir::Inst) -> Result<(), ShaderError> {
+    if !matches!(
+        inst.instr.encoding,
+        Encoding::Vop1
+            | Encoding::Vop1InstLiteral
+            | Encoding::Vop2
+            | Encoding::Vop2InstLiteral
+            | Encoding::Vop3
+            | Encoding::Vop3InstLiteral
+    ) {
+        return Err(unsupported(inst));
+    }
+    for name in ["ABS", "CLAMP", "NEG", "OMOD", "OP_SEL"] {
+        if inst.instr.fields.get(name).unwrap_or(0) != 0 {
+            return Err(unsupported(inst));
+        }
     }
     Ok(())
 }
@@ -1853,6 +1889,66 @@ mod tests {
         }
     }
 
+    /// The dword PC of the instruction at `index`, from the encoded widths.
+    fn instr_pc(instrs: &[Instr], index: usize) -> usize {
+        instrs[..index]
+            .iter()
+            .map(|inst| usize::from(inst.len))
+            .sum()
+    }
+
+    /// A VOP3 `v_fma_f32` carrying the operand modifier `name`: a mode the C4 shapes do not
+    /// model.
+    fn modified_fma(name: &str, dst: u8, a: u8, b: u8, c: u8) -> Instr {
+        let mut instr = vop3(
+            Opcode::VFmaF32,
+            dst,
+            256 + u32::from(a),
+            256 + u32::from(b),
+            256 + u32::from(c),
+        );
+        assert!(instr.fields.set(name, 1), "v_fma_f32 declares {name}");
+        instr
+    }
+
+    /// A `v_mov_b32` in the VOP1 SDWA encoding: an operand mode the C4 shapes do not model.
+    fn sdwa_mov_v(dst: u8, src: u8) -> Instr {
+        let mut instr = Instr::new(Opcode::VMovB32, Encoding::Vop1VopSdwa);
+        for (name, value) in [
+            ("SRC0", 0xf9), // the marker the SDWA encoding's condition selects on
+            ("VDST", u32::from(dst)),
+            ("VSRC0", u32::from(src)),
+            ("S0", 0), // the source is a VGPR base, not a scalar code
+            ("DST_SEL", 6),
+            ("SRC0_SEL", 6),
+        ] {
+            assert!(instr.fields.set(name, value), "no field {name}");
+        }
+        instr
+    }
+
+    #[test]
+    fn a_vector_modifier_in_a_uniform_arm_is_unsupported() {
+        // The fall-through arm's `v2 = 3` becomes a negated multiply-add: the diamond would
+        // lower it as an unmodified FMad and quietly negate one operand.
+        let mut instrs = diamond(Opcode::SCbranchScc1);
+        let at = 3;
+        instrs[at] = modified_fma("NEG", 2, 6, 6, 6);
+        // The VOP3 form is two dwords wide. The entry branch must reach one dword further to
+        // the taken arm; the arm's own branch moves with its target and keeps its distance.
+        let target = instr_pc(&instrs, 5);
+        let here = instr_pc(&instrs, 1);
+        instrs[1] = cbranch(Opcode::SCbranchScc1, (target - here - 1) as i16);
+        let pc = instr_pc(&instrs, at);
+        assert_eq!(
+            refusal(&function(&instrs, &iface())),
+            ShaderError::Unsupported {
+                pc,
+                mnemonic: "v_fma_f32",
+            }
+        );
+    }
+
     // --- the canonical EXEC diamond ---
 
     use std::collections::HashMap;
@@ -2253,6 +2349,78 @@ mod tests {
     }
 
     #[test]
+    fn a_vector_modifier_in_an_exec_arm_is_unsupported() {
+        // A VOP3 `v_fma_f32` with `src0` negated in the then arm: the shape admits it by
+        // mnemonic alone and would lower an unmodified FMad, silently dropping the negation.
+        let mut items = exec_items(false, false);
+        let at = label_index(&items, "B") + 1;
+        items.insert(at, Item::Inst(modified_fma("NEG", 7, 1, 3, 3)));
+        let pc = item_pc(&items, at);
+        assert_eq!(
+            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            ShaderError::Unsupported {
+                pc,
+                mnemonic: "v_fma_f32",
+            }
+        );
+    }
+
+    #[test]
+    fn a_vector_modifier_in_the_exec_entry_prefix_is_unsupported() {
+        // The same negated multiply-add in the entry prefix, before the predicate.
+        let mut items = exec_items(false, false);
+        let at = item_index(&items, "global_load_dword", 0);
+        items.insert(at, Item::Inst(modified_fma("NEG", 7, 1, 2, 3)));
+        let pc = item_pc(&items, at);
+        assert_eq!(
+            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            ShaderError::Unsupported {
+                pc,
+                mnemonic: "v_fma_f32",
+            }
+        );
+    }
+
+    #[test]
+    fn every_vector_modifier_is_unsupported() {
+        // `plain_operands` loops over these five names; a misspelt or dropped one would admit
+        // the instruction with its modifier silently lost. Each name rides its own VOP3
+        // `v_fma_f32` in the then arm.
+        for name in ["ABS", "CLAMP", "NEG", "OMOD", "OP_SEL"] {
+            let mut items = exec_items(false, false);
+            let at = label_index(&items, "B") + 1;
+            items.insert(at, Item::Inst(modified_fma(name, 7, 1, 3, 3)));
+            let pc = item_pc(&items, at);
+            assert_eq!(
+                exec_refusal(&function(&assemble(&items), &exec_iface())),
+                ShaderError::Unsupported {
+                    pc,
+                    mnemonic: "v_fma_f32",
+                },
+                "the `{name}` modifier"
+            );
+        }
+    }
+
+    #[test]
+    fn an_sdwa_encoded_arm_instruction_is_unsupported() {
+        // A SDWA-encoded `v_mov_b32` in the then arm. This pins the end-to-end refusal, not
+        // `plain_operands`' encoding arm: the value lowering already refuses the `0xf9` selector
+        // on its own.
+        let mut items = exec_items(false, false);
+        let at = label_index(&items, "B") + 1;
+        items.insert(at, Item::Inst(sdwa_mov_v(7, 1)));
+        let pc = item_pc(&items, at);
+        assert_eq!(
+            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            ShaderError::Unsupported {
+                pc,
+                mnemonic: "v_mov_b32",
+            }
+        );
+    }
+
+    #[test]
     fn scalar_work_inside_an_arm_is_unsupported() {
         let mut items = exec_items(false, false);
         let at = label_index(&items, "B");
@@ -2385,6 +2553,58 @@ mod tests {
                 pc: 18,
                 mnemonic: "global_store_dword",
             }
+        );
+    }
+
+    // --- the accepted plain forms ---
+
+    /// A VOP2 instruction with `SRC0` set to the literal marker: `dst = literal op vsrc1`.
+    fn vop2_literal(opcode: Opcode, dst: u8, literal: u32, src1: u8) -> Instr {
+        let mut instr = Instr::new(opcode, Encoding::Vop2InstLiteral);
+        for (name, value) in [
+            ("VDST", u32::from(dst)),
+            ("SRC0", 0xff),
+            ("VSRC1", u32::from(src1)),
+        ] {
+            assert!(instr.fields.set(name, value), "no field {name}");
+        }
+        assert!(instr.fields.set_literal(literal), "the literal form");
+        instr
+    }
+
+    /// The uniform diamond in labels, so the two-dword VOP3 and VOP2-literal forms cannot
+    /// silently shift a branch target.
+    fn plain_diamond() -> Vec<Item> {
+        vec![
+            Item::Inst(cmp_eq(0, 1)),
+            Item::Branch(Opcode::SCbranchScc1, "T"),
+            Item::Inst(mov_v(2, 3)),
+            Item::Branch(Opcode::SBranch, "J"),
+            Item::Label("T"),
+            Item::Inst(mov_v(2, 240)),
+            Item::Inst(mov_v(3, 242)),
+            Item::Inst(vop3(Opcode::VFmaF32, 2, 258, 259, 258)),
+            Item::Label("J"),
+            Item::Inst(vop2_literal(Opcode::VAddNcU32, 2, 1, 2)),
+            Item::Inst(mov_v(4, 128)),
+            Item::Inst(mov_v(5, 128)),
+            Item::Inst(global(Opcode::GlobalStoreDword, 4, 2)),
+            Item::Inst(Instr::canonical(Opcode::SEndpgm)),
+        ]
+    }
+
+    #[test]
+    fn plain_vop3_and_a_vop2_literal_lower() {
+        // The allowlist in `plain_operands` names the encodings the C4 shapes accept; a
+        // dropped `Vop3` or `Vop2InstLiteral` must fail here rather than only in a game.
+        let function = function(&assemble(&plain_diamond()), &iface());
+        let built = super::try_build(&function, &iface())
+            .expect("the plain diamond lowers")
+            .expect("the plain diamond is not the C3 path");
+        assert_eq!(
+            calls(&built.module, "dx.op.tertiary.f32").len(),
+            1,
+            "the modifier-free VOP3 FMA reaches DXIL"
         );
     }
 }
