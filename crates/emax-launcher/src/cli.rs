@@ -636,13 +636,20 @@ impl BoundedWrite {
     }
 }
 
-/// Serialises `value` as pretty JSON with a trailing newline, refusing to write more than `budget` bytes.
+/// Serialises `value` as pretty JSON with a trailing newline, refusing to write more than `budget` bytes, and
+/// publishes it through a temporary file in `out`'s parent directory that is renamed over `out` once it is complete.
+///
+/// The destination is never opened for writing, so an `out` that is a hard link into the overlay cannot truncate the
+/// file it names: the rename replaces only the link's directory entry and leaves the overlay's copy untouched. A
+/// refusal, a serialization or I/O failure, or an over-budget encoding removes the temporary file and leaves the
+/// destination as it was.
 fn write_bounded<T: serde::Serialize + ?Sized>(
     out: &Path,
     value: &T,
     budget: u64,
 ) -> Result<(), BoundedWrite> {
-    let file = fs::File::create(out).map_err(BoundedWrite::Io)?;
+    let (temp_path, file) = create_temp_beside(out).map_err(BoundedWrite::Io)?;
+    let temp = TempOutput(temp_path);
     let mut writer = BudgetWriter {
         file,
         written: 0,
@@ -666,7 +673,10 @@ fn write_bounded<T: serde::Serialize + ?Sized>(
             } else {
                 BoundedWrite::Io(error)
             }
-        })
+        })?;
+    // The handle must be closed before the rename replaces the destination's name.
+    drop(writer);
+    fs::rename(&temp.0, out).map_err(BoundedWrite::Io)
 }
 
 /// A file writer that fails with `FileTooLarge` at the budget, before it writes the byte that would cross it.
@@ -1655,6 +1665,124 @@ mod tests {
                 .expect("the small report is JSON");
         assert_eq!(value["outcome"], "returned");
         assert!(value.get("incomplete").is_none() || value["incomplete"].is_null());
+    }
+
+    /// The `.emax-*.tmp` families the replacing writers create beside their destination.
+    fn temp_files(parent: &Path) -> Vec<String> {
+        std::fs::read_dir(parent)
+            .expect("read the destination's directory")
+            .map(|entry| {
+                entry
+                    .expect("read one directory entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|name| name.starts_with(".emax-") && name.ends_with(".tmp"))
+            .collect()
+    }
+
+    /// A mount-refusal report: what the launcher persists when the host cannot open the overlay, so no image mapped
+    /// and the child ended with the reserved loader-failure status.
+    fn refusal_report() -> run::RunReport {
+        let mut report = sample_report();
+        report.outcome = "refused".to_owned();
+        report.refusal = Some("overlay_unavailable".to_owned());
+        report.exit_code = emax_loader::ExitCode::LoaderFailed as u32;
+        report.child_exit_code = Some(emax_loader::ExitCode::LoaderFailed as u32);
+        report.protocol_complete = true;
+        report.mapped = false;
+        report.preferred_base = 0;
+        report.actual_base = 0;
+        report.relocated = false;
+        report.import_count = None;
+        report.imports.clear();
+        report.stub_total = 0;
+        report.stub_calls.clear();
+        report.incomplete = None;
+        report
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[allow(clippy::print_stderr)]
+    fn bounded_report_replacing_a_hard_link_keeps_the_overlay_file_intact() {
+        let dir = ScratchDir::new("bounded-report-hard-link");
+        let overlay_bytes = b"overlay profile bytes that a report must never replace";
+        let overlay = dir.write("overlay/profile.bin", overlay_bytes);
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("create the off-tree directory");
+        let link = outside.join("run-report.json");
+        if let Err(error) = std::fs::hard_link(&overlay, &link) {
+            eprintln!(
+                "skipping hard-link report test: the filesystem cannot create a hard link ({error})"
+            );
+            return;
+        }
+        let report = refusal_report();
+
+        let persisted = write_run_report_with_budget(&link, &report, RUN_REPORT_LIMIT)
+            .expect("the refusal report is published under the link's name");
+
+        assert_eq!(persisted.code, emax_loader::ExitCode::LoaderFailed as u32);
+        assert_eq!(persisted.over_budget, None);
+        assert_eq!(
+            std::fs::read(&overlay).expect("the overlay file stays readable"),
+            overlay_bytes,
+            "publishing the report must not truncate the file the --out link names"
+        );
+        let value: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&link).expect("read the report at the link path"),
+        )
+        .expect("the link path holds the report");
+        assert_eq!(
+            value["schema_version"],
+            crate::protocol::RUN_REPORT_SCHEMA_VERSION
+        );
+        assert_eq!(value["outcome"], "refused");
+        assert_eq!(value["refusal"], "overlay_unavailable");
+        assert_eq!(value["mapped"], false);
+        assert_eq!(
+            value["exit_code"],
+            emax_loader::ExitCode::LoaderFailed as u32
+        );
+        assert_eq!(
+            value["child_exit_code"],
+            emax_loader::ExitCode::LoaderFailed as u32
+        );
+        let leftovers = temp_files(&outside);
+        assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+    }
+
+    #[test]
+    fn bounded_report_over_budget_preserves_the_destination_and_leaves_no_temp() {
+        let dir = ScratchDir::new("bounded-report-over-budget");
+        let out = dir.path().join("run-report.json");
+        std::fs::write(&out, b"previous report").expect("write the previous report");
+        let mut report = sample_report();
+        report.imports = (0..1024)
+            .map(|index| run::ImportRow {
+                id: index,
+                dll: "d".repeat(256),
+                import: "i".repeat(256),
+                rule: "stub".to_owned(),
+                calls: 1,
+            })
+            .collect();
+
+        let failure = write_bounded(&out, &report, 4096);
+
+        assert!(
+            matches!(failure, Err(BoundedWrite::OverBudget)),
+            "an over-budget report is refused, not partially written"
+        );
+        assert_eq!(
+            std::fs::read(&out).expect("the destination stays readable"),
+            b"previous report",
+            "an over-budget write must leave the destination untouched"
+        );
+        let leftovers = temp_files(dir.path());
+        assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
     }
 
     #[test]
