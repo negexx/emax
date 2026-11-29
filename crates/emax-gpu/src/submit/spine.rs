@@ -123,6 +123,10 @@ pub(super) struct Shared {
     /// Whether the next dispatched list unwinds the submit thread; a `test-memory` seam.
     #[cfg(feature = "test-memory")]
     panic_after_dispatch: AtomicBool,
+    /// Whether the next enqueue that stages a declaration batch unwinds before its send; a
+    /// `test-memory` seam.
+    #[cfg(feature = "test-memory")]
+    panic_after_stage: AtomicBool,
     watchdog_events: AtomicU64,
     /// How long the completion thread waits per wait, in milliseconds: [`SLICE_MS`] except in
     /// the wake-up tests ([`Spine::with_completion_slice`]).
@@ -136,6 +140,8 @@ impl Shared {
             injected_removal: AtomicBool::new(false),
             #[cfg(feature = "test-memory")]
             panic_after_dispatch: AtomicBool::new(false),
+            #[cfg(feature = "test-memory")]
+            panic_after_stage: AtomicBool::new(false),
             watchdog_events: AtomicU64::new(0),
             slice_ms,
         }
@@ -320,7 +326,13 @@ impl Spine {
 
     /// Assigns the submission's fence value and enqueues it. The value is fixed here, in call
     /// order per queue, so the queue runs submissions in the order the title called. This never
-    /// waits for a recording, the driver or the GPU.
+    /// waits for a recording, the driver or the GPU. A preflight rejection, a staging unwind or a
+    /// failed send consumes no value: the next accepted submission on the queue gets the next
+    /// consecutive one.
+    ///
+    /// The value is published as part of accepting the enqueue, so a last-submitted snapshot
+    /// taken after this call returns includes it; an unsynchronized concurrent reader may still
+    /// observe the previous value until the acceptance publishes the new one.
     ///
     /// The submission's [`Item::Touch`] and [`Item::Claim`] effects are published to the ledger
     /// as part of accepting the enqueue, before the submit thread can see the submission: a
@@ -335,8 +347,8 @@ impl Spine {
         if let Some(error) = self.progress.error() {
             return Err(error);
         }
-        // Validation, the value assignment and the enqueue are one ordered step under the jobs
-        // lock. Taking a value without reaching the channel in the same order would let the
+        // Validation, the value computation and the enqueue are one ordered step under the jobs
+        // lock. Publishing a value without reaching the channel in the same order would let the
         // queue signal 6 before 5, and retirement would then free what 5 still uses. The send
         // is non-blocking (unbounded channel), and validation only reads record-time kinds, so
         // the lock is never held across a recording.
@@ -381,9 +393,14 @@ impl Spine {
             }
         }
         let (outcome, published) = completion::channel();
+        // The value is computed here, under the jobs lock, but published only once the channel
+        // accepts the submission: a staging unwind or a failed send must leave the queue's last
+        // value unchanged, so the next accepted submission still gets the next consecutive one.
         let id = SubmissionId {
             queue,
-            value: self.next_value[queue as usize].fetch_add(1, Ordering::SeqCst) + 1,
+            value: self.next_value[queue as usize]
+                .load(Ordering::SeqCst)
+                .wrapping_add(1),
         };
         // Staged under the ledger lock, which is held through the send below. A submission with
         // no declarations skips this entirely: the ordinary workload never touches the ledger.
@@ -398,6 +415,7 @@ impl Spine {
         #[cfg(feature = "test-memory")]
         if staged.is_some() {
             self.wait_at_staged_hold();
+            self.panic_after_stage();
         }
         let sent = sender.send(Submission {
             queue,
@@ -407,6 +425,10 @@ impl Spine {
         });
         match sent {
             Ok(()) => {
+                // The channel accepted the submission, so its value is now the queue's last.
+                // Published before the batch commit: the submit thread may already be executing
+                // the submission, and `last_submitted` must not lag an accepted value.
+                self.publish_value(queue, id.value);
                 if let Some(batch) = staged.take() {
                     batch.commit();
                 }
@@ -446,6 +468,8 @@ impl Spine {
     }
 
     /// Records every queue's last submitted value as the end of a frame and returns its number.
+    /// A frame recorded after its `submit` calls returned includes those submissions; one
+    /// accepted concurrently on another thread may still be missing from the snapshot.
     pub fn end_frame(&self) -> u64 {
         self.progress.end_frame(self.last_submitted())
     }
@@ -471,6 +495,14 @@ impl Spine {
         self.shared
             .panic_after_dispatch
             .store(true, Ordering::SeqCst);
+    }
+
+    /// Test hook: panics the next enqueue that stages a declaration batch, after the batch is
+    /// staged and before the send, so a test can exercise the staging unwind path.
+    #[cfg(feature = "test-memory")]
+    #[doc(hidden)]
+    pub fn inject_panic_after_stage(&self) {
+        self.shared.panic_after_stage.store(true, Ordering::SeqCst);
     }
 
     /// Test hook: swaps the jobs sender for one whose receiver is gone, so the next enqueue fails
@@ -525,6 +557,16 @@ impl Spine {
         let _ = hold.release.recv_timeout(STAGED_HOLD_TIMEOUT);
     }
 
+    /// Panics at the staged point if a test armed [`Spine::inject_panic_after_stage`]. The caller
+    /// holds the jobs and ledger locks; the batch rolls back and the candidate value is never
+    /// published.
+    #[cfg(feature = "test-memory")]
+    fn panic_after_stage(&self) {
+        if self.shared.panic_after_stage.swap(false, Ordering::SeqCst) {
+            panic!("injected panic after staging a declaration batch");
+        }
+    }
+
     /// Test hook: how many stalls the watchdog has logged.
     #[doc(hidden)]
     pub fn watchdog_events(&self) -> u64 {
@@ -532,8 +574,23 @@ impl Spine {
     }
 
     /// Every queue's last submitted value, the fence value a window retired now must wait for.
+    /// A snapshot taken after an accepted `submit` returns includes that submission's value; a
+    /// concurrent reader may observe the previous one until the acceptance publishes the new
+    /// value.
     pub(crate) fn last_submitted(&self) -> Values {
         std::array::from_fn(|index| self.next_value[index].load(Ordering::SeqCst))
+    }
+
+    /// Publishes an accepted submission's value. The caller holds the jobs lock, so this is the
+    /// queue's only writer and the stored value follows the last accepted one.
+    fn publish_value(&self, queue: QueueKind, value: u64) {
+        let slot = &self.next_value[queue as usize];
+        debug_assert_eq!(
+            slot.load(Ordering::SeqCst).wrapping_add(1),
+            value,
+            "an accepted value must follow the last published one"
+        );
+        slot.store(value, Ordering::SeqCst);
     }
 
     fn lock_jobs(&self) -> MutexGuard<'_, Option<Sender<Submission>>> {
