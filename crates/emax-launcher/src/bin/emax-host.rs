@@ -120,6 +120,12 @@ fn run_direct(args: DirectArgs) -> ! {
 
 /// The launcher's launch: the fixed mapping, the dedicated manifest pipe, and no event I/O from a stub or a trap.
 fn run_bootstrap(descriptor: BootDescriptor, title_args: &[std::ffi::OsString]) -> ! {
+    // An opted-in overlay is not mounted yet in this build. Refusing here keeps title code from running against the
+    // read-only install; Task 3 replaces this with the mount and the structured `overlay_unavailable` refusal.
+    if descriptor.overlay_root.is_some() {
+        let _ = writeln!(std::io::stderr(), "emax-host: overlay unavailable");
+        std::process::exit(ExitCode::LoaderFailed as u32 as i32);
+    }
     #[cfg(debug_assertions)]
     if title_args
         .first()

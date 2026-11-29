@@ -6,6 +6,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use emax_launcher::boot::BootDescriptor;
 use emax_launcher::run::{RunOptions, RunReport, run_title};
 use emax_loader::BasePolicy;
 
@@ -530,6 +531,43 @@ fn bogus_direct_host_configuration_is_a_typed_bad_arguments_status() {
     assert_eq!(
         missing_descriptor.status.code().map(|code| code as u32),
         Some(emax_loader::ExitCode::BadArguments as u32)
+    );
+}
+
+#[test]
+fn a_configured_overlay_root_is_refused_before_title_execution() {
+    let scratch = Scratch::new("overlay-refused");
+    let title = scratch.title();
+    let run = scratch.path().join("run");
+    std::fs::create_dir_all(&run).expect("create the run directory");
+    let overlay = scratch.path().join("overlay");
+    std::fs::create_dir_all(&overlay).expect("create the overlay root");
+    let descriptor = BootDescriptor::new(
+        &title.join("basic.exe"),
+        &run,
+        BasePolicy::AllowRelocate,
+        0x104,
+        0x108,
+    )
+    .with_overlay_root(&overlay);
+    let descriptor_path = descriptor.write(&run).expect("the descriptor is written");
+
+    let output = std::process::Command::new(HOST)
+        .env("EMAX_BOOT", &descriptor_path)
+        .output()
+        .expect("the host starts");
+
+    assert_eq!(
+        output.status.code().map(|code| code as u32),
+        Some(emax_loader::ExitCode::LoaderFailed as u32),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.trim(), "emax-host: overlay unavailable");
+    assert!(
+        !stderr.contains(overlay.to_str().expect("the fixture path is Unicode")),
+        "the diagnostic does not carry the operator's path: {stderr}"
     );
 }
 
