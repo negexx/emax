@@ -41,6 +41,7 @@ fn error_stage(error: &GpuError) -> &'static str {
         GpuError::SpineThread(_)
         | GpuError::Record(_)
         | GpuError::QueueMismatch { .. }
+        | GpuError::RecordingDeviceMismatch
         | GpuError::SubmissionTimedOut { .. }
         | GpuError::SubmissionAbandoned { .. } => "submission",
         GpuError::Busy => "busy",
@@ -177,6 +178,19 @@ mod tests {
                 status(runtime, &GpuError::WindowRecordingMismatch),
                 ProbeStatus::Failed {
                     stage: "window".to_owned(),
+                    hresult: E_INVALIDARG.0,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_cross_device_recording_error_reports_a_submission_stage() {
+        for runtime in [RuntimeKind::Os, RuntimeKind::Agility] {
+            assert_eq!(
+                status(runtime, &GpuError::RecordingDeviceMismatch),
+                ProbeStatus::Failed {
+                    stage: "submission".to_owned(),
                     hresult: E_INVALIDARG.0,
                 }
             );

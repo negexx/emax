@@ -14,7 +14,7 @@ use emax_gpu::memory::{Event, TestTitleMemory, WindowPolicy, WindowTable};
 use emax_gpu::ownership::{Home, QueueKind};
 use emax_gpu::probe::commit_status;
 use emax_gpu::submit::test_support::raw;
-use emax_gpu::submit::{Item, Spine, SpineConfig, SubmissionId, TitleFence, WATCHDOG};
+use emax_gpu::submit::{Item, Recorder, Spine, SpineConfig, SubmissionId, TitleFence, WATCHDOG};
 use emax_gpu::{GpuDevice, GpuError, create_device};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_READBACK,
@@ -671,6 +671,48 @@ fn queue_mismatch_is_rejected_before_fence_assignment() {
         "a rejected submission must never execute its title signal"
     );
 
+    drop(spine);
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    assert!(errors.is_empty(), "validation errors: {errors:#?}");
+}
+
+#[test]
+fn standalone_same_device_recording_submits() {
+    let dev = device();
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+    let spine = spine(&dev);
+    let standalone = Recorder::new(&dev, 1).expect("the standalone recorder must start");
+    assert_eq!(
+        spine.recorder().device_id_for_test(),
+        standalone.device_id_for_test(),
+        "a second recorder on the same device must report the spine recorder's device id"
+    );
+    let callbacks = Arc::new(AtomicUsize::new(0));
+
+    let recording = standalone.record(QueueKind::Direct, Box::new(|_| Ok(())));
+    let callback = Arc::clone(&callbacks);
+    let ticket = spine
+        .submit(
+            QueueKind::Direct,
+            vec![
+                Item::Lists(vec![recording]),
+                Item::OnComplete(Box::new(move || {
+                    callback.fetch_add(1, Ordering::SeqCst);
+                })),
+            ],
+        )
+        .expect("a recording made on the spine's device must be accepted");
+    ticket
+        .wait(WAIT)
+        .expect("a standalone same-device recording must complete");
+    wait_until("the standalone recording's callback", || {
+        callbacks.load(Ordering::SeqCst) == 1
+    });
+
+    drop(standalone);
     drop(spine);
     let errors = dev
         .validation_errors()

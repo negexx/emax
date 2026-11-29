@@ -372,14 +372,14 @@ impl Spine {
                 }
             }
         }
-        // A recording may only run on the spine whose recorder made it. Checked after every
-        // queue kind, so a list that is both wrong-kind and foreign reports its queue mismatch.
+        // A managed window recording may only run on the spine whose recorder made it; an
+        // ordinary recording may run on any spine whose recorder was created on the same device.
+        // Checked after every queue kind, so a list that is both wrong-kind and foreign reports
+        // its queue mismatch.
         for item in &items {
             if let Item::Lists(recordings) = item {
                 for recording in recordings {
-                    if !recording.came_from(&self.recorder) {
-                        return Err(GpuError::WindowRecordingMismatch);
-                    }
+                    recording.admission(&self.recorder)?;
                 }
             }
         }

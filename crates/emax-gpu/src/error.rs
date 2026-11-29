@@ -63,6 +63,9 @@ pub enum GpuError {
     /// A managed window recording was made on another device, or submitted through a spine other
     /// than the one whose recorder admitted it.
     WindowRecordingMismatch,
+    /// An ordinary recording was made by a recorder created on a different device than the
+    /// spine's.
+    RecordingDeviceMismatch,
     /// The caller's wait for this submission expired; its accepted work may still be running.
     SubmissionTimedOut {
         id: SubmissionId,
@@ -120,6 +123,9 @@ impl fmt::Display for GpuError {
             GpuError::WindowRecordingMismatch => f.write_str(
                 "a managed window recording must be used with its originating device and spine",
             ),
+            GpuError::RecordingDeviceMismatch => {
+                f.write_str("an ordinary recording was made on a different device")
+            }
             GpuError::SubmissionTimedOut { id } => {
                 write!(
                     f,
@@ -158,7 +164,8 @@ impl GpuError {
             | GpuError::WindowOverlap { .. }
             | GpuError::UnknownWindow { .. }
             | GpuError::QueueMismatch { .. }
-            | GpuError::WindowRecordingMismatch => E_INVALIDARG.0,
+            | GpuError::WindowRecordingMismatch
+            | GpuError::RecordingDeviceMismatch => E_INVALIDARG.0,
             GpuError::CommitHeadroom { .. } => E_OUTOFMEMORY.0,
             GpuError::ShaderCompile(_)
             | GpuError::TooManyWindows
@@ -195,6 +202,7 @@ impl Error for GpuError {
             | GpuError::Record(_)
             | GpuError::QueueMismatch { .. }
             | GpuError::WindowRecordingMismatch
+            | GpuError::RecordingDeviceMismatch
             | GpuError::SubmissionTimedOut { .. }
             | GpuError::SubmissionAbandoned { .. }
             | GpuError::Busy => None,
@@ -242,6 +250,7 @@ mod tests {
                 requested: QueueKind::Direct,
             },
             GpuError::WindowRecordingMismatch,
+            GpuError::RecordingDeviceMismatch,
             GpuError::SubmissionTimedOut { id },
             GpuError::SubmissionAbandoned { id },
             GpuError::Busy,
@@ -359,6 +368,11 @@ mod tests {
         assert!(unknown.contains('3'), "{unknown}");
         assert!(!GpuError::TooManyWindows.to_string().is_empty());
         assert!(!GpuError::WindowRecordingMismatch.to_string().is_empty());
+        assert!(
+            GpuError::RecordingDeviceMismatch
+                .to_string()
+                .contains("different device")
+        );
         assert!(!GpuError::Busy.to_string().is_empty());
     }
 
@@ -399,6 +413,7 @@ mod tests {
             E_INVALIDARG.0
         );
         assert_eq!(GpuError::WindowRecordingMismatch.hresult(), E_INVALIDARG.0);
+        assert_eq!(GpuError::RecordingDeviceMismatch.hresult(), E_INVALIDARG.0);
         assert_eq!(
             GpuError::CommitHeadroom {
                 need: 1,
