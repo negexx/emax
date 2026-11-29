@@ -4,11 +4,12 @@
 //! The fixture takes the three entry points from the production import rule table, allocates a whole
 //! 64 KiB private buffer through them, opens a [`WindowPolicy::SHIPPING`] window over it with the
 //! process `title_memory` provider, and admits a real 64 KiB copy from an upload buffer. It then
-//! closes the window and lets the completion thread collect close's own reference, so the admitted
-//! recording is the only thing holding the range: free, decommit and reprotect must be refused. Only
-//! then does it submit the recording, held behind a title fence, and prove the copied bytes and the
-//! success of reprotect and free after the recording's retirement. Only the memory and the staging
-//! bytes are synthetic; the rule table, the registry and the window table are the production ones.
+//! closes the window and lets the completion thread collect close's own retirement reference; the
+//! admitted recording keeps the range through its job and allocator references, so free, decommit
+//! and reprotect must be refused. Only then does it submit the recording, held behind a title
+//! fence, and prove the copied bytes and the success of reprotect and free after the recording's
+//! retirement. Only the memory and the staging bytes are synthetic; the rule table, the registry
+//! and the window table are the production ones.
 
 #![allow(clippy::expect_used)]
 
@@ -274,7 +275,8 @@ fn title_mutations_wait_for_window_retirement() {
 
     // Close the window while its recording is admitted but not yet submitted. Nothing has been
     // submitted, so close's own retirement is already due; two settles let the completion thread
-    // collect it, leaving the admitted recording's hold as the only reference to the window.
+    // collect that reference, and the admitted recording still keeps the window through its job and
+    // allocator references.
     table.close(id, &spine);
     assert!(
         matches!(
@@ -286,10 +288,13 @@ fn title_mutations_wait_for_window_retirement() {
     settle(&spine);
     settle(&spine);
 
-    // The recording's hold is now the only reference, and no GPU work is queued: an extra acquire
-    // succeeds on the range it keeps registered, and every mutation the pin could refuse is refused
-    // before Win32 sees it. A regression that dropped the recording's window reference fails here,
-    // cleanly, before the fixture submits or releases anything.
+    // No GPU work is queued yet: the remaining recording-owned references keep the range
+    // registered, so an extra acquire succeeds, and every mutation the pin could refuse is refused
+    // before Win32 sees it. A regression that dropped every recording-owned reference — the job's
+    // and the allocator's — fails here, cleanly, before the fixture submits or releases anything.
+    // This block proves only the pre-submission pin: the allocator hold across a blocked private
+    // fence is proven by `managed_window_record_outlives_close` in `g1_windows.rs`, while the
+    // submit and fence assertions below cover only the queue being held before that fence.
     let extra = provider
         .try_pin(va, WINDOW_BYTES as u64)
         .expect("the admitted recording must still hold its range against the provider");
@@ -346,8 +351,9 @@ fn title_mutations_wait_for_window_retirement() {
     // Hold the Direct queue behind the admitted recording: its lists run, then its GPU-side wait
     // parks it at the title fence, and its private fence (signalled after the wait) cannot pass. The
     // Compute signal is submitted afterwards on the same spine, so its completion proves the submit
-    // worker reached and dispatched the held Direct work before it. The recording's hold must now
-    // keep the window, and with it the pin, for as long as the queue can reach its buffer.
+    // worker reached and dispatched the held Direct work before it. The recording's allocator hold
+    // keeps the window, and with it the pin, for as long as the queue can reach its buffer; the
+    // job's own reference covered only the recording itself.
     let direct = spine
         .submit(
             QueueKind::Direct,
@@ -378,8 +384,8 @@ fn title_mutations_wait_for_window_retirement() {
         "the Direct queue must still be blocked behind the held title fence"
     );
 
-    // Release the held fence: the Direct queue finishes the copy, its private fence passes, and the
-    // recording's hold enters retirement.
+    // Release the held fence: the Direct queue finishes the copy, and retirement collects (drops)
+    // the recording's allocator hold once its private fence passes.
     let released = release
         .release()
         .expect("the release signal must be accepted");
