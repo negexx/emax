@@ -8,6 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+emax-core = { workspace = true }
+emax-gpu = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_Memory",
