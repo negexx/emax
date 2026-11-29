@@ -39,6 +39,8 @@ pub mod carrier_writer;
 mod error;
 pub mod events;
 pub mod exit;
+#[cfg(test)] // Consumed by boot activation before this gate is removed.
+mod file_hooks;
 pub mod map;
 pub mod overlay;
 pub mod run;

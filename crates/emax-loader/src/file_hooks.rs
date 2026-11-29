@@ -1,0 +1,1815 @@
+//! Synchronous KERNELBASE file hooks over the copy-on-write overlay.
+//!
+//! The six supported title imports (`CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, `DeleteFileW` and
+//! `GetLastError`) are bound to the wrappers here instead of the PC's kernel32 when a boot is opted into an overlay.
+//! A successful open keeps the core's [`OverlayFile`] in a process-local registry keyed by the real synchronous Win32
+//! handle value, so the title's own handle is both the registry key and the handle the native I/O calls use. Reads and
+//! writes go through the native synchronous ABI on that handle; a close waits for admitted I/O, then releases the
+//! native handle before the lease and session reference the core holds.
+//!
+//! The registry lock covers membership only. Each entry owns a lock that serializes I/O and close for that handle, so
+//! an operation captures the entry under the registry lock and then checks its liveness under the entry lock. A closed
+//! entry stays closed even if Windows later reuses its numeric handle value for a new entry.
+
+use std::collections::HashMap;
+use std::ffi::{OsString, c_void};
+use std::os::windows::ffi::OsStringExt;
+use std::os::windows::io::AsRawHandle;
+use std::path::Path;
+use std::ptr;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+use emax_hle::imports::{ImportKey, Rule, RuleKind, RuleSource};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE,
+    ERROR_GEN_FAILURE, ERROR_INVALID_HANDLE, ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER,
+    ERROR_NOT_SUPPORTED, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, GetLastError,
+    HANDLE, INVALID_HANDLE_VALUE, SetLastError, WIN32_ERROR,
+};
+use windows::Win32::Storage::FileSystem::{
+    CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, OPEN_EXISTING,
+};
+
+use crate::overlay::{
+    Overlay, OverlayError, OverlayFile, OverlayPath, PathFault, WriteAccess, WriteDisposition,
+};
+
+/// The one overlay session a dedicated host publishes for the life of the process.
+static INSTALLED: OnceLock<FileHooks> = OnceLock::new();
+
+/// The process-local ownership of every title handle the hooks handed out.
+pub(crate) struct FileHooks {
+    overlay: Overlay,
+    registry: Mutex<HashMap<HandleKey, Arc<Entry>>>,
+    #[cfg(test)]
+    stall: Mutex<Option<Arc<test_seam::IoStall>>>,
+}
+
+/// One live registry entry: the core handle and the lock that serializes its I/O and close.
+struct Entry {
+    state: Mutex<Option<OverlayFile>>,
+}
+
+/// The numeric Win32 handle value one registry entry is keyed by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct HandleKey(usize);
+
+impl HandleKey {
+    fn of(handle: HANDLE) -> Self {
+        Self(handle.0 as usize)
+    }
+
+    fn handle(self) -> HANDLE {
+        HANDLE(self.0 as *mut c_void)
+    }
+}
+
+/// The accepted `CreateFileW` tuples, resolved to one core open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenPlan {
+    /// `GENERIC_READ` + `FILE_SHARE_READ` + `OPEN_EXISTING`.
+    Read,
+    /// `GENERIC_READ | GENERIC_WRITE` + no sharing + `OPEN_EXISTING`.
+    ReadWriteExisting,
+    /// `GENERIC_READ | GENERIC_WRITE` + no sharing + `CREATE_NEW`.
+    ReadWriteCreateNew,
+}
+
+impl FileHooks {
+    /// Creates the hook state for one mounted overlay. Nothing is published until [`install`].
+    pub(crate) fn new(overlay: Overlay) -> FileHooks {
+        FileHooks {
+            overlay,
+            registry: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            stall: Mutex::new(None),
+        }
+    }
+
+    /// The shared body of `CreateFileW`: validate the whole tuple, then open through the overlay only.
+    ///
+    /// The tuple is checked before any core call, so an unsupported access, sharing, disposition, security, template
+    /// or flag combination can never publish a copy-up. A failure returns [`INVALID_HANDLE_VALUE`] with the mapped
+    /// Win32 error set; on success the real native handle is both the returned value and the registry key.
+    ///
+    /// # Safety
+    /// `name` is null or points to a NUL-terminated UTF-16 string; `security` and `template` are only inspected for
+    /// null and never dereferenced.
+    #[allow(clippy::too_many_arguments)] // Mirrors the CreateFileW ABI parameter for parameter.
+    pub(crate) unsafe fn create_file(
+        &self,
+        name: *const u16,
+        desired_access: u32,
+        share_mode: u32,
+        security: *const c_void,
+        disposition: u32,
+        flags: u32,
+        template: HANDLE,
+    ) -> HANDLE {
+        if name.is_null() {
+            return fail_handle(ERROR_INVALID_PARAMETER.0);
+        }
+        if !security.is_null() || !template.0.is_null() {
+            return fail_handle(ERROR_NOT_SUPPORTED.0);
+        }
+        if flags != 0 && flags != FILE_ATTRIBUTE_NORMAL.0 {
+            return fail_handle(ERROR_NOT_SUPPORTED.0);
+        }
+        let plan = match (desired_access, share_mode, disposition) {
+            (access, share, disposition)
+                if access == GENERIC_READ.0
+                    && share == FILE_SHARE_READ.0
+                    && disposition == OPEN_EXISTING.0 =>
+            {
+                OpenPlan::Read
+            }
+            (access, share, disposition)
+                if access == (GENERIC_READ.0 | GENERIC_WRITE.0)
+                    && share == 0
+                    && disposition == OPEN_EXISTING.0 =>
+            {
+                OpenPlan::ReadWriteExisting
+            }
+            (access, share, disposition)
+                if access == (GENERIC_READ.0 | GENERIC_WRITE.0)
+                    && share == 0
+                    && disposition == CREATE_NEW.0 =>
+            {
+                OpenPlan::ReadWriteCreateNew
+            }
+            _ => return fail_handle(ERROR_NOT_SUPPORTED.0),
+        };
+        // SAFETY: the caller supplies a NUL-terminated UTF-16 title path.
+        let path = match unsafe { parse_path(name) } {
+            Ok(path) => path,
+            Err(code) => return fail_handle(code),
+        };
+        let opened = match plan {
+            OpenPlan::Read => self.overlay.open_read(&path),
+            OpenPlan::ReadWriteExisting => self.overlay.open_write(
+                &path,
+                WriteDisposition::OpenExisting,
+                WriteAccess::ReadWrite,
+            ),
+            OpenPlan::ReadWriteCreateNew => {
+                self.overlay
+                    .open_write(&path, WriteDisposition::CreateNew, WriteAccess::ReadWrite)
+            }
+        };
+        let file = match opened {
+            Ok(file) => file,
+            Err(error) => {
+                let code = win32_code(&error);
+                drop(error);
+                return fail_handle(code);
+            }
+        };
+        let key = HandleKey::of(HANDLE(file.raw_handle().as_raw_handle()));
+        let entry = Arc::new(Entry {
+            state: Mutex::new(Some(file)),
+        });
+        let mut registry = lock(&self.registry);
+        if let Some(displaced) = registry.insert(key, Arc::clone(&entry)) {
+            // A live native handle value cannot collide with a registered one, so this is an internal failure:
+            // restore the original entry instead of closing it through the collision.
+            registry.insert(key, displaced);
+            drop(registry);
+            return fail_handle(ERROR_GEN_FAILURE.0);
+        }
+        drop(registry);
+        key.handle()
+    }
+
+    /// The shared body of `ReadFile`, using the native synchronous ABI on the registered handle.
+    ///
+    /// A null count output and a non-null `OVERLAPPED` are refused before touching core state. The caller's count is
+    /// zeroed on every failure, the native error is preserved across cleanup, and last error is set last.
+    ///
+    /// # Safety
+    /// `buffer` is null or valid for writes of `length` bytes, `count` is null or a live writable `u32`, and
+    /// `overlapped` is only inspected for null.
+    pub(crate) unsafe fn read_file(
+        &self,
+        handle: HANDLE,
+        buffer: *mut u8,
+        length: u32,
+        count: *mut u32,
+        overlapped: *mut c_void,
+    ) -> i32 {
+        let Some(count) = ptr::NonNull::new(count) else {
+            return fail_bool(ERROR_INVALID_PARAMETER.0);
+        };
+        // SAFETY: a non-null `lpNumberOfBytesRead` is the caller's writable DWORD.
+        unsafe { count.write(0) };
+        if !overlapped.is_null() {
+            return fail_bool(ERROR_NOT_SUPPORTED.0);
+        }
+        let Some(entry) = self.entry(handle) else {
+            return fail_bool(ERROR_INVALID_HANDLE.0);
+        };
+        let mut guard = lock(&entry.state);
+        let Some(file) = guard.as_mut() else {
+            return fail_bool(ERROR_INVALID_HANDLE.0);
+        };
+        self.stall_after_admission();
+        let borrowed = file.raw_handle();
+        let native = HANDLE(borrowed.as_raw_handle());
+        // SAFETY: the borrow keeps the owning `File` alive for the call; the caller supplies a buffer valid for
+        // `length` bytes, a live count pointer and a null `OVERLAPPED`.
+        let ok =
+            unsafe { kernel32::ReadFile(native, buffer, length, count.as_ptr(), ptr::null_mut()) };
+        if ok == 0 {
+            // SAFETY: GetLastError reads only the calling thread's error code.
+            let code = unsafe { GetLastError() }.0;
+            // SAFETY: a native failure never counts, so the caller's DWORD is zeroed again before cleanup.
+            unsafe { count.write(0) };
+            drop(guard);
+            return fail_bool(code);
+        }
+        1
+    }
+
+    /// The shared body of `WriteFile`, using the native synchronous ABI on the registered handle.
+    ///
+    /// A read-only core handle is refused with `ERROR_ACCESS_DENIED`; the same output and last-error rules as
+    /// [`FileHooks::read_file`] apply.
+    ///
+    /// # Safety
+    /// `buffer` is null or valid for reads of `length` bytes, `count` is null or a live writable `u32`, and
+    /// `overlapped` is only inspected for null.
+    pub(crate) unsafe fn write_file(
+        &self,
+        handle: HANDLE,
+        buffer: *const u8,
+        length: u32,
+        count: *mut u32,
+        overlapped: *mut c_void,
+    ) -> i32 {
+        let Some(count) = ptr::NonNull::new(count) else {
+            return fail_bool(ERROR_INVALID_PARAMETER.0);
+        };
+        // SAFETY: a non-null `lpNumberOfBytesWritten` is the caller's writable DWORD.
+        unsafe { count.write(0) };
+        if !overlapped.is_null() {
+            return fail_bool(ERROR_NOT_SUPPORTED.0);
+        }
+        let Some(entry) = self.entry(handle) else {
+            return fail_bool(ERROR_INVALID_HANDLE.0);
+        };
+        let mut guard = lock(&entry.state);
+        let Some(file) = guard.as_mut() else {
+            return fail_bool(ERROR_INVALID_HANDLE.0);
+        };
+        if !file.writable() {
+            return fail_bool(ERROR_ACCESS_DENIED.0);
+        }
+        self.stall_after_admission();
+        let borrowed = file.raw_handle();
+        let native = HANDLE(borrowed.as_raw_handle());
+        // SAFETY: the borrow keeps the owning `File` alive for the call; the caller supplies a buffer valid for
+        // `length` bytes, a live count pointer and a null `OVERLAPPED`.
+        let ok =
+            unsafe { kernel32::WriteFile(native, buffer, length, count.as_ptr(), ptr::null_mut()) };
+        if ok == 0 {
+            // SAFETY: GetLastError reads only the calling thread's error code.
+            let code = unsafe { GetLastError() }.0;
+            // SAFETY: a native failure never counts, so the caller's DWORD is zeroed again before cleanup.
+            unsafe { count.write(0) };
+            drop(guard);
+            return fail_bool(code);
+        }
+        1
+    }
+
+    /// The shared body of `CloseHandle`: registry handles only, waiting for admitted I/O.
+    ///
+    /// The entry leaves the registry before the wait, so a repeated close or a new operation on the same value is
+    /// rejected rather than racing the release. Dropping the core owner closes the native handle before it releases
+    /// the path lease and its session reference.
+    pub(crate) fn close_handle(&self, handle: HANDLE) -> i32 {
+        let entry = lock(&self.registry).remove(&HandleKey::of(handle));
+        let Some(entry) = entry else {
+            return fail_bool(ERROR_INVALID_HANDLE.0);
+        };
+        let mut guard = lock(&entry.state);
+        let Some(file) = guard.take() else {
+            return fail_bool(ERROR_INVALID_HANDLE.0);
+        };
+        drop(file);
+        drop(guard);
+        1
+    }
+
+    /// The shared body of `DeleteFileW`: the same path validation and lease rules as every other hook.
+    ///
+    /// # Safety
+    /// `name` is null or points to a NUL-terminated UTF-16 string.
+    pub(crate) unsafe fn delete_file(&self, name: *const u16) -> i32 {
+        if name.is_null() {
+            return fail_bool(ERROR_INVALID_PARAMETER.0);
+        }
+        // SAFETY: the caller supplies a NUL-terminated UTF-16 title path.
+        let path = match unsafe { parse_path(name) } {
+            Ok(path) => path,
+            Err(code) => return fail_bool(code),
+        };
+        match self.overlay.delete_file(&path) {
+            Ok(()) => 1,
+            Err(error) => {
+                let code = win32_code(&error);
+                drop(error);
+                fail_bool(code)
+            }
+        }
+    }
+
+    /// Captures one owned registry entry under the membership lock; liveness is checked by the caller under the
+    /// entry lock.
+    fn entry(&self, handle: HANDLE) -> Option<Arc<Entry>> {
+        lock(&self.registry).get(&HandleKey::of(handle)).cloned()
+    }
+
+    #[cfg(test)]
+    fn stall_after_admission(&self) {
+        let stall = lock(&self.stall).take();
+        if let Some(stall) = stall {
+            stall.wait();
+        }
+    }
+
+    #[cfg(not(test))]
+    fn stall_after_admission(&self) {}
+
+    #[cfg(test)]
+    pub(crate) fn stall_next_io(&self, stall: Arc<test_seam::IoStall>) {
+        *lock(&self.stall) = Some(stall);
+    }
+}
+
+/// Publishes the one hook state a dedicated host uses for the rest of the process.
+///
+/// The first call wins; a second call is refused and drops its argument, so the published session is never replaced.
+pub(crate) fn install(hooks: FileHooks) -> bool {
+    INSTALLED.set(hooks).is_ok()
+}
+
+/// Resolves the six supported `kernelbase` imports to their hook addresses.
+///
+/// DLL names follow the binder's ASCII case-insensitive, optional-`.dll` convention; names are compared exactly and
+/// ordinals never match. Every other DLL, spelling or symbol is `None`, so the caller keeps its existing lookup and
+/// unresolved-import behaviour.
+pub(crate) fn lookup(dll: &str, key: ImportKey<'_>) -> Option<RuleSource> {
+    if !is_kernelbase(dll) {
+        return None;
+    }
+    let address = match key {
+        ImportKey::Name("CreateFileW") => create_file_w as *const (),
+        ImportKey::Name("ReadFile") => read_file_w as *const (),
+        ImportKey::Name("WriteFile") => write_file_w as *const (),
+        ImportKey::Name("CloseHandle") => close_handle_w as *const (),
+        ImportKey::Name("DeleteFileW") => delete_file_w as *const (),
+        ImportKey::Name("GetLastError") => get_last_error_w as *const (),
+        ImportKey::Name(_) | ImportKey::Ordinal(_) => return None,
+    };
+    Some(RuleSource {
+        kind: RuleKind::Hle,
+        rule: Rule::Hle(address),
+    })
+}
+
+/// Whether `dll` names `kernelbase` under the binder's ASCII case and optional-`.dll` convention.
+fn is_kernelbase(dll: &str) -> bool {
+    let keep = dll.len().saturating_sub(".dll".len());
+    let stem = match dll.get(keep..) {
+        Some(tail) if tail.eq_ignore_ascii_case(".dll") => match dll.get(..keep) {
+            Some(stem) => stem,
+            None => return false,
+        },
+        _ => dll,
+    };
+    stem.eq_ignore_ascii_case("kernelbase")
+}
+
+/// Reads a NUL-terminated UTF-16 title path bounded by the core's path limit plus its terminator.
+///
+/// # Safety
+/// `name` is non-null and points to a readable, NUL-terminated UTF-16 string.
+unsafe fn parse_path(name: *const u16) -> Result<OverlayPath, u32> {
+    let mut length = 0usize;
+    loop {
+        if length > OverlayPath::MAX_PATH_UNITS {
+            return Err(ERROR_FILENAME_EXCED_RANGE.0);
+        }
+        // SAFETY: the bounded scan reads at most the core limit plus its terminator from the caller's string.
+        if unsafe { *name.add(length) } == 0 {
+            break;
+        }
+        length += 1;
+    }
+    // SAFETY: the scan proved that `length` readable UTF-16 units precede the terminator.
+    let units = unsafe { std::slice::from_raw_parts(name, length) };
+    let owned = OsString::from_wide(units);
+    OverlayPath::parse(Path::new(&owned)).map_err(|error| win32_code(&error))
+}
+
+/// Maps one typed core failure to the subset's Win32 error.
+fn win32_code(error: &OverlayError) -> u32 {
+    match error {
+        OverlayError::InvalidPath {
+            fault: PathFault::TooLong,
+            ..
+        } => ERROR_FILENAME_EXCED_RANGE.0,
+        OverlayError::InvalidPath { .. } | OverlayError::UnsupportedName { .. } => {
+            ERROR_INVALID_NAME.0
+        }
+        OverlayError::NotFound { .. } => ERROR_FILE_NOT_FOUND.0,
+        OverlayError::AlreadyExists { .. } => ERROR_FILE_EXISTS.0,
+        OverlayError::Busy { .. } => ERROR_SHARING_VIOLATION.0,
+        OverlayError::NotADirectory { .. } | OverlayError::NotAFile { .. } => {
+            ERROR_INVALID_PARAMETER.0
+        }
+        OverlayError::Unsupported { .. } => ERROR_NOT_SUPPORTED.0,
+        // Every I/O failure carries a Win32 code, with `ERROR_GEN_FAILURE` as the documented fallback.
+        OverlayError::Io { code, .. } => u32::try_from(*code).unwrap_or(ERROR_GEN_FAILURE.0),
+        OverlayError::ShortNameAlias { .. }
+        | OverlayError::RootOverlap { .. }
+        | OverlayError::UnsupportedBacking { .. }
+        | OverlayError::BaseMismatch { .. }
+        | OverlayError::UnsupportedFormat { .. }
+        | OverlayError::ReparseEntry { .. }
+        | OverlayError::MultiLink { .. }
+        | OverlayError::StagingEntry { .. } => ERROR_ACCESS_DENIED.0,
+    }
+}
+
+/// Sets the calling thread's last error; the last Win32 action before a hook returns a failure.
+fn set_last_error(code: u32) {
+    // SAFETY: SetLastError writes only the calling thread's error code.
+    unsafe { SetLastError(WIN32_ERROR(code)) };
+}
+
+fn fail_handle(code: u32) -> HANDLE {
+    set_last_error(code);
+    INVALID_HANDLE_VALUE
+}
+
+fn fail_bool(code: u32) -> i32 {
+    set_last_error(code);
+    0
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+unsafe extern "system" fn create_file_w(
+    name: *const u16,
+    desired_access: u32,
+    share_mode: u32,
+    security: *const c_void,
+    disposition: u32,
+    flags: u32,
+    template: HANDLE,
+) -> HANDLE {
+    match INSTALLED.get() {
+        // SAFETY: the title calls this through its import table with the CreateFileW x64 ABI; the hook re-checks
+        // every argument shape before touching core state.
+        Some(hooks) => unsafe {
+            hooks.create_file(
+                name,
+                desired_access,
+                share_mode,
+                security,
+                disposition,
+                flags,
+                template,
+            )
+        },
+        None => fail_handle(ERROR_NOT_SUPPORTED.0),
+    }
+}
+
+unsafe extern "system" fn read_file_w(
+    handle: HANDLE,
+    buffer: *mut u8,
+    length: u32,
+    count: *mut u32,
+    overlapped: *mut c_void,
+) -> i32 {
+    match INSTALLED.get() {
+        // SAFETY: the title calls this through its import table with the ReadFile x64 ABI; the hook validates the
+        // argument shapes before touching core state.
+        Some(hooks) => unsafe { hooks.read_file(handle, buffer, length, count, overlapped) },
+        None => fail_bool(ERROR_NOT_SUPPORTED.0),
+    }
+}
+
+unsafe extern "system" fn write_file_w(
+    handle: HANDLE,
+    buffer: *const u8,
+    length: u32,
+    count: *mut u32,
+    overlapped: *mut c_void,
+) -> i32 {
+    match INSTALLED.get() {
+        // SAFETY: the title calls this through its import table with the WriteFile x64 ABI; the hook validates the
+        // argument shapes before touching core state.
+        Some(hooks) => unsafe { hooks.write_file(handle, buffer, length, count, overlapped) },
+        None => fail_bool(ERROR_NOT_SUPPORTED.0),
+    }
+}
+
+extern "system" fn close_handle_w(handle: HANDLE) -> i32 {
+    match INSTALLED.get() {
+        Some(hooks) => hooks.close_handle(handle),
+        None => fail_bool(ERROR_NOT_SUPPORTED.0),
+    }
+}
+
+unsafe extern "system" fn delete_file_w(name: *const u16) -> i32 {
+    match INSTALLED.get() {
+        // SAFETY: the title calls this through its import table with the DeleteFileW x64 ABI; the hook validates the
+        // path before touching core state.
+        Some(hooks) => unsafe { hooks.delete_file(name) },
+        None => fail_bool(ERROR_NOT_SUPPORTED.0),
+    }
+}
+
+extern "system" fn get_last_error_w() -> u32 {
+    // SAFETY: GetLastError takes no pointer arguments and reads only the calling thread's error code.
+    unsafe { GetLastError() }.0
+}
+
+/// The native synchronous file functions, declared with raw pointers so a read can fill an uninitialized caller
+/// buffer; the workspace `windows` feature set does not include `Win32_System_IO`, which gates those wrappers.
+mod kernel32 {
+    use std::ffi::c_void;
+
+    use windows::Win32::Foundation::HANDLE;
+
+    windows::core::link!("kernel32.dll" "system" fn ReadFile(
+        hfile: HANDLE,
+        lpbuffer: *mut u8,
+        nnumberofbytestoread: u32,
+        lpnumberofbytesread: *mut u32,
+        lpoverlapped: *mut c_void,
+    ) -> i32);
+    windows::core::link!("kernel32.dll" "system" fn WriteFile(
+        hfile: HANDLE,
+        lpbuffer: *const u8,
+        nnumberofbytestowrite: u32,
+        lpnumberofbyteswritten: *mut u32,
+        lpoverlapped: *mut c_void,
+    ) -> i32);
+}
+
+#[cfg(test)]
+pub(crate) mod test_seam {
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    /// A stalled operation releases itself after this bound, so a broken fixture cannot hang the test runner.
+    const STALL_BOUND: Duration = Duration::from_secs(30);
+
+    /// A deterministic rendezvous one admitted operation reaches and leaves when the test releases it.
+    pub(crate) struct IoStall {
+        reached: Mutex<Sender<()>>,
+        release: Mutex<Receiver<()>>,
+    }
+
+    /// The test's ends of an [`IoStall`].
+    pub(crate) struct IoStallControl {
+        pub(crate) reached: Receiver<()>,
+        pub(crate) release: Sender<()>,
+    }
+
+    impl IoStall {
+        pub(crate) fn new() -> (Arc<Self>, IoStallControl) {
+            let (reached_tx, reached_rx) = channel();
+            let (release_tx, release_rx) = channel();
+            (
+                Arc::new(Self {
+                    reached: Mutex::new(reached_tx),
+                    release: Mutex::new(release_rx),
+                }),
+                IoStallControl {
+                    reached: reached_rx,
+                    release: release_tx,
+                },
+            )
+        }
+
+        pub(super) fn wait(&self) {
+            let reached = self
+                .reached
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = reached.send(());
+            drop(reached);
+            let released = self
+                .release
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = released.recv_timeout(STALL_BOUND);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::c_void;
+    use std::fs::{self, OpenOptions};
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::ptr;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::thread;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    use windows::Win32::Foundation::GetLastError as native_get_last_error;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, OPEN_ALWAYS,
+    };
+
+    use super::test_seam::IoStall;
+    use super::*;
+
+    /// How long a stalled handler may wait for its test before it releases itself.
+    const HOLD_BOUND: Duration = Duration::from_secs(10);
+    /// How long a close is allowed to sit before the test declares it did not wait.
+    const CLOSE_WAIT: Duration = Duration::from_millis(250);
+    const CHILD_BOUND: Duration = Duration::from_secs(30);
+    const CHILD_POLL: Duration = Duration::from_millis(10);
+    const ABI_CHILD: &str = "file_hooks::tests::abi_child";
+    const ABI_BASE_ENV: &str = "EMAX_TEST_FILE_HOOKS_BASE";
+    const ABI_OVERLAY_ENV: &str = "EMAX_TEST_FILE_HOOKS_OVERLAY";
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn null_handle() -> HANDLE {
+        HANDLE(ptr::null_mut())
+    }
+
+    fn last_error() -> u32 {
+        // SAFETY: GetLastError takes no pointer arguments and reads only the calling thread's error code.
+        unsafe { native_get_last_error() }.0
+    }
+
+    /// The optional `CreateFileW` arguments a test can vary independently.
+    #[derive(Clone, Copy)]
+    struct CreateArgs {
+        security: *const c_void,
+        flags: u32,
+        template: HANDLE,
+    }
+
+    impl CreateArgs {
+        fn plain() -> Self {
+            Self {
+                security: ptr::null(),
+                flags: 0,
+                template: null_handle(),
+            }
+        }
+    }
+
+    fn create_full(
+        hooks: &FileHooks,
+        name: &[u16],
+        access: u32,
+        share: u32,
+        disposition: u32,
+        args: CreateArgs,
+    ) -> HANDLE {
+        // SAFETY: the fixture passes a NUL-terminated UTF-16 name and a null or live non-dereferenced pointer for
+        // every optional argument, exactly the contract the hook documents.
+        unsafe {
+            hooks.create_file(
+                name.as_ptr(),
+                access,
+                share,
+                args.security,
+                disposition,
+                args.flags,
+                args.template,
+            )
+        }
+    }
+
+    fn create(hooks: &FileHooks, name: &str, access: u32, share: u32, disposition: u32) -> HANDLE {
+        let name = wide(name);
+        create_full(
+            hooks,
+            &name,
+            access,
+            share,
+            disposition,
+            CreateArgs::plain(),
+        )
+    }
+
+    fn opened(hooks: &FileHooks, name: &str, access: u32, share: u32, disposition: u32) -> HANDLE {
+        let handle = create(hooks, name, access, share, disposition);
+        assert!(
+            !handle.is_invalid(),
+            "{name:?} must open through the hook (error {})",
+            last_error()
+        );
+        handle
+    }
+
+    fn read(hooks: &FileHooks, handle: HANDLE, buffer: &mut [u8]) -> (i32, u32) {
+        let mut count = 0u32;
+        // SAFETY: the buffer is live for the call and the count is a live writable u32.
+        let ok = unsafe {
+            hooks.read_file(
+                handle,
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                &mut count,
+                ptr::null_mut(),
+            )
+        };
+        (ok, count)
+    }
+
+    fn write(hooks: &FileHooks, handle: HANDLE, bytes: &[u8]) -> (i32, u32) {
+        let mut count = 0u32;
+        // SAFETY: the byte slice is live for the call and the count is a live writable u32.
+        let ok = unsafe {
+            hooks.write_file(
+                handle,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+                &mut count,
+                ptr::null_mut(),
+            )
+        };
+        (ok, count)
+    }
+
+    fn parse(input: &str) -> OverlayPath {
+        match OverlayPath::parse(Path::new(input)) {
+            Ok(path) => path,
+            Err(error) => panic!("{input:?} should be a valid title path: {error}"),
+        }
+    }
+
+    fn hooks_for(tree: &TempTree) -> FileHooks {
+        let base = tree.dir("base");
+        let overlay_dir = tree.dir("overlay");
+        let overlay = match Overlay::open(&base, &overlay_dir) {
+            Ok(overlay) => overlay,
+            Err(error) => panic!("opening the fixture overlay failed: {error}"),
+        };
+        FileHooks::new(overlay)
+    }
+
+    #[test]
+    fn file_hooks_dispositions_and_access() {
+        let tree = TempTree::new("file-hooks-access");
+        tree.file("base/input.dat", b"ABCD");
+        tree.file("base/taken.dat", b"taken");
+        tree.file("base/retire.dat", b"OLD");
+        let hooks = hooks_for(&tree);
+        let base_before = tree.manifest("base");
+
+        let handle = opened(
+            &hooks,
+            "input.dat",
+            GENERIC_READ.0,
+            FILE_SHARE_READ.0,
+            OPEN_EXISTING.0,
+        );
+        let mut buffer = [0u8; 8];
+        assert_eq!(
+            read(&hooks, handle, &mut buffer),
+            (1, 4),
+            "GENERIC_READ with FILE_SHARE_READ and OPEN_EXISTING reads the base file"
+        );
+        assert_eq!(&buffer[..4], b"ABCD");
+        assert_eq!(
+            read(&hooks, handle, &mut buffer),
+            (1, 0),
+            "EOF is success with a zero count"
+        );
+        assert_eq!(hooks.close_handle(handle), 1);
+
+        let handle = opened(
+            &hooks,
+            "input.dat",
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            0,
+            OPEN_EXISTING.0,
+        );
+        assert_eq!(
+            write(&hooks, handle, b"XY"),
+            (1, 2),
+            "GENERIC_READ | GENERIC_WRITE with no sharing writes the copy-up"
+        );
+        assert_eq!(
+            read(&hooks, handle, &mut buffer),
+            (1, 2),
+            "the read continues at the write position"
+        );
+        assert_eq!(&buffer[..2], b"CD");
+
+        let read_only = opened(
+            &hooks,
+            "taken.dat",
+            GENERIC_READ.0,
+            FILE_SHARE_READ.0,
+            OPEN_EXISTING.0,
+        );
+        let mut count = 9u32;
+        // SAFETY: the byte literal is live for the call and the count is a live writable u32.
+        let ok =
+            unsafe { hooks.write_file(read_only, b"Z".as_ptr(), 1, &mut count, ptr::null_mut()) };
+        assert_eq!(
+            (ok, count),
+            (0, 0),
+            "a read-only handle reports a zero count"
+        );
+        assert_eq!(last_error(), ERROR_ACCESS_DENIED.0);
+        assert_eq!(hooks.close_handle(read_only), 1);
+        assert_eq!(hooks.close_handle(handle), 1);
+        assert_eq!(
+            tree.read("overlay/data/input.dat"),
+            b"XYCD",
+            "the writable tuple published the copy-up with the write"
+        );
+
+        let handle = opened(
+            &hooks,
+            "new.dat",
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            0,
+            CREATE_NEW.0,
+        );
+        assert_eq!(write(&hooks, handle, b"NEW"), (1, 3));
+        assert_eq!(hooks.close_handle(handle), 1);
+        assert_eq!(tree.read("overlay/data/new.dat"), b"NEW");
+
+        let collision = create(
+            &hooks,
+            "taken.dat",
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            0,
+            CREATE_NEW.0,
+        );
+        assert!(
+            collision.is_invalid(),
+            "create-new over a visible name fails"
+        );
+        assert_eq!(last_error(), ERROR_FILE_EXISTS.0);
+        assert!(
+            !tree.join("overlay/data/taken.dat").exists(),
+            "a failed create-new publishes nothing"
+        );
+        assert_eq!(tree.read("base/taken.dat"), b"taken");
+
+        let unsupported = create(
+            &hooks,
+            "input.dat",
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            0,
+            OPEN_ALWAYS.0,
+        );
+        assert!(unsupported.is_invalid());
+        assert_eq!(last_error(), ERROR_NOT_SUPPORTED.0);
+        assert_eq!(
+            tree.read("overlay/data/input.dat"),
+            b"XYCD",
+            "an unsupported disposition changes no published bytes"
+        );
+
+        let handle = opened(
+            &hooks,
+            "input.dat",
+            GENERIC_READ.0,
+            FILE_SHARE_READ.0,
+            OPEN_EXISTING.0,
+        );
+        let mut overlapped = [0u64; 8];
+        let mut count = 9u32;
+        // SAFETY: the buffer and count are live; the non-null OVERLAPPED-shaped storage is only inspected for nullness.
+        let ok = unsafe {
+            hooks.read_file(
+                handle,
+                buffer.as_mut_ptr(),
+                1,
+                &mut count,
+                overlapped.as_mut_ptr().cast(),
+            )
+        };
+        assert_eq!((ok, count), (0, 0), "overlapped I/O is refused");
+        assert_eq!(last_error(), ERROR_NOT_SUPPORTED.0);
+        // SAFETY: a null count output is the invalid shape under test; the buffer pointer is never used on failure.
+        let ok = unsafe {
+            hooks.read_file(
+                handle,
+                buffer.as_mut_ptr(),
+                1,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(ok, 0);
+        assert_eq!(last_error(), ERROR_INVALID_PARAMETER.0);
+        // SAFETY: a null count output is the invalid shape under test; the byte literal is never read on failure.
+        let ok =
+            unsafe { hooks.write_file(handle, b"Z".as_ptr(), 1, ptr::null_mut(), ptr::null_mut()) };
+        assert_eq!(ok, 0);
+        assert_eq!(last_error(), ERROR_INVALID_PARAMETER.0);
+        assert_eq!(hooks.close_handle(handle), 1);
+
+        let retire = wide("retire.dat");
+        // SAFETY: `retire` is a live NUL-terminated UTF-16 name.
+        let deleted = unsafe { hooks.delete_file(retire.as_ptr()) };
+        assert_eq!(
+            deleted, 1,
+            "DeleteFileW publishes a whiteout for a base file"
+        );
+        assert!(
+            tree.join("overlay/whiteouts/retire.dat").is_file(),
+            "the deletion published the exact marker"
+        );
+        let absent = create(
+            &hooks,
+            "retire.dat",
+            GENERIC_READ.0,
+            FILE_SHARE_READ.0,
+            OPEN_EXISTING.0,
+        );
+        assert!(absent.is_invalid());
+        assert_eq!(last_error(), ERROR_FILE_NOT_FOUND.0);
+        assert_eq!(tree.read("base/retire.dat"), b"OLD");
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the hook workload never changes the base"
+        );
+    }
+
+    #[test]
+    fn file_hooks_rejects_paths_and_flags_before_mutation() {
+        let tree = TempTree::new("file-hooks-reject");
+        tree.file("base/Data/File.bin", b"alias");
+        tree.file("base/existing.bin", b"existing");
+        let hooks = hooks_for(&tree);
+        tree.file("outside/sentinel.txt", b"off-root sentinel");
+        let outside = tree.join("outside");
+        let outside_before = manifest(&outside);
+        let between_before = tree.manifest("");
+        let base_before = tree.manifest("base");
+
+        for name in [
+            r"..\escape.bin",
+            r"data\..\escape.bin",
+            r"C:\title\data.bin",
+            r"\\server\share\file.bin",
+            r"\\?\C:\title\file.bin",
+            r"\rooted.bin",
+            "/rooted.bin",
+            "file.bin:stream",
+            ":stream",
+            "CON",
+            "",
+        ] {
+            let path = wide(name);
+            let handle = create_full(
+                &hooks,
+                &path,
+                GENERIC_READ.0,
+                FILE_SHARE_READ.0,
+                OPEN_EXISTING.0,
+                CreateArgs::plain(),
+            );
+            assert!(handle.is_invalid(), "{name:?} must not open");
+            assert_eq!(last_error(), ERROR_INVALID_NAME.0, "{name:?}");
+            // SAFETY: `path` is a live NUL-terminated UTF-16 name.
+            let deleted = unsafe { hooks.delete_file(path.as_ptr()) };
+            assert_eq!(deleted, 0, "{name:?} must not delete");
+            assert_eq!(last_error(), ERROR_INVALID_NAME.0, "{name:?}");
+        }
+
+        let too_long = "a".repeat(OverlayPath::MAX_PATH_UNITS + 1);
+        let path = wide(&too_long);
+        let handle = create_full(
+            &hooks,
+            &path,
+            GENERIC_READ.0,
+            FILE_SHARE_READ.0,
+            OPEN_EXISTING.0,
+            CreateArgs::plain(),
+        );
+        assert!(handle.is_invalid());
+        assert_eq!(last_error(), ERROR_FILENAME_EXCED_RANGE.0);
+        // The bounded scan must stop at the core limit plus its terminator, so a buffer of exactly that many
+        // units with no terminator inside is refused without reading past it.
+        let unterminated = vec![u16::from(b'a'); OverlayPath::MAX_PATH_UNITS + 1];
+        let handle = create_full(
+            &hooks,
+            &unterminated,
+            GENERIC_READ.0,
+            FILE_SHARE_READ.0,
+            OPEN_EXISTING.0,
+            CreateArgs::plain(),
+        );
+        assert!(handle.is_invalid());
+        assert_eq!(
+            last_error(),
+            ERROR_FILENAME_EXCED_RANGE.0,
+            "the NUL scan is bounded by the core limit"
+        );
+        assert_eq!(unsafe { hooks.delete_file(unterminated.as_ptr()) }, 0);
+        assert_eq!(last_error(), ERROR_FILENAME_EXCED_RANGE.0);
+
+        let marker = 0u8;
+        let security = ptr::addr_of!(marker).cast::<c_void>();
+        let template = HANDLE(ptr::addr_of!(marker) as *mut c_void);
+        let existing = wide("existing.bin");
+        for (access, share, disposition, security_attributes, flags, template_file) in [
+            (
+                GENERIC_WRITE.0,
+                0,
+                OPEN_EXISTING.0,
+                ptr::null(),
+                0u32,
+                null_handle(),
+            ),
+            (
+                GENERIC_READ.0,
+                0,
+                OPEN_EXISTING.0,
+                ptr::null(),
+                0,
+                null_handle(),
+            ),
+            (
+                GENERIC_READ.0,
+                FILE_SHARE_READ.0 | 2,
+                OPEN_EXISTING.0,
+                ptr::null(),
+                0,
+                null_handle(),
+            ),
+            (
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_READ.0,
+                OPEN_EXISTING.0,
+                ptr::null(),
+                0,
+                null_handle(),
+            ),
+            (
+                GENERIC_READ.0,
+                FILE_SHARE_READ.0,
+                OPEN_ALWAYS.0,
+                ptr::null(),
+                0,
+                null_handle(),
+            ),
+            (
+                GENERIC_READ.0,
+                FILE_SHARE_READ.0,
+                OPEN_EXISTING.0,
+                security,
+                0,
+                null_handle(),
+            ),
+            (
+                GENERIC_READ.0,
+                FILE_SHARE_READ.0,
+                OPEN_EXISTING.0,
+                ptr::null(),
+                FILE_ATTRIBUTE_HIDDEN.0,
+                null_handle(),
+            ),
+            (
+                GENERIC_READ.0,
+                FILE_SHARE_READ.0,
+                OPEN_EXISTING.0,
+                ptr::null(),
+                0,
+                template,
+            ),
+            (0, 0, OPEN_EXISTING.0, ptr::null(), 0, null_handle()),
+        ] {
+            let handle = create_full(
+                &hooks,
+                &existing,
+                access,
+                share,
+                disposition,
+                CreateArgs {
+                    security: security_attributes,
+                    flags,
+                    template: template_file,
+                },
+            );
+            assert!(handle.is_invalid(), "the tuple must be refused");
+            assert_eq!(last_error(), ERROR_NOT_SUPPORTED.0);
+            assert!(
+                !tree.join("overlay/data/existing.bin").exists(),
+                "an unsupported tuple must not copy up"
+            );
+        }
+
+        let reader = opened(
+            &hooks,
+            r"Data\File.bin",
+            GENERIC_READ.0,
+            FILE_SHARE_READ.0,
+            OPEN_EXISTING.0,
+        );
+        let writer = create(
+            &hooks,
+            r"data\file.BIN",
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            0,
+            OPEN_EXISTING.0,
+        );
+        assert!(writer.is_invalid(), "a case alias contends for the lease");
+        assert_eq!(last_error(), ERROR_SHARING_VIOLATION.0);
+        let second_reader = opened(
+            &hooks,
+            r"DATA\FILE.BIN",
+            GENERIC_READ.0,
+            FILE_SHARE_READ.0,
+            OPEN_EXISTING.0,
+        );
+        let delete_alias = wide(r"data/file.bin");
+        // SAFETY: `delete_alias` is a live NUL-terminated UTF-16 name.
+        assert_eq!(unsafe { hooks.delete_file(delete_alias.as_ptr()) }, 0);
+        assert_eq!(last_error(), ERROR_SHARING_VIOLATION.0);
+        assert_eq!(
+            tree.manifest(""),
+            between_before,
+            "refused creates and lease conflicts leave the tree unchanged"
+        );
+        assert_eq!(hooks.close_handle(reader), 1);
+        assert_eq!(hooks.close_handle(second_reader), 1);
+
+        let delete_alias = wide(r"DATA\FILE.BIN");
+        // SAFETY: `delete_alias` is a live NUL-terminated UTF-16 name.
+        assert_eq!(unsafe { hooks.delete_file(delete_alias.as_ptr()) }, 1);
+        let markers = tree.manifest("overlay/whiteouts");
+        assert!(
+            markers
+                .iter()
+                .any(|(name, bytes)| name.eq_ignore_ascii_case(r"DATA\FILE.BIN")
+                    && bytes.as_deref() == Some(&[])),
+            "the successful deletion published the exact marker: {markers:?}"
+        );
+        assert!(
+            create(
+                &hooks,
+                "Data/File.bin",
+                GENERIC_READ.0,
+                FILE_SHARE_READ.0,
+                OPEN_EXISTING.0
+            )
+            .is_invalid()
+        );
+        assert_eq!(last_error(), ERROR_FILE_NOT_FOUND.0);
+
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "no refused path or flag changed the base"
+        );
+        assert_eq!(
+            manifest(&outside),
+            outside_before,
+            "the off-root tree is unchanged"
+        );
+        assert_eq!(tree.read("outside/sentinel.txt"), b"off-root sentinel");
+    }
+
+    #[test]
+    fn file_hooks_close_waits_for_admitted_io() {
+        let tree = TempTree::new("file-hooks-close");
+        tree.file("base/held.bin", b"held");
+        tree.file("base/reuse-a.bin", b"aaaa");
+        tree.file("base/reuse-b.bin", b"bbbb");
+        let base = tree.dir("base");
+        let overlay_dir = tree.dir("overlay");
+        let overlay = match Overlay::open(&base, &overlay_dir) {
+            Ok(overlay) => overlay,
+            Err(error) => panic!("opening the fixture overlay failed: {error}"),
+        };
+        let session = Arc::clone(overlay.session());
+        let hooks = FileHooks::new(overlay);
+
+        let handle = opened(
+            &hooks,
+            "held.bin",
+            GENERIC_READ.0,
+            FILE_SHARE_READ.0,
+            OPEN_EXISTING.0,
+        );
+        let (stall, control) = IoStall::new();
+        hooks.stall_next_io(stall);
+        let key = HandleKey::of(handle);
+
+        let (close_waited, read_result, close_result) = thread::scope(|scope| {
+            let reader_hooks = &hooks;
+            let reader = scope.spawn(move || {
+                let handle = key.handle();
+                let mut buffer = [0u8; 4];
+                let mut count = 0u32;
+                // SAFETY: the buffer and count are live for the call.
+                let ok = unsafe {
+                    reader_hooks.read_file(
+                        handle,
+                        buffer.as_mut_ptr(),
+                        4,
+                        &mut count,
+                        ptr::null_mut(),
+                    )
+                };
+                (ok, count, buffer)
+            });
+            control
+                .reached
+                .recv_timeout(HOLD_BOUND)
+                .expect("the read must be admitted before it stalls");
+            let (started_tx, started_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            let closer_hooks = &hooks;
+            let closer = scope.spawn(move || {
+                let handle = key.handle();
+                started_tx.send(()).expect("the closer reports its start");
+                let result = closer_hooks.close_handle(handle);
+                let _ = done_tx.send(());
+                result
+            });
+            started_rx
+                .recv_timeout(HOLD_BOUND)
+                .expect("the closer must start");
+            let close_waited = done_rx.recv_timeout(CLOSE_WAIT) == Err(RecvTimeoutError::Timeout);
+            let lease = session.try_write_lease(&parse("HELD.bin"));
+            assert!(
+                matches!(lease, Err(OverlayError::Busy { .. })),
+                "the admitted read holds the logical lease"
+            );
+            control
+                .release
+                .send(())
+                .expect("the stalled read must still be waiting");
+            (
+                close_waited,
+                reader.join().expect("the reader did not panic"),
+                closer.join().expect("the closer did not panic"),
+            )
+        });
+        assert!(close_waited, "CloseHandle must wait for admitted I/O");
+        assert_eq!(read_result, (1, 4, *b"held"));
+        assert_eq!(close_result, 1);
+        assert!(
+            session.try_write_lease(&parse("held.bin")).is_ok(),
+            "the close releases the logical lease"
+        );
+
+        // The deterministic reuse seam: re-key a fresh entry onto the closed entry's key, as Windows would after a
+        // handle-value reuse. The captured reference to the closed entry must stay closed, and the key must reach
+        // only the new entry.
+        let first = opened(
+            &hooks,
+            "reuse-a.bin",
+            GENERIC_READ.0,
+            FILE_SHARE_READ.0,
+            OPEN_EXISTING.0,
+        );
+        let first_key = HandleKey::of(first);
+        let first_entry = {
+            let registry = lock(&hooks.registry);
+            match registry.get(&first_key) {
+                Some(entry) => Arc::clone(entry),
+                None => panic!("the first open must be registered"),
+            }
+        };
+        assert_eq!(hooks.close_handle(first), 1);
+        assert!(
+            lock(&first_entry.state).is_none(),
+            "a closed entry's state is released"
+        );
+        let second = opened(
+            &hooks,
+            "reuse-b.bin",
+            GENERIC_READ.0,
+            FILE_SHARE_READ.0,
+            OPEN_EXISTING.0,
+        );
+        let second_key = HandleKey::of(second);
+        let second_entry = {
+            let mut registry = lock(&hooks.registry);
+            let entry = match registry.remove(&second_key) {
+                Some(entry) => entry,
+                None => panic!("the second open must be registered"),
+            };
+            registry.insert(first_key, Arc::clone(&entry));
+            entry
+        };
+        assert!(
+            !Arc::ptr_eq(&first_entry, &second_entry),
+            "a reused key names a distinct entry"
+        );
+        assert!(
+            lock(&first_entry.state).is_none(),
+            "the closed entry stays closed when its key is reused"
+        );
+        let reused = first_key.handle();
+        let mut buffer = [0u8; 4];
+        assert_eq!(
+            read(&hooks, reused, &mut buffer),
+            (1, 4),
+            "the reused key reaches the new entry"
+        );
+        assert_eq!(&buffer, b"bbbb");
+        assert_eq!(hooks.close_handle(reused), 1);
+        assert_eq!(
+            hooks.close_handle(reused),
+            0,
+            "a repeated close is rejected"
+        );
+        assert_eq!(last_error(), ERROR_INVALID_HANDLE.0);
+    }
+
+    #[test]
+    fn file_hooks_never_consumes_foreign_handles() {
+        let tree = TempTree::new("file-hooks-foreign");
+        tree.file("base/visible.bin", b"visible");
+        let hooks = hooks_for(&tree);
+        let foreign_path = tree.file("outside/foreign.bin", b"foreign bytes");
+        let mut foreign = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&foreign_path)
+        {
+            Ok(file) => file,
+            Err(error) => panic!("opening the foreign fixture failed: {error}"),
+        };
+        let raw = HANDLE(foreign.as_raw_handle());
+
+        let mut buffer = [0u8; 4];
+        let mut count = 9u32;
+        // SAFETY: the buffer and count are live for the refused call.
+        let ok =
+            unsafe { hooks.read_file(raw, buffer.as_mut_ptr(), 4, &mut count, ptr::null_mut()) };
+        assert_eq!(
+            (ok, count),
+            (0, 0),
+            "a foreign read is refused with a zero count"
+        );
+        assert_eq!(last_error(), ERROR_INVALID_HANDLE.0);
+        assert_eq!(hooks.close_handle(raw), 0, "a foreign close is refused");
+        assert_eq!(last_error(), ERROR_INVALID_HANDLE.0);
+        let mut count = 9u32;
+        // SAFETY: the byte literal and count are live for the refused call.
+        let ok = unsafe { hooks.write_file(raw, b"X".as_ptr(), 1, &mut count, ptr::null_mut()) };
+        assert_eq!(
+            (ok, count),
+            (0, 0),
+            "a foreign write is refused with a zero count"
+        );
+        assert_eq!(last_error(), ERROR_INVALID_HANDLE.0);
+
+        assert!(
+            foreign.seek(SeekFrom::Start(0)).is_ok(),
+            "the foreign owner still seeks"
+        );
+        let mut bytes = Vec::new();
+        if let Err(error) = foreign.read_to_end(&mut bytes) {
+            panic!("the foreign owner must still read: {error}");
+        }
+        assert_eq!(bytes, b"foreign bytes", "the foreign owner is untouched");
+        if let Err(error) = foreign.seek(SeekFrom::End(0)) {
+            panic!("seeking the foreign owner to its end failed: {error}");
+        }
+        if let Err(error) = foreign.write_all(b"!") {
+            panic!("the foreign owner must still write: {error}");
+        }
+        if let Err(error) = foreign.flush() {
+            panic!("flushing the foreign owner failed: {error}");
+        }
+        drop(foreign);
+        assert_eq!(
+            fs::read(&foreign_path).ok(),
+            Some(b"foreign bytes!".to_vec())
+        );
+
+        let handle = opened(
+            &hooks,
+            "visible.bin",
+            GENERIC_READ.0,
+            FILE_SHARE_READ.0,
+            OPEN_EXISTING.0,
+        );
+        assert_eq!(read(&hooks, handle, &mut buffer), (1, 4));
+        assert_eq!(&buffer, b"visi");
+        assert_eq!(hooks.close_handle(handle), 1);
+    }
+
+    #[test]
+    fn file_hooks_abi_reports_last_error() {
+        let tree = TempTree::new("file-hooks-abi");
+        tree.file("base/read.dat", b"ABCD");
+        tree.file("base/retire.dat", b"OLD");
+        let base = tree.dir("base");
+        let overlay_dir = tree.dir("overlay");
+        let executable = match std::env::current_exe() {
+            Ok(executable) => executable,
+            Err(error) => panic!("locating the current test executable failed: {error}"),
+        };
+        let mut child = match Command::new(executable)
+            .arg("--exact")
+            .arg(ABI_CHILD)
+            .arg("--nocapture")
+            .env(ABI_BASE_ENV, &base)
+            .env(ABI_OVERLAY_ENV, &overlay_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(error) => panic!("spawning the ABI child failed: {error}"),
+        };
+        let status = wait_bounded(&mut child);
+        let output = match child.wait_with_output() {
+            Ok(output) => output,
+            Err(error) => panic!("collecting the ABI child's output failed: {error}"),
+        };
+        assert!(
+            status.success(),
+            "the ABI child failed with {status}:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // The child's process-lifetime publication held the session lock; after it exits, the fixture must reopen.
+        match Overlay::open(&base, &overlay_dir) {
+            Ok(overlay) => drop(overlay),
+            Err(error) => panic!("the child's session must be released by process exit: {error}"),
+        }
+    }
+
+    /// The ABI child: it publishes the one global hook state, then calls the exported wrapper addresses directly.
+    ///
+    /// Without [`ABI_BASE_ENV`] this is an ordinary passing test, so the normal suite runs it and returns immediately.
+    #[test]
+    fn abi_child() {
+        let Some(base) = std::env::var_os(ABI_BASE_ENV) else {
+            return;
+        };
+        let base = PathBuf::from(base);
+        let overlay_dir = match std::env::var_os(ABI_OVERLAY_ENV) {
+            Some(value) => PathBuf::from(value),
+            None => panic!("the ABI child needs {ABI_OVERLAY_ENV}"),
+        };
+        let overlay = match Overlay::open(&base, &overlay_dir) {
+            Ok(overlay) => overlay,
+            Err(error) => panic!("the ABI child cannot open its fixture: {error}"),
+        };
+        assert!(
+            install(FileHooks::new(overlay)),
+            "the first publication must be accepted"
+        );
+
+        let tree_root = match base.parent() {
+            Some(parent) => parent.to_path_buf(),
+            None => panic!("the fixture base has no parent"),
+        };
+        let second_base = tree_root.join("second-base");
+        let second_overlay = tree_root.join("second-overlay");
+        if let Err(error) = fs::create_dir_all(&second_base) {
+            panic!("creating the second fixture base failed: {error}");
+        }
+        if let Err(error) = fs::create_dir_all(&second_overlay) {
+            panic!("creating the second fixture overlay failed: {error}");
+        }
+        let second = match Overlay::open(&second_base, &second_overlay) {
+            Ok(overlay) => overlay,
+            Err(error) => panic!("the ABI child cannot open its second fixture: {error}"),
+        };
+        assert!(
+            !install(FileHooks::new(second)),
+            "a second publication must be refused"
+        );
+
+        for dll in [
+            "kernelbase",
+            "KERNELBASE",
+            "kernelbase.dll",
+            "KernelBase.DLL",
+        ] {
+            for (name, address) in [
+                ("CreateFileW", create_file_w as *const ()),
+                ("ReadFile", read_file_w as *const ()),
+                ("WriteFile", write_file_w as *const ()),
+                ("CloseHandle", close_handle_w as *const ()),
+                ("DeleteFileW", delete_file_w as *const ()),
+                ("GetLastError", get_last_error_w as *const ()),
+            ] {
+                match lookup(dll, ImportKey::Name(name)) {
+                    Some(RuleSource {
+                        kind: RuleKind::Hle,
+                        rule: Rule::Hle(actual),
+                    }) => assert_eq!(actual, address, "{dll}!{name}"),
+                    other => panic!("{dll}!{name} must resolve to one hle rule, got {other:?}"),
+                }
+            }
+        }
+        assert_eq!(
+            lookup("kernel32", ImportKey::Name("CreateFileW")),
+            None,
+            "the same name under another DLL stays unbound"
+        );
+        assert_eq!(lookup("kernelbase", ImportKey::Name("CreateFileA")), None);
+        assert_eq!(
+            lookup("kernelbase", ImportKey::Name("createfilew")),
+            None,
+            "names are compared exactly"
+        );
+        assert_eq!(lookup("kernelbase", ImportKey::Ordinal(1)), None);
+
+        // SAFETY: every address comes from `lookup` above, which returns the address of a wrapper with this exact
+        // `extern "system"` signature.
+        let create: CreateFileWFn =
+            unsafe { std::mem::transmute(exported_address("KERNELBASE.dll", "CreateFileW")) };
+        // SAFETY: as above.
+        let read: ReadFileFn =
+            unsafe { std::mem::transmute(exported_address("kernelbase", "ReadFile")) };
+        // SAFETY: as above.
+        let write: WriteFileFn =
+            unsafe { std::mem::transmute(exported_address("kernelbase", "WriteFile")) };
+        // SAFETY: as above.
+        let close: CloseHandleFn =
+            unsafe { std::mem::transmute(exported_address("kernelbase", "CloseHandle")) };
+        // SAFETY: as above.
+        let delete: DeleteFileWFn =
+            unsafe { std::mem::transmute(exported_address("kernelbase", "DeleteFileW")) };
+        // SAFETY: as above.
+        let get_last_error: GetLastErrorFn =
+            unsafe { std::mem::transmute(exported_address("kernelbase", "GetLastError")) };
+
+        let bad = wide(r"..\escape.dat");
+        // SAFETY: the name is NUL-terminated and the optional arguments are null.
+        let handle = unsafe {
+            create(
+                bad.as_ptr(),
+                GENERIC_READ.0,
+                FILE_SHARE_READ.0,
+                ptr::null(),
+                OPEN_EXISTING.0,
+                0,
+                null_handle(),
+            )
+        };
+        assert!(
+            handle.is_invalid(),
+            "the exported CreateFileW rejects a parent path"
+        );
+        let error = unsafe { get_last_error() };
+        assert_eq!(
+            error, ERROR_INVALID_NAME.0,
+            "the exported GetLastError reads the error the CreateFileW hook set"
+        );
+
+        let read_path = wide("read.dat");
+        // SAFETY: the name is NUL-terminated and the optional arguments are null.
+        let handle = unsafe {
+            create(
+                read_path.as_ptr(),
+                GENERIC_READ.0,
+                FILE_SHARE_READ.0,
+                ptr::null(),
+                OPEN_EXISTING.0,
+                0,
+                null_handle(),
+            )
+        };
+        assert!(!handle.is_invalid(), "the exported read tuple opens");
+        let mut buffer = [0u8; 4];
+        let mut count = 0u32;
+        // SAFETY: the buffer and count are live for the call.
+        let ok = unsafe { read(handle, buffer.as_mut_ptr(), 4, &mut count, ptr::null_mut()) };
+        assert_eq!((ok, count), (1, 4));
+        assert_eq!(&buffer, b"ABCD");
+        let mut overlapped = [0u64; 4];
+        let mut count = 9u32;
+        // SAFETY: the buffer and count are live; the overlapped storage is only inspected for nullness.
+        let ok = unsafe {
+            read(
+                handle,
+                buffer.as_mut_ptr(),
+                1,
+                &mut count,
+                overlapped.as_mut_ptr().cast(),
+            )
+        };
+        assert_eq!((ok, count), (0, 0));
+        assert_eq!(unsafe { get_last_error() }, ERROR_NOT_SUPPORTED.0);
+        assert_eq!(unsafe { close(handle) }, 1);
+        assert_eq!(unsafe { close(handle) }, 0);
+        assert_eq!(unsafe { get_last_error() }, ERROR_INVALID_HANDLE.0);
+
+        let retire = wide("retire.dat");
+        // SAFETY: the name is NUL-terminated.
+        assert_eq!(unsafe { delete(retire.as_ptr()) }, 1);
+        // SAFETY: the name is NUL-terminated and the optional arguments are null.
+        let missing = unsafe {
+            create(
+                retire.as_ptr(),
+                GENERIC_READ.0,
+                FILE_SHARE_READ.0,
+                ptr::null(),
+                OPEN_EXISTING.0,
+                0,
+                null_handle(),
+            )
+        };
+        assert!(missing.is_invalid());
+        assert_eq!(unsafe { get_last_error() }, ERROR_FILE_NOT_FOUND.0);
+
+        let mut buffer = [0u8; 1];
+        let mut count = 0u32;
+        // SAFETY: the buffer and count are live for the refused call.
+        let ok = unsafe {
+            write(
+                HANDLE(ptr::dangling_mut::<c_void>()),
+                buffer.as_mut_ptr(),
+                1,
+                &mut count,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(ok, 0, "the exported WriteFile rejects a foreign handle");
+        assert_eq!(unsafe { get_last_error() }, ERROR_INVALID_HANDLE.0);
+    }
+
+    fn exported_address(dll: &str, name: &str) -> *const () {
+        match lookup(dll, ImportKey::Name(name)) {
+            Some(RuleSource {
+                kind: RuleKind::Hle,
+                rule: Rule::Hle(address),
+            }) => address,
+            other => panic!("{dll}!{name} must resolve to one hle rule, got {other:?}"),
+        }
+    }
+
+    type CreateFileWFn =
+        unsafe extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, HANDLE) -> HANDLE;
+    type ReadFileFn = unsafe extern "system" fn(HANDLE, *mut u8, u32, *mut u32, *mut c_void) -> i32;
+    type WriteFileFn =
+        unsafe extern "system" fn(HANDLE, *const u8, u32, *mut u32, *mut c_void) -> i32;
+    type CloseHandleFn = unsafe extern "system" fn(HANDLE) -> i32;
+    type DeleteFileWFn = unsafe extern "system" fn(*const u16) -> i32;
+    type GetLastErrorFn = unsafe extern "system" fn() -> u32;
+
+    /// Waits for the child with a fixed bound; a hung child is killed and reaped instead of blocking the runner.
+    fn wait_bounded(child: &mut Child) -> ExitStatus {
+        let deadline = Instant::now() + CHILD_BOUND;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status,
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let status = match child.wait() {
+                        Ok(status) => status,
+                        Err(error) => panic!("reaping the killed ABI child failed: {error}"),
+                    };
+                    panic!("the ABI child exceeded {CHILD_BOUND:?} and was killed with {status}");
+                }
+                Ok(None) => thread::sleep(CHILD_POLL),
+                Err(error) => panic!("waiting for the ABI child failed: {error}"),
+            }
+        }
+    }
+
+    struct TempTree {
+        root: PathBuf,
+    }
+
+    impl TempTree {
+        fn new(label: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0);
+            let name = format!(
+                "emax-file-hooks-{label}-{}-{nanos}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            );
+            let root = std::env::temp_dir().join(name);
+            if let Err(error) = fs::create_dir_all(&root) {
+                panic!("creating the fixture tree failed: {error}");
+            }
+            Self { root }
+        }
+
+        fn join(&self, relative: &str) -> PathBuf {
+            self.root.join(relative)
+        }
+
+        fn dir(&self, relative: &str) -> PathBuf {
+            let path = self.join(relative);
+            if let Err(error) = fs::create_dir_all(&path) {
+                panic!("creating {} failed: {error}", path.display());
+            }
+            path
+        }
+
+        fn file(&self, relative: &str, bytes: &[u8]) -> PathBuf {
+            let path = self.join(relative);
+            if let Some(parent) = path.parent() {
+                if let Err(error) = fs::create_dir_all(parent) {
+                    panic!("creating {} failed: {error}", parent.display());
+                }
+            }
+            if let Err(error) = fs::write(&path, bytes) {
+                panic!("writing {} failed: {error}", path.display());
+            }
+            path
+        }
+
+        fn read(&self, relative: &str) -> Vec<u8> {
+            let path = self.join(relative);
+            match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) => panic!("reading {} failed: {error}", path.display()),
+            }
+        }
+
+        fn manifest(&self, relative: &str) -> Vec<(String, Option<Vec<u8>>)> {
+            manifest(&self.join(relative))
+        }
+    }
+
+    impl Drop for TempTree {
+        fn drop(&mut self) {
+            remove_tree(&self.root);
+        }
+    }
+
+    fn remove_tree(path: &Path) {
+        let Ok(metadata) = fs::symlink_metadata(path) else {
+            return;
+        };
+        let reparse = metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
+        if metadata.is_dir() && !reparse {
+            if let Ok(children) = fs::read_dir(path) {
+                for child in children.flatten() {
+                    remove_tree(&child.path());
+                }
+            }
+            let _ = fs::remove_dir(path);
+        } else if metadata.is_dir() {
+            let _ = fs::remove_dir(path);
+        } else {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    fn manifest(root: &Path) -> Vec<(String, Option<Vec<u8>>)> {
+        let mut entries = Vec::new();
+        collect(root, root, &mut entries);
+        entries.sort_by(|left, right| left.0.cmp(&right.0));
+        entries
+    }
+
+    fn collect(root: &Path, directory: &Path, entries: &mut Vec<(String, Option<Vec<u8>>)>) {
+        let Ok(children) = fs::read_dir(directory) else {
+            return;
+        };
+        for child in children.flatten() {
+            let path = child.path();
+            let attributes = fs::symlink_metadata(&path)
+                .map(|metadata| metadata.file_attributes())
+                .unwrap_or(0);
+            let relative = path.strip_prefix(root).unwrap_or(path.as_path());
+            let name = relative.to_string_lossy().replace('/', "\\");
+            if attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                entries.push((name, None));
+            } else if path.is_dir() {
+                entries.push((name, None));
+                collect(root, &path, entries);
+            } else {
+                entries.push((name, fs::read(&path).ok()));
+            }
+        }
+    }
+}
