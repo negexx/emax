@@ -1705,7 +1705,6 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    #[allow(clippy::print_stderr)]
     fn bounded_report_replacing_a_hard_link_keeps_the_overlay_file_intact() {
         let dir = ScratchDir::new("bounded-report-hard-link");
         let overlay_bytes = b"overlay profile bytes that a report must never replace";
@@ -1714,10 +1713,12 @@ mod tests {
         std::fs::create_dir_all(&outside).expect("create the off-tree directory");
         let link = outside.join("run-report.json");
         if let Err(error) = std::fs::hard_link(&overlay, &link) {
-            eprintln!(
-                "skipping hard-link report test: the filesystem cannot create a hard link ({error})"
+            panic!(
+                "this test requires a hard-link-capable Windows filesystem (NTFS) and must not \
+                 skip: std::fs::hard_link({}, {}) failed: {error}",
+                overlay.display(),
+                link.display()
             );
-            return;
         }
         let report = refusal_report();
 
@@ -1780,6 +1781,42 @@ mod tests {
             std::fs::read(&out).expect("the destination stays readable"),
             b"previous report",
             "an over-budget write must leave the destination untouched"
+        );
+        let leftovers = temp_files(dir.path());
+        assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+    }
+
+    /// A rename that fails after the complete report reached the temporary file: the destination is an existing empty
+    /// directory, which Windows cannot replace with a file, so the only cleanup is `TempOutput` removing the temporary.
+    #[test]
+    fn bounded_report_rename_failure_removes_the_complete_temporary() {
+        let dir = ScratchDir::new("bounded-report-rename-failure");
+        let out = dir.path().join("run-report-dir");
+        std::fs::create_dir(&out).expect("create the destination directory");
+
+        let (path, source) =
+            match write_run_report_with_budget(&out, &sample_report(), RUN_REPORT_LIMIT) {
+                Ok(_) => panic!("a rename over an existing directory must fail"),
+                Err(CliError::Write { path, source }) => (path, source),
+                Err(other) => panic!("the failed rename is reported as a write error: {other}"),
+            };
+
+        assert_eq!(path, out, "the write error names the destination");
+        assert_ne!(
+            source.kind(),
+            std::io::ErrorKind::FileTooLarge,
+            "a rename failure is an I/O error, not a budget refusal: {source}"
+        );
+        assert!(
+            out.is_dir(),
+            "the failed rename must leave the destination directory in place"
+        );
+        assert_eq!(
+            std::fs::read_dir(&out)
+                .expect("read the destination directory")
+                .count(),
+            0,
+            "the failed rename must not write into the destination directory"
         );
         let leftovers = temp_files(dir.path());
         assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
