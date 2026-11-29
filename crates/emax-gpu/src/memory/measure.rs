@@ -478,10 +478,13 @@ pub fn home_bandwidth(dev: &GpuDevice) -> Result<Measurements, GpuError> {
 }
 
 /// The spine's title-side submit latency over the G1 gate's workload.
+///
+/// A workload that cannot complete successfully propagates its typed error; a caller never
+/// receives percentiles for a run that did not finish.
 #[doc(hidden)]
 pub fn submit_latency(dev: &GpuDevice) -> Result<Measurements, GpuError> {
     let spine = Spine::new(dev, SpineConfig::default())?;
-    let report = submit_latency_workload(&spine, SUBMIT_SUBMISSIONS);
+    let report = submit_latency_workload(&spine, SUBMIT_SUBMISSIONS)?;
     spine.end_frame();
     spine.wait_frames_ahead(0)?;
     drop(spine);
@@ -493,14 +496,7 @@ pub fn submit_latency(dev: &GpuDevice) -> Result<Measurements, GpuError> {
         ("p99_us", report.p99_us),
         ("max_us", report.max_us),
     ] {
-        m.push((
-            key.to_owned(),
-            if value.is_finite() {
-                json!(value)
-            } else {
-                json!("not measured: the workload did not complete")
-            },
-        ));
+        m.push((key.to_owned(), json!(value)));
     }
     Ok(m)
 }

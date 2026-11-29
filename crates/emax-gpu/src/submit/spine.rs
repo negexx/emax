@@ -21,6 +21,7 @@ use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 use windows::Win32::System::Threading::{WaitForMultipleObjects, WaitForSingleObject};
 use windows::core::Interface;
 
+use super::completion::{self, OutcomeSender, SubmissionTicket};
 use super::frames::Progress;
 use super::queues::{Queues, TitleFence};
 use super::record::{Allocator, Recorded, Recorder};
@@ -78,6 +79,8 @@ struct Submission {
     queue: QueueKind,
     value: u64,
     items: Vec<Item>,
+    /// The submission's one-shot outcome slot; it travels on into its completion notice.
+    outcome: OutcomeSender,
 }
 
 /// What the submit thread tells the completion thread about a submission once it has executed.
@@ -87,6 +90,7 @@ struct Notice {
     callbacks: Vec<Box<dyn FnOnce() + Send>>,
     waits: Vec<u64>,
     error: Option<GpuError>,
+    outcome: OutcomeSender,
 }
 
 /// One step of a submission with its recordings resolved.
@@ -100,7 +104,7 @@ enum Step {
 }
 
 /// The flags both threads share.
-struct Shared {
+pub(super) struct Shared {
     stopping: AtomicBool,
     injected_removal: AtomicBool,
     watchdog_events: AtomicU64,
@@ -110,7 +114,7 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(slice_ms: u32) -> Self {
+    pub(super) fn new(slice_ms: u32) -> Self {
         Self {
             stopping: AtomicBool::new(false),
             injected_removal: AtomicBool::new(false),
@@ -119,11 +123,11 @@ impl Shared {
         }
     }
 
-    fn stopping(&self) -> bool {
+    pub(super) fn stopping(&self) -> bool {
         self.stopping.load(Ordering::SeqCst)
     }
 
-    fn stop(&self) {
+    pub(super) fn stop(&self) {
         self.stopping.store(true, Ordering::SeqCst);
     }
 
@@ -276,27 +280,57 @@ impl Spine {
     /// Assigns the submission's fence value and enqueues it. The value is fixed here, in call
     /// order per queue, so the queue runs submissions in the order the title called. This never
     /// waits for a recording, the driver or the GPU.
-    pub fn submit(&self, queue: QueueKind, items: Vec<Item>) -> Result<SubmissionId, GpuError> {
+    ///
+    /// The returned [`SubmissionTicket`] resolves once the queue's private fence reaches the
+    /// assigned value. Dropping it is ordinary lifecycle and changes nothing else.
+    pub fn submit(&self, queue: QueueKind, items: Vec<Item>) -> Result<SubmissionTicket, GpuError> {
         if let Some(error) = self.progress.error() {
             return Err(error);
         }
-        // The value and the enqueue are one step under the jobs lock. Taking a value without
-        // reaching the channel in the same order would let the queue signal 6 before 5, and
-        // retirement would then free what 5 still uses. The send is non-blocking (unbounded
-        // channel), so the lock is held only for the value assignment and the enqueue.
+        // Validation, the value assignment and the enqueue are one ordered step under the jobs
+        // lock. Taking a value without reaching the channel in the same order would let the
+        // queue signal 6 before 5, and retirement would then free what 5 still uses. The send
+        // is non-blocking (unbounded channel), and validation only reads record-time kinds, so
+        // the lock is never held across a recording.
         let jobs = self.lock_jobs();
         let Some(sender) = jobs.as_ref() else {
             return Err(GpuError::SpineThread(SUBMIT_THREAD));
         };
-        let value = self.next_value[queue as usize].fetch_add(1, Ordering::SeqCst) + 1;
+        // Reject a wrong-kind recording before taking a value: every item belongs to this
+        // enqueue, so none of it may run or consume a private value. The recorded kind is
+        // known at record time, so this never waits for a recording.
+        for item in &items {
+            if let Item::Lists(recordings) = item {
+                for recording in recordings {
+                    let recorded = recording.queue_kind();
+                    if recorded != queue {
+                        return Err(GpuError::QueueMismatch {
+                            recorded,
+                            requested: queue,
+                        });
+                    }
+                }
+            }
+        }
+        let (outcome, published) = completion::channel();
+        let id = SubmissionId {
+            queue,
+            value: self.next_value[queue as usize].fetch_add(1, Ordering::SeqCst) + 1,
+        };
         sender
             .send(Submission {
                 queue,
-                value,
+                value: id.value,
                 items,
+                outcome,
             })
             .map_err(|_| GpuError::SpineThread(SUBMIT_THREAD))?;
-        Ok(SubmissionId { queue, value })
+        Ok(SubmissionTicket::new(
+            id,
+            published,
+            Arc::clone(&self.progress),
+            Arc::clone(&self.shared),
+        ))
     }
 
     /// Holds `object` until every queue has passed `last_use`. After removal the GPU's state is
@@ -389,16 +423,38 @@ impl Drop for Spine {
             }
         }
 
-        if drained {
-            let completed = self.queues.completed();
+        // The drain's wake is not proof of completion: device removal wakes drain events too, and
+        // the completion thread may record the fatal cause only after a drain returned. Re-read
+        // the fatal state now that the thread can no longer change it, and take the one fence
+        // snapshot retirement is collected against. A late fatal cause or a removal sentinel on
+        // any queue leaves the GPU's state unknown, as an unproven drain does.
+        let fatal = self.progress.error();
+        let completed = self.queues.completed();
+        if retirement_is_safe(drained, fatal.as_ref(), &completed) {
             self.retirement.collect(&completed);
         } else {
+            if drained {
+                error!(
+                    queue_removed = completed.contains(&u64::MAX),
+                    fatal = fatal.is_some(),
+                    "a drained teardown was rejected: the GPU's state is unknown, so retired \
+                     objects and the queues are leaked"
+                );
+            }
             self.retirement.leak_all();
             // After removal the GPU's state is unknown. Releasing a queue whose work can never
             // finish waits for that work, so the queues are leaked with the retired objects.
             std::mem::forget(Arc::clone(&self.queues));
         }
     }
+}
+
+/// Whether teardown may collect retirement against `completed`.
+///
+/// The drain is proven only when every queue passed its last submitted value, no fatal cause was
+/// recorded by the end of shutdown, and no queue fence reads the device-removal sentinel.
+fn retirement_is_safe(drained: bool, fatal: Option<&GpuError>, completed: &Values) -> bool {
+    drained && fatal.is_none() && !completed.contains(&u64::MAX)
 }
 
 /// Blocks until `fence` reaches `value`, up to the drain cap; returns whether it did.
@@ -509,6 +565,7 @@ fn execute(
         queue,
         value,
         items,
+        outcome,
     } = submission;
     let mut steps = Vec::with_capacity(items.len());
     let mut allocators: Vec<Allocator> = Vec::new();
@@ -555,7 +612,7 @@ fn execute(
     // Step 2 to 4: ledger work and one queue operation per item, in order, so a `Wait` listed
     // before a copy keeps the copy behind the GPU-side wait.
     let mut callbacks = Vec::new();
-    let mut outcome = Ok(());
+    let mut queue_ops = Ok(());
     for step in steps {
         match step {
             Step::Execute(lists) => {
@@ -575,7 +632,7 @@ fn execute(
                 // SAFETY: the title fence and the queue are live; this enqueues a GPU-side
                 // signal and never waits on the CPU.
                 if let Err(cause) = unsafe { queues.queue(queue).Signal(fence.raw(), at) } {
-                    outcome = Err(GpuError::Fence(cause));
+                    queue_ops = Err(GpuError::Fence(cause));
                     break;
                 }
             }
@@ -583,7 +640,7 @@ fn execute(
                 // SAFETY: the title fence and the queue are live; this enqueues a GPU-side wait
                 // and never waits on the CPU.
                 if let Err(cause) = unsafe { queues.queue(queue).Wait(fence.raw(), at) } {
-                    outcome = Err(GpuError::Fence(cause));
+                    queue_ops = Err(GpuError::Fence(cause));
                     break;
                 }
             }
@@ -604,14 +661,15 @@ fn execute(
         callbacks,
         waits,
         error: failed,
+        outcome,
     });
 
     // Step 6: signal the queue's own fence with the submission's value, after the notice.
-    if outcome.is_ok() {
+    if queue_ops.is_ok() {
         // SAFETY: the queue and its own fence are live; this enqueues the signal after every
         // operation above and never waits.
         if let Err(cause) = unsafe { queues.queue(queue).Signal(queues.fence(queue), value) } {
-            outcome = Err(GpuError::Fence(cause));
+            queue_ops = Err(GpuError::Fence(cause));
         }
     }
 
@@ -622,7 +680,7 @@ fn execute(
         retirement.retire(Box::new(allocator), last_use);
     }
 
-    outcome
+    queue_ops
 }
 
 fn run_complete(
@@ -790,20 +848,34 @@ fn run_complete(
 }
 
 fn run_notice(notice: Notice) {
-    if let Some(cause) = notice.error {
+    let Notice {
+        queue,
+        value,
+        callbacks,
+        error,
+        outcome,
+        ..
+    } = notice;
+    if let Some(cause) = error {
         error!(
-            queue = ?notice.queue,
-            value = notice.value,
+            queue = ?queue,
+            value,
             %cause,
             "a submission failed; its lists were not executed"
         );
+        // The due failure is the submission's terminal outcome; publish it and skip the
+        // success callbacks, which must not run for a failed submission.
+        let _ = outcome.send(Err(cause));
         return;
     }
-    for callback in notice.callbacks {
+    // The private fence has passed, so success is due. Publish before the callbacks: they may
+    // still be pending, or panic, after the caller already holds the result.
+    let _ = outcome.send(Ok(()));
+    for callback in callbacks {
         if catch_unwind(AssertUnwindSafe(callback)).is_err() {
             error!(
-                queue = ?notice.queue,
-                value = notice.value,
+                queue = ?queue,
+                value,
                 "an OnComplete callback panicked"
             );
         }
@@ -885,5 +957,57 @@ fn queue_error(cause: windows::core::Error, device: &ID3D12Device) -> GpuError {
         GpuError::DeviceRemoved(device_reason(device))
     } else {
         GpuError::Fence(cause)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_retirement_leaks_on_a_removal_sentinel() {
+        for index in 0..QUEUES {
+            let mut completed = [3, 4, 5];
+            completed[index] = u64::MAX;
+            assert!(
+                !retirement_is_safe(true, None, &completed),
+                "a removal sentinel on queue {index} must not collect retirement"
+            );
+        }
+    }
+
+    #[test]
+    fn shutdown_retirement_leaks_on_a_late_fatal_error() {
+        let healthy = [3, 4, 5];
+        assert!(
+            !retirement_is_safe(
+                true,
+                Some(&GpuError::DeviceRemoved(DXGI_ERROR_DEVICE_REMOVED.0)),
+                &healthy,
+            ),
+            "a device removal recorded after the drain must not collect retirement"
+        );
+        assert!(
+            !retirement_is_safe(
+                true,
+                Some(&GpuError::SpineThread(COMPLETE_THREAD)),
+                &healthy
+            ),
+            "any fatal cause recorded after the drain must not collect retirement"
+        );
+    }
+
+    #[test]
+    fn shutdown_retirement_collects_a_healthy_drained_snapshot() {
+        assert!(retirement_is_safe(true, None, &[0, 0, 0]));
+        assert!(retirement_is_safe(true, None, &[u64::MAX - 1, 7, 9]));
+    }
+
+    #[test]
+    fn shutdown_retirement_requires_a_proven_drain() {
+        assert!(
+            !retirement_is_safe(false, None, &[3, 4, 5]),
+            "an unproven drain must not collect retirement even with healthy fences"
+        );
     }
 }

@@ -81,7 +81,8 @@ fn g1_submit_p99_under_50us() {
         .expect("the info queue must be available");
     let spine = spine(&dev);
 
-    let report = submit_latency_workload(&spine, SUBMISSIONS);
+    let report = submit_latency_workload(&spine, SUBMISSIONS)
+        .expect("the G1 workload must complete every submission");
     println!(
         "G1 submit latency: p50 {} us, p99 {} us, max {} us",
         report.p50_us, report.p99_us, report.max_us
