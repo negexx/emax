@@ -1,0 +1,40 @@
+# Phase 1 C4 — Compute control flow and EXEC
+
+**Date** 2026-11-29  
+**Status** Proposed for execution in OpenCode. First C4 slice.  
+**Baseline inspected** `origin/main` at `4b78cec`.
+
+## Goal
+
+Translate two acyclic RDNA2 compute control-flow forms through `emax_shader::translate_compute`: a uniform SCC diamond and one canonical EXEC-masked `if/else` region. Validate the emitted DXIL and compare per-invocation output against an independent HLSL oracle on WARP. All inputs are synthetic. This work can run alongside A2–G1 without changing any GPU ownership, loader, or memory ABI code.
+
+The current IR already builds a CFG and records EXEC reads, preserved values, and register SSA. C3 rejects multi-block programs. It also ignores preserved VGPR values under its full-EXEC assumption and caches lazily loaded entry values. C4 needs to account for both when lowering across branches. RDNA2 `V_CMPX` writes EXEC, but the VOP3 effects path currently uses `VDST`. Fix the effects and disassembly together. [AMD RDNA2 ISA, sections 3.12, 6.2.2 and 12.9](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/rdna2-shader-instruction-set-architecture.pdf)
+
+## Approaches considered
+
+| Approach | Decision |
+|---|---|
+| Per-lane CFG lowering for a proven subset | Use this. Real DXIL branches guard the operations and explicit joins preserve values, without depending on physical wave width. |
+| General EXEC/ballot emulation | Defer to a later slice. Wave-wide observations, arbitrary masks, and nonportable wave-width behavior would couple this work to C6. |
+| Run both arms unconditionally and select results | Exclude it as the initial lowering. Inactive lanes must also suppress memory operations. |
+
+## Supported forms
+
+- **Uniform diamond.** An entry block ends in `s_cmp_eq_u32` and `s_cbranch_scc0` or `s_cbranch_scc1`. Operands are literals or proven uniform scalar values. Two forward arms converge at one common join ending in `s_endpgm`. Permit C3 instructions in the arms and join within their existing operand constraints. Materialize SCC as an `i1` for the recognized branch. Other SCC producers remain outside this slice.
+- **EXEC diamond.** One non-nested region follows a straight-line prefix with untouched full logical EXEC over the launched invocations. It uses `s_mov_b{32,64} saved, exec`, plain VOPC or VOP3 `v_cmpx_eq_u32`, and `s_cbranch_execz` to skip the then arm. At the transition, `s_andn2_b{32,64} exec, saved, exec` selects the complementary lanes, followed by `s_cbranch_execz` to skip the else arm. The join begins with `s_mov_b{32,64} exec, saved`; a straight-line suffix ends in `s_endpgm`. Width matches `ComputeInterface::wave64`. The saved mask occupies an ordinary non-overlapping SGPR or even SGPR pair and has no uses outside this bookkeeping. Both branches have the expected targets and predecessors. The arms contain only plain C3 vector ALU and the restricted stores below. Reject scalar work, other EXEC/VCC/SCC observations, and SDWA, DPP, or other operand modes the C4 path does not model. An unconditional branch or fallthrough may connect an arm to its expected successor where the shape proof allows it.
+- **EXEC memory restriction.** RDNA executes the arms in sequence while the projected DXIL may interleave invocations. Admit only statically bounded lane-private dword addresses in the EXEC program. The prefix may read fixed input window 0 and the arms and suffix may store to fixed output window 1. Both bindings are disjoint under the existing raw-window ABI. Accept the canonical affine address `base_bytes + 4 * local_x`, with a nonnegative aligned constant base and a proven non-wrapping 32-bit offset across the group. Recognize local X as the live-in `v0`, the left shift by constant two, and a constant add or encoded offset. Distinct output store sites must have disjoint byte ranges over the group. No memory loads inside an arm, dynamic window selection, or addresses shared by multiple lanes within a group. Use a single dispatched group for proof fixtures. Unsynchronized overlap between workgroups is outside this slice's contract.
+- **Compute inputs.** For the new shapes, `v0` can begin as local invocation X, consistent with the RDNA2 compute input convention. Map it to the DXIL local thread ID. Restrict the new path to 1D groups with `[N, 1, 1]`, `1 <= N <= 1024`. Other live-in VGPRs or system SGPRs are unsupported. Existing `ComputeInterface` fields and C3 behavior stay compatible.
+- **Refusals.** Reject loops, nesting, indirect exits, extra edges, other mask patterns or mask widths, arbitrary whole-wave decisions, and unsupported operand modes. Recognize the exact opcodes and prove register identity and dataflow before lowering. Use an existing typed `ShaderError` with relevant dword PC wherever possible. Refuse well-formed unsupported cases as unsupported and malformed input as malformed. Return no DXIL blob on failure.
+
+## Lowering contract
+
+The uniform branch chooses one arm for all invocations. For the recognized EXEC region, let `entry` be the entering active lanes and `p` the compare. `then = entry & p`, `else = entry & !p`, and `join = entry`. Whole-wave `EXECZ` may be projected onto each invocation only after proving the skip encloses lane-local effects and the required mask transitions remain present. The false branch must still run when the entire then mask is empty. The else arm cannot see a VGPR value written only by then lanes. Never turn a masked-off load or store into a speculative memory operation.
+
+Select the equivalent per-lane region and emit real DXIL branch/join blocks using the existing emitter. At joins use the actual emitted predecessor edges, with dword-valued register merges normalized to `i32` on their incoming edges. For the EXEC diamond, derive incoming VGPR values from the shared region-entry state and each arm's own execution. An arm that does not write a live register contributes its pre-region value. A branch-local temp needs no join unless used afterward. Reject a path whose required source has no defined value. Do not wire the original serial EXEC SSA phis mechanically into the projected diamond. Materialize or place shared entry inputs so they dominate all uses, including root CBV handles, root dwords, and local ID. Keep the C3 single-block fast path and supported behavior, and ensure every block is terminated once before optimization. After optimization, each remaining phi must reference only emitted predecessors. A phi edge to a block absent from writer layout must produce an error if it reaches the writer. Do not emit `[WaveSize(64)]` or add wave intrinsics for this subset.
+
+## Evidence and follow-ups
+
+- Verify VOPC and VOP3 `v_cmpx_eq_u32` effects using explicitly chosen encodings, with a non-EXEC encoded VOP3 `VDST`. Compare writes target EXEC and the following instruction consumes the new mask. Include SP3 rendering and a plain `v_cmp` destination control. Check one- and two-dword EXEC in IR.
+- For eight invocations, use runtime input and compare uniform branches in both directions. For EXEC run alternating, all-true, and all-false predicates. Use disjoint then, else, and joined output slots per invocation with initialized zero sentinels. The join must cover every lane and preserve the original VGPR on a path that leaves it unwritten. Compare complete output windows and hand-computed expected results, including untouched words.
+- Compile independent HLSL with pinned DXC in the test crate only. Use an ordinary HLSL `if/else`, local invocation X and the specified runtime data. Do not share the lowerer's region recognizer or SSA facts with the oracle. Run the existing validator and D3D12 debug-layer checks. Keep C3 differential coverage green.
+- Loops, nested masks, more compare opcodes, arbitrary EXEC/VCC/SCC semantics, cross-lane behavior, AMD coverage, title container parsing, and C5's buffer addressing decision remain follow-ups. A passing slice closes the two forms above. The full C4 roadmap also calls for loops and additional coverage.

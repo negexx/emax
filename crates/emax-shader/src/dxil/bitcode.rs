@@ -841,9 +841,19 @@ impl Module {
         for (n, &b) in layout.iter().enumerate() {
             pos[b] = n as u64;
         }
-        // Branch targets and phi blocks through folded latches.
+        // Branch targets and phi blocks through folded latches. A phi edge from a block the
+        // writer does not lay out would become `u64::MAX`, a block index no module has; refuse
+        // the module as a broken writer invariant instead of emitting it.
         let target = |t: usize| fold[t].map_or(pos[t], |(_, h)| pos[h]);
-        let from = |b: usize| fold[b].map_or(pos[b], |(p, _)| pos[p]);
+        let from = |b: usize| -> Result<u64, ShaderError> {
+            let p = fold[b].map_or(pos[b], |(p, _)| pos[p]);
+            if p == u64::MAX {
+                return Err(ShaderError::internal(
+                    "a phi incoming from a block that is not written",
+                ));
+            }
+            Ok(p)
+        };
 
         // Instruction value ids, in layout order.
         let base = funcs + self.consts.len() as u32;
@@ -983,7 +993,7 @@ impl Module {
                         for &(v, b) in incoming {
                             let a = abs(v)?;
                             r.push(signed(i64::from(inst_id) - i64::from(a)));
-                            r.push(from(b));
+                            r.push(from(b)?);
                         }
                         w.record(16, &r)?;
                     }
@@ -1421,5 +1431,100 @@ mod tests {
         // as a pending snapshot for review, never a console-compiler capture.
         let bytes = write_bitcode(&synthetic(128, 256, 32)).expect("the module writes");
         insta::assert_snapshot!(hex(&bytes));
+    }
+
+    /// A branch on a constant loses one side, so a join's phi loses one incoming edge. The
+    /// optimiser folds the one-armed phi into the value the surviving arm supplies; the writer
+    /// then lays the join out without naming the removed predecessor.
+    #[test]
+    fn a_removed_predecessor_is_folded_into_the_phi() {
+        use crate::dxil::opt::{OptProfile, optimise};
+
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let fty = m.func_ty(i32t, vec![i32t]);
+        let f = m.function("dx.op.synthetic", fty, Some(Attr::ReadNone), false);
+        let sink_ty = m.func_ty(void, vec![i32t]);
+        let sink = m.function("dx.op.synthetic.store", sink_ty, None, false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let (entry, then_block, else_block, join) =
+            (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        let (one, two, holds) = (m.i32(1), m.i32(2), m.bool(true));
+        m.terminate(entry, Term::CondBr(holds, then_block, else_block))
+            .expect("a terminator");
+        let from_then = m.call(then_block, f, vec![one]).expect("a call");
+        let from_else = m.call(else_block, f, vec![two]).expect("a call");
+        m.terminate(then_block, Term::Br(join))
+            .expect("a terminator");
+        m.terminate(else_block, Term::Br(join))
+            .expect("a terminator");
+        let merged = m.phi(join, i32t).expect("a phi");
+        m.set_phi(
+            merged,
+            vec![(from_then, then_block), (from_else, else_block)],
+        )
+        .expect("phi inputs");
+        let sum = m.bin(join, Bin::Add, merged, one).expect("an add");
+        m.call(join, sink, vec![sum]).expect("a sink call");
+        m.terminate(join, Term::Ret).expect("a terminator");
+
+        optimise(&mut m, OptProfile::Safe);
+
+        assert!(
+            matches!(m.blocks[entry].term, Some(Term::Br(t)) if t == then_block),
+            "the constant branch goes one way"
+        );
+        assert!(
+            m.blocks[join].phis.is_empty(),
+            "the one-armed phi folds into its value"
+        );
+        let add = m.blocks[join]
+            .body
+            .iter()
+            .copied()
+            .find(|&i| matches!(m.insts[i as usize].op, Op::Bin(Bin::Add, ..)))
+            .expect("the add survives through the sink");
+        let Op::Bin(Bin::Add, left, _) = m.insts[add as usize].op else {
+            panic!("the add");
+        };
+        assert_eq!(
+            left, from_then,
+            "the removed predecessor's value is gone, not written"
+        );
+        write_bitcode(&m).expect("the folded join writes");
+    }
+
+    /// A phi record names its incoming blocks by layout position. An edge from a block the
+    /// writer does not lay out used to become `u64::MAX` -- a block index no module has. The
+    /// writer refuses it as its own broken invariant instead.
+    #[test]
+    fn a_phi_edge_to_an_unwritten_block_is_an_error() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let sink_ty = m.func_ty(void, vec![i32t]);
+        let sink = m.function("dx.op.synthetic.store", sink_ty, None, false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let (entry, join, orphan) = (m.new_block(), m.new_block(), m.new_block());
+        let (one, two) = (m.i32(1), m.i32(2));
+        m.terminate(entry, Term::Br(join)).expect("a terminator");
+        // Nothing branches here: the writer does not lay it out.
+        m.terminate(orphan, Term::Ret).expect("a terminator");
+        let merged = m.phi(join, i32t).expect("a phi");
+        m.set_phi(merged, vec![(one, entry), (two, orphan)])
+            .expect("phi inputs");
+        m.call(join, sink, vec![merged]).expect("a sink call");
+        m.terminate(join, Term::Ret).expect("a terminator");
+
+        let error = write_bitcode(&m).expect_err("an edge to an unwritten block is refused");
+        assert_eq!(
+            error,
+            ShaderError::Internal {
+                what: "a phi incoming from a block that is not written",
+            }
+        );
     }
 }
