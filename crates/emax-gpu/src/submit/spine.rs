@@ -107,6 +107,9 @@ enum Step {
 pub(super) struct Shared {
     stopping: AtomicBool,
     injected_removal: AtomicBool,
+    /// Whether the next dispatched list unwinds the submit thread; a `test-memory` seam.
+    #[cfg(feature = "test-memory")]
+    panic_after_dispatch: AtomicBool,
     watchdog_events: AtomicU64,
     /// How long the completion thread waits per wait, in milliseconds: [`SLICE_MS`] except in
     /// the wake-up tests ([`Spine::with_completion_slice`]).
@@ -118,6 +121,8 @@ impl Shared {
         Self {
             stopping: AtomicBool::new(false),
             injected_removal: AtomicBool::new(false),
+            #[cfg(feature = "test-memory")]
+            panic_after_dispatch: AtomicBool::new(false),
             watchdog_events: AtomicU64::new(0),
             slice_ms,
         }
@@ -141,6 +146,19 @@ impl Shared {
 
     fn watchdog_events(&self) -> u64 {
         self.watchdog_events.load(Ordering::SeqCst)
+    }
+
+    /// Whether a test has asked the submit thread to unwind after its next dispatched list. A
+    /// shipping build has no seam and never unwinds here.
+    fn panic_after_dispatch(&self) -> bool {
+        #[cfg(feature = "test-memory")]
+        {
+            self.panic_after_dispatch.load(Ordering::SeqCst)
+        }
+        #[cfg(not(feature = "test-memory"))]
+        {
+            false
+        }
     }
 }
 
@@ -312,6 +330,17 @@ impl Spine {
                 }
             }
         }
+        // A recording may only run on the spine whose recorder made it. Checked after every
+        // queue kind, so a list that is both wrong-kind and foreign reports its queue mismatch.
+        for item in &items {
+            if let Item::Lists(recordings) = item {
+                for recording in recordings {
+                    if !recording.came_from(&self.recorder) {
+                        return Err(GpuError::WindowRecordingMismatch);
+                    }
+                }
+            }
+        }
         let (outcome, published) = completion::channel();
         let id = SubmissionId {
             queue,
@@ -363,6 +392,17 @@ impl Spine {
     #[doc(hidden)]
     pub fn inject_device_removed(&self) {
         self.shared.injected_removal.store(true, Ordering::SeqCst);
+    }
+
+    /// Test hook: unwinds the submit thread right after it dispatches the next non-empty list,
+    /// before the submission finishes, so a test can prove ownership entered retirement before
+    /// the queue operations ran.
+    #[cfg(feature = "test-memory")]
+    #[doc(hidden)]
+    pub fn inject_panic_after_dispatch(&self) {
+        self.shared
+            .panic_after_dispatch
+            .store(true, Ordering::SeqCst);
     }
 
     /// Test hook: how many stalls the watchdog has logged.
@@ -544,7 +584,7 @@ fn run_submit(
         if shared.stopping() || progress.error().is_some() {
             break;
         }
-        if let Err(cause) = execute(submission, &queues, &ledger, &retirement, &notices) {
+        if let Err(cause) = execute(submission, &shared, &queues, &ledger, &retirement, &notices) {
             error!(%cause, "the submit thread stopped on a queue failure");
             progress.fail(cause);
             break;
@@ -556,6 +596,7 @@ fn run_submit(
 /// Executes one submission on its queue, in the order the title listed its items.
 fn execute(
     submission: Submission,
+    shared: &Shared,
     queues: &Queues,
     ledger: &Ledger,
     retirement: &Retirement,
@@ -609,7 +650,17 @@ fn execute(
         }
     }
 
-    // Step 2 to 4: ledger work and one queue operation per item, in order, so a `Wait` listed
+    // Step 2: retire every resolved allocator, and the window each holds, against this
+    // submission's private value before any queue operation runs. An unwind or a failed queue
+    // operation after this point then leaks them instead of dropping them while their lists may
+    // still execute.
+    let mut last_use = [0; QUEUES];
+    last_use[queue as usize] = value;
+    for allocator in allocators {
+        retirement.retire(Box::new(allocator), last_use);
+    }
+
+    // Step 3 to 5: ledger work and one queue operation per item, in order, so a `Wait` listed
     // before a copy keeps the copy behind the GPU-side wait.
     let mut callbacks = Vec::new();
     let mut queue_ops = Ok(());
@@ -624,9 +675,14 @@ fn execute(
                 // executing every submission's lists together would break.
                 let execute: Vec<Option<ID3D12CommandList>> = lists.into_iter().map(Some).collect();
                 // SAFETY: every list is closed by its record worker, and every allocator that
-                // owns one stays in `allocators` until the queue has passed `value`; the call
-                // only enqueues the lists and never waits on the GPU.
+                // owns one is already retired against `value`; the call only enqueues the lists
+                // and never waits on the GPU.
                 unsafe { queues.queue(queue).ExecuteCommandLists(&execute) };
+                if shared.panic_after_dispatch() {
+                    // A `test-memory` seam: the lists are dispatched, and everything they use
+                    // must already be in retirement for the unwinding fatal path to leak it.
+                    panic!("injected submit-thread panic after queue dispatch");
+                }
             }
             Step::Signal(fence, at) => {
                 // SAFETY: the title fence and the queue are live; this enqueues a GPU-side
@@ -650,7 +706,7 @@ fn execute(
         }
     }
 
-    // Step 5: publish the notice before the queue's fence is signalled. The completion thread
+    // Step 6: publish the notice before the queue's fence is signalled. The completion thread
     // may read the fence as passed the moment the signal executes; a notice sent after the
     // signal can miss the wake that observation costs, and the callback then waits out the
     // completion thread's slice. Sent first, the notice is in the channel whenever the fence
@@ -664,20 +720,13 @@ fn execute(
         outcome,
     });
 
-    // Step 6: signal the queue's own fence with the submission's value, after the notice.
+    // Step 7: signal the queue's own fence with the submission's value, after the notice.
     if queue_ops.is_ok() {
         // SAFETY: the queue and its own fence are live; this enqueues the signal after every
         // operation above and never waits.
         if let Err(cause) = unsafe { queues.queue(queue).Signal(queues.fence(queue), value) } {
             queue_ops = Err(GpuError::Fence(cause));
         }
-    }
-
-    // Step 7: the command lists may stay alive only until their queue passes this value.
-    let mut last_use = [0; QUEUES];
-    last_use[queue as usize] = value;
-    for allocator in allocators {
-        retirement.retire(Box::new(allocator), last_use);
     }
 
     queue_ops

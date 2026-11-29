@@ -1,21 +1,24 @@
 //! In-place heap windows: a D3D12 heap opened over title memory, one buffer placed over all of
 //! it, and the table that owns them.
 //!
-//! Every recording that names a window's buffer must be submitted before
-//! [`WindowTable::close`]: `close` retires the window behind the last values the spine had
-//! submitted at that call, and a recording submitted later does not extend that retirement.
+//! A recording admitted through [`WindowTable::record_window`] owns a reference to its window, so
+//! it may submit and run after [`WindowTable::close`]: the window's range stays reserved, and its
+//! buffer, heap and pin stay alive, until that reference retires. A recording made with the raw
+//! test helpers instead must be submitted before `close`, which retires the window behind the
+//! last values the spine had submitted at that call; a recording submitted later does not extend
+//! that retirement.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use windows::Win32::Foundation::{E_POINTER, HANDLE};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
     D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device, ID3D12Device3,
-    ID3D12Device13, ID3D12Heap, ID3D12Resource,
+    ID3D12Device13, ID3D12GraphicsCommandList, ID3D12Heap, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use windows::Win32::System::Memory::{
@@ -29,9 +32,11 @@ use emax_core::TitleVa;
 use super::{Backing, TitleMemory, TitleRange, WindowKind};
 use crate::device::GpuDevice;
 use crate::error::GpuError;
-use crate::submit::Spine;
+use crate::ownership::QueueKind;
+use crate::submit::{Recorded, Spine};
 
-/// At most this many windows may be open at once: XCL's widest aperture.
+/// At most this many windows may be held at once — each reserved open, open window and closing
+/// window counts once — which is XCL's widest aperture.
 pub const MAX_WINDOWS: usize = 16;
 /// The largest window: an adapter's probed maximum, capped at the 4 GiB stride minus its tail.
 pub const MAX_WINDOW_BYTES: u64 = 4_294_901_760;
@@ -74,6 +79,14 @@ impl WindowPolicy {
 /// A window's identity within one [`WindowTable`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WindowId(pub u32);
+
+/// A recording admitted through [`WindowTable::record_window`]: it records with the command list
+/// and the window's placed buffer.
+///
+/// The buffer is valid while the job runs and, once the recording is submitted, until its queue
+/// has passed the submission's private fence. The shipping path obtains it only here.
+pub type WindowRecordJob =
+    Box<dyn FnOnce(&ID3D12GraphicsCommandList, &ID3D12Resource) -> Result<(), GpuError> + Send>;
 
 /// A GPU object an open makes over a title range.
 #[cfg(feature = "test-memory")]
@@ -194,10 +207,17 @@ pub(crate) struct Window {
     buffer: ManuallyDrop<ID3D12Resource>,
     /// A COM clone of the device, so teardown can check why it went away, as the probes do.
     device: ID3D12Device,
+    /// The window's GPU base, read only by the test and measurement translation helper.
+    #[cfg(feature = "test-memory")]
     gpu_va: u64,
-    /// The acquired range. It is the last field so it drops last: after `Drop::drop` has
-    /// released the buffer, the heap and G1's own view, and the fields before it are gone.
+    /// The acquired range. It drops after `Drop::drop` has released the buffer, the heap and
+    /// G1's own view, and the fields before it are gone.
     pin: RangePin,
+    /// The closing tombstone, installed by [`WindowTable::close`]. While it is set, the table
+    /// keeps the window's range reserved and counts it against [`MAX_WINDOWS`] until this, the
+    /// last reference, drops. The link back to the table is weak, so an open entry cannot own
+    /// its table.
+    closing: Mutex<Option<Tombstone>>,
 }
 
 /// A title range held for as long as its window lives, plus the provider that must see exactly
@@ -226,24 +246,28 @@ impl RangePin {
 impl Drop for RangePin {
     fn drop(&mut self) {
         // SAFETY: `range` came from `self.memory.try_pin` in `acquire`, and this is the only
-        // release: the pin is neither cloned nor shared, and every path that drops it (a gated
-        // or failed open, or a window's teardown) has already released the GPU objects that
-        // used the range. A window's pin is its last field, so all queues' last use has passed
-        // by the time `Retirement` drops the window and this guard.
+        // release: the pin is neither cloned nor shared, and every path that drops it has
+        // already released the buffer, heap and own view that used the range. A window's pin
+        // drops either in `Retirement`, after its private fence, or with an unsubmitted request
+        // or allocator that no queue can reach; a gated or failed open drops it before any GPU
+        // object exists.
         unsafe { self.memory.unpin(&self.range) };
     }
 }
 
 impl Window {
     fn new(heap: InPlaceHeap, buffer: ID3D12Resource, device: ID3D12Device, pin: RangePin) -> Self {
+        #[cfg(feature = "test-memory")]
         // SAFETY: `buffer` is live; the call only reads its GPU virtual address.
         let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
         Self {
             heap,
             buffer: ManuallyDrop::new(buffer),
             device,
+            #[cfg(feature = "test-memory")]
             gpu_va,
             pin,
+            closing: Mutex::new(None),
         }
     }
 
@@ -254,13 +278,48 @@ impl Window {
     fn range(&self) -> &TitleRange {
         self.pin.range()
     }
+
+    /// Installs the tombstone that keeps this window's id and range reserved until its last
+    /// reference drops. `close` owns at least one reference when it calls this, so the window
+    /// cannot drop before the tombstone is set.
+    fn attach_closing(&self, shared: &Arc<Shared>, id: WindowId) {
+        let mut closing = match self.closing.lock() {
+            Ok(closing) => closing,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *closing = Some(Tombstone {
+            id,
+            table: Arc::downgrade(shared),
+        });
+    }
+}
+
+/// The table entry a closed window keeps until its last reference drops.
+///
+/// It holds a weak link back to the table, so the tombstone cannot keep the table alive, and it
+/// removes the entry as a field of the window: after the buffer, the heap, G1's own view and the
+/// pin have all gone.
+struct Tombstone {
+    id: WindowId,
+    table: Weak<Shared>,
+}
+
+impl Drop for Tombstone {
+    fn drop(&mut self) {
+        let Some(table) = self.table.upgrade() else {
+            return;
+        };
+        table.lock().closing.remove(&self.id);
+    }
 }
 
 impl Drop for Window {
     fn drop(&mut self) {
-        // The probes' `OpenHeap` teardown order, with the fence wait done by `Retirement`: the
-        // buffer, then the heap, then the device check, then G1's view. The `pin` field drops
-        // after this body, so the range is released only once every GPU object is gone.
+        // The probes' `OpenHeap` teardown order: the buffer, then the heap, then the device
+        // check, then G1's view. The `pin` field drops after this body, so the range is released
+        // only once every GPU object is gone. The fence wait is `Retirement`'s for a submitted
+        // window; an unsubmitted window drops with a request or allocator that no queue can
+        // reach.
         // SAFETY: the buffer is dropped exactly once, here, and nothing reads it afterwards.
         unsafe { ManuallyDrop::drop(&mut self.buffer) };
         self.heap.release_heap();
@@ -286,8 +345,9 @@ struct Reserved {
     len: u64,
 }
 
-/// A range a [`WindowTable::close`] has released whose heap is still in retirement. A reopen of
-/// an overlapping range is [`GpuError::WindowOverlap`] until the old window's release ran.
+/// A range a [`WindowTable::close`] removed from discovery whose window still has a reference.
+/// A reopen of an overlapping range is [`GpuError::WindowOverlap`], and the entry counts against
+/// [`MAX_WINDOWS`], until the old window's last reference releases it.
 struct ClosingRange {
     va: TitleVa,
     len: u64,
@@ -295,9 +355,9 @@ struct ClosingRange {
 
 #[derive(Default)]
 struct State {
-    windows: HashMap<WindowId, Window>,
+    windows: HashMap<WindowId, Arc<Window>>,
     reserved: Vec<Reserved>,
-    closing: Vec<ClosingRange>,
+    closing: HashMap<WindowId, ClosingRange>,
     next: u32,
 }
 
@@ -306,7 +366,7 @@ impl State {
         loop {
             let id = WindowId(self.next);
             self.next = self.next.wrapping_add(1);
-            if !self.windows.contains_key(&id) {
+            if !self.windows.contains_key(&id) && !self.closing.contains_key(&id) {
                 return id;
             }
         }
@@ -386,14 +446,14 @@ impl Shared {
             .chain(
                 state
                     .closing
-                    .iter()
+                    .values()
                     .map(|closing| (closing.va, closing.len)),
             )
             .find(|(open_va, open_len)| overlaps(*open_va, *open_len, va, len));
         if let Some((open_va, _)) = overlapping {
             return Err(GpuError::WindowOverlap { va: open_va.get() });
         }
-        if state.windows.len() + state.reserved.len() >= MAX_WINDOWS {
+        if state.windows.len() + state.reserved.len() + state.closing.len() >= MAX_WINDOWS {
             return Err(GpuError::TooManyWindows);
         }
         state.reserved.push(Reserved { va, len });
@@ -439,9 +499,13 @@ impl Shared {
 
         let mut state = self.lock();
         let id = state.next_id();
-        state
-            .windows
-            .insert(id, Window::new(heap, buffer, self.device.clone(), pin));
+        state.windows.insert(
+            id,
+            Arc::new(Window::new(heap, buffer, self.device.clone(), pin)),
+        );
+        // The open replaces its reservation in the same publication, so the cap counts this
+        // entry once: it was a reserved open a moment ago, and is an open window now.
+        state.reserved.retain(|reserved| reserved.va != va);
         Ok(id)
     }
 
@@ -624,8 +688,45 @@ impl WindowTable {
         Ticket { reply: result }
     }
 
+    /// Admits one recording that names an open window's placed buffer, for the queue it records
+    /// with, and returns the handle that submits it.
+    ///
+    /// The window's device is checked before admission. The window reference is taken under the
+    /// table lock and released before the recording is queued; it travels with the request and,
+    /// on success, with the allocator the spine retires, so the recording may submit even after
+    /// [`WindowTable::close`] and the window cannot release until its private fence passes.
+    pub fn record_window(
+        &self,
+        spine: &Spine,
+        id: WindowId,
+        queue: QueueKind,
+        job: WindowRecordJob,
+    ) -> Result<Recorded, GpuError> {
+        if self.shared.device.as_raw() != spine.device().as_raw() {
+            return Err(GpuError::WindowRecordingMismatch);
+        }
+        let window = {
+            let state = self.shared.lock();
+            state
+                .windows
+                .get(&id)
+                .cloned()
+                .ok_or(GpuError::UnknownWindow { id })?
+        };
+        let buffer = window.buffer().clone();
+        let job = Box::new(move |list: &ID3D12GraphicsCommandList| job(list, &buffer));
+        Ok(spine
+            .recorder()
+            .record_holding(queue, Box::new(window), job))
+    }
+
     /// Where `[va, va + len)` lands in a window's GPU address space, or `None` if it is not
     /// wholly inside one window.
+    ///
+    /// A test and measurement helper: the shipping path reaches a window's buffer only through
+    /// [`WindowTable::record_window`].
+    #[cfg(feature = "test-memory")]
+    #[doc(hidden)]
     pub fn translate(&self, va: TitleVa, len: u64) -> Option<u64> {
         if len == 0 {
             return None;
@@ -643,6 +744,11 @@ impl WindowTable {
     }
 
     /// The buffer placed over the window's whole heap, if the window is still open.
+    ///
+    /// A test and measurement helper: the shipping path reaches a window's buffer only through
+    /// [`WindowTable::record_window`].
+    #[cfg(feature = "test-memory")]
+    #[doc(hidden)]
     pub fn buffer(&self, id: WindowId) -> Option<ID3D12Resource> {
         self.shared
             .lock()
@@ -651,33 +757,37 @@ impl WindowTable {
             .map(|window| window.buffer().clone())
     }
 
-    /// Closes a window: it is taken out of the table at once and dropped on the completion
-    /// thread only after every queue has passed the last value it had submitted at this call.
-    /// The drop releases the heap and G1's view first and the acquired range last, and only
-    /// then may the range be opened again.
+    /// Closes a window: it is taken out of discovery at once, and the table keeps its id and
+    /// range reserved — and counts it against [`MAX_WINDOWS`] — until its last reference drops.
     ///
-    /// Every recording that names the window's buffer must be submitted to a queue *before*
-    /// `close`; the snapshot of last submitted values covers only submissions already made. A
-    /// recording submitted afterwards does not extend the window's retirement, so the caller
-    /// must order that recording before `close`, not race it.
+    /// This call holds one of those references and retires it on the completion thread only
+    /// after every queue has passed the last value it had submitted at this call. A recording
+    /// admitted through [`WindowTable::record_window`] holds another, so it may submit
+    /// afterwards; a recording made with the raw test helpers must be submitted *before* `close`,
+    /// because the snapshot does not cover it. The drop releases the buffer, the heap and G1's
+    /// view first and the acquired range last, and only then may the range be opened again.
     pub fn close(&self, id: WindowId, spine: &Spine) {
         let window = {
             let mut state = self.shared.lock();
             let Some(window) = state.windows.remove(&id) else {
                 return;
             };
-            state.closing.push(ClosingRange {
-                va: window.range().va,
-                len: window.range().len,
-            });
+            let range = window.range();
+            state.closing.insert(
+                id,
+                ClosingRange {
+                    va: range.va,
+                    len: range.len,
+                },
+            );
+            window.attach_closing(&self.shared, id);
             window
         };
-        let range_va = window.range().va;
+        // The last reference must never drop under the table lock: retire this one, and let the
+        // tombstone remove the entry only when no reference is left.
         spine.retire(
             Box::new(ClosingWindow {
                 window: Some(window),
-                shared: Arc::clone(&self.shared),
-                va: range_va,
             }),
             spine.last_submitted(),
         );
@@ -700,7 +810,11 @@ impl WindowTable {
     #[cfg(feature = "test-memory")]
     #[doc(hidden)]
     pub fn close_without_spine_for_test(&self, id: WindowId) {
-        let window = self.shared.lock().windows.remove(&id);
+        let window = {
+            let mut state = self.shared.lock();
+            state.windows.remove(&id)
+        };
+        // The last reference must never drop under the table lock.
         drop(window);
     }
 
@@ -743,36 +857,35 @@ impl Drop for WindowTable {
         // after the check, and that window would be released on this thread without retirement.
         let opener = self.lock_opener().take();
         drop(opener);
-        let open = self.shared.lock().windows.len();
+        let open: Vec<(WindowId, Arc<Window>)> = {
+            let mut state = self.shared.lock();
+            state.windows.drain().collect()
+        };
         debug_assert!(
-            open == 0,
-            "a WindowTable dropped with {open} windows still open; close them through the spine"
+            open.is_empty(),
+            "a WindowTable dropped with {} windows still open; close them through the spine",
+            open.len()
         );
-        if open != 0 {
+        if !open.is_empty() {
             tracing::error!(
-                windows = open,
+                windows = open.len(),
                 "a WindowTable dropped with open windows; their heaps are released without retirement"
             );
         }
+        // The last reference must never drop under the table lock.
+        drop(open);
     }
 }
 
-/// One closed window in retirement. Its `Drop` releases the window (and so the range) first,
-/// and only then removes the range from the table's closing set, so a reopen cannot overlap a
-/// heap whose release has not run.
+/// One closed window's reference in retirement. Dropping it may be the window's last reference,
+/// which releases the buffer, the heap, G1's view, the pin and only then the tombstone.
 struct ClosingWindow {
-    window: Option<Window>,
-    shared: Arc<Shared>,
-    va: TitleVa,
+    window: Option<Arc<Window>>,
 }
 
 impl Drop for ClosingWindow {
     fn drop(&mut self) {
         drop(self.window.take());
-        self.shared
-            .lock()
-            .closing
-            .retain(|closing| closing.va != self.va);
     }
 }
 

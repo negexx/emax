@@ -10,6 +10,7 @@
 use std::any::Any;
 use std::mem::ManuallyDrop;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -23,7 +24,7 @@ use windows::Win32::Graphics::Direct3D12::{
 
 use crate::device::GpuDevice;
 use crate::error::GpuError;
-use crate::ownership::QueueKind;
+use crate::ownership::{QueueKind, Retire};
 
 /// The workers' thread names, with their index appended, and the name a failed worker pool
 /// reports itself under.
@@ -36,8 +37,21 @@ type Job = Box<dyn FnOnce(&ID3D12GraphicsCommandList) -> Result<(), GpuError> + 
 /// or the error that replaced both.
 type Outcome = Result<(ID3D12GraphicsCommandList, Allocator), GpuError>;
 
+/// The identity of the recorder that made a [`Recorded`]. A submission accepts only lists its own
+/// spine's recorder made, so a recording cannot execute on another spine's queues.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RecorderIdentity(u64);
+
+impl RecorderIdentity {
+    fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 /// Closes command lists on a fixed pool of threads.
 pub struct Recorder {
+    identity: RecorderIdentity,
     jobs: Mutex<Option<Sender<Request>>>,
     workers: Vec<JoinHandle<()>>,
     /// The pools the workers take allocator and list pairs from. Kept here only so a test can
@@ -74,6 +88,7 @@ impl Recorder {
             }
         }
         Ok(Self {
+            identity: RecorderIdentity::next(),
             jobs: Mutex::new(Some(sender)),
             workers: handles,
             #[cfg(feature = "test-memory")]
@@ -84,19 +99,44 @@ impl Recorder {
     /// Queues a job and returns the handle that waits for it. The job runs on a worker, never on
     /// the caller's thread.
     pub fn record(&self, queue: QueueKind, job: Job) -> Recorded {
+        self.enqueue(queue, None, job)
+    }
+
+    /// Queues a job that must keep `hold` alive until the queue has passed its fence. The hold
+    /// travels with the request to the worker and, on success, with the allocator the spine
+    /// retires; every failure path releases it only once the worker is done.
+    pub(crate) fn record_holding(
+        &self,
+        queue: QueueKind,
+        hold: Box<dyn Retire>,
+        job: Job,
+    ) -> Recorded {
+        self.enqueue(queue, Some(hold), job)
+    }
+
+    fn enqueue(&self, queue: QueueKind, hold: Option<Box<dyn Retire>>, job: Job) -> Recorded {
         let (reply, outcome) = mpsc::channel();
-        let request = Request { queue, job, reply };
-        let sent = self
-            .lock_jobs()
-            .as_ref()
-            .is_some_and(|jobs| jobs.send(request).is_ok());
-        if sent {
-            Recorded {
-                queue,
-                outcome: OutcomeSlot::Pending(outcome),
+        let request = Request {
+            queue,
+            hold,
+            job,
+            reply,
+        };
+        let unsent = match self.lock_jobs().as_ref() {
+            Some(jobs) => jobs.send(request).err().map(|error| error.0),
+            None => Some(request),
+        };
+        match unsent {
+            Some(request) => {
+                // The request never reached a worker, so nothing can execute its job or hold.
+                drop(request);
+                failed(queue, GpuError::SpineThread(THREAD_NAME), self.identity)
             }
-        } else {
-            failed(queue, GpuError::SpineThread(THREAD_NAME))
+            None => Recorded {
+                queue,
+                identity: self.identity,
+                outcome: OutcomeSlot::Pending(outcome),
+            },
         }
     }
 
@@ -132,6 +172,7 @@ impl Drop for Recorder {
 /// One recording in flight: the closed list and its allocator, or the error that replaced them.
 pub struct Recorded {
     queue: QueueKind,
+    identity: RecorderIdentity,
     outcome: OutcomeSlot,
 }
 
@@ -142,9 +183,10 @@ enum OutcomeSlot {
 
 /// The `Recorded` for a request that never reached a worker. It keeps the caller's queue, so a
 /// later queue check can still name the intended queue.
-fn failed(queue: QueueKind, error: GpuError) -> Recorded {
+fn failed(queue: QueueKind, error: GpuError, identity: RecorderIdentity) -> Recorded {
     Recorded {
         queue,
+        identity,
         outcome: OutcomeSlot::Failed(error),
     }
 }
@@ -154,6 +196,11 @@ impl Recorded {
     /// for the worker.
     pub(crate) fn queue_kind(&self) -> QueueKind {
         self.queue
+    }
+
+    /// Whether this recording came from `recorder`'s workers.
+    pub(crate) fn came_from(&self, recorder: &Recorder) -> bool {
+        self.identity == recorder.identity
     }
 
     /// Waits for the job to close its list. A job that returns `Err` or panics becomes
@@ -171,6 +218,8 @@ impl Recorded {
 
 struct Request {
     queue: QueueKind,
+    /// What must stay alive until the queue has passed the recording's fence, if anything.
+    hold: Option<Box<dyn Retire>>,
     job: Job,
     reply: Sender<Outcome>,
 }
@@ -234,6 +283,7 @@ impl Pool {
         Ok(Allocator {
             pieces: ManuallyDrop::new(pieces),
             pool: Arc::clone(self),
+            hold: None,
         })
     }
 
@@ -297,6 +347,8 @@ fn reset(pieces: &Pieces) -> Result<(), GpuError> {
 pub(crate) struct Allocator {
     pieces: ManuallyDrop<Pieces>,
     pool: Arc<Pool>,
+    /// What must outlive the queue's use of the list, released when this allocator retires.
+    hold: Option<Box<dyn Retire>>,
 }
 
 impl Allocator {
@@ -331,18 +383,25 @@ fn work(receiver: &Mutex<Receiver<Request>>, pools: &Pools) {
 }
 
 fn run(request: Request, pools: &Pools) {
-    let Request { queue, job, reply } = request;
-    let allocator = match pools.for_kind(queue).acquire() {
+    let Request {
+        queue,
+        hold,
+        job,
+        reply,
+    } = request;
+    let mut allocator = match pools.for_kind(queue).acquire() {
         Ok(allocator) => allocator,
         Err(err) => {
+            // The hold never reached a list, and this worker is the only thing that could have
+            // used it, so it releases here.
             let _ = reply.send(Err(err));
             return;
         }
     };
-    let list = allocator.list();
+    let list = allocator.list().clone();
     // The job is never reused after a panic and its pair is reset before it is handed out
     // again, so nothing a panic leaves half-done can cross this boundary.
-    let recorded = catch_unwind(AssertUnwindSafe(|| job(list)));
+    let recorded = catch_unwind(AssertUnwindSafe(|| job(&list)));
     // Closed exactly once, whatever the job did: a list left in the recording state keeps its
     // allocator from being reset, so a failed or panicking job still gets its pair back.
     // SAFETY: the list is in the recording state, and only this worker has touched it.
@@ -350,8 +409,10 @@ fn run(request: Request, pools: &Pools) {
     let outcome = match recorded {
         Ok(Ok(())) => match closed {
             Ok(()) => {
-                let closed = list.clone();
-                Ok((closed, allocator))
+                // The hold travels with the allocator: the spine retires it against the fence
+                // covering this list, and only then may it drop.
+                allocator.hold = hold;
+                Ok((list, allocator))
             }
             Err(cause) => Err(GpuError::Record(format!(
                 "closing the command list failed: {cause}"
@@ -365,6 +426,8 @@ fn run(request: Request, pools: &Pools) {
             Err(GpuError::Record(message))
         }
     };
+    // A failed outcome drops the hold here, after the job and the list are done: no GPU
+    // execution can reach the window it held.
     let _ = reply.send(outcome);
 }
 
@@ -383,11 +446,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recorded_queue_kind() {
+    fn recorded_queue_kind_and_origin() {
         for queue in [QueueKind::Direct, QueueKind::Compute, QueueKind::Copy] {
+            let origin = RecorderIdentity::next();
             let (_reply, outcome) = mpsc::channel();
             let pending = Recorded {
                 queue,
+                identity: origin,
                 outcome: OutcomeSlot::Pending(outcome),
             };
             assert_eq!(
@@ -396,12 +461,23 @@ mod tests {
                 "a pending recording must report the queue it was recorded for"
             );
 
-            let failure = failed(queue, GpuError::SpineThread(THREAD_NAME));
+            let failure = failed(queue, GpuError::SpineThread(THREAD_NAME), origin);
             assert_eq!(
                 failure.queue_kind(),
                 queue,
                 "an already-failed recording must keep its queue, never a default kind"
             );
+            assert_eq!(
+                failure.identity, origin,
+                "a failed recording must keep the recorder that made it"
+            );
         }
+    }
+
+    #[test]
+    fn recorder_identities_are_unique() {
+        let first = RecorderIdentity::next();
+        let second = RecorderIdentity::next();
+        assert_ne!(first, second, "two recorders must never share an identity");
     }
 }
