@@ -258,8 +258,9 @@ fn title_mutations_wait_for_window_retirement() {
             QueueKind::Direct,
             Box::new(move |list, buffer| {
                 // SAFETY: the list is recording, `buffer` is the window's live placed buffer, and
-                // `job_staging` is a live 64 KiB upload buffer the test keeps alive until the
-                // Direct ticket has passed.
+                // `job_staging` is a clone of the 64 KiB upload source the fixture retires against
+                // the Direct submission as soon as it is accepted, so the source outlives the
+                // queued copy even if a later assertion unwinds.
                 unsafe { list.CopyBufferRegion(buffer, 0, &job_staging, 0, WINDOW_BYTES as u64) };
                 Ok(())
             }),
@@ -364,6 +365,15 @@ fn title_mutations_wait_for_window_retirement() {
             ],
         )
         .expect("the held window work must be accepted");
+
+    // The upload source must outlive the queued copy even if a later assertion panics: the release
+    // guard lets the Direct queue resume during unwinding. Retire it against the Direct submission
+    // through the existing path, so it drops only after the queue passes that value; a fatal spine
+    // keeps it conservatively. No other queue uses it.
+    let mut staging_last_use = [0; 3];
+    staging_last_use[QueueKind::Direct as usize] = direct.id().value;
+    spine.retire(Box::new(staging), staging_last_use);
+
     let sentinel_ticket = spine
         .submit(
             QueueKind::Compute,
@@ -469,7 +479,6 @@ fn title_mutations_wait_for_window_retirement() {
     released
         .wait(WAIT)
         .expect("the release ticket must complete");
-    drop(staging);
     // SAFETY: `va` is the fixture's live allocation, kept mapped until the free at the end, and the
     // Direct ticket has passed the fence that covers the GPU's copy into it.
     let copied = unsafe { std::slice::from_raw_parts(base.cast::<u8>(), WINDOW_BYTES) };
