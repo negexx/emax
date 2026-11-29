@@ -119,14 +119,20 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 /// # Safety
 /// `destination` must be writable and `source` readable for `length` bytes, and the two ranges must not overlap.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn memcpy(destination: *mut u8, source: *const u8, length: usize) -> *mut u8 {
+pub unsafe extern "C" fn memcpy(
+    destination: *mut core::ffi::c_void,
+    source: *const core::ffi::c_void,
+    length: usize,
+) -> *mut core::ffi::c_void {
+    let destination = destination.cast::<u8>();
+    let source = source.cast::<u8>();
     let mut index = 0usize;
     while index < length {
         // SAFETY: the caller guarantees both ranges are valid for `length` bytes and do not overlap.
         unsafe { *destination.add(index) = *source.add(index) };
         index += 1;
     }
-    destination
+    destination.cast()
 }
 
 /// The memory fill the compiler emits for slice initialisation.
@@ -134,14 +140,19 @@ pub unsafe extern "C" fn memcpy(destination: *mut u8, source: *const u8, length:
 /// # Safety
 /// `destination` must be writable for `length` bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn memset(destination: *mut u8, value: i32, length: usize) -> *mut u8 {
+pub unsafe extern "C" fn memset(
+    destination: *mut core::ffi::c_void,
+    value: i32,
+    length: usize,
+) -> *mut core::ffi::c_void {
+    let destination = destination.cast::<u8>();
     let mut index = 0usize;
     while index < length {
         // SAFETY: the caller guarantees the range is writable for `length` bytes.
         unsafe { *destination.add(index) = value as u8 };
         index += 1;
     }
-    destination
+    destination.cast()
 }
 
 /// The byte comparison the compiler emits for slice equality.
@@ -149,7 +160,13 @@ pub unsafe extern "C" fn memset(destination: *mut u8, value: i32, length: usize)
 /// # Safety
 /// `first` and `second` must be readable for `length` bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn memcmp(first: *const u8, second: *const u8, length: usize) -> i32 {
+pub unsafe extern "C" fn memcmp(
+    first: *const core::ffi::c_void,
+    second: *const core::ffi::c_void,
+    length: usize,
+) -> i32 {
+    let first = first.cast::<u8>();
+    let second = second.cast::<u8>();
     let mut index = 0usize;
     while index < length {
         // SAFETY: the caller guarantees both ranges are readable for `length` bytes.
@@ -187,7 +204,9 @@ pub static _fltused: i32 = 0;
 /// so no C++ exception can reach it; the symbol exists only to satisfy the link.
 #[unsafe(no_mangle)]
 pub extern "system" fn __CxxFrameHandler3() -> ! {
-    loop {}
+    loop {
+        core::hint::spin_loop();
+    }
 }
 
 /// Remembers the base the loader mapped the title at, from the process-attach callback's module handle.
