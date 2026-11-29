@@ -234,6 +234,76 @@ fn c4_uniform_diamond_matches_hlsl_in_both_directions() {
     }
 }
 
+/// The uniform diamond whose branch target is only a scheduling hint, so the IR drops its
+/// instruction and the taken arm is an empty block that falls through to the join. The entry
+/// preinitializes `v1 = 2`; the fall-through arm overwrites it with 5; the join stores the
+/// merged value into word 0.
+fn uniform_empty_arm_program() -> Vec<u32> {
+    let mut asm = Asm::default();
+    let mut labels = HashMap::new();
+
+    asm.push(mov_v(1, 130)); // v1 = 2
+    asm.push(instr(Opcode::SCmpEqU32, &[("SSRC0", 0), ("SSRC1", 1)]));
+    asm.branch(Opcode::SCbranchScc1, "empty");
+    asm.push(mov_v(1, 133)); // v1 = 5
+    asm.branch(Opcode::SBranch, "join");
+
+    // Equal roots branch here; `s_nop` is dropped, so the arm has no instructions.
+    labels.insert("empty", asm.instrs.len());
+    asm.push(Instr::canonical(Opcode::SNop));
+
+    labels.insert("join", asm.instrs.len());
+    asm.push(mov_v(2, 128)); // 0 bytes
+    asm.push(mov_v(3, 129)); // window 1
+    asm.push(global_store(2, 1, 0));
+    asm.push(end());
+    asm.finish(&labels)
+}
+
+const UNIFORM_EMPTY_ARM_HLSL: &str = r#"
+cbuffer Root : register(b0) { uint4 root[2]; }
+[numthreads(8, 1, 1)]
+void main()
+{
+    uint a = root[0][0];
+    uint b = root[0][1];
+    uint value = 2;
+    if (a != b) {
+        value = 5;
+    }
+    RWByteAddressBuffer output = ResourceDescriptorHeap[NonUniformResourceIndex(1)];
+    output.Store(0, value);
+}
+"#;
+
+#[test]
+fn c4_uniform_empty_arm_matches_hlsl_in_both_directions() {
+    let harness = Harness::new().expect("the WARP differential harness starts");
+    let code = uniform_empty_arm_program();
+    let iface = uniform_iface();
+
+    // `s_cmp_eq_u32 s0, s1` then `s_cbranch_scc1 empty`: equal roots take the arm the dropped
+    // `s_nop` emptied and keep 2; unequal roots take the written arm's 5.
+    for (name, roots, value) in [
+        ("empty arm", vec![5, 5, 0, 0, 0, 0, 0, 0], 2u32),
+        ("written arm", vec![5, 6, 0, 0, 0, 0, 0, 0], 5u32),
+    ] {
+        let mut expected = vec![0u32; WINDOW_WORDS];
+        expected[0] = value;
+        let (lowered, oracle) = harness
+            .run_with_hlsl(&code, &iface, &[], &roots, UNIFORM_EMPTY_ARM_HLSL)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(
+            lowered, oracle,
+            "{name}: the lowering and the oracle disagree on the whole output window"
+        );
+        assert_eq!(
+            lowered, expected,
+            "{name}: the emptied arm contributes the entry's value"
+        );
+    }
+}
+
 fn exec_iface(wave64: bool) -> ComputeInterface {
     ComputeInterface {
         wave64,

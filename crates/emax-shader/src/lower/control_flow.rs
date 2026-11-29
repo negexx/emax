@@ -14,17 +14,19 @@
 //! plain per-invocation `br i1`, both arms from the same entry state, and `i32` phis for the
 //! registers the suffix reads from differing arms. The mask bookkeeping is not emitted.
 //!
-//! Entry inputs (the root CBV handle and its dwords, and `v0` as the local invocation X for the
-//! EXEC form) are materialized in the entry block before either arm is lowered: a lazy
-//! `cbufferLoadLegacy` or `dx.op.threadId` first requested inside an arm would not dominate its
-//! sibling.
+//! Entry inputs (the root CBV handle and its dwords, and `v0` as the group-local invocation X
+//! for the EXEC form) are materialized in the entry block before either arm is lowered: a lazy
+//! `cbufferLoadLegacy` or `dx.op.threadIdInGroup` first requested inside an arm would not
+//! dominate its sibling.
 //!
 //! Everything outside the shapes is refused with a typed error at a relevant dword PC: loops,
-//! nesting, extra edges, other SCC producers, `s_cbranch_execz` in the uniform form and
-//! per-lane compare operands are [`ShaderError::Unsupported`]; a branch target the IR cannot
-//! mean (past the function, or both ways to one block) is [`ShaderError::Malformed`]. The EXEC
-//! form additionally proves the saved-mask dataflow, the arm contents and every memory address
-//! with a lane-private static range before anything is emitted.
+//! nesting, extra edges, other SCC producers, `s_cbranch_execz` in the uniform form, per-lane
+//! compare operands and a group that is not one 1-D group of 1..=1024 invocations are
+//! [`ShaderError::Unsupported`]; a branch target the IR cannot mean (past the function, or both
+//! ways to one block) and a block the shape requires but the IR cannot produce are
+//! [`ShaderError::Malformed`]. The EXEC form additionally proves the saved-mask dataflow, the
+//! arm contents and every memory address with a lane-private static range before anything is
+//! emitted.
 
 use std::collections::{HashMap, HashSet};
 
@@ -60,6 +62,17 @@ pub(super) fn try_build(
     }
     if function.blocks.is_empty() {
         return Ok(None);
+    }
+    // Both C4 forms are one 1-D group of 1..=1024 invocations: `v0` is the group-local X and
+    // the EXEC memory proof is bounded by the group. C3's single block above keeps whatever
+    // group the interface declares.
+    match iface.threads {
+        [lanes, 1, 1] if (1..=1024).contains(&lanes) => {}
+        _ => {
+            if let Some(first) = function.blocks[0].insts.first() {
+                return Err(unsupported(first));
+            }
+        }
     }
     let exec = function.blocks[0]
         .insts
@@ -303,12 +316,7 @@ fn build(
     for (arm, dx) in [(diamond.falls, falls_dx), (diamond.taken, taken_dx)] {
         lower_arm(&mut lowerer, function, arm, diamond.join, dx)?;
         let block = &function.blocks[arm];
-        let Some(inst) = block.insts.last() else {
-            return Err(ShaderError::Malformed {
-                pc: block.pc,
-                what: "an arm without instructions",
-            });
-        };
+        let context = arm_inst(block, join_block)?;
         let position = join_block
             .preds
             .iter()
@@ -319,7 +327,7 @@ fn build(
                 pc: block.pc,
                 what: "a phi with fewer incoming values than predecessors",
             })?;
-            let typed = lowerer.value(inst, arg)?;
+            let typed = lowerer.value(context, arg)?;
             let value = lowerer.as_kind(typed, Kind::I32)?;
             phis[index].1.push((value, dx));
         }
@@ -337,8 +345,8 @@ fn build(
 }
 
 /// Materializes every entry SGPR the function reads in the entry block, so the root CBV handle
-/// and its dwords dominate both arms and the join. On the EXEC path the local invocation X
-/// (`v0`) becomes `dx.op.threadId`, also in the entry block.
+/// and its dwords dominate both arms and the join. On the EXEC path the group-local invocation
+/// X (`v0`) becomes `dx.op.threadIdInGroup`, also in the entry block.
 fn dominate_inputs(
     lowerer: &mut Lowerer,
     function: &ir::Function,
@@ -365,13 +373,15 @@ fn dominate_inputs(
                 lowerer.values.insert(value, Typed { v, kind: Kind::I32 });
             }
             Reg::V(0) if local => {
+                // `v0` is the local invocation X: the group's thread index, not the dispatch
+                // thread index. A second group in the dispatch must not read this group's data.
                 let zero = lowerer.m.i32(0);
                 let i32t = lowerer.types.i32;
                 let v = lowerer.op(
-                    "threadId.i32",
+                    "threadIdInGroup.i32",
                     crate::dxil::bitcode::Attr::ReadNone,
                     i32t,
-                    93,
+                    95,
                     &[zero],
                 )?;
                 lowerer.values.insert(value, Typed { v, kind: Kind::I32 });
@@ -415,14 +425,23 @@ fn lower_arm(
                 lower_checked(lowerer, inst)?;
             }
         }
-        None => {
-            return Err(ShaderError::Malformed {
-                pc: arm_block.pc,
-                what: "an arm without instructions",
-            });
-        }
+        // Every machine instruction was a scheduling hint the IR dropped: the arm still exists
+        // in the CFG and falls through to the join with the entry's values.
+        None => {}
     }
     Ok(())
+}
+
+/// The instruction to report an arm's outgoing-value error at: the arm's last instruction, or
+/// the join's first when the IR dropped every instruction of the arm.
+fn arm_inst<'a>(arm: &'a ir::Block, join: &'a ir::Block) -> Result<&'a ir::Inst, ShaderError> {
+    arm.insts
+        .last()
+        .or_else(|| join.insts.first())
+        .ok_or(ShaderError::Malformed {
+            pc: join.pc,
+            what: "a join without instructions",
+        })
 }
 
 /// The canonical EXEC `if/else`, by IR block index and entry instruction index.
@@ -483,17 +502,9 @@ fn recognize_exec(
             what: "an entry block without instructions",
         });
     };
+    // A branch over the inherited EXEC mask is valid RDNA, but the canonical region saves the
+    // mask and computes the predicate with `v_cmpx_eq_u32` first.
     if entry.insts.len() < 3 {
-        return Err(ShaderError::Malformed {
-            pc: first.pc,
-            what: "an EXEC region without a save and a compare",
-        });
-    }
-    // The new path is one 1-D group of at most 1024 invocations: `v0` is the local X.
-    let [lanes, 1, 1] = iface.threads else {
-        return Err(unsupported(first));
-    };
-    if lanes == 0 || lanes > 1024 {
         return Err(unsupported(first));
     }
 
@@ -567,19 +578,13 @@ fn recognize_exec(
             && inst.instr.fields.scalar("SSRC0") == Some(Operand::Exec)
         {
             if save.is_some() {
-                return Err(ShaderError::Malformed {
-                    pc: inst.pc,
-                    what: "more than one saved EXEC mask",
-                });
+                return Err(unsupported(inst));
             }
             save = Some(index);
         }
     }
     let Some(save) = save else {
-        return Err(ShaderError::Malformed {
-            pc: compare.pc,
-            what: "an EXEC region without a saved mask",
-        });
+        return Err(unsupported(compare));
     };
     let save_inst = &entry.insts[save];
     let mov = if iface.wave64 {
@@ -604,7 +609,11 @@ fn recognize_exec(
 
     // The transition: the complementary mask and the skip of the else arm.
     if transition_block.insts.len() != 2 {
-        return match transition_block.insts.get(1) {
+        return match transition_block
+            .insts
+            .get(1)
+            .or_else(|| transition_block.insts.first())
+        {
             Some(inst) => Err(unsupported(inst)),
             None => Err(ShaderError::Malformed {
                 pc: transition_block.pc,
@@ -627,20 +636,24 @@ fn recognize_exec(
 
     // The join: the restore first, the suffix, `s_endpgm` last.
     let join_block = &function.blocks[join];
-    if join_block.insts.len() < 2 {
+    let Some(restore) = join_block.insts.first() else {
         return Err(ShaderError::Malformed {
             pc: join_block.pc,
-            what: "a join without a restore and an end",
+            what: "a join without instructions",
         });
-    }
-    let restore = &join_block.insts[0];
+    };
     if restore.name() != mov
         || restore.instr.fields.scalar("SDST") != Some(Operand::Exec)
         || restore.instr.fields.scalar("SSRC0") != Some(Operand::Sgpr(saved))
     {
         return Err(unsupported(restore));
     }
-    let end = &join_block.insts[join_block.insts.len() - 1];
+    let Some(end) = join_block.insts.last() else {
+        return Err(ShaderError::Malformed {
+            pc: join_block.pc,
+            what: "a join without instructions",
+        });
+    };
     if end.name() != "s_endpgm" {
         return Err(unsupported(end));
     }
@@ -1080,6 +1093,10 @@ fn prove_values(
 
 /// Proves each memory site's window, role, local-X stride and group bound, and that distinct
 /// store ranges do not intersect.
+///
+/// The else arm's serial reads of a register the then arm wrote are the transition phis; the
+/// projected else arm reads the entry's value instead, so its address operands are proved
+/// against those entry-side values. The mapping stays scoped to the else arm.
 fn prove_memory(
     function: &ir::Function,
     iface: &ComputeInterface,
@@ -1092,25 +1109,32 @@ fn prove_memory(
         .find(|&&(reg, _)| reg == Reg::V(0))
         .map(|&(_, value)| value);
     let lanes = u64::from(iface.threads[0]);
+    let entry_values = transition_entry_values(function, diamond);
+    let direct = HashMap::new();
 
     for inst in &function.blocks[0].insts[..diamond.compare] {
         if inst.name() == "global_load_dword" {
-            prove_site(&defs, local_x, lanes, inst, 0)?;
+            prove_site(&defs, local_x, lanes, inst, 0, &direct)?;
         }
     }
 
     let mut stores: Vec<(&ir::Inst, u64)> = Vec::new();
     for block in [diamond.then_block, diamond.else_block] {
+        let entry = if block == diamond.else_block {
+            &entry_values
+        } else {
+            &direct
+        };
         for inst in arm_body(function, block)? {
             if inst.name() == "global_store_dword" {
-                stores.push((inst, prove_site(&defs, local_x, lanes, inst, 1)?));
+                stores.push((inst, prove_site(&defs, local_x, lanes, inst, 1, entry)?));
             }
         }
     }
     let join_block = &function.blocks[diamond.join];
     for inst in &join_block.insts[1..join_block.insts.len() - 1] {
         if inst.name() == "global_store_dword" {
-            stores.push((inst, prove_site(&defs, local_x, lanes, inst, 1)?));
+            stores.push((inst, prove_site(&defs, local_x, lanes, inst, 1, &direct)?));
         }
     }
 
@@ -1128,6 +1152,29 @@ fn prove_memory(
         }
     }
     Ok(())
+}
+
+/// The value each transition phi carries on the entry side: what the projected else arm reads
+/// for a register the then arm wrote.
+fn transition_entry_values(
+    function: &ir::Function,
+    diamond: &ExecDiamond,
+) -> HashMap<ir::Value, ir::Value> {
+    let transition = &function.blocks[diamond.transition];
+    let Some(position) = transition.preds.iter().position(|&pred| pred == 0) else {
+        return HashMap::new();
+    };
+    transition
+        .phis
+        .iter()
+        .filter_map(|phi| phi.args.get(position).map(|&value| (phi.value, value)))
+        .collect()
+}
+
+/// `value` as the projected arm reads it: a transition phi stands for the value the entry
+/// carried into the merge.
+fn projected(values: &HashMap<ir::Value, ir::Value>, value: ir::Value) -> ir::Value {
+    values.get(&value).copied().unwrap_or(value)
 }
 
 /// The value each SSA value is written by, with its block.
@@ -1151,6 +1198,7 @@ fn prove_site(
     lanes: u64,
     inst: &ir::Inst,
     window: u32,
+    entry: &HashMap<ir::Value, ir::Value>,
 ) -> Result<u64, ShaderError> {
     if crate::lower::field(inst, "SADDR")? != 125 {
         return Err(unsupported(inst));
@@ -1159,10 +1207,15 @@ fn prove_site(
     let Some(high_reg) = addr.checked_add(1) else {
         return Err(unsupported(inst));
     };
-    let low = inst.read(Reg::V(addr)).ok_or_else(|| unsupported(inst))?;
-    let high = inst
-        .read(Reg::V(high_reg))
-        .ok_or_else(|| unsupported(inst))?;
+    let low = projected(
+        entry,
+        inst.read(Reg::V(addr)).ok_or_else(|| unsupported(inst))?,
+    );
+    let high = projected(
+        entry,
+        inst.read(Reg::V(high_reg))
+            .ok_or_else(|| unsupported(inst))?,
+    );
 
     let Some((_, window_inst)) = defs.get(&high) else {
         return Err(unsupported(inst));
@@ -1178,7 +1231,7 @@ fn prove_site(
         return Err(unsupported(inst));
     }
 
-    let Some(mut base) = affine(defs, local_x, low) else {
+    let Some(mut base) = affine(defs, local_x, low, entry) else {
         return Err(unsupported(inst));
     };
     let offset = crate::lower::field(inst, "OFFSET")?;
@@ -1199,14 +1252,15 @@ fn affine(
     defs: &HashMap<ir::Value, (usize, &ir::Inst)>,
     local_x: Option<ir::Value>,
     value: ir::Value,
+    entry: &HashMap<ir::Value, ir::Value>,
 ) -> Option<u64> {
     let local_x = local_x?;
-    let (_, def) = defs.get(&value)?;
+    let (_, def) = defs.get(&projected(entry, value))?;
     match def.name() {
         "v_lshlrev_b32" => {
             if def.instr.fields.source("SRC0").and_then(constant_bits) != Some(2)
                 || def.instr.fields.get("VSRC1")? != 0
-                || def.read(Reg::V(0)) != Some(local_x)
+                || def.read(Reg::V(0)).map(|value| projected(entry, value)) != Some(local_x)
             {
                 return None;
             }
@@ -1226,12 +1280,12 @@ fn affine(
                     _ => return None,
                 },
             };
-            let shifted = def.read(Reg::V(register))?;
+            let shifted = projected(entry, def.read(Reg::V(register))?);
             let (_, shift) = defs.get(&shifted)?;
             if shift.name() != "v_lshlrev_b32" {
                 return None;
             }
-            Some(affine(defs, Some(local_x), shifted)? + u64::from(constant))
+            Some(affine(defs, Some(local_x), shifted, entry)? + u64::from(constant))
         }
         _ => None,
     }
@@ -1751,6 +1805,91 @@ mod tests {
     }
 
     #[test]
+    fn a_uniform_diamond_group_outside_one_1d_group_is_unsupported() {
+        // Both C4 forms are one 1-D group of 1..=1024 invocations. The pinned validator rejects
+        // `[1025, 1, 1]`; a multidimensional or empty group is outside the proved shape.
+        for threads in [[4, 2, 1], [0, 1, 1], [1025, 1, 1]] {
+            let mut iface = iface();
+            iface.threads = threads;
+            let function = function(&diamond(Opcode::SCbranchScc1), &iface);
+            assert_eq!(
+                refusal_with(&function, &iface),
+                ShaderError::Unsupported {
+                    pc: 0,
+                    mnemonic: "s_cmp_eq_u32",
+                },
+                "{threads:?}: outside the C4 group shape"
+            );
+        }
+    }
+
+    #[test]
+    fn a_c3_single_block_program_keeps_a_multidimensional_group() {
+        // The guard is after the C3 single-block fast path: a straight-line program keeps the
+        // group the interface declares.
+        let mut iface = iface();
+        iface.threads = [4, 2, 1];
+        let out = translated(&[mov_v(0, 128), Instr::canonical(Opcode::SEndpgm)], &iface);
+        assert_eq!(&out.dxil[..4], b"DXBC", "the C3 container");
+    }
+
+    #[test]
+    fn an_arm_emptied_by_a_dropped_nop_contributes_its_entry_value() {
+        // `s_nop` is a scheduling hint the IR drops, so the branch target `T` is a reachable
+        // block with no instructions that falls through to the join. Its lane keeps the entry's
+        // `v1 = 2`; the other arm writes 5. The join phi must carry both.
+        let items = vec![
+            Item::Inst(mov_v(1, 130)), // v1 = 2
+            Item::Inst(cmp_eq(0, 1)),
+            Item::Branch(Opcode::SCbranchScc1, "T"),
+            Item::Inst(mov_v(1, 133)), // v1 = 5
+            Item::Branch(Opcode::SBranch, "J"),
+            Item::Label("T"),
+            Item::Inst(Instr::canonical(Opcode::SNop)), // dropped: T has no instructions
+            Item::Label("J"),
+            Item::Inst(mov_v(4, 128)),
+            Item::Inst(mov_v(5, 129)),
+            Item::Inst(global(Opcode::GlobalStoreDword, 4, 1)),
+            Item::Inst(Instr::canonical(Opcode::SEndpgm)),
+        ];
+        let function = function(&assemble(&items), &iface());
+        let built = super::try_build(&function, &iface())
+            .expect("the empty arm lowers")
+            .expect("the diamond is not the C3 path");
+        let m = &built.module;
+        let Some(Term::CondBr(_, taken_dx, falls_dx)) = m.blocks[0].term else {
+            panic!("the entry ends in the conditional branch");
+        };
+        let join = m
+            .blocks
+            .iter()
+            .position(|block| matches!(block.term, Some(Term::Ret)))
+            .expect("the join");
+        assert_eq!(m.blocks[join].phis.len(), 1, "the joined v1");
+        let phi = m.blocks[join].phis[0];
+        let Op::Phi(incoming) = &m.insts[phi as usize].op else {
+            panic!("a join phi");
+        };
+        assert_eq!(incoming.len(), 2, "one incoming per emitted predecessor");
+        let on = |block: usize| {
+            incoming
+                .iter()
+                .find(|&&(_, edge)| edge == block)
+                .map(|&(value, _)| m.int_value(value))
+        };
+        assert_eq!(
+            on(taken_dx),
+            Some(Some(2)),
+            "the arm emptied by the dropped nop contributes the entry's v1 = 2"
+        );
+        assert_eq!(
+            on(falls_dx),
+            Some(Some(5)),
+            "the written arm contributes v1 = 5"
+        );
+    }
+
+    #[test]
     fn an_scc_producer_other_than_cmp_eq_u32_is_unsupported() {
         let function = function(
             &[
@@ -2201,6 +2340,45 @@ mod tests {
         );
     }
 
+    /// `v0` is the local invocation X (SV_GroupThreadID.x), not the dispatch-wide X. A
+    /// `dx.op.threadId` (93) would read another group's X and store into another group's output
+    /// once the dispatch has more than one group; the EXEC shape proves one group, so the entry
+    /// must materialize `dx.op.threadIdInGroup` (95).
+    #[test]
+    fn the_exec_diamond_uses_group_local_x() {
+        let lowerer = lowered_exec(&exec_items(false, false), &exec_iface());
+        let m = &lowerer.m;
+        let group_local = call_sites(m, "dx.op.threadIdInGroup.i32");
+        assert_eq!(group_local.len(), 1, "one group-local X");
+        assert_eq!(group_local[0].0, 0, "materialized in the entry block");
+        let Op::Call(_, args) = &m.insts[group_local[0].1 as usize].op else {
+            panic!("the thread-id call");
+        };
+        assert_eq!(
+            m.int_value(args[0]),
+            Some(95),
+            "ThreadIdInGroup, not ThreadId (93)"
+        );
+        assert!(
+            call_sites(m, "dx.op.threadId.i32").is_empty(),
+            "dispatch-wide X would address another group"
+        );
+        let shift = m.blocks[0]
+            .body
+            .iter()
+            .copied()
+            .find(|&index| matches!(m.insts[index as usize].op, Op::Bin(Bin::Shl, ..)))
+            .expect("the entry's 4 * X");
+        let Op::Bin(Bin::Shl, value, _) = m.insts[shift as usize].op else {
+            panic!("the shift");
+        };
+        assert_eq!(
+            value,
+            V::Inst(group_local[0].1),
+            "the entry's shift reads the group-local X"
+        );
+    }
+
     #[test]
     fn the_suffix_reads_the_projected_join_phi() {
         let lowerer = lowered_exec(&exec_items(false, false), &exec_iface());
@@ -2471,6 +2649,254 @@ mod tests {
             ShaderError::Unsupported {
                 pc: 0,
                 mnemonic: "v_lshlrev_b32",
+            }
+        );
+    }
+
+    /// The canonical EXEC shape where the then arm writes `v0` and the output window register,
+    /// so the else arm reads both through the transition phis: the entry's local X and window 1
+    /// must be resolved through the phis when the else store's address is proved.
+    fn projected_address_items() -> Vec<Item> {
+        vec![
+            Item::Inst(vop2(Opcode::VLshlrevB32, 2, 130, 0)), // v2 = 4 * local X
+            Item::Inst(mov_v(1, 130)),                        // v1 = 2
+            Item::Inst(with(Opcode::SMovB32, &[("SDST", 8), ("SSRC0", 126)])),
+            Item::Inst(mov_v(3, 128)),                         // window 0
+            Item::Inst(global(Opcode::GlobalLoadDword, 2, 4)), // v4 = input[4 * x]
+            Item::Inst(mov_v(6, 129)),                         // v6 = 1: the output window
+            Item::Inst(exec_compare(false, 4)),
+            Item::Branch(Opcode::SCbranchExecz, "C"),
+            // Then: writes v0 and the window register, creating transition phis for both.
+            Item::Inst(mov_v(0, 131)), // v0 = 3
+            Item::Inst(mov_v(6, 130)), // v6 = 2
+            Item::Label("C"),
+            Item::Inst(with(
+                Opcode::SAndn2B32,
+                &[("SDST", 126), ("SSRC0", 8), ("SSRC1", 126)],
+            )),
+            Item::Branch(Opcode::SCbranchExecz, "E"),
+            Item::Label("D"),
+            // Else: 4 * (entry v0) + 32, with the entry's window 1 through the phis.
+            Item::Inst(vop2(Opcode::VLshlrevB32, 5, 130, 0)),
+            Item::Inst(vop2(Opcode::VAddNcU32, 5, 160, 5)), // v5 = 32 + v5
+            Item::Inst(global(Opcode::GlobalStoreDword, 5, 1)),
+            Item::Label("E"),
+            Item::Inst(with(Opcode::SMovB32, &[("SDST", 126), ("SSRC0", 8)])),
+            Item::Inst(mov_v(3, 129)),
+            Item::Inst(with_offset(Opcode::GlobalStoreDword, 2, 1, 64)),
+            Item::Inst(Instr::canonical(Opcode::SEndpgm)),
+        ]
+    }
+
+    #[test]
+    fn the_else_address_is_proved_from_the_projected_entry_values() {
+        let lowerer = lowered_exec(&projected_address_items(), &exec_iface());
+        let m = &lowerer.m;
+        let (_, else_dx, _) = exec_blocks(m);
+        let stores = call_sites(m, "dx.op.rawBufferStore.i32");
+        assert_eq!(stores.len(), 2, "the else and join stores");
+        let (_, store) = *stores
+            .iter()
+            .find(|&&(block, _)| block == else_dx)
+            .expect("the else arm's store");
+        let Op::Call(_, args) = &m.insts[store as usize].op else {
+            panic!("the raw buffer store call");
+        };
+        assert_eq!(
+            heap_index(m, args[1]),
+            Some(1),
+            "the high dword is the entry's window 1 carried through the transition phi"
+        );
+        let V::Inst(add) = args[2] else {
+            panic!("the 32 + shifted local X");
+        };
+        let Op::Bin(Bin::Add, offset, low) = m.insts[add as usize].op else {
+            panic!("the offset add");
+        };
+        assert_eq!(m.int_value(offset), Some(32), "32 + 4 * local X");
+        let V::Inst(shift) = low else {
+            panic!("the shifted local X");
+        };
+        let Op::Bin(Bin::Shl, value, _) = m.insts[shift as usize].op else {
+            panic!("the shift");
+        };
+        let group_local = call_sites(m, "dx.op.threadIdInGroup.i32");
+        assert_eq!(group_local.len(), 1);
+        assert_eq!(
+            value,
+            V::Inst(group_local[0].1),
+            "the else arm shifts the projected entry's local X, not the then arm's write"
+        );
+    }
+
+    /// The same shape with a then-arm store whose address is built from the then arm's own `v0`
+    /// write. The projected-entry resolution is scoped to the else arm, so the then side keeps
+    /// requiring the entry's local X and this lane-private address is refused.
+    fn then_own_v0_items() -> Vec<Item> {
+        vec![
+            Item::Inst(vop2(Opcode::VLshlrevB32, 2, 130, 0)), // v2 = 4 * local X
+            Item::Inst(mov_v(1, 130)),                        // v1 = 2
+            Item::Inst(with(Opcode::SMovB32, &[("SDST", 8), ("SSRC0", 126)])),
+            Item::Inst(mov_v(3, 128)),                         // window 0
+            Item::Inst(global(Opcode::GlobalLoadDword, 2, 4)), // v4 = input[4 * x]
+            Item::Inst(mov_v(6, 129)),                         // v6 = 1: the output window
+            Item::Inst(exec_compare(false, 4)),
+            Item::Branch(Opcode::SCbranchExecz, "C"),
+            // Then: writes v0 and stores at 4 * its own v0 write.
+            Item::Inst(mov_v(0, 131)), // v0 = 3
+            Item::Inst(vop2(Opcode::VLshlrevB32, 5, 130, 0)),
+            Item::Inst(global(Opcode::GlobalStoreDword, 5, 1)),
+            Item::Label("C"),
+            Item::Inst(with(
+                Opcode::SAndn2B32,
+                &[("SDST", 126), ("SSRC0", 8), ("SSRC1", 126)],
+            )),
+            Item::Branch(Opcode::SCbranchExecz, "E"),
+            Item::Label("D"),
+            Item::Inst(vop2(Opcode::VLshlrevB32, 5, 130, 0)),
+            Item::Inst(with_offset(Opcode::GlobalStoreDword, 5, 1, 32)),
+            Item::Label("E"),
+            Item::Inst(with(Opcode::SMovB32, &[("SDST", 126), ("SSRC0", 8)])),
+            Item::Inst(mov_v(3, 129)),
+            Item::Inst(with_offset(Opcode::GlobalStoreDword, 2, 1, 64)),
+            Item::Inst(Instr::canonical(Opcode::SEndpgm)),
+        ]
+    }
+
+    #[test]
+    fn a_then_arm_address_through_its_own_v0_is_unsupported() {
+        let items = then_own_v0_items();
+        let at = item_index(&items, "global_store_dword", 0);
+        let pc = item_pc(&items, at);
+        assert_eq!(
+            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            ShaderError::Unsupported {
+                pc,
+                mnemonic: "global_store_dword",
+            },
+            "the then arm's own v0 is not the entry's local X"
+        );
+    }
+
+    /// A well-formed `s_cbranch_execz` over the inherited EXEC mask at PC 0, with no save and no
+    /// compare: valid RDNA outside the canonical region, so unsupported rather than malformed.
+    #[test]
+    fn an_exec_branch_without_a_save_and_compare_is_unsupported() {
+        let items = vec![
+            Item::Branch(Opcode::SCbranchExecz, "C"),
+            Item::Label("B"),
+            Item::Inst(mov_v(1, 130)),
+            Item::Label("C"),
+            Item::Inst(with(
+                Opcode::SAndn2B32,
+                &[("SDST", 126), ("SSRC0", 8), ("SSRC1", 126)],
+            )),
+            Item::Branch(Opcode::SCbranchExecz, "E"),
+            Item::Label("D"),
+            Item::Inst(mov_v(1, 131)),
+            Item::Label("E"),
+            Item::Inst(with(Opcode::SMovB32, &[("SDST", 126), ("SSRC0", 8)])),
+            Item::Inst(Instr::canonical(Opcode::SEndpgm)),
+        ];
+        assert_eq!(
+            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            ShaderError::Unsupported {
+                pc: 0,
+                mnemonic: "s_cbranch_execz",
+            }
+        );
+    }
+
+    #[test]
+    fn a_second_saved_mask_is_unsupported() {
+        // Two saves are valid RDNA, but the canonical region has exactly one saved mask.
+        let mut items = exec_items(false, false);
+        let at = item_index(&items, "s_mov_b32", 0) + 1;
+        items.insert(at, Item::Inst(mov_s(9, 126)));
+        let pc = item_pc(&items, at);
+        assert_eq!(
+            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            ShaderError::Unsupported {
+                pc,
+                mnemonic: "s_mov_b32",
+            }
+        );
+    }
+
+    #[test]
+    fn a_missing_saved_mask_is_unsupported() {
+        // A compare and skip whose mask is never saved: valid RDNA (`if (p) ...`), outside the
+        // canonical region.
+        let mut items = exec_items(false, false);
+        let at = item_index(&items, "s_mov_b32", 0);
+        items.remove(at);
+        let compare = item_index(&items, "v_cmpx_eq_u32", 0);
+        let pc = item_pc(&items, compare);
+        assert_eq!(
+            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            ShaderError::Unsupported {
+                pc,
+                mnemonic: "v_cmpx_eq_u32",
+            }
+        );
+    }
+
+    #[test]
+    fn a_one_instruction_transition_is_unsupported() {
+        // The transition is just the skip of the else arm: valid RDNA for a region that wants
+        // the entry's mask, but not the canonical complementary-mask transition.
+        let mut items = exec_items(false, false);
+        let at = item_index(&items, "s_andn2_b32", 0);
+        items.remove(at);
+        let pc = item_pc(&items, at);
+        assert_eq!(
+            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            ShaderError::Unsupported {
+                pc,
+                mnemonic: "s_cbranch_execz",
+            }
+        );
+    }
+
+    #[test]
+    fn a_join_without_a_restore_is_unsupported() {
+        // The canonical fixture with the restore removed: the proof refuses at the first
+        // instruction that is not the restore.
+        let mut items = exec_items(false, false);
+        let at = label_index(&items, "E") + 1;
+        items.remove(at);
+        let pc = item_pc(&items, at);
+        assert_eq!(
+            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            ShaderError::Unsupported {
+                pc,
+                mnemonic: "v_mov_b32",
+            }
+        );
+
+        // A join that is only the end of the program has no restore either: valid RDNA, since
+        // nothing restores a mask at the end, but outside the canonical region.
+        let mut items = exec_items(false, false);
+        let at = label_index(&items, "E");
+        items.drain(at + 1..at + 4);
+        assert_eq!(
+            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            ShaderError::Unsupported {
+                pc: item_pc(&items, at),
+                mnemonic: "s_endpgm",
+            }
+        );
+    }
+
+    #[test]
+    fn a_join_block_without_instructions_stays_malformed() {
+        let mut function = function(&assemble(&exec_items(false, false)), &exec_iface());
+        function.blocks[4].insts.clear();
+        assert_eq!(
+            refusal(&function),
+            ShaderError::Malformed {
+                pc: function.blocks[4].pc,
+                what: "a join without instructions",
             }
         );
     }

@@ -593,3 +593,84 @@ fn exec_diamond_validates_with_a_preserved_lane_value() {
         );
     }
 }
+
+/// The canonical EXEC `if/else` where the then arm writes `v0` and the output window register.
+/// The else arm's address is `4 * v0 + 32` with the high dword still the entry's window 1: in
+/// the serial SSA both operands are the transition phis, so the address proof has to resolve
+/// them to the entry side the projected else arm actually reads.
+fn exec_projected_address_diamond(wave64: bool) -> Vec<Instr> {
+    let mov = if wave64 {
+        Opcode::SMovB64
+    } else {
+        Opcode::SMovB32
+    };
+    let andn2 = if wave64 {
+        Opcode::SAndn2B64
+    } else {
+        Opcode::SAndn2B32
+    };
+    let mut asm = Asm::default();
+    let mut labels = HashMap::new();
+
+    asm.push(vop2(Opcode::VLshlrevB32, 2, 130, 0)); // v2 = 4 * local X
+    asm.push(mov_v(1, 130)); // v1 = 2
+    asm.push(instr(mov, &[("SDST", 8), ("SSRC0", 126)])); // s8 = exec
+    asm.push(mov_v(3, 128)); // window 0
+    asm.push(global(Opcode::GlobalLoadDword, 2, 4)); // v4 = input[4 * x]
+    asm.push(mov_v(6, 129)); // v6 = 1: the output window
+    asm.push(exec_compare(false, 4));
+    asm.branch(Opcode::SCbranchExecz, "C");
+
+    // Then: writes v0 and the window register, so both become transition phis.
+    asm.push(mov_v(0, 131)); // v0 = 3
+    asm.push(mov_v(6, 130)); // v6 = 2
+
+    labels.insert("C", asm.instrs.len());
+    asm.push(instr(andn2, &[("SDST", 126), ("SSRC0", 8), ("SSRC1", 126)]));
+    asm.branch(Opcode::SCbranchExecz, "E");
+
+    // Else: 4 * (entry v0) + 32, high dword the entry's window 1 through the phis.
+    labels.insert("D", asm.instrs.len());
+    asm.push(vop2(Opcode::VLshlrevB32, 5, 130, 0));
+    asm.push(global_offset(Opcode::GlobalStoreDword, 5, 1, 32));
+
+    labels.insert("E", asm.instrs.len());
+    asm.push(instr(mov, &[("SDST", 126), ("SSRC0", 8)]));
+    asm.push(mov_v(3, 129)); // window 1
+    asm.push(global_offset(Opcode::GlobalStoreDword, 2, 1, 64));
+    asm.push(end());
+    asm.finish(&labels)
+}
+
+#[test]
+fn exec_else_address_reads_projected_entry_values() {
+    for wave64 in [false, true] {
+        let what = if wave64 { "wave64" } else { "wave32" };
+        let instrs = exec_projected_address_diamond(wave64);
+        let code: Vec<u32> = instrs.iter().flat_map(encode).collect();
+        let translated = translate_compute(&code, &exec_iface(wave64))
+            .unwrap_or_else(|error| panic!("{what}: the program translates: {error}"));
+        let signed = validate(&translated.dxil).unwrap_or_else(|error| {
+            panic!("{what}: the pinned dxil.dll rejected the module: {error}")
+        });
+        let text = disasm::disassemble(&signed)
+            .unwrap_or_else(|error| panic!("{what}: the container disassembles: {error}"));
+        assert_eq!(
+            text.matches("call void @dx.op.rawBufferStore.i32").count(),
+            2,
+            "{what}: the else store and the join store\n{text}"
+        );
+        assert!(
+            text.contains("@dx.op.threadIdInGroup.i32"),
+            "{what}: the else address uses the group-local X\n{text}"
+        );
+        assert!(
+            !text.contains("@dx.op.threadId.i32"),
+            "{what}: no dispatch-wide X\n{text}"
+        );
+        assert!(
+            !text.contains("WaveSize"),
+            "{what}: the EXEC form asks for no wave width\n{text}"
+        );
+    }
+}
