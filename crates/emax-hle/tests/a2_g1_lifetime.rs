@@ -348,18 +348,19 @@ fn title_mutations_wait_for_window_retirement() {
         "a refused reprotect must preserve its output"
     );
 
-    // Hold the Direct queue behind the admitted recording: its lists run, then its GPU-side wait
-    // parks it at the title fence, and its private fence (signalled after the wait) cannot pass. The
-    // Compute signal is submitted afterwards on the same spine, so its completion proves the submit
-    // worker reached and dispatched the held Direct work before it. The recording's allocator hold
+    // Hold the Direct queue behind the admitted recording with its GPU-side wait queued before the
+    // copy: the wait parks the queue before the lists, and the private fence (signalled after the
+    // copy) cannot pass. The Compute signal is submitted afterwards on the same spine, so its
+    // completion proves the submit worker reached and dispatched the held work — the wait is on the
+    // Direct queue and the copy is queued behind it, still unrun. The recording's allocator hold
     // keeps the window, and with it the pin, for as long as the queue can reach its buffer; the
     // job's own reference covered only the recording itself.
     let direct = spine
         .submit(
             QueueKind::Direct,
             vec![
-                Item::Lists(vec![recording]),
                 Item::Wait(hold.clone(), SIGNAL),
+                Item::Lists(vec![recording]),
             ],
         )
         .expect("the held window work must be accepted");
@@ -384,7 +385,82 @@ fn title_mutations_wait_for_window_retirement() {
         "the Direct queue must still be blocked behind the held title fence"
     );
 
-    // Release the held fence: the Direct queue finishes the copy, and retirement collects (drops)
+    // The Direct wait is ahead of the copy, so the sentinel proves dispatch while the copy is still
+    // parked. Re-run the bound mutation refusals now: a production pin released after dispatch would
+    // let the idempotent reprotect succeed, and that assertion fails before any destructive call can
+    // touch the queued copy's backing. The remaining refusals then prove the pin is still the one
+    // refusing the title's mutations after dispatch.
+    let mut post_old = SENTINEL_PROTECT;
+    let (protected, error) = mutation(|| {
+        // SAFETY: the entry point is the production `VirtualProtect`; `post_old` is a valid
+        // out-parameter, and this names the fixture's live whole allocation with its current
+        // protection, so a missing pin cannot damage the queued copy's backing.
+        unsafe { virtual_protect(base, WINDOW_BYTES, PAGE_READWRITE.0, &mut post_old) }
+    });
+    assert_eq!(
+        protected, 0,
+        "an idempotent reprotect after dispatch must be refused by the live pin"
+    );
+    assert_eq!(
+        error, ERROR_BUSY,
+        "the live pin must refuse the idempotent reprotect with ERROR_BUSY"
+    );
+    assert_eq!(
+        post_old, SENTINEL_PROTECT,
+        "a refused post-dispatch reprotect must preserve its output"
+    );
+    let (freed, error) = mutation(|| {
+        // SAFETY: the entry point is the production `VirtualFree`; this names the fixture's live
+        // allocation and must be refused by the pin before Win32 runs.
+        unsafe { virtual_free(base, 0, MEM_RELEASE.0) }
+    });
+    assert_eq!(
+        freed, 0,
+        "a free after dispatch must still be refused by the live pin"
+    );
+    assert_eq!(
+        error, ERROR_BUSY,
+        "a refused post-dispatch free must leave ERROR_BUSY"
+    );
+    let (decommitted, error) = mutation(|| {
+        // SAFETY: the entry point is the production `VirtualFree`; this names one page of the
+        // fixture's live allocation and must be refused by the pin before Win32 runs.
+        unsafe {
+            virtual_free(
+                base.cast::<u8>().add(PAGE).cast::<c_void>(),
+                PAGE,
+                MEM_DECOMMIT.0,
+            )
+        }
+    });
+    assert_eq!(
+        decommitted, 0,
+        "a decommit after dispatch must still be refused by the live pin"
+    );
+    assert_eq!(
+        error, ERROR_BUSY,
+        "a refused post-dispatch decommit must leave ERROR_BUSY"
+    );
+    let mut changed_old = SENTINEL_PROTECT;
+    let (protected, error) = mutation(|| {
+        // SAFETY: the entry point is the production `VirtualProtect`; `changed_old` is a valid
+        // out-parameter and this names one page of the fixture's live allocation.
+        unsafe { virtual_protect(unaligned, PAGE, PAGE_READONLY.0, &mut changed_old) }
+    });
+    assert_eq!(
+        protected, 0,
+        "a reprotect after dispatch must still be refused by the live pin"
+    );
+    assert_eq!(
+        error, ERROR_BUSY,
+        "a refused post-dispatch reprotect must leave ERROR_BUSY"
+    );
+    assert_eq!(
+        changed_old, SENTINEL_PROTECT,
+        "a refused post-dispatch reprotect must preserve its output"
+    );
+
+    // Release the held fence: the Direct queue runs the queued copy, and retirement collects (drops)
     // the recording's allocator hold once its private fence passes.
     let released = release
         .release()
