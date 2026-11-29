@@ -20,6 +20,7 @@ struct ScriptedTarget {
     presents: VecDeque<windows::core::HRESULT>,
     close_at_start: bool,
     close_after_presents: Option<usize>,
+    minimized: bool,
     stop: bool,
     render_calls: usize,
     present_calls: usize,
@@ -34,6 +35,7 @@ impl ScriptedTarget {
             presents: VecDeque::new(),
             close_at_start: false,
             close_after_presents: None,
+            minimized: false,
             stop: false,
             render_calls: 0,
             present_calls: 0,
@@ -76,6 +78,10 @@ impl WindowTarget for ScriptedTarget {
             self.stop = true;
         }
         self.close_at_start || self.stop
+    }
+
+    fn minimized(&mut self) -> bool {
+        self.minimized
     }
 
     fn drain(&mut self) -> Result<(), FirstFrameCause> {
@@ -204,6 +210,7 @@ enum Step {
     Render,
     Present,
     EndFrame,
+    Minimized,
     Drain,
     Validate,
     Release,
@@ -217,6 +224,8 @@ struct SequencedTarget {
     present_limit: usize,
     presents: usize,
     drain_error: Option<FirstFrameCause>,
+    minimize_after_presents: Option<usize>,
+    minimizing: bool,
 }
 
 impl Drop for SequencedTarget {
@@ -239,6 +248,8 @@ impl SequencedTarget {
             present_limit,
             presents: 0,
             drain_error,
+            minimize_after_presents: None,
+            minimizing: false,
         }
     }
 
@@ -278,6 +289,19 @@ impl WindowTarget for SequencedTarget {
 
     fn pump(&mut self) -> bool {
         self.presents >= self.present_limit
+    }
+
+    fn minimized(&mut self) -> bool {
+        if self
+            .minimize_after_presents
+            .is_some_and(|limit| self.presents >= limit)
+        {
+            if !self.minimizing {
+                self.record(Step::Minimized);
+            }
+            self.minimizing = true;
+        }
+        self.minimizing
     }
 
     fn drain(&mut self) -> Result<(), FirstFrameCause> {
@@ -430,6 +454,141 @@ fn close_drains_after_last_present() {
         drops.load(Ordering::SeqCst),
         0,
         "a failed final drain must retain the owners"
+    );
+}
+
+#[test]
+fn minimized_window_stops_before_the_next_frame_and_still_drains() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut target = SequencedTarget::new(&log, &drops, FRAMES as usize, None);
+    target.minimize_after_presents = Some(3);
+    let failure = drive(target).expect_err("a minimized window is incomplete");
+    assert_eq!(
+        failure.accepted, 3,
+        "minimization must keep the accepted count"
+    );
+    assert_eq!(
+        failure.operation,
+        FirstFrameOperation::WindowState,
+        "minimization is detected between frames"
+    );
+    assert!(
+        matches!(failure.cause, FirstFrameCause::Minimized),
+        "a minimized window must report its own cause, got {failure:?}"
+    );
+    assert_eq!(
+        failure.hresult(),
+        None,
+        "minimization is a Win32 state, not an HRESULT"
+    );
+
+    let steps = log
+        .lock()
+        .expect("the test log must not be poisoned")
+        .clone();
+    assert_eq!(
+        steps.iter().filter(|step| **step == Step::Render).count(),
+        3,
+        "minimization must stop further renders"
+    );
+    assert_eq!(
+        steps.iter().filter(|step| **step == Step::Present).count(),
+        3,
+        "minimization must stop further presents"
+    );
+    assert_eq!(
+        steps.iter().filter(|step| **step == Step::EndFrame).count(),
+        3,
+        "minimization must not count a frame"
+    );
+    let minimized = steps
+        .iter()
+        .position(|step| *step == Step::Minimized)
+        .expect("the run must detect minimization between frames");
+    assert!(
+        steps[minimized + 1..]
+            .iter()
+            .all(|step| !matches!(step, Step::Render | Step::Present | Step::EndFrame)),
+        "no frame may start after minimization, got {steps:?}"
+    );
+    let drain = steps
+        .iter()
+        .position(|step| *step == Step::Drain)
+        .expect("a minimized run must still drain");
+    let release = steps
+        .iter()
+        .position(|step| *step == Step::Release)
+        .expect("a confirmed drain must release the owners");
+    assert!(
+        minimized < drain,
+        "the drain must follow the minimized check"
+    );
+    assert!(
+        drain < release,
+        "the drain must be confirmed before the target is released"
+    );
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        1,
+        "a confirmed drain must release the retained owner once"
+    );
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut target = SequencedTarget::new(&log, &drops, 0, None);
+    target.minimize_after_presents = Some(0);
+    let failure = drive(target).expect_err("a close before 120 frames is incomplete");
+    assert!(
+        matches!(failure.cause, FirstFrameCause::EarlyClose),
+        "a close request must take precedence over minimization, got {failure:?}"
+    );
+    assert_eq!(
+        failure.operation,
+        FirstFrameOperation::PumpMessages,
+        "the close must stay the reported operation"
+    );
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut target = SequencedTarget::new(
+        &log,
+        &drops,
+        FRAMES as usize,
+        Some(FirstFrameCause::Gpu(crate::error::GpuError::DeviceRemoved(
+            DXGI_ERROR_DEVICE_REMOVED.0,
+        ))),
+    );
+    target.minimize_after_presents = Some(2);
+    let failure = drive(target).expect_err("a minimized window is incomplete");
+    assert!(
+        matches!(failure.cause, FirstFrameCause::Minimized),
+        "a minimized window must keep precedence over the failed drain, got {failure:?}"
+    );
+    let steps = log
+        .lock()
+        .expect("the test log must not be poisoned")
+        .clone();
+    let drain = steps
+        .iter()
+        .position(|step| *step == Step::Drain)
+        .expect("a minimized run must drain");
+    let retain = steps
+        .iter()
+        .position(|step| *step == Step::Retain)
+        .expect("a failed drain must retain the owners");
+    assert!(
+        drain < retain,
+        "a failed drain must retain after trying on the minimized path"
+    );
+    assert!(
+        !steps.contains(&Step::Release),
+        "a failed drain must not release the owners"
+    );
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        0,
+        "a failed drain must keep the retained owner alive"
     );
 }
 

@@ -33,9 +33,9 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, RegisterClassW,
-    SW_SHOW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_QUIT, WNDCLASSW,
-    WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    DispatchMessageW, IDC_ARROW, IsIconic, LoadCursorW, MSG, PM_REMOVE, PeekMessageW,
+    RegisterClassW, SW_SHOW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_QUIT,
+    WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
 };
 use windows::core::{HRESULT, Interface, w};
 
@@ -81,6 +81,7 @@ pub enum FirstFrameOperation {
     Render,
     Present,
     PumpMessages,
+    WindowState,
     Drain,
     Validate,
 }
@@ -92,6 +93,9 @@ pub enum FirstFrameOperation {
 pub enum FirstFrameCause {
     /// The window's close was requested before all 120 frames were presented.
     EarlyClose,
+    /// Win32 reported the window minimized between frames; flip-model DXGI does not reliably
+    /// report `DXGI_STATUS_OCCLUDED`, so the smoke checks `IsIconic` itself. There is no HRESULT.
+    Minimized,
     /// DXGI reported `DXGI_STATUS_OCCLUDED`, which is an incomplete frame, not a success.
     Occluded,
     /// A successful HRESULT other than `S_OK` from `Present`; the frame is incomplete.
@@ -118,6 +122,7 @@ impl fmt::Display for FirstFrameCause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             FirstFrameCause::EarlyClose => f.write_str("the window was closed early"),
+            FirstFrameCause::Minimized => f.write_str("the window was minimized"),
             FirstFrameCause::Occluded => f.write_str("the present was occluded"),
             FirstFrameCause::PresentIncomplete(hr) => {
                 write!(f, "Present returned an incomplete status ({hr:#010X})")
@@ -171,6 +176,7 @@ impl FirstFrameFailure {
             FirstFrameCause::Gpu(error) => Some(error.hresult()),
             FirstFrameCause::Win32(error) => Some(error.code().0),
             FirstFrameCause::EarlyClose
+            | FirstFrameCause::Minimized
             | FirstFrameCause::Timeout
             | FirstFrameCause::InvalidBackBuffer(_)
             | FirstFrameCause::BackBufferUnseen(_)
@@ -214,6 +220,8 @@ trait WindowTarget {
     fn end_frame(&mut self);
     /// Service the window's messages; returns whether a close has been requested.
     fn pump(&mut self) -> bool;
+    /// Whether Win32 reports the window minimized.
+    fn minimized(&mut self) -> bool;
     fn drain(&mut self) -> Result<(), FirstFrameCause>;
     fn validate(&mut self) -> Result<(), FirstFrameCause>;
     /// Release the window and its GPU owners, in that order, after a confirmed drain.
@@ -249,6 +257,17 @@ fn run_loop(target: &mut impl WindowTarget) -> LoopOutcome {
                     accepted,
                     FirstFrameOperation::PumpMessages,
                     FirstFrameCause::EarlyClose,
+                )),
+            };
+        }
+        if target.minimized() {
+            return LoopOutcome {
+                accepted,
+                seen,
+                failure: Some(FirstFrameFailure::new(
+                    accepted,
+                    FirstFrameOperation::WindowState,
+                    FirstFrameCause::Minimized,
                 )),
             };
         }
@@ -508,6 +527,12 @@ impl WindowTarget for WindowedTarget {
             }
         }
         STOP_REQUESTED.load(Ordering::SeqCst)
+    }
+
+    fn minimized(&mut self) -> bool {
+        // SAFETY: `self.window.hwnd` was created by `CreateWindowExW` on this thread and outlives
+        // every call; `IsIconic` only reads the window's minimized state.
+        unsafe { IsIconic(self.window.hwnd) }.as_bool()
     }
 
     fn drain(&mut self) -> Result<(), FirstFrameCause> {
