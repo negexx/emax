@@ -557,7 +557,7 @@ mod tests {
         ] {
             match refused(&overlay, input) {
                 OverlayError::UnsupportedFormat { path, .. } => assert!(
-                    path.starts_with(tree.join("overlay/whiteouts")),
+                    path.starts_with(overlay.session().whiteouts()),
                     "the {case} refusal names the whiteout tree, got {}",
                     path.display()
                 ),
@@ -568,7 +568,7 @@ mod tests {
             OverlayError::UnsupportedFormat { path, detail } => {
                 assert_eq!(detail, "a whiteout marker has more than one hard link");
                 assert!(
-                    path.starts_with(tree.join("overlay/whiteouts")),
+                    path.starts_with(overlay.session().whiteouts()),
                     "the multi-link marker refusal names the whiteout tree, got {}",
                     path.display()
                 );
