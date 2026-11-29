@@ -289,17 +289,11 @@ impl TitleMemoryRegistry {
                 unsafe { native::VirtualProtect(address, size, new_protect, old_protect) }
             },
             |result| {
-                if *result == 0 {
-                    return false;
-                }
-                if old_protect.is_null() {
-                    // Win32 rejects a null out-pointer, so this is unreachable; retiring
-                    // eligibility is the conservative answer if it ever succeeds.
-                    return true;
-                }
-                // SAFETY: a successful `VirtualProtect` wrote the previous protection through the
-                // caller-supplied out-pointer, which its contract requires to be valid.
-                unsafe { *old_protect != new_protect }
+                // A successful request for exactly read-write keeps the uniform eligibility the
+                // registry recorded; any other successful protection change retires it. The
+                // decision must not read the caller's out-pointer after the native call: the
+                // pointer is native's to write, and its memory may not be readable afterwards.
+                *result != 0 && new_protect != PAGE_READWRITE.0
             },
             |state, changed| {
                 if let Some(touched) = touched {
@@ -927,5 +921,59 @@ mod tests {
             "an untracked allocation cannot pin"
         );
         release(&registry, untracked);
+    }
+
+    #[test]
+    fn title_memory_protect_eligibility_tracks_native_outcome() {
+        let registry = TitleMemoryRegistry::default();
+        let base = whole(&registry, 0x2000);
+        assert!(!base.is_null(), "a whole private allocation is created");
+        let address = va(base);
+        let pinned = registry
+            .try_pin(address, 0x2000)
+            .expect("the whole allocation pins");
+        // SAFETY: `pinned` is the one armed token.
+        unsafe { registry.unpin(&pinned) };
+
+        let mut old = 0u32;
+        // SAFETY: `base` is this test's live allocation and `old` is a valid out-parameter.
+        let read_write =
+            unsafe { registry.virtual_protect(base, 0x2000, PAGE_READWRITE.0, &mut old) };
+        assert_ne!(read_write, 0, "a read-write protect succeeds natively");
+        let pinned = registry
+            .try_pin(address, 0x2000)
+            .expect("a successful read-write protect preserves eligibility");
+        // SAFETY: `pinned` is the one armed token.
+        unsafe { registry.unpin(&pinned) };
+
+        // SAFETY: `base` is this test's live allocation and `old` is a valid out-parameter.
+        let read_only =
+            unsafe { registry.virtual_protect(base, 0x2000, PAGE_READONLY.0, &mut old) };
+        assert_ne!(read_only, 0, "a read-only protect succeeds natively");
+        assert!(
+            registry.try_pin(address, 0x2000).is_none(),
+            "a successful read-only protect retires eligibility"
+        );
+
+        // SAFETY: `base` is this test's allocation, no pin holds it, and this is its only release.
+        let released = unsafe { registry.virtual_free(base, 0, MEM_RELEASE.0) };
+        assert_ne!(released, 0, "the test releases the reprotected allocation");
+
+        let fresh = whole(&registry, 0x2000);
+        assert!(
+            !fresh.is_null(),
+            "a second whole private allocation is created"
+        );
+        let mut rejected_old = 0u32;
+        // SAFETY: `fresh` is this test's live allocation, `rejected_old` is a valid out-parameter,
+        // and protection 0 makes Win32 reject the call without changing the allocation.
+        let rejected = unsafe { registry.virtual_protect(fresh, 0x2000, 0, &mut rejected_old) };
+        assert_eq!(rejected, 0, "an invalid protection is rejected natively");
+        let pinned = registry
+            .try_pin(va(fresh), 0x2000)
+            .expect("a failed native protect preserves eligibility");
+        // SAFETY: `pinned` is the one armed token.
+        unsafe { registry.unpin(&pinned) };
+        release(&registry, fresh);
     }
 }
