@@ -8,7 +8,10 @@
 
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "presentation-smoke")]
+pub(crate) mod windowed;
 
+#[cfg(test)]
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 #[cfg(test)]
@@ -16,21 +19,27 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(test)]
 use windows::Win32::Foundation::E_POINTER;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
-    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_READBACK, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RANGE,
-    D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_BARRIER,
+    D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
     D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATES,
     D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
     D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12DescriptorHeap, ID3D12GraphicsCommandList,
-    ID3D12Resource,
+    ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12Resource,
 };
+#[cfg(test)]
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_RANGE,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+};
+#[cfg(test)]
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+#[cfg(test)]
 use windows::core::Error;
 
 use crate::device::GpuDevice;
@@ -72,6 +81,7 @@ impl ClearTarget {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn desc(&self) -> D3D12_RESOURCE_DESC {
         // SAFETY: the resource is live; the call only writes its description.
         unsafe { self.resource.GetDesc() }
@@ -87,11 +97,15 @@ impl ClearTarget {
 pub(crate) struct Readback {
     staging: ID3D12Resource,
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    #[cfg(test)]
     row_count: u32,
+    #[cfg(test)]
     row_size: u64,
+    #[cfg(test)]
     total_bytes: u64,
 }
 
+#[cfg(test)]
 impl Readback {
     /// Creates a staging buffer for subresource 0 of `desc`, with the footprint the device
     /// reports for it.
@@ -223,8 +237,10 @@ impl Readback {
 }
 
 /// Unmaps a staging resource when the read ends, including on an early return.
+#[cfg(test)]
 struct UnmapOnDrop<'a>(&'a ID3D12Resource);
 
+#[cfg(test)]
 impl Drop for UnmapOnDrop<'_> {
     fn drop(&mut self) {
         // SAFETY: the resource was mapped for subresource 0 and the CPU made no writes, which

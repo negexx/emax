@@ -318,6 +318,14 @@ impl Spine {
         &self.device
     }
 
+    /// The direct queue the windowed smoke binds its swap chain to.
+    #[cfg(feature = "presentation-smoke")]
+    pub(crate) fn presentation_queue(
+        &self,
+    ) -> &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue {
+        self.queues.queue(QueueKind::Direct)
+    }
+
     /// The ledger of every GPU-visible resource. Accepted submissions publish their `Touch` and
     /// `Claim` items here before they reach the submit thread.
     pub fn ledger(&self) -> &Ledger {

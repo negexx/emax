@@ -5,10 +5,14 @@ mod device;
 mod error;
 pub mod memory;
 pub mod ownership;
-#[cfg(test)]
+#[cfg(any(test, feature = "presentation-smoke"))]
 mod presentation;
 pub mod probe;
 pub mod submit;
 
 pub use device::{AdapterInfo, GpuDevice, create_device, create_device_with_debug};
 pub use error::GpuError;
+#[cfg(feature = "presentation-smoke")]
+pub use presentation::windowed::{
+    FirstFrameCause, FirstFrameFailure, FirstFrameOperation, FirstFrameReport, run_first_frame,
+};

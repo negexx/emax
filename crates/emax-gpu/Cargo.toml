@@ -17,6 +17,12 @@ test-memory = ["dep:serde_json"]
 # DXC and AMD AGS probes (4 and 5). Off by default: the default build never references
 # `dxcompiler` or `amd_ags`, and DXC is a test/probe tool, not part of the shipping path.
 probe-shaders = ["windows/Win32_Graphics_Direct3D_Dxc"]
+# The opt-in interactive first-frame smoke: generates clears and presents them through a real
+# DXGI swap chain. Off by default, so the default suite never needs a window or a desktop.
+presentation-smoke = [
+    "windows/Win32_Graphics_Gdi",
+    "windows/Win32_UI_WindowsAndMessaging",
+]
 
 [dependencies]
 emax-core = { workspace = true }
@@ -46,7 +52,12 @@ windows = { workspace = true, features = [
 emax-gpu = { path = ".", features = ["test-memory"] }
 emax-pe = { workspace = true }
 serde_json = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [[example]]
 name = "g1_measure"
 required-features = ["test-memory"]
+
+[[example]]
+name = "first_frame"
+required-features = ["presentation-smoke"]
