@@ -88,6 +88,24 @@ pub struct WindowId(pub u32);
 pub type WindowRecordJob =
     Box<dyn FnOnce(&ID3D12GraphicsCommandList, &ID3D12Resource) -> Result<(), GpuError> + Send>;
 
+/// An admitted recording together with the window reference its buffer is borrowed from.
+///
+/// The job is declared first so it is dropped first: a request that never reaches a worker is
+/// dropped whole, and its job must be cleaned up while the buffer it would have borrowed, and
+/// the heap behind it, are still alive. The request's own hold is a second reference to the same
+/// window, so the window outlives both.
+struct BoundJob {
+    job: WindowRecordJob,
+    window: Arc<Window>,
+}
+
+impl BoundJob {
+    fn run(self, list: &ID3D12GraphicsCommandList) -> Result<(), GpuError> {
+        let Self { job, window } = self;
+        job(list, window.buffer())
+    }
+}
+
 /// A GPU object an open makes over a title range.
 #[cfg(feature = "test-memory")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -642,6 +660,9 @@ impl Shared {
 pub struct WindowTable {
     shared: Arc<Shared>,
     opener: Mutex<Option<Opener>>,
+    /// A test's one-shot pause after an admission and before its request is queued.
+    #[cfg(feature = "test-memory")]
+    admission_pause: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl WindowTable {
@@ -656,6 +677,8 @@ impl WindowTable {
                 release_observer: Mutex::new(None),
             }),
             opener: Mutex::new(None),
+            #[cfg(feature = "test-memory")]
+            admission_pause: Mutex::new(None),
         }
     }
 
@@ -691,10 +714,12 @@ impl WindowTable {
     /// Admits one recording that names an open window's placed buffer, for the queue it records
     /// with, and returns the handle that submits it.
     ///
-    /// The window's device is checked before admission. The window reference is taken under the
-    /// table lock and released before the recording is queued; it travels with the request and,
-    /// on success, with the allocator the spine retires, so the recording may submit even after
-    /// [`WindowTable::close`] and the window cannot release until its private fence passes.
+    /// The window's device is checked before admission. Two references to the window are taken
+    /// under the table lock: the job owns one and borrows the buffer from it, so the buffer cannot
+    /// outlive the heap during request cleanup even when the request's own hold drops first; the
+    /// other travels with the request and, on success, with the allocator the spine retires. The
+    /// recording may therefore submit even after [`WindowTable::close`], and the allocator hold
+    /// keeps the window from releasing until its private fence passes.
     pub fn record_window(
         &self,
         spine: &Spine,
@@ -713,8 +738,13 @@ impl WindowTable {
                 .cloned()
                 .ok_or(GpuError::UnknownWindow { id })?
         };
-        let buffer = window.buffer().clone();
-        let job = Box::new(move |list: &ID3D12GraphicsCommandList| job(list, &buffer));
+        #[cfg(feature = "test-memory")]
+        self.run_admission_pause();
+        let bound = BoundJob {
+            job,
+            window: Arc::clone(&window),
+        };
+        let job = Box::new(move |list: &ID3D12GraphicsCommandList| bound.run(list));
         Ok(spine
             .recorder()
             .record_holding(queue, Box::new(window), job))
@@ -799,6 +829,33 @@ impl WindowTable {
         let ids: Vec<WindowId> = self.shared.lock().windows.keys().copied().collect();
         for id in ids {
             self.close(id, spine);
+        }
+    }
+
+    /// Test hook: runs `pause` once, in the next [`WindowTable::record_window`] after it has taken
+    /// its window reference and before it queues the request, so a test can remove the window's
+    /// other references while the request is still undelivered.
+    #[cfg(feature = "test-memory")]
+    #[doc(hidden)]
+    pub fn pause_next_admission_for_test(&self, pause: Box<dyn FnOnce() + Send>) {
+        let mut slot = match self.admission_pause.lock() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *slot = Some(pause);
+    }
+
+    #[cfg(feature = "test-memory")]
+    fn run_admission_pause(&self) {
+        let pause = {
+            let mut slot = match self.admission_pause.lock() {
+                Ok(slot) => slot,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            slot.take()
+        };
+        if let Some(pause) = pause {
+            pause();
         }
     }
 

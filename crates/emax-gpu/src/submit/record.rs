@@ -140,6 +140,14 @@ impl Recorder {
         }
     }
 
+    /// Test hook: closes the job queue, so this recorder's workers exit and every recording made
+    /// afterwards is a request that never reaches one.
+    #[cfg(feature = "test-memory")]
+    #[doc(hidden)]
+    pub fn disconnect_jobs_for_test(&self) {
+        let _ = self.lock_jobs().take();
+    }
+
     /// Test hook: how many allocator and list pairs wait in `kind`'s pool.
     #[cfg(feature = "test-memory")]
     #[doc(hidden)]

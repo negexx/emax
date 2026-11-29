@@ -1432,6 +1432,167 @@ fn managed_window_releases_after_abandoned_recording() {
     assert!(errors.is_empty(), "validation errors: {errors:#?}");
 }
 
+/// What a recording job saw of its window as the job was dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct JobCleanup {
+    pinned: usize,
+    heaps_released: usize,
+}
+
+/// A recording job that must never run: dropping it is the job cleanup, so it records whether
+/// the window's heap and pin were still held at that moment.
+struct JobCleanupProbe {
+    memory: Arc<TestTitleMemory>,
+    releases: Arc<ReleaseLog>,
+    va: TitleVa,
+    observed: Arc<Mutex<Option<JobCleanup>>>,
+}
+
+impl Drop for JobCleanupProbe {
+    fn drop(&mut self) {
+        let cleanup = JobCleanup {
+            pinned: self.memory.pinned_len(),
+            heaps_released: self
+                .releases
+                .count(self.va, GpuObject::Heap, ObjectChange::Released),
+        };
+        let mut observed = match self.observed.lock() {
+            Ok(observed) => observed,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *observed = Some(cleanup);
+    }
+}
+
+/// A recording admitted before its window leaves the table but never delivered to a worker keeps
+/// the window through the request's cleanup: the job's own reference holds the buffer's heap and
+/// the pin until the job is dropped, even though the request's retirement hold drops first.
+#[test]
+fn managed_window_job_keeps_the_window_through_request_cleanup() {
+    let dev = device();
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+    let memory = Arc::new(TestTitleMemory::new());
+    let releases = Arc::new(ReleaseLog::default());
+    let ordered: Arc<dyn TitleMemory> = Arc::new(OrderingMemory {
+        inner: Arc::clone(&memory),
+        releases: Arc::clone(&releases),
+    });
+    let va = memory.alloc_whole(MIB).expect("a whole allocation");
+    let table = WindowTable::new(&dev, ordered, WindowPolicy::SHIPPING);
+    let observer: Arc<dyn ReleaseObserver> = Arc::clone(&releases) as Arc<dyn ReleaseObserver>;
+    table.observe_releases_for_test(observer);
+    let spine = Spine::new(&dev, SpineConfig::default()).expect("the spine must start");
+    let id = table.open(va, MIB).expect("a whole window must open");
+
+    // The recorder accepts no further work, so the admitted request below is dropped by the
+    // enqueue exactly as a request that never reaches a worker is.
+    spine.recorder().disconnect_jobs_for_test();
+
+    let observed = Arc::new(Mutex::new(None));
+    let job_memory = Arc::clone(&memory);
+    let job_releases = Arc::clone(&releases);
+    let job_observed = Arc::clone(&observed);
+    let _undelivered = std::thread::scope(|scope| {
+        let table = &table;
+        let spine = &spine;
+        let (admitted, admitted_rx) = mpsc::channel();
+        let (resume, resume_rx) = mpsc::channel::<()>();
+        // Dropping this guard releases the pause if an assertion below fails, so the scope's join
+        // cannot wait out the pause's timeout.
+        let resume = ReleaseOnDrop(resume);
+        table.pause_next_admission_for_test(Box::new(move || {
+            let _ = admitted.send(());
+            let _ = resume_rx.recv_timeout(WAIT);
+        }));
+        let recording = scope.spawn(move || {
+            let probe = JobCleanupProbe {
+                memory: job_memory,
+                releases: job_releases,
+                va,
+                observed: job_observed,
+            };
+            table
+                .record_window(
+                    spine,
+                    id,
+                    QueueKind::Direct,
+                    Box::new(move |_list, _buffer| {
+                        // The recorder is disconnected, so this job never runs; moving the probe
+                        // into it leaves the request's drop as the probe's only cleanup.
+                        drop(probe);
+                        Ok(())
+                    }),
+                )
+                .expect("the open window must admit a recording")
+        });
+        admitted_rx
+            .recv_timeout(WAIT)
+            .expect("the admission must pause before its request is queued");
+        // `close_without_spine_for_test` is the synchronous close its precondition allows: no
+        // queue work can reach this window because the recorder is disconnected and this request
+        // is still paused before its enqueue.
+        table.close_without_spine_for_test(id);
+        assert_eq!(
+            memory.pinned_len(),
+            1,
+            "the in-progress admission must hold the window after the table releases it"
+        );
+        assert_eq!(
+            releases.count(va, GpuObject::Heap, ObjectChange::Released),
+            0,
+            "the in-progress admission must hold the window's heap"
+        );
+        drop(resume);
+        recording
+            .join()
+            .expect("the recording thread must not panic")
+    });
+
+    let cleanup = observed
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+        .expect("the never-run job must have been dropped");
+    assert_eq!(
+        cleanup,
+        JobCleanup {
+            pinned: 1,
+            heaps_released: 0,
+        },
+        "the window must stay alive until its job is dropped"
+    );
+    assert_eq!(
+        memory.events(),
+        vec![(Event::Pinned, va), (Event::Unpinned, va)],
+        "the window must release once its job cleanup is done"
+    );
+    assert_eq!(
+        releases.count(va, GpuObject::Heap, ObjectChange::Created),
+        1,
+        "the window must have opened one heap"
+    );
+    // `Window::drop` releases the buffer before the heap and the job captured no clone, so this
+    // is the buffer→heap half of the teardown order; `OrderingMemory` checks the heap→pin half.
+    assert_eq!(
+        releases.count(va, GpuObject::Heap, ObjectChange::Released),
+        1,
+        "the heap must be released after the job and before the range"
+    );
+    assert_eq!(
+        releases.violations(),
+        Vec::<String>::new(),
+        "every GPU object must be released before its range"
+    );
+
+    drop(spine);
+    drop(table);
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    assert!(errors.is_empty(), "validation errors: {errors:#?}");
+}
+
 /// A recording may only submit to the spine whose recorder admitted it, and a window may only
 /// admit recordings made on its own device.
 #[test]
