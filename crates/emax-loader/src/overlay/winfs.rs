@@ -221,12 +221,22 @@ pub(crate) fn open_checked(
         EntryAccess::Read => GENERIC_READ.0,
         EntryAccess::Mutate => GENERIC_READ.0 | GENERIC_WRITE.0,
     };
-    let file = open_path(
+    let file = match open_path(
         &path,
         desired_access,
         FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0,
         operation,
-    )?;
+    ) {
+        Ok(file) => file,
+        Err(error) => {
+            if is_absence(&error) {
+                // An absent leaf never reaches `final_long_path`, so a short-name spelling of an
+                // existing ancestor would otherwise be accepted as the identity for a new entry.
+                check_ancestor_long_names(root, relative)?;
+            }
+            return Err(error);
+        }
+    };
     let info = handle_info(&file, &path, operation)?;
     if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
         return Err(OverlayError::ReparseEntry { path });
@@ -347,6 +357,41 @@ fn strip_verbatim(units: &[u16]) -> Vec<u16> {
     } else {
         units.to_vec()
     }
+}
+
+/// Whether a failed checked open means the requested name is absent.
+fn is_absence(error: &OverlayError) -> bool {
+    matches!(error, OverlayError::Io { code: 2 | 3, .. })
+}
+
+/// Validates the long-name identity of every existing ancestor of an absent final path.
+///
+/// A missing leaf is never opened, so its handle cannot report the long path. Without this walk a
+/// short-name spelling of an existing directory could become the overlay identity for a new entry.
+fn check_ancestor_long_names(root: &Path, relative: &Path) -> Result<(), OverlayError> {
+    let components: Vec<_> = relative.components().collect();
+    let mut current = root.to_path_buf();
+    for component in components.iter().take(components.len().saturating_sub(1)) {
+        current.push(component.as_os_str());
+        let file = match open_path(
+            &current,
+            FILE_READ_ATTRIBUTES.0,
+            FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0,
+            "open a checked ancestor",
+        ) {
+            Ok(file) => file,
+            Err(error) if is_absence(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let resolved = final_long_path(&file, &current, "open a checked ancestor")?;
+        if !ordinal_eq(&comparable_path(&resolved), &comparable_path(&current)) {
+            return Err(OverlayError::ShortNameAlias {
+                path: current,
+                resolved,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Whether an ancestor directory of `path` is a reparse point, returned so the caller can name it in the error.
@@ -898,6 +943,46 @@ mod tests {
                 assert_ne!(path, resolved, "the refused alias names the long spelling");
             }
             other => panic!("an eight-dot-three alias must be refused, got {other}"),
+        }
+    }
+
+    #[test]
+    fn checked_entries_refuse_short_name_ancestors_for_an_absent_leaf() {
+        let tree = TempTree::new("short-ancestor");
+        let base = tree.dir("base");
+        let overlay = tree.dir("overlay");
+        let long_dir = tree.dir("base/LongDirectoryName");
+        let Some(short_dir) = short_path(&long_dir) else {
+            return;
+        };
+        let Some(short_base) = short_path(&base) else {
+            return;
+        };
+        if ordinal_eq(&comparable_path(&short_dir), &comparable_path(&long_dir)) {
+            return;
+        }
+        let Ok(short_relative) = short_dir.strip_prefix(&short_base) else {
+            return;
+        };
+        let Some(target) = OverlayPath::parse(&short_relative.join("missing.bin")).ok() else {
+            return;
+        };
+
+        let roots = match CheckedRoots::open(&base, &overlay) {
+            Ok(roots) => roots,
+            Err(error) => panic!("the fixture roots are plain: {error}"),
+        };
+        match refused(
+            roots.open_base(&target),
+            "an absent leaf below a short-name ancestor",
+        ) {
+            OverlayError::ShortNameAlias { path, resolved } => {
+                assert_ne!(
+                    path, resolved,
+                    "the refused ancestor names the long spelling"
+                );
+            }
+            other => panic!("a short-name ancestor must be refused, got {other}"),
         }
     }
 }
