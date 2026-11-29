@@ -111,6 +111,9 @@ impl BoundJob {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum GpuObject {
+    /// The window's own COM reference to its placed buffer, created with the window and released
+    /// by its teardown before the heap. A lease's reference is the caller's, not this one.
+    Buffer,
     Heap,
     View,
 }
@@ -125,7 +128,7 @@ pub enum ObjectChange {
 }
 
 /// Reports the GPU objects an open creates and the teardown releases them, so a test can prove
-/// the order: a window's heap and G1's own view are gone before its range is released.
+/// the order: a window's buffer, heap and G1's own view are gone before its range is released.
 ///
 /// Only a `test-memory` build has one; a shipping build carries no probe and no call.
 #[cfg(feature = "test-memory")]
@@ -225,81 +228,40 @@ pub(crate) struct Window {
     buffer: ManuallyDrop<ID3D12Resource>,
     /// A COM clone of the device, so teardown can check why it went away, as the probes do.
     device: ID3D12Device,
-    /// The window's GPU base, read only by the test and measurement translation helper.
-    #[cfg(feature = "test-memory")]
+    /// The window's GPU base, exposed by its buffer leases and the test translation helper.
     gpu_va: u64,
-    /// The acquired range. It drops after `Drop::drop` has released the buffer, the heap and
-    /// G1's own view, and the fields before it are gone.
-    pin: RangePin,
-    /// The closing tombstone, installed by [`WindowTable::close`]. While it is set, the table
-    /// keeps the window's range reserved and counts it against [`MAX_WINDOWS`] until this, the
-    /// last reference, drops. The link back to the table is weak, so an open entry cannot own
-    /// its table.
-    closing: Mutex<Option<Tombstone>>,
+    /// The pin share drops after the window releases the buffer, heap and view.
+    pin: Arc<RangePin>,
 }
 
-/// A title range held for as long as its window lives, plus the provider that must see exactly
-/// one release.
+/// A title range held for as long as its window, or a lease on that window's buffer, lives, plus
+/// the provider that must see exactly one release.
 ///
-/// The guard is the only holder of an acquire: it is moved into the [`Window`] once, and its
-/// `Drop` issues the one release. Nothing else in a production path calls
-/// [`TitleMemory::unpin`].
+/// The window owns one share of the pin and every [`BufferLease`] another; the last share to drop
+/// issues the one release. Nothing else in a production path calls [`TitleMemory::unpin`].
 struct RangePin {
     memory: Arc<dyn TitleMemory>,
     range: TitleRange,
+    // Dropped after unpin, so the range is reserved for the entire lifetime of the pin.
+    closing: Mutex<Option<Tombstone>>,
 }
 
 impl RangePin {
     /// Acquires `[va, va + len)`, or returns `None` when the provider does not hold it.
     fn acquire(memory: Arc<dyn TitleMemory>, va: TitleVa, len: u64) -> Option<Self> {
         let range = memory.try_pin(va, len)?;
-        Some(Self { memory, range })
+        Some(Self {
+            memory,
+            range,
+            closing: Mutex::new(None),
+        })
     }
 
     fn range(&self) -> &TitleRange {
         &self.range
     }
-}
 
-impl Drop for RangePin {
-    fn drop(&mut self) {
-        // SAFETY: `range` came from `self.memory.try_pin` in `acquire`, and this is the only
-        // release: the pin is neither cloned nor shared, and every path that drops it has
-        // already released the buffer, heap and own view that used the range. A window's pin
-        // drops either in `Retirement`, after its private fence, or with an unsubmitted request
-        // or allocator that no queue can reach; a gated or failed open drops it before any GPU
-        // object exists.
-        unsafe { self.memory.unpin(&self.range) };
-    }
-}
-
-impl Window {
-    fn new(heap: InPlaceHeap, buffer: ID3D12Resource, device: ID3D12Device, pin: RangePin) -> Self {
-        #[cfg(feature = "test-memory")]
-        // SAFETY: `buffer` is live; the call only reads its GPU virtual address.
-        let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
-        Self {
-            heap,
-            buffer: ManuallyDrop::new(buffer),
-            device,
-            #[cfg(feature = "test-memory")]
-            gpu_va,
-            pin,
-            closing: Mutex::new(None),
-        }
-    }
-
-    fn buffer(&self) -> &ID3D12Resource {
-        &self.buffer
-    }
-
-    fn range(&self) -> &TitleRange {
-        self.pin.range()
-    }
-
-    /// Installs the tombstone that keeps this window's id and range reserved until its last
-    /// reference drops. `close` owns at least one reference when it calls this, so the window
-    /// cannot drop before the tombstone is set.
+    /// Installs the tombstone while close still owns its window reference and pin share.
     fn attach_closing(&self, shared: &Arc<Shared>, id: WindowId) {
         let mut closing = match self.closing.lock() {
             Ok(closing) => closing,
@@ -312,11 +274,56 @@ impl Window {
     }
 }
 
-/// The table entry a closed window keeps until its last reference drops.
+impl Drop for RangePin {
+    fn drop(&mut self) {
+        // SAFETY: `range` came from `self.memory.try_pin` in `acquire`, and this is the only
+        // release. The window and leases release their GPU objects before their pin shares.
+        // Submitted window references reach this point after retirement. Failed opens and
+        // unsubmitted recordings have no work that can reach the backing.
+        unsafe { self.memory.unpin(&self.range) };
+    }
+}
+
+impl Window {
+    fn new(
+        heap: InPlaceHeap,
+        buffer: ID3D12Resource,
+        device: ID3D12Device,
+        pin: Arc<RangePin>,
+    ) -> Self {
+        // SAFETY: `buffer` is live; the call only reads its GPU virtual address.
+        let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+        Self {
+            heap,
+            buffer: ManuallyDrop::new(buffer),
+            device,
+            gpu_va,
+            pin,
+        }
+    }
+
+    fn buffer(&self) -> &ID3D12Resource {
+        &self.buffer
+    }
+
+    fn range(&self) -> &TitleRange {
+        self.pin.range()
+    }
+
+    /// One caller's lease on the buffer: a COM reference plus a share of the range's pin.
+    fn lease(&self) -> BufferLease {
+        BufferLease {
+            resource: self.buffer().clone(),
+            gpu_va: self.gpu_va,
+            pin: Arc::clone(&self.pin),
+        }
+    }
+}
+
+/// The table entry a closed window keeps until its last pin share drops.
 ///
-/// It holds a weak link back to the table, so the tombstone cannot keep the table alive, and it
-/// removes the entry as a field of the window: after the buffer, the heap, G1's own view and the
-/// pin have all gone.
+/// Its weak link allows the table to disappear independently. The pin drops this entry after
+/// releasing the range, even when a buffer lease outlives the window.
 struct Tombstone {
     id: WindowId,
     table: Weak<Shared>,
@@ -333,13 +340,14 @@ impl Drop for Tombstone {
 
 impl Drop for Window {
     fn drop(&mut self) {
-        // The probes' `OpenHeap` teardown order: the buffer, then the heap, then the device
-        // check, then G1's view. The `pin` field drops after this body, so the range is released
-        // only once every GPU object is gone. The fence wait is `Retirement`'s for a submitted
-        // window; an unsubmitted window drops with a request or allocator that no queue can
-        // reach.
+        // Release the buffer, then the heap, check the device, and release G1's view. The pin
+        // share drops after this body. Retirement holds submitted windows until GPU use ends.
         // SAFETY: the buffer is dropped exactly once, here, and nothing reads it afterwards.
         unsafe { ManuallyDrop::drop(&mut self.buffer) };
+        #[cfg(feature = "test-memory")]
+        if let Some((observer, va)) = &self.heap.probe {
+            observer.object_event(*va, GpuObject::Buffer, ObjectChange::Released);
+        }
         self.heap.release_heap();
         // SAFETY: the device is live; the call only reads its removal reason. A failed check is
         // logged, not acted on: teardown has no return path.
@@ -353,6 +361,56 @@ impl Drop for Window {
             ),
         }
         self.heap.release_view();
+    }
+}
+
+/// A caller's hold on an open window's placed buffer.
+///
+/// It owns one COM reference to the resource and one share of the window's range pin, and it is
+/// not `Clone`: a caller can take another lease through [`WindowTable::buffer`], never duplicate
+/// the one it holds. A shipping build exposes only [`BufferLease::gpu_va`]. A `test-memory` build
+/// also lends the resource through `BufferLease::with_resource`, so tests and the G1
+/// measurements can record a copy; any recording that names it must be submitted before
+/// [`WindowTable::close`], under the window's retirement rule.
+///
+/// The fields drop in declaration order, so the resource reference is released before the pin
+/// share: the backing cannot be unpinned while a resource reference the lease owns is alive.
+///
+/// A lease held past [`WindowTable::close`] still keeps the title range pinned, but the window's
+/// heap is released once its retirement passes: the range stays valid, the placed buffer does not.
+pub struct BufferLease {
+    #[cfg_attr(
+        not(feature = "test-memory"),
+        expect(
+            dead_code,
+            reason = "held for its Drop: a shipping build exposes only the GPU address"
+        )
+    )]
+    resource: ID3D12Resource,
+    gpu_va: u64,
+    #[expect(
+        dead_code,
+        reason = "held for its Drop: the last share releases the range"
+    )]
+    pin: Arc<RangePin>,
+}
+
+impl BufferLease {
+    /// Lends the placed buffer for one call: how a `test-memory` build records a copy.
+    ///
+    /// The closure returns `()`, so the call has no way to hand the resource back; a caller must
+    /// not clone it into state that outlives the lease. A recording that names the buffer must be
+    /// submitted before [`WindowTable::close`]; a recording submitted afterwards does not extend
+    /// the window's retirement.
+    #[cfg(feature = "test-memory")]
+    #[doc(hidden)]
+    pub fn with_resource(&self, f: impl FnOnce(&ID3D12Resource)) {
+        f(&self.resource);
+    }
+
+    /// The GPU virtual address the placed buffer starts at.
+    pub fn gpu_va(&self) -> u64 {
+        self.gpu_va
     }
 }
 
@@ -519,10 +577,14 @@ impl Shared {
         let id = state.next_id();
         state.windows.insert(
             id,
-            Arc::new(Window::new(heap, buffer, self.device.clone(), pin)),
+            Arc::new(Window::new(
+                heap,
+                buffer,
+                self.device.clone(),
+                Arc::new(pin),
+            )),
         );
-        // The open replaces its reservation in the same publication, so the cap counts this
-        // entry once: it was a reserved open a moment ago, and is an open window now.
+        // Publish the open and remove its reservation together, so the cap counts it once.
         state.reserved.retain(|reserved| reserved.va != va);
         Ok(id)
     }
@@ -636,6 +698,8 @@ impl Shared {
             Ok(()) => {
                 let buffer =
                     buffer.ok_or_else(|| GpuError::OpenHeap(Error::from_hresult(E_POINTER)))?;
+                #[cfg(feature = "test-memory")]
+                self.report_object(range.va, GpuObject::Buffer, ObjectChange::Created);
                 Ok((heap, buffer))
             }
             Err(err) => Err(GpuError::OpenHeap(err)),
@@ -773,29 +837,28 @@ impl WindowTable {
         })
     }
 
-    /// The buffer placed over the window's whole heap, if the window is still open.
+    /// A lease on the buffer placed over the window's whole heap, if the window is still open.
     ///
-    /// A test and measurement helper: the shipping path reaches a window's buffer only through
-    /// [`WindowTable::record_window`].
-    #[cfg(feature = "test-memory")]
-    #[doc(hidden)]
-    pub fn buffer(&self, id: WindowId) -> Option<ID3D12Resource> {
+    /// The lease owns a COM reference and a share of the range's pin. A shipping build exposes
+    /// the GPU address through the lease. Test and measurement code can also borrow the
+    /// resource and must submit recordings made through the lease before closing the window.
+    pub fn buffer(&self, id: WindowId) -> Option<BufferLease> {
         self.shared
             .lock()
             .windows
             .get(&id)
-            .map(|window| window.buffer().clone())
+            .map(|window| window.lease())
     }
 
-    /// Closes a window: it is taken out of discovery at once, and the table keeps its id and
-    /// range reserved — and counts it against [`MAX_WINDOWS`] — until its last reference drops.
+    /// Closes a window and removes it from lookup immediately. The range remains reserved
+    /// and counts against [`MAX_WINDOWS`] until the last pin share releases it.
     ///
     /// This call holds one of those references and retires it on the completion thread only
     /// after every queue has passed the last value it had submitted at this call. A recording
     /// admitted through [`WindowTable::record_window`] holds another, so it may submit
     /// afterwards; a recording made with the raw test helpers must be submitted *before* `close`,
     /// because the snapshot does not cover it. The drop releases the buffer, the heap and G1's
-    /// view first and the acquired range last, and only then may the range be opened again.
+    /// view. The acquired range is released once the window and all buffer leases have dropped.
     pub fn close(&self, id: WindowId, spine: &Spine) {
         let window = {
             let mut state = self.shared.lock();
@@ -810,7 +873,7 @@ impl WindowTable {
                     len: range.len,
                 },
             );
-            window.attach_closing(&self.shared, id);
+            window.pin.attach_closing(&self.shared, id);
             window
         };
         // The last reference must never drop under the table lock: retire this one, and let the
@@ -1214,6 +1277,37 @@ mod tests {
         assert_eq!(
             refused.releases.load(std::sync::atomic::Ordering::SeqCst),
             0
+        );
+    }
+
+    #[test]
+    fn shares_of_a_pin_release_only_when_the_last_owner_drops() {
+        let memory = Arc::new(CountingMemory {
+            holds: true,
+            ..CountingMemory::default()
+        });
+        let dynamic: Arc<dyn TitleMemory> = memory.clone();
+        let window = Arc::new(
+            RangePin::acquire(dynamic, TitleVa::new(0x1000), 0x1000)
+                .expect("the memory holds the range"),
+        );
+        let lease = Arc::clone(&window);
+        drop(window);
+        assert_eq!(
+            memory.releases.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a held share must keep the range from being released"
+        );
+        drop(lease);
+        assert_eq!(
+            memory.acquires.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the range must be acquired once"
+        );
+        assert_eq!(
+            memory.releases.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the last share must release the range exactly once"
         );
     }
 }

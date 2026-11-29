@@ -15,7 +15,8 @@ mod test_memory;
 pub use range::{Backing, RawHandle, TitleMemory, TitleRange, WindowKind};
 pub use stride::{STRIDE, Stride, reserve_strides};
 pub use window::{
-    MAX_WINDOW_BYTES, MAX_WINDOWS, Ticket, WindowId, WindowPolicy, WindowRecordJob, WindowTable,
+    BufferLease, MAX_WINDOW_BYTES, MAX_WINDOWS, Ticket, WindowId, WindowPolicy, WindowRecordJob,
+    WindowTable,
 };
 
 #[cfg(feature = "test-memory")]

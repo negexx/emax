@@ -895,13 +895,24 @@ mod tests {
         mapped
             .protect_sections(&pe)
             .expect("the section protections are set");
+        // Locate the sections by name: the generated title's layout is the fixture's, and its RVAs may move when the
+        // fixture gains imports or code. What this proves is that the loader protects the page each section names with
+        // the protection its characteristics call for.
+        let section_rva = |name: &str| {
+            pe.sections()
+                .iter()
+                .find(|section| section.name == name)
+                .unwrap_or_else(|| panic!("the test title has a {name} section"))
+                .virtual_address
+                .0
+        };
         assert_eq!(
-            protection_at(mapped.base().get() + 0x1000),
+            protection_at(mapped.base().get() + u64::from(section_rva(".text"))),
             PAGE_EXECUTE_READ,
             ".text is executable and read-only"
         );
         assert_eq!(
-            protection_at(mapped.base().get() + 0x2000),
+            protection_at(mapped.base().get() + u64::from(section_rva(".rdata"))),
             PAGE_READONLY,
             ".rdata is read-only"
         );

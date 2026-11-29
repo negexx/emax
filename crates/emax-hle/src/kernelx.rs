@@ -36,6 +36,13 @@ mod kernel32 {
         dwcreationflags: u32,
         lpthreadid: *mut u32,
     ) -> *mut c_void);
+
+    windows::core::link!("kernel32.dll" "system" fn GetCommandLineW() -> windows::core::PCWSTR);
+    windows::core::link!("kernel32.dll" "system" fn GetCurrentDirectoryW(
+        nbufferlength: u32,
+        lpbuffer: *mut u16,
+    ) -> u32);
+    windows::core::link!("kernel32.dll" "system" fn Sleep(dwmilliseconds: u32));
 }
 
 /// The one process-wide title-memory provider every bound kernelx memory entry point consults.
@@ -146,6 +153,38 @@ pub unsafe extern "system" fn WaitForSingleObject(handle: *mut c_void, milliseco
     unsafe { win32_wait_for_single_object(HANDLE(handle), milliseconds) }.0
 }
 
+/// Forwards to `GetCommandLineW` (public Win32 docs), which returns the process's own NUL-terminated command line.
+///
+/// A title shares the host's process, so it sees the host's command line — the launcher starts the host as
+/// `<host> -- <title args>` — and this forward is what lets it read the title arguments the launcher appended.
+///
+/// # Safety
+/// As `GetCommandLineW`: it takes no arguments. The returned pointer belongs to the process and is valid for its
+/// lifetime; it must not be written or freed.
+pub unsafe extern "system" fn GetCommandLineW() -> *const u16 {
+    // SAFETY: `GetCommandLineW` takes no arguments; the pointer it returns is the process's immutable command line.
+    unsafe { kernel32::GetCommandLineW() }.0
+}
+
+/// Forwards to `GetCurrentDirectoryW` (public Win32 docs).
+///
+/// # Safety
+/// As `GetCurrentDirectoryW`: `buffer` is null or writable for `buffer_length` UTF-16 units, and `buffer_length` is
+/// that length.
+pub unsafe extern "system" fn GetCurrentDirectoryW(buffer_length: u32, buffer: *mut u16) -> u32 {
+    // SAFETY: the caller upholds the buffer's contract; both values are passed through unchanged.
+    unsafe { kernel32::GetCurrentDirectoryW(buffer_length, buffer) }
+}
+
+/// Forwards to `Sleep` (public Win32 docs).
+///
+/// # Safety
+/// As `Sleep`: it takes only a millisecond interval and touches no memory.
+pub unsafe extern "system" fn Sleep(milliseconds: u32) {
+    // SAFETY: the caller upholds nothing beyond the documented argument; the call only waits.
+    unsafe { kernel32::Sleep(milliseconds) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,5 +253,52 @@ mod tests {
         // SAFETY: waiting zero milliseconds on the current thread's pseudo-handle only inspects its state.
         let waited = unsafe { WaitForSingleObject(GetCurrentThread().0, 0) };
         assert_eq!(waited, WAIT_TIMEOUT);
+    }
+
+    #[test]
+    fn get_command_line_returns_the_process_line() {
+        // SAFETY: the forward takes no arguments; the returned pointer is the process's own immutable command line.
+        let line = unsafe { GetCommandLineW() };
+
+        assert!(!line.is_null(), "the process has a command line");
+        let mut length = 0usize;
+        // SAFETY: a process command line is NUL-terminated and bounded by the system; the scan stops at the NUL and
+        // caps itself so a broken return cannot run away.
+        while length < 64 * 1024 && unsafe { *line.add(length) } != 0 {
+            length += 1;
+        }
+        assert!(length > 0, "the command line is not empty");
+        // SAFETY: as above: the scan stopped at or before the string's NUL, so the unit at `length` is addressable.
+        assert_eq!(
+            unsafe { *line.add(length) },
+            0,
+            "the command line is NUL-terminated"
+        );
+    }
+
+    #[test]
+    fn get_current_directory_forwards_a_buffer_and_its_required_size() {
+        // A zero-length query reports the required size, terminator included: use it to size the buffer so a long
+        // path cannot fail the test for lack of room.
+        // SAFETY: a null buffer with a zero length is Win32's size query.
+        let required = unsafe { GetCurrentDirectoryW(0, std::ptr::null_mut()) };
+        assert!(required > 1, "the process has a current directory");
+        let mut buffer = vec![0u16; required as usize];
+        // SAFETY: the buffer is writable for its whole length, which is what the forward is told.
+        let written = unsafe { GetCurrentDirectoryW(buffer.len() as u32, buffer.as_mut_ptr()) };
+        assert!(
+            written > 0,
+            "the current directory fits the requested buffer"
+        );
+        assert!(
+            (written as usize) < buffer.len(),
+            "the returned length excludes the terminator"
+        );
+    }
+
+    #[test]
+    fn sleep_returns_after_a_bounded_interval() {
+        // SAFETY: Sleep takes only a millisecond interval and touches no memory.
+        unsafe { Sleep(1) };
     }
 }
