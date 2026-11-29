@@ -59,9 +59,11 @@ pub enum Item {
     Signal(TitleFence, u64),
     /// Wait on the GPU until the title's fence reaches this value.
     Wait(TitleFence, u64),
-    /// Record that the submission uses this resource at its value.
+    /// Record that the submission uses this resource at its value. Published when the enqueue is
+    /// accepted, under the ledger lock, before the submit thread can see the submission.
     Touch(ResourceId),
-    /// Declare that the submission may write `[va, va + len)`.
+    /// Declare that the submission may write `[va, va + len)`, published under the same
+    /// acceptance rule as [`Item::Touch`].
     Claim { va: u64, len: u64 },
     /// Run this on the completion thread once the queue has passed the submission's value.
     OnComplete(Box<dyn FnOnce() + Send>),
@@ -98,10 +100,21 @@ enum Step {
     Execute(Vec<ID3D12CommandList>),
     Signal(TitleFence, u64),
     Wait(TitleFence, u64),
-    Touch(ResourceId),
-    Claim { va: u64, len: u64 },
     OnComplete(Box<dyn FnOnce() + Send>),
 }
+
+/// One armed gate for [`Spine::hold_staged_enqueue`]: the enqueue that stages a declaration batch
+/// signals `staged` and then waits up to [`STAGED_HOLD_TIMEOUT`] for `release`.
+#[cfg(feature = "test-memory")]
+struct EnqueueHold {
+    staged: Sender<()>,
+    release: Receiver<()>,
+}
+
+/// How long a test-gated enqueue waits for its release before sending anyway. The hold is only a
+/// test seam; a leaked release sender must delay an enqueue, never hang it.
+#[cfg(feature = "test-memory")]
+const STAGED_HOLD_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The flags both threads share.
 pub(super) struct Shared {
@@ -178,6 +191,14 @@ pub struct Spine {
     shared: Arc<Shared>,
     next_value: Arc<[AtomicU64; QUEUES]>,
     jobs: Mutex<Option<Sender<Submission>>>,
+    /// Test hook: the real job sender while [`Spine::disconnect_jobs`] has the live slot holding
+    /// one whose receiver is gone, so [`Spine::restore_jobs`] can put it back.
+    #[cfg(feature = "test-memory")]
+    detached_jobs: Mutex<Option<Sender<Submission>>>,
+    /// Test hook: one armed [`Spine::hold_staged_enqueue`] gate, taken by the next enqueue that
+    /// stages a declaration batch.
+    #[cfg(feature = "test-memory")]
+    staged_hold: Mutex<Option<EnqueueHold>>,
     submit_thread: Option<JoinHandle<()>>,
     complete_thread: Option<JoinHandle<()>>,
 }
@@ -226,14 +247,11 @@ impl Spine {
             let shared = Arc::clone(&shared);
             let progress = Arc::clone(&progress);
             let queues = Arc::clone(&queues);
-            let ledger = Arc::clone(&ledger);
             let retirement = Arc::clone(&retirement);
             match thread::Builder::new()
                 .name(SUBMIT_THREAD.to_owned())
                 .spawn(move || {
-                    run_submit(
-                        job_rx, shared, progress, queues, ledger, retirement, notice_tx,
-                    );
+                    run_submit(job_rx, shared, progress, queues, retirement, notice_tx);
                 }) {
                 Ok(thread) => thread,
                 Err(_) => return Err(GpuError::SpineThread(SUBMIT_THREAD)),
@@ -274,6 +292,10 @@ impl Spine {
             shared,
             next_value,
             jobs: Mutex::new(Some(jobs)),
+            #[cfg(feature = "test-memory")]
+            detached_jobs: Mutex::new(None),
+            #[cfg(feature = "test-memory")]
+            staged_hold: Mutex::new(None),
             submit_thread: Some(submit_thread),
             complete_thread: Some(complete_thread),
         })
@@ -290,7 +312,8 @@ impl Spine {
         &self.device
     }
 
-    /// The ledger the submit thread fills as submissions run.
+    /// The ledger of every GPU-visible resource. Accepted submissions publish their `Touch` and
+    /// `Claim` items here before they reach the submit thread.
     pub fn ledger(&self) -> &Ledger {
         &self.ledger
     }
@@ -298,6 +321,13 @@ impl Spine {
     /// Assigns the submission's fence value and enqueues it. The value is fixed here, in call
     /// order per queue, so the queue runs submissions in the order the title called. This never
     /// waits for a recording, the driver or the GPU.
+    ///
+    /// The submission's [`Item::Touch`] and [`Item::Claim`] effects are published to the ledger
+    /// as part of accepting the enqueue, before the submit thread can see the submission: a
+    /// worker blocked in an earlier recording never hides accepted writes or last use. The
+    /// ledger's state lock is held from staging through the send, so a reader sees the whole
+    /// batch or none of it, and a batch whose send fails is rolled back before the lock is
+    /// released. A submission with neither item takes no ledger lock at all.
     ///
     /// The returned [`SubmissionTicket`] resolves once the queue's private fence reaches the
     /// assigned value. Dropping it is ordinary lifecycle and changes nothing else.
@@ -341,25 +371,63 @@ impl Spine {
                 }
             }
         }
+        let mut touches: Vec<ResourceId> = Vec::new();
+        let mut claims: Vec<(u64, u64)> = Vec::new();
+        for item in &items {
+            match item {
+                Item::Touch(id) => touches.push(*id),
+                Item::Claim { va, len } => claims.push((*va, *len)),
+                Item::Lists(_) | Item::Signal(..) | Item::Wait(..) | Item::OnComplete(_) => {}
+            }
+        }
         let (outcome, published) = completion::channel();
         let id = SubmissionId {
             queue,
             value: self.next_value[queue as usize].fetch_add(1, Ordering::SeqCst) + 1,
         };
-        sender
-            .send(Submission {
-                queue,
-                value: id.value,
-                items,
-                outcome,
-            })
-            .map_err(|_| GpuError::SpineThread(SUBMIT_THREAD))?;
-        Ok(SubmissionTicket::new(
-            id,
-            published,
-            Arc::clone(&self.progress),
-            Arc::clone(&self.shared),
-        ))
+        // Staged under the ledger lock, which is held through the send below. A submission with
+        // no declarations skips this entirely: the ordinary workload never touches the ledger.
+        let mut staged = if touches.is_empty() && claims.is_empty() {
+            None
+        } else {
+            Some(
+                self.ledger
+                    .stage(id.value, queue, id.value, &touches, &claims),
+            )
+        };
+        #[cfg(feature = "test-memory")]
+        if staged.is_some() {
+            self.wait_at_staged_hold();
+        }
+        let sent = sender.send(Submission {
+            queue,
+            value: id.value,
+            items,
+            outcome,
+        });
+        match sent {
+            Ok(()) => {
+                if let Some(batch) = staged.take() {
+                    batch.commit();
+                }
+                drop(jobs);
+                Ok(SubmissionTicket::new(
+                    id,
+                    published,
+                    Arc::clone(&self.progress),
+                    Arc::clone(&self.shared),
+                ))
+            }
+            Err(error) => {
+                // Roll the batch back and release both locks before the unsent submission is
+                // dropped: its callbacks and recordings may run arbitrary drop code, which must
+                // not happen under either lock.
+                drop(staged);
+                drop(jobs);
+                drop(error);
+                Err(GpuError::SpineThread(SUBMIT_THREAD))
+            }
+        }
     }
 
     /// Holds `object` until every queue has passed `last_use`. After removal the GPU's state is
@@ -405,6 +473,58 @@ impl Spine {
             .store(true, Ordering::SeqCst);
     }
 
+    /// Test hook: swaps the jobs sender for one whose receiver is gone, so the next enqueue fails
+    /// at the send deterministically. The real sender is kept for [`Spine::restore_jobs`]; holding
+    /// it keeps the submit thread's channel open, so only the live slot is disconnected.
+    #[cfg(feature = "test-memory")]
+    #[doc(hidden)]
+    pub fn disconnect_jobs(&self) {
+        let (sender, receiver) = mpsc::channel();
+        drop(receiver);
+        let current = {
+            let mut jobs = self.lock_jobs();
+            let current = jobs.take();
+            *jobs = Some(sender);
+            current
+        };
+        *self.lock_detached_jobs() = current;
+    }
+
+    /// Test hook: puts back the sender [`Spine::disconnect_jobs`] removed.
+    #[cfg(feature = "test-memory")]
+    #[doc(hidden)]
+    pub fn restore_jobs(&self) {
+        let original = self.lock_detached_jobs().take();
+        if let Some(original) = original {
+            *self.lock_jobs() = Some(original);
+        }
+    }
+
+    /// Test hook: holds the next enqueue that declares ledger items between staging its batch and
+    /// sending the job. Returns the receiver that signals the staged point and the sender that
+    /// releases the hold; dropping the sender also releases it. An unheld enqueue is unaffected,
+    /// and a hold that is never released expires after [`STAGED_HOLD_TIMEOUT`].
+    #[cfg(feature = "test-memory")]
+    #[doc(hidden)]
+    pub fn hold_staged_enqueue(&self) -> (Receiver<()>, Sender<()>) {
+        let (staged, staged_rx) = mpsc::channel();
+        let (release_tx, release) = mpsc::channel();
+        *self.lock_staged_hold() = Some(EnqueueHold { staged, release });
+        (staged_rx, release_tx)
+    }
+
+    /// Blocks a declaring enqueue at its staged point, if a test armed a hold. The caller holds
+    /// the jobs and ledger locks, so a concurrent ledger reader blocks until the send outcome.
+    #[cfg(feature = "test-memory")]
+    fn wait_at_staged_hold(&self) {
+        let hold = self.lock_staged_hold().take();
+        let Some(hold) = hold else {
+            return;
+        };
+        let _ = hold.staged.send(());
+        let _ = hold.release.recv_timeout(STAGED_HOLD_TIMEOUT);
+    }
+
     /// Test hook: how many stalls the watchdog has logged.
     #[doc(hidden)]
     pub fn watchdog_events(&self) -> u64 {
@@ -422,6 +542,22 @@ impl Spine {
             Err(poisoned) => poisoned.into_inner(),
         }
     }
+
+    #[cfg(feature = "test-memory")]
+    fn lock_detached_jobs(&self) -> MutexGuard<'_, Option<Sender<Submission>>> {
+        match self.detached_jobs.lock() {
+            Ok(jobs) => jobs,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    #[cfg(feature = "test-memory")]
+    fn lock_staged_hold(&self) -> MutexGuard<'_, Option<EnqueueHold>> {
+        match self.staged_hold.lock() {
+            Ok(hold) => hold,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
 }
 
 impl Drop for Spine {
@@ -429,6 +565,12 @@ impl Drop for Spine {
         // Close the job channel first: the submit thread finishes what it holds, then exits.
         let jobs = self.lock_jobs().take();
         drop(jobs);
+        // A disconnected sender kept for a test must not keep the channel open past this point,
+        // or closing the live slot would never reach the submit thread.
+        #[cfg(feature = "test-memory")]
+        let detached = self.lock_detached_jobs().take();
+        #[cfg(feature = "test-memory")]
+        drop(detached);
         if let Some(thread) = self.submit_thread.take() {
             if thread.join().is_err() {
                 error!(thread = SUBMIT_THREAD, "the submit thread panicked");
@@ -567,7 +709,6 @@ fn run_submit(
     shared: Arc<Shared>,
     progress: Arc<Progress>,
     queues: Arc<Queues>,
-    ledger: Arc<Ledger>,
     retirement: Arc<Retirement>,
     notices: Sender<Notice>,
 ) {
@@ -584,7 +725,7 @@ fn run_submit(
         if shared.stopping() || progress.error().is_some() {
             break;
         }
-        if let Err(cause) = execute(submission, &shared, &queues, &ledger, &retirement, &notices) {
+        if let Err(cause) = execute(submission, &shared, &queues, &retirement, &notices) {
             error!(%cause, "the submit thread stopped on a queue failure");
             progress.fail(cause);
             break;
@@ -594,11 +735,13 @@ fn run_submit(
 }
 
 /// Executes one submission on its queue, in the order the title listed its items.
+///
+/// `Item::Touch` and `Item::Claim` have no step here: the accepting enqueue published them to the
+/// ledger before the submission could reach this thread.
 fn execute(
     submission: Submission,
     shared: &Shared,
     queues: &Queues,
-    ledger: &Ledger,
     retirement: &Retirement,
     notices: &Sender<Notice>,
 ) -> Result<(), GpuError> {
@@ -644,8 +787,7 @@ fn execute(
                 waits.push(at);
                 steps.push(Step::Wait(fence, at));
             }
-            Item::Touch(id) => steps.push(Step::Touch(id)),
-            Item::Claim { va, len } => steps.push(Step::Claim { va, len }),
+            Item::Touch(_) | Item::Claim { .. } => {}
             Item::OnComplete(callback) => steps.push(Step::OnComplete(callback)),
         }
     }
@@ -660,8 +802,8 @@ fn execute(
         retirement.retire(Box::new(allocator), last_use);
     }
 
-    // Step 3 to 5: ledger work and one queue operation per item, in order, so a `Wait` listed
-    // before a copy keeps the copy behind the GPU-side wait.
+    // Step 3 to 5: one queue operation per item, in order, so a `Wait` listed before a copy keeps
+    // the copy behind the GPU-side wait.
     let mut callbacks = Vec::new();
     let mut queue_ops = Ok(());
     for step in steps {
@@ -700,8 +842,6 @@ fn execute(
                     break;
                 }
             }
-            Step::Touch(id) => ledger.touch(id, queue, value),
-            Step::Claim { va, len } => ledger.claim(value, queue, value, va, len),
             Step::OnComplete(callback) => callbacks.push(callback),
         }
     }
