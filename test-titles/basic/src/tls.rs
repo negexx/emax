@@ -71,6 +71,11 @@ unsafe extern "system" fn on_thread_event(
             core::hint::black_box(imports::synthetic_ordinal_3());
         }
     }
+    if reason == crate::DLL_PROCESS_DETACH && crate::detach_probe_armed() {
+        // The loader sends this notification itself when the entry point returns, and never when a fatal trap or stub
+        // panic wins the terminal word. The delay stub's counter is therefore the fixture's proof of which shutdown ran.
+        let _ = crate::call_delay_import();
+    }
 }
 
 // Pointing `AddressOfCallBacks` straight at a NULL-terminated array, without the

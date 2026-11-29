@@ -3,10 +3,15 @@
 //! The launcher folds these lines into `run-report.json`, so the shape here is a schema: the `event` tag is the
 //! variant name in snake case, and the field names are fixed. Strings are escaped by hand, because `emax-loader` does
 //! not depend on `serde` and A1 adds no dependency for five event types.
+//!
+//! The same module carries the two ways a run ends: the legacy `ExitProcess` after a diagnostic, and the fatal
+//! [`terminate_without_detach`], which writes nothing and runs no DLL detach.
 
 use std::io::Write;
 
-use crate::exit::{ExitCode, RuntimeCounters, TerminalKind, TerminalRecord};
+use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+
+use crate::exit::{ExitCode, RuntimeCounters, TerminalKind, TerminalRecord, TerminalWord};
 
 /// `reason` of a [`Event::Trap`]: the import had no rule, so the host exits with
 /// [`crate::ExitCode::UnresolvedImport`].
@@ -441,6 +446,13 @@ impl Telemetry {
             TerminalRecord::Unclaimed | TerminalRecord::Unknown { .. } => own,
         }
     }
+
+    /// The kind of the terminal word a path has claimed, or `None` when nothing has claimed it or this host has no
+    /// bank. A read only: the claim itself stays [`Self::publish_terminal`]'s, so a caller can tell which path won
+    /// without touching the mapping.
+    pub fn claimed_kind(&self) -> Option<TerminalKind> {
+        self.counters?.terminal().claimed().map(TerminalWord::kind)
+    }
 }
 
 /// The process status one terminal kind implies.
@@ -561,6 +573,25 @@ impl EventSink for StdoutSink {
 /// through `std::io::stdout()` without flushing.
 pub(crate) fn flush_stdout() {
     let _ = std::io::stdout().flush();
+}
+
+/// Ends the process with `status` without writing a diagnostic and without running any DLL detach.
+///
+/// `ExitProcess` gives every loaded module its `DLL_PROCESS_DETACH` notification, and a fatal trap or stub panic
+/// usually runs inside a TLS callback, where the loader lock is held: a detach notification there is the hang this
+/// path exists to avoid. The caller has already claimed the terminal word, so the parent still reads the run's
+/// outcome from the snapshot after the process is confirmed gone; there is nothing left to report.
+///
+/// A refused termination cannot be reported — the terminal word has no error vocabulary — and `ExitProcess` would
+/// run exactly the detach this path must skip, so the fallback is [`std::process::abort`], which ends every thread
+/// without notifications as well.
+pub(crate) fn terminate_without_detach(status: u32) -> ! {
+    // SAFETY: `GetCurrentProcess` returns this process's own pseudo-handle, which carries full access to it, and
+    // `TerminateProcess` accepts any exit code. A pseudo-handle must not be closed, and this never closes it.
+    let _ = unsafe { TerminateProcess(GetCurrentProcess(), status) };
+    // `TerminateProcess` against this process does not return once it succeeds; reaching here means no termination
+    // happened, and returning into the title after a fatal trap is the one thing this path must never do.
+    std::process::abort()
 }
 
 /// Appends `value` as a JSON string. Control characters become `\u00xx`, never raw bytes, so an event is always one
@@ -896,6 +927,34 @@ mod tests {
         assert_eq!(
             Telemetry::detached().publish_terminal(TerminalKind::EntryReturn, 0x45),
             0x45
+        );
+    }
+
+    #[test]
+    fn the_claimed_kind_names_the_path_that_won_and_nothing_before_it() {
+        let counters = bank();
+        let telemetry = Telemetry::attach(counters);
+        assert_eq!(
+            telemetry.claimed_kind(),
+            None,
+            "nothing has claimed the word yet"
+        );
+
+        assert!(counters.claim(TerminalKind::StubPanic, 9));
+        assert_eq!(telemetry.claimed_kind(), Some(TerminalKind::StubPanic));
+
+        // A later claim loses and leaves what the read reports unchanged.
+        telemetry.publish_terminal(TerminalKind::EntryReturn, 0x45);
+        assert_eq!(
+            telemetry.claimed_kind(),
+            Some(TerminalKind::StubPanic),
+            "the read names the winner, not the last caller"
+        );
+
+        assert_eq!(
+            Telemetry::detached().claimed_kind(),
+            None,
+            "the detached host has no terminal word"
         );
     }
 

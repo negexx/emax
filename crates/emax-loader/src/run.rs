@@ -1,9 +1,13 @@
 //! Booting a title: two-phase read → reserve → validate → commit → bind → install TLS → protect → validate callbacks
 //! and entry → publish callbacks → process-attach callbacks → entry.
 //!
-//! `boot` never returns on success: it calls the title's entry point as `extern "system" fn() -> u32`, emits
-//! [`Event::Exited`] with the code, and ends the process with it through `ExitProcess`, which is what a PE loader does
-//! for an executable. Every failure before the entry is a [`LoaderError`], which the caller maps to a reserved code.
+//! `boot` never returns on success: it calls the title's entry point as `extern "system" fn() -> u32` and ends the
+//! process with the winning terminal status. When the entry returns first, the host emits [`Event::Exited`], sends the
+//! title's own `DLL_PROCESS_DETACH` notification and ends through `ExitProcess`, which is what a PE loader does for an
+//! executable. When an attached trap or stub panic claims the terminal word first, the entry-return path's diagnostics
+//! and detach are suppressed and the host terminates with the winner's status instead — `TerminateProcess` runs no DLL
+//! detach, which is the only safe end inside a TLS callback's loader lock. Every failure before the entry is a
+//! [`LoaderError`], which the caller maps to a reserved code.
 //!
 //! The file is opened once with write and delete sharing denied. A bounded 64 KiB prefix is parsed and validated first;
 //! the image's range is reserved under the selected [`BasePolicy`]; only then is the whole file read with a fallible,
@@ -28,14 +32,14 @@ use windows::Win32::System::Memory::{
     MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
     PAGE_EXECUTE_WRITECOPY, VirtualQuery,
 };
-use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
+use windows::Win32::System::SystemServices::{DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH};
 use windows::Win32::System::Threading::ExitProcess;
 
 use crate::LoaderError;
 use crate::bind::bind_imports_with_telemetry;
 use crate::events::{
     Event, EventSink, FrozenManifest, ManifestFrame, RefusalReason, Telemetry, WIRE_VERSION,
-    WireError, flush_stdout,
+    WireError, flush_stdout, terminate_without_detach,
 };
 use crate::exit::TerminalKind;
 use crate::map::{BasePolicy, MappedImage, ReservedImage, protection_length};
@@ -659,12 +663,20 @@ impl Runnable {
         call_process_attach(&self.image, &self.callbacks);
 
         let code = call_entry(self.entry);
+        let telemetry = channels.telemetry();
         // One first-writer claim: an entry return that races a trap or a stub panic keeps the winner's status, which
         // is the status this process must end with.
-        let status = channels
-            .telemetry()
-            .publish_terminal(TerminalKind::EntryReturn, code);
+        let status = telemetry.publish_terminal(TerminalKind::EntryReturn, code);
+        if fatal_claim_won(telemetry) {
+            // A trap or a stub panic claimed the word while the entry was returning: the run's outcome is that fatal
+            // path's, so this path publishes no exited line and runs no detach. Both paths end with the winner's
+            // status; whichever reaches its termination first ends the process.
+            terminate_without_detach(status);
+        }
         sink.emit(&Event::Exited { code });
+        // A real executable's own TLS callbacks receive `DLL_PROCESS_DETACH` when its process exits after the entry
+        // point returned; the title is not one of Windows' modules, so this is that notification.
+        call_process_detach(&self.image, &self.callbacks);
         // `ExitProcess` does not drain a buffered writer; the ordering is explicit even though `StdoutSink` flushes.
         flush_stdout();
         // SAFETY: ExitProcess accepts any code and does not return. The title has returned from its entry point, which
@@ -672,6 +684,18 @@ impl Runnable {
         // with the process, as Windows would.
         unsafe { ExitProcess(status) }
     }
+}
+
+/// True when an attached trap or stub panic claimed the terminal word, so an entry return that lost the claim must
+/// not publish its own diagnostics or run the title's detach callbacks.
+///
+/// A detached host has no terminal word: its entry return is the only path and keeps the legacy behavior.
+fn fatal_claim_won(telemetry: Telemetry) -> bool {
+    telemetry.is_attached()
+        && matches!(
+            telemetry.claimed_kind(),
+            Some(TerminalKind::UnresolvedImport | TerminalKind::StubPanic)
+        )
 }
 
 /// Reads and validates the image from the private two-phase seam, then runs the whole setup chain.
@@ -773,7 +797,8 @@ fn rebased_callbacks(pe: &PeImage<'_>, image: &MappedImage) -> Result<Vec<u64>, 
 ///
 /// Windows only runs a module's process-attach callbacks for modules its own loader loads; the title is mapped by the
 /// staged preparation, so this is the call Windows would otherwise make. Thread attach and detach are forwarded from
-/// the host's own TLS callback ([`crate::tls::forward_tls_callback`]), which Windows calls for every thread.
+/// the host's own TLS callback ([`crate::tls::forward_tls_callback`]), which Windows calls for every thread; process
+/// detach is [`call_process_detach`], sent only when the entry point returned.
 fn call_process_attach(image: &MappedImage, callbacks: &[u64]) {
     for &callback in callbacks {
         let Some(callback) = callback_address(callback) else {
@@ -786,6 +811,31 @@ fn call_process_attach(image: &MappedImage, callbacks: &[u64]) {
             callback(
                 image.base().get() as usize as *mut c_void,
                 DLL_PROCESS_ATTACH,
+                std::ptr::null_mut(),
+            )
+        };
+    }
+}
+
+/// Calls each of the title's `DLL_PROCESS_DETACH` callbacks once, when the entry point returned and the process is
+/// ending normally.
+///
+/// A real executable's own TLS callbacks receive `DLL_PROCESS_DETACH` when its process exits after the entry point
+/// returns; the title is not one of Windows' modules, so this is that notification. A fatal trap, a stub panic or a
+/// terminal word a fatal path won never reaches this: the host terminates with [`terminate_without_detach`], which
+/// runs no detach at all.
+fn call_process_detach(image: &MappedImage, callbacks: &[u64]) {
+    for &callback in callbacks {
+        let Some(callback) = callback_address(callback) else {
+            continue;
+        };
+        // SAFETY: as `call_process_attach`: `callback` is one of the title's TLS directory entries, checked as title
+        // code inside an executable section and rebased for this mapping. It is called with exactly what Windows would
+        // pass it: the title's base as the module handle, the loader's reason, and a null reserved value.
+        unsafe {
+            callback(
+                image.base().get() as usize as *mut c_void,
+                DLL_PROCESS_DETACH,
                 std::ptr::null_mut(),
             )
         };
@@ -880,6 +930,7 @@ mod tests {
     use crate::events::{
         BindRule, ImportId, MAX_FRAME_BYTES, MAX_WIRE_BYTES, ManifestBuilder, RefusalReason,
     };
+    use crate::exit::{RuntimeCounters, SNAPSHOT_WORDS};
     use crate::map::BasePolicy;
     use crate::map::map;
 
@@ -2231,5 +2282,51 @@ mod tests {
         )
         .expect("the valid fixture prepares");
         assert!(CALLBACKS_READY.load(Ordering::SeqCst));
+    }
+
+    fn bank() -> RuntimeCounters<'static> {
+        let words: &'static [AtomicU64] = Box::leak(
+            (0..SNAPSHOT_WORDS)
+                .map(|_| AtomicU64::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        RuntimeCounters::new(words).expect("the fixed mapping")
+    }
+
+    #[test]
+    fn an_attached_fatal_claim_suppresses_the_entry_returns_diagnostics() {
+        let telemetry = Telemetry::attach(bank());
+        assert!(!fatal_claim_won(telemetry), "nothing has claimed the word");
+
+        assert_eq!(
+            telemetry.publish_terminal(TerminalKind::EntryReturn, 0x45),
+            0x45
+        );
+        assert!(
+            !fatal_claim_won(telemetry),
+            "the entry return is not a fatal winner"
+        );
+
+        let telemetry = Telemetry::attach(bank());
+        assert_eq!(
+            telemetry.publish_terminal(TerminalKind::UnresolvedImport, 3),
+            crate::ExitCode::UnresolvedImport as u32
+        );
+        assert!(fatal_claim_won(telemetry), "a trap winner owns the run");
+        assert_eq!(
+            telemetry.publish_terminal(TerminalKind::EntryReturn, 0x45),
+            crate::ExitCode::UnresolvedImport as u32,
+            "the entry return that lost keeps the trap's status, which is the status this process must end with"
+        );
+
+        let telemetry = Telemetry::attach(bank());
+        telemetry.publish_terminal(TerminalKind::StubPanic, 9);
+        assert!(fatal_claim_won(telemetry), "a stub panic is fatal too");
+
+        assert!(
+            !fatal_claim_won(Telemetry::detached()),
+            "the detached host has no terminal word, so its entry return keeps the legacy behavior"
+        );
     }
 }

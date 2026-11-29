@@ -14,7 +14,11 @@
 //!   times, so the report's count is deterministic traffic rather than manifest growth.
 //! - `--emax-mode=trap-entry`: the entry point calls ordinal 2, which has no rule, so the loader's trap thunk ends the
 //!   process with the unresolved-import status.
-//! - `--emax-mode=trap-attach`: the TLS callback calls ordinal 3 on the worker's forwarded thread attach.
+//! - `--emax-mode=trap-attach`: the TLS callback calls ordinal 3 on the worker's forwarded thread attach. The callback
+//!   also calls the delay stub on `DLL_PROCESS_DETACH`, so a report with a zero count there proves the fatal path ran
+//!   no process detach.
+//! - `--emax-mode=detach-probe`: the happy path with the same `DLL_PROCESS_DETACH` call armed. It is the positive
+//!   control: a normal exit's report counts the extra call, so the trap-attach zero cannot pass vacuously.
 //! - `--emax-mode=hang`: sleep in one-second steps for a bounded minute; the launcher's deadline ends it first.
 //! - `--emax-mode=tls-loading-template|tls-loading-zero|tls-worker-template|tls-worker-zero`: negative controls that
 //!   poison the calling thread's own block first, so each TLS check must report its documented non-`0x45` code.
@@ -39,6 +43,8 @@ const INFINITE: u32 = 0xFFFF_FFFF;
 pub const DLL_PROCESS_ATTACH: u32 = 1;
 /// `DLL_THREAD_ATTACH` (`winnt.h`): a thread attach, which the host's TLS callback forwards to the title.
 pub const DLL_THREAD_ATTACH: u32 = 2;
+/// `DLL_PROCESS_DETACH` (`winnt.h`): the process-detach notification the loader sends when the entry point returns.
+pub const DLL_PROCESS_DETACH: u32 = 0;
 
 /// The happy-path exit code.
 const EXIT_CODE: u32 = 0x45;
@@ -70,6 +76,8 @@ const DELAY_IAT_SENTINEL: u64 = 0xE3A5_11C7_9D2F_468B;
 
 /// The title arguments that select a mode. Each must appear after the host's own `--` separator.
 pub const TRAP_ATTACH_MODE: &[u8] = b"--emax-mode=trap-attach";
+/// The detach-probe mode: the happy path with the TLS callback's `DLL_PROCESS_DETACH` call armed.
+const DETACH_PROBE_MODE: &[u8] = b"--emax-mode=detach-probe";
 const TRAP_ENTRY_MODE: &[u8] = b"--emax-mode=trap-entry";
 const HANG_MODE: &[u8] = b"--emax-mode=hang";
 const STUB_ONE_MODE: &[u8] = b"--emax-mode=stub1";
@@ -243,6 +251,12 @@ pub(crate) fn mode_is(mode: &[u8]) -> bool {
     contains(&line[at + b" -- ".len()..], mode)
 }
 
+/// True when the TLS callback's `DLL_PROCESS_DETACH` branch calls the delay stub: the trap-attach run must never reach
+/// it (a fatal trap ends the process without detach), and the detach-probe run is its positive control.
+pub(crate) fn detach_probe_armed() -> bool {
+    mode_is(TRAP_ATTACH_MODE) || mode_is(DETACH_PROBE_MODE)
+}
+
 /// Copies one UTF-16 unit into `out` at `len`, or returns `false` when the buffer is full.
 fn push_unit(out: &mut [u16], len: &mut usize, unit: u16) -> bool {
     if *len == out.len() {
@@ -404,8 +418,9 @@ fn upper_ascii(unit: u16) -> u16 {
     }
 }
 
-/// Calls the delay-load import through the address-table slot the generator patched into the image.
-fn call_delay_import() -> bool {
+/// Calls the delay-load import through the address-table slot the generator patched into the image. The TLS callback
+/// calls it too, on `DLL_PROCESS_DETACH`, in the modes [`detach_probe_armed`] selects.
+pub(crate) fn call_delay_import() -> bool {
     // SAFETY: `DELAY_IAT_RVA` is this process's own static, live for the whole process; the generator patched the
     // file's initial value before this image was loaded, and no other code writes it. The volatile read is what keeps
     // the compiler from folding in the sentinel it can see.

@@ -59,6 +59,10 @@ impl Drop for Scratch {
 /// the synthetic delay-load import.
 const IMPORT_COUNT: usize = 14;
 
+/// The delay stub's manifest row. The detach-probe modes make the title's `DLL_PROCESS_DETACH` callback call it, so its
+/// count is the end-to-end proof of whether the loader ran process detach.
+const DETACH_PROBE_ROW: &str = "emax_synthetic_delay.dll!DelayProbe";
+
 /// The title's own arguments for a full happy-path run: the fixture checks its working directory against the
 /// canonical scratch path the launcher sets and passes as `--emax-cwd=`.
 fn happy_arguments(scratch: &Scratch) -> Vec<OsString> {
@@ -100,6 +104,16 @@ fn rule_of<'a>(report: &'a emax_launcher::run::RunReport, dll: &str, import: &st
         .unwrap_or_else(|| panic!("{dll}!{import} is not in the report: {:#?}", report.imports))
         .rule
         .as_str()
+}
+
+/// The calls the report acquired for one import.
+fn calls_of(report: &emax_launcher::run::RunReport, dll: &str, import: &str) -> u64 {
+    report
+        .imports
+        .iter()
+        .find(|row| row.dll.eq_ignore_ascii_case(dll) && row.import == import)
+        .unwrap_or_else(|| panic!("{dll}!{import} is not in the report: {:#?}", report.imports))
+        .calls
 }
 
 #[test]
@@ -330,7 +344,8 @@ fn run_test_title_traps_from_entry() {
 #[ignore = "needs cargo xtask gen-test-title"]
 fn run_test_title_traps_from_a_forwarded_thread_attach() {
     // The title's TLS callback calls a deliberately unbound import on `DLL_THREAD_ATTACH`, which only the host's own
-    // TLS registration forwards; a missing forward leaves the worker to return and the fixture reports `0x4F`.
+    // TLS registration forwards; a missing forward leaves the worker to return and the fixture reports `0x4F`. The
+    // same callback calls the delay stub on `DLL_PROCESS_DETACH`, so the zero below proves the fatal path skipped it.
     let scratch = Scratch::new("trap-attach");
     let title_args = [OsString::from("--emax-mode=trap-attach")];
 
@@ -342,6 +357,45 @@ fn run_test_title_traps_from_a_forwarded_thread_attach() {
     );
 
     assert_trap(&report, "#3");
+    assert_eq!(
+        calls_of(&report, "emax_synthetic_delay.dll", "DelayProbe"),
+        0,
+        "the winning fatal trap ends the host with TerminateProcess, so the title's DLL_PROCESS_DETACH callback never \
+         ran and its delay-stub call is not counted: {report:#?}"
+    );
+    assert!(
+        !report.stub_calls.contains_key(DETACH_PROBE_ROW),
+        "the detach stub is not in the per-stub counts either: {report:#?}"
+    );
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn run_test_title_entry_return_runs_the_titles_process_detach() {
+    // The positive control for the trap-attach zero: the same `DLL_PROCESS_DETACH` call is armed, but the entry
+    // returns, so the loader's normal exit runs the detach notification and the delay stub counts one extra call.
+    let scratch = Scratch::new("detach-probe");
+    let title_args = [OsString::from("--emax-mode=detach-probe")];
+
+    let report = run_with(
+        &scratch,
+        emax_loader::BasePolicy::AllowRelocate,
+        Duration::from_secs(30),
+        &title_args,
+    );
+
+    assert_eq!(report.exit_code, 0x45, "{report:#?}");
+    assert_eq!(report.outcome, "returned", "{report:#?}");
+    assert_eq!(
+        calls_of(&report, "emax_synthetic_delay.dll", "DelayProbe"),
+        2,
+        "the entry point's own call plus the process-detach callback's call: {report:#?}"
+    );
+    assert_eq!(
+        report.stub_calls.get(DETACH_PROBE_ROW),
+        Some(&2),
+        "the detach call is counted in the fixed mapping before the host exits: {report:#?}"
+    );
 }
 
 /// The one trapped outcome two trap modes share: the terminal word, the row it names and the reserved status agree.

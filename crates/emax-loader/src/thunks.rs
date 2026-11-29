@@ -60,6 +60,7 @@ use crate::ExitCode;
 use crate::error::BindError;
 use crate::events::{
     Event, EventSink, ImportId, StdoutSink, TRAP_PANIC, TRAP_UNRESOLVED, Telemetry, flush_stdout,
+    terminate_without_detach,
 };
 use crate::exit::TerminalKind;
 
@@ -274,6 +275,10 @@ pub(crate) fn build_page(entries: Vec<ThunkInput>) -> Result<ThunkPage, BindErro
 /// What a thunk calls: reads the entry it was given and either reports-and-returns, reports-and-exits, or reports a
 /// panic and exits with [`ExitCode::LoaderFailed`].
 ///
+/// A fatal path's shutdown is the winning terminal record's, not the path's own: an attached host suppresses the
+/// diagnostic and ends through [`terminate_without_detach`], while the detached legacy host keeps its trap line,
+/// stdout flush and `ExitProcess`.
+///
 /// Called only from `emax_thunk_common`, on a title thread, with the entry pointer this crate wrote into the thunk;
 /// takes no lock and touches no global mutable state.
 ///
@@ -301,9 +306,16 @@ unsafe extern "system" fn emax_thunk_dispatch(entry: *const DispatchEntry) -> u6
             // code. The claim is published before the report so a panicking sink cannot lose it.
             // SAFETY: as above: the thunk passed a valid, leaked entry pointer.
             let status = unsafe { panic_status(entry) };
-            // SAFETY: as above: the thunk passed a valid, leaked entry pointer.
-            unsafe { report_panic(entry) };
-            exit_with(status)
+            // SAFETY: as above: the thunk passed a valid, leaked entry pointer. A null entry carries no bank, so the
+            // detached branch is the one it takes.
+            match fatal_shutdown(unsafe { panic_telemetry(entry) }) {
+                FatalShutdown::Terminate => terminate_without_detach(status),
+                FatalShutdown::Report => {
+                    // SAFETY: as above: the thunk passed a valid, leaked entry pointer.
+                    unsafe { report_panic(entry) };
+                    exit_with(status)
+                }
+            }
         }
     }
 }
@@ -337,18 +349,49 @@ unsafe fn dispatch(entry: *const DispatchEntry) -> u64 {
             ret
         }
         Action::Trap => {
-            // Publish the terminal word first: the claim is the run's outcome even if the report below faults.
+            // Publish the terminal word first: the claim is the run's outcome, whatever the shutdown below does.
             let status = trap_status(entry);
-            entry.sink.emit(&Event::Trap {
-                dll: entry.dll.clone(),
-                import: entry.import.clone(),
-                reason: TRAP_UNRESOLVED,
-            });
-            // `ExitProcess` does not drain a buffered writer; make the ordering explicit even though `StdoutSink`
-            // flushes every line it writes.
-            flush_stdout();
-            exit_with(status)
+            match fatal_shutdown(entry.telemetry) {
+                FatalShutdown::Terminate => terminate_without_detach(status),
+                FatalShutdown::Report => {
+                    entry.sink.emit(&Event::Trap {
+                        dll: entry.dll.clone(),
+                        import: entry.import.clone(),
+                        reason: TRAP_UNRESOLVED,
+                    });
+                    // `ExitProcess` does not drain a buffered writer; make the ordering explicit even though
+                    // `StdoutSink` flushes every line it writes.
+                    flush_stdout();
+                    exit_with(status)
+                }
+            }
         }
+    }
+}
+
+/// How a fatal trap or a panicking stub ends the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FatalShutdown {
+    /// The attached host's terminal word is the outcome: end with `TerminateProcess`, without a diagnostic, a stdout
+    /// lock or a DLL detach. A trap from a forwarded thread attach runs inside a TLS callback under the loader lock,
+    /// where a detach notification can hang.
+    Terminate,
+    /// The legacy detached host has no terminal word: report through the sink, flush and exit through `ExitProcess`.
+    Report,
+}
+
+/// The winning terminal record decides a fatal path's shutdown, and a fatal path cannot return into the title after
+/// either event: an attached host writes nothing and terminates without detach, whether this path won the word (the
+/// fatal outcome) or lost it to the entry return (the winner's outcome, and the winner's status). The detached host
+/// keeps its own diagnostics.
+///
+/// The status is separate on purpose: it comes from [`Telemetry::publish_terminal`], which returns the winner's status
+/// even when this path lost the claim.
+fn fatal_shutdown(telemetry: Telemetry) -> FatalShutdown {
+    if telemetry.is_attached() {
+        FatalShutdown::Terminate
+    } else {
+        FatalShutdown::Report
     }
 }
 
@@ -374,10 +417,23 @@ unsafe fn panic_status(entry: *const DispatchEntry) -> u32 {
         .publish_terminal(TerminalKind::StubPanic, entry.id.get())
 }
 
-/// Reports a panic that unwound out of a stub call, for the caller to exit afterwards.
+/// The telemetry a panicking dispatch carries: the entry's own bank, or the detached host for a null entry.
 ///
-/// The entry's own sink may be what panicked, so its emit is guarded too; when it panics again the line is written
-/// through [`StdoutSink`] directly, which is what the launcher reads.
+/// # Safety
+/// `entry` must be null or a pointer to one of this crate's leaked entries.
+unsafe fn panic_telemetry(entry: *const DispatchEntry) -> Telemetry {
+    if entry.is_null() {
+        return Telemetry::detached();
+    }
+    // SAFETY: the caller guarantees the pointer is a leaked entry; the null case returned above.
+    unsafe { (*entry).telemetry }
+}
+
+/// Reports a panic that unwound out of a stub call, for the detached caller to exit afterwards.
+///
+/// An attached host never reaches this: its terminal word is the outcome and its fatal path terminates without a
+/// diagnostic. Here the entry's own sink may be what panicked, so its emit is guarded too; when it panics again the
+/// line is written through [`StdoutSink`] directly, which is what the launcher reads.
 ///
 /// # Safety
 /// As [`emax_thunk_dispatch`]: `entry` points at one of this crate's leaked entries.
@@ -401,6 +457,9 @@ unsafe fn report_panic(entry: *const DispatchEntry) {
 }
 
 /// Ends the process with `code`, which is the winning terminal path's status.
+///
+/// Only the detached host uses this: `ExitProcess` runs every loaded module's detach notification, which is the
+/// legacy host's normal shutdown but never the attached fatal one's.
 fn exit_with(code: u32) -> ! {
     // SAFETY: ExitProcess accepts any code and does not return; it terminates every thread of this process, which is
     // what a trap or a panicking stub means (the title cannot continue past either).
@@ -734,6 +793,36 @@ mod tests {
             panic_counters.terminal(),
             TerminalRecord::Claimed(TerminalWord::new(TerminalKind::StubPanic, 9))
         );
+    }
+
+    #[test]
+    fn an_attached_fatal_path_terminates_and_the_detached_path_reports() {
+        assert_eq!(
+            fatal_shutdown(Telemetry::attach(bank())),
+            FatalShutdown::Terminate,
+            "an attached host's terminal word is the outcome, so the fatal path writes nothing and runs no detach"
+        );
+        assert_eq!(
+            fatal_shutdown(Telemetry::detached()),
+            FatalShutdown::Report,
+            "the legacy host keeps its trap line, its flush and ExitProcess"
+        );
+    }
+
+    #[test]
+    fn a_panicking_dispatch_reads_its_own_bank_and_the_detached_host_for_a_null_entry() {
+        let entry = Box::leak(Box::new(DispatchEntry {
+            id: ImportId::new(2),
+            dll: "stub.dll".to_owned(),
+            import: "Panics".to_owned(),
+            action: Action::Stub { ret: 0 },
+            sink: &StdoutSink,
+            telemetry: Telemetry::attach(bank()),
+        }));
+        // SAFETY: `entry` is a leaked entry, exactly `panic_telemetry`'s pointer contract.
+        assert!(unsafe { panic_telemetry(entry as *const DispatchEntry) }.is_attached());
+        // SAFETY: a null entry is the documented second input, and it carries no bank.
+        assert!(!unsafe { panic_telemetry(std::ptr::null()) }.is_attached());
     }
 
     #[test]
