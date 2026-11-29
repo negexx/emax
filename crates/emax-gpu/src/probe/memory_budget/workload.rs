@@ -1,3 +1,5 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 
@@ -21,7 +23,9 @@ use super::{MemoryBudgetSample, MemoryBudgetSampler, Reading};
 const DIRECT: QueueKind = QueueKind::Direct;
 const PAIRS: usize = 8;
 const BUFFER_BYTES: u64 = 4 * 1024 * 1024;
-const TIMEOUT: Duration = Duration::from_secs(5);
+/// One absolute budget covers the queue marker, the ticket, the holder's release notification
+/// and the allocator pairs' return, so a stall cannot multiply its wait by stage.
+const WORKLOAD_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct Sample {
     stage: &'static str,
@@ -36,7 +40,7 @@ struct Report {
     retirement: RetirementState,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum RetirementState {
     #[default]
     NoSubmission,
@@ -48,6 +52,7 @@ struct Failure {
     stage: &'static str,
     reason: &'static str,
     hresult: Option<i32>,
+    message: Option<String>,
 }
 
 impl Failure {
@@ -56,6 +61,7 @@ impl Failure {
             stage,
             reason: "gpu_operation_failed",
             hresult: Some(error.hresult()),
+            message: None,
         }
     }
 
@@ -64,6 +70,29 @@ impl Failure {
             stage,
             reason: "deadline_exceeded",
             hresult: None,
+            message: None,
+        }
+    }
+
+    /// A failed ticket wait keeps the diagnostic the waiting call produced instead of reporting
+    /// every wait failure as a generic GPU operation.
+    fn from_submission(error: GpuError) -> Self {
+        let hresult = error.hresult();
+        match error {
+            GpuError::Record(message) => Self {
+                stage: "recording",
+                reason: "recording_failed",
+                hresult: Some(hresult),
+                message: Some(message),
+            },
+            GpuError::SpineThread(thread) => Self {
+                stage: "spine_progress",
+                reason: "spine_thread_failed",
+                hresult: Some(hresult),
+                message: Some(thread.to_owned()),
+            },
+            GpuError::SubmissionTimedOut { .. } => Self::deadline("submission"),
+            other => Self::gpu("submission", other),
         }
     }
 }
@@ -86,7 +115,7 @@ impl Report {
 
     fn finish(
         &self,
-        adapter: TestAdapter,
+        adapter: Option<TestAdapter>,
         device: Option<&GpuDevice>,
         result: Result<(), Failure>,
     ) -> Value {
@@ -99,7 +128,10 @@ impl Report {
         };
         let failure = result.err().map(|failure| {
             json!({
-                "stage": failure.stage, "reason": failure.reason, "hresult": failure.hresult,
+                "stage": failure.stage,
+                "reason": failure.reason,
+                "hresult": failure.hresult,
+                "message": failure.message,
             })
         });
         let retirement = match self.retirement {
@@ -107,11 +139,11 @@ impl Report {
             RetirementState::Unconfirmed => "unconfirmed",
             RetirementState::Confirmed => "confirmed",
         };
-        let adapter = match adapter {
+        let adapter = adapter.map(|adapter| match adapter {
             TestAdapter::Warp => "warp",
             TestAdapter::Hardware => "hw",
-        };
-        json!({
+        });
+        let mut report = json!({
             "schema_version": 1,
             "adapter": {
                 "requested": adapter,
@@ -122,7 +154,9 @@ impl Report {
             "failure": failure,
             "retirement": retirement,
             "samples": self.samples.iter().map(sample_json).collect::<Vec<_>>(),
-            "observed_max": {
+        });
+        if !self.samples.is_empty() {
+            report["observed_max"] = json!({
                 "private_commit_bytes": observed_max(|s| value(s.memory.process).map(|p| p.private_commit_bytes)),
                 "working_set_bytes": observed_max(|s| value(s.memory.process).map(|p| p.working_set_bytes)),
                 "system_commit_used_bytes": observed_max(|s| value(s.memory.system_commit).map(|p| p.used_bytes)),
@@ -130,8 +164,9 @@ impl Report {
                 "non_local_usage_bytes": observed_max(|s| value(s.memory.non_local).map(|p| p.usage_bytes)),
                 "copy_payload_held_bytes": observed_max(|s| Some(s.copy_payload_held_bytes)),
                 "idle_direct_pairs": self.samples.iter().map(|s| s.idle_direct_pairs).max(),
-            }
-        })
+            });
+        }
+        report
     }
 }
 
@@ -211,16 +246,45 @@ struct CopyBuffers {
     destination: ID3D12Resource,
 }
 
+impl CopyBuffers {
+    /// The burst copies only `BUFFER_BYTES` (4 MiB) from the upload buffer into the destination,
+    /// but retirement owns both 4 MiB buffers, so both count as held payload.
+    const HELD_BYTES: u64 = 2 * BUFFER_BYTES;
+}
+
+/// The probe-owned copy buffers, retired as one holder. `Drop` releases the COM references
+/// before notifying, so a received notification proves the buffers are released. A fatal spine
+/// path keeps the holder without dropping it (`Spine::retire` leaks after removal and
+/// `Retirement::leak_all` forgets), so the sender stays alive and the channel connected; any
+/// `recv_timeout` error therefore means the release was not observed.
 struct RetireBuffers {
     buffers: Option<CopyBuffers>,
     released: Sender<()>,
+    /// Test probe: counts the holder's drop, which happens after its COM references are released.
+    drop_probe: Option<Arc<AtomicUsize>>,
 }
 
 impl Drop for RetireBuffers {
     fn drop(&mut self) {
         drop(self.buffers.take());
+        if let Some(probe) = &self.drop_probe {
+            probe.fetch_add(1, Ordering::SeqCst);
+        }
         let _ = self.released.send(());
     }
+}
+
+/// Runs after the held sample while the queue gate is still closed, with the spine, the partial
+/// report and the transferred Direct fence value.
+type AfterHeld<'a> = Box<dyn FnOnce(&Spine, &Report, u64) + 'a>;
+
+/// Observation hooks the failure-path test arms; production passes the default, unarmed value.
+#[derive(Default)]
+struct BurstHooks<'a> {
+    drop_probe: Option<Arc<AtomicUsize>>,
+    after_held: Option<AfterHeld<'a>>,
+    /// Returned immediately after the held sample, before the explicit gate release.
+    fail_after_held: Option<Failure>,
 }
 
 /// Runs the generated copy burst and returns a schema-versioned local report.
@@ -229,10 +293,31 @@ pub fn run_memory_budget(adapter: TestAdapter) -> Value {
     let mut report = Report::default();
     let device = match create_device(adapter) {
         Ok(device) => device,
-        Err(error) => return report.finish(adapter, None, Err(Failure::gpu("device", error))),
+        Err(error) => {
+            return report.finish(Some(adapter), None, Err(Failure::gpu("device", error)));
+        }
     };
     let result = run(&device, &mut report);
-    report.finish(adapter, Some(&device), result)
+    report.finish(Some(adapter), Some(&device), result)
+}
+
+/// The schema-versioned report for a run whose adapter selection failed. The raw invalid value
+/// is never included.
+#[allow(
+    dead_code,
+    reason = "the example reports a failed adapter selection through this"
+)]
+pub fn adapter_selection_failure_report() -> Value {
+    Report::default().finish(
+        None,
+        None,
+        Err(Failure {
+            stage: "adapter_selection",
+            reason: "invalid_value",
+            hresult: None,
+            message: None,
+        }),
+    )
 }
 
 fn run(device: &GpuDevice, report: &mut Report) -> Result<(), Failure> {
@@ -242,7 +327,36 @@ fn run(device: &GpuDevice, report: &mut Report) -> Result<(), Failure> {
         .clear_validation_messages()
         .map_err(|e| Failure::gpu("debug_clear", e))?;
     report.sample("baseline", &sampler, &spine, 0);
+    run_burst(device, &spine, &sampler, report, BurstHooks::default())?;
+    let reason = device.removed_reason();
+    if reason != S_OK {
+        return Err(Failure::gpu(
+            "device_health",
+            GpuError::DeviceRemoved(reason.0),
+        ));
+    }
+    if !device
+        .validation_errors()
+        .map_err(|e| Failure::gpu("debug_read", e))?
+        .is_empty()
+    {
+        return Err(Failure {
+            stage: "debug_validation",
+            reason: "gpu_debug_errors",
+            hresult: Some(E_FAIL.0),
+            message: None,
+        });
+    }
+    Ok(())
+}
 
+fn run_burst<'a>(
+    device: &GpuDevice,
+    spine: &Spine,
+    sampler: &MemoryBudgetSampler,
+    report: &mut Report,
+    hooks: BurstHooks<'a>,
+) -> Result<(), Failure> {
     let buffers = CopyBuffers {
         upload: buffer(
             device,
@@ -293,40 +407,41 @@ fn run(device: &GpuDevice, report: &mut Report) -> Result<(), Failure> {
     report.retirement = RetirementState::Unconfirmed;
     let mut last_use = [0; QUEUES];
     last_use[DIRECT as usize] = ticket.id().value;
+    let transferred = ticket.id().value;
     let (released, release_observed) = mpsc::channel();
     spine.retire(
         Box::new(RetireBuffers {
             buffers: Some(buffers),
             released,
+            drop_probe: hooks.drop_probe,
         }),
         last_use,
     );
 
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + WORKLOAD_TIMEOUT;
     if !marker
         .wait(1, remaining(deadline))
         .map_err(|e| Failure::gpu("queue_marker", e))?
     {
         return Err(Failure::deadline("queue_marker"));
     }
-    report.sample("held", &sampler, &spine, 2 * BUFFER_BYTES);
+    report.sample("held", sampler, spine, CopyBuffers::HELD_BYTES);
+    if let Some(after_held) = hooks.after_held {
+        after_held(spine, report, transferred);
+    }
+    if let Some(failure) = hooks.fail_after_held {
+        return Err(failure);
+    }
     gate.release()
         .map_err(|e| Failure::gpu("queue_release", e))?;
-    match ticket.wait(remaining(deadline)) {
-        Ok(()) => {}
-        Err(GpuError::SubmissionTimedOut { .. }) => return Err(Failure::deadline("submission")),
-        Err(error) => return Err(Failure::gpu("submission", error)),
+    if let Err(error) = ticket.wait(remaining(deadline)) {
+        return Err(Failure::from_submission(error));
     }
     match release_observed.recv_timeout(remaining(deadline)) {
         Ok(()) => {}
-        Err(mpsc::RecvTimeoutError::Timeout) => return Err(Failure::deadline("buffer_retirement")),
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            return Err(Failure {
-                stage: "buffer_retirement",
-                reason: "retirement_notifier_disconnected",
-                hresult: None,
-            });
-        }
+        // The sender is retained across fatal paths and sends only after releasing the buffers,
+        // so any error here is an unobserved release, never a confirmed retirement.
+        Err(_) => return Err(Failure::deadline("buffer_retirement")),
     }
     while spine.recorder().free_pairs(DIRECT) < PAIRS {
         let delay = remaining(deadline).min(Duration::from_millis(1));
@@ -337,25 +452,7 @@ fn run(device: &GpuDevice, report: &mut Report) -> Result<(), Failure> {
     }
 
     report.retirement = RetirementState::Confirmed;
-    report.sample("retired", &sampler, &spine, 0);
-    let reason = device.removed_reason();
-    if reason != S_OK {
-        return Err(Failure::gpu(
-            "device_health",
-            GpuError::DeviceRemoved(reason.0),
-        ));
-    }
-    if !device
-        .validation_errors()
-        .map_err(|e| Failure::gpu("debug_read", e))?
-        .is_empty()
-    {
-        return Err(Failure {
-            stage: "debug_validation",
-            reason: "gpu_debug_errors",
-            hresult: Some(E_FAIL.0),
-        });
-    }
+    report.sample("retired", sampler, spine, 0);
     Ok(())
 }
 
@@ -406,8 +503,12 @@ fn buffer(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
     use crate::probe::memory_budget::{SegmentMemory, Unavailable};
+    use crate::submit::SubmissionId;
 
     #[test]
     fn a_zero_counter_and_an_unavailable_counter_are_distinct() {
@@ -442,7 +543,7 @@ mod tests {
             retirement: RetirementState::Unconfirmed,
             samples: vec![Sample {
                 stage: "held",
-                copy_payload_held_bytes: 2 * BUFFER_BYTES,
+                copy_payload_held_bytes: CopyBuffers::HELD_BYTES,
                 idle_direct_pairs: 0,
                 memory: MemoryBudgetSample {
                     process: Reading::Unavailable(missing),
@@ -457,7 +558,7 @@ mod tests {
             }],
         };
         let json = report.finish(
-            TestAdapter::Warp,
+            Some(TestAdapter::Warp),
             None,
             Err(Failure::deadline("submission")),
         );
@@ -475,6 +576,164 @@ mod tests {
     }
 
     #[test]
+    fn adapter_selection_failure_report_names_the_stage_without_an_adapter() {
+        let json = adapter_selection_failure_report();
+        assert_eq!(json["schema_version"], 1);
+        assert_eq!(json["status"], "partial");
+        assert_eq!(json["failure"]["stage"], "adapter_selection");
+        assert_eq!(json["retirement"], "no_submission");
+        assert_eq!(json["samples"].as_array().map(Vec::len), Some(0));
+        assert!(
+            json.get("observed_max").is_none(),
+            "a report with no samples must not invent an observed maximum"
+        );
+        for field in ["requested", "name", "luid"] {
+            assert!(json["adapter"][field].is_null(), "{field} must be null");
+        }
+    }
+
+    #[test]
+    fn submission_failures_name_their_stage_and_keep_the_local_message() {
+        let report = Report::default();
+        let recording = report.finish(
+            Some(TestAdapter::Warp),
+            None,
+            Err(Failure::from_submission(GpuError::Record(
+                "injected recording failure".to_owned(),
+            ))),
+        );
+        assert_eq!(recording["failure"]["stage"], "recording");
+        assert_eq!(recording["failure"]["reason"], "recording_failed");
+        assert_eq!(recording["failure"]["hresult"], E_FAIL.0);
+        assert_eq!(
+            recording["failure"]["message"],
+            "injected recording failure"
+        );
+
+        let spine = report.finish(
+            Some(TestAdapter::Warp),
+            None,
+            Err(Failure::from_submission(GpuError::SpineThread(
+                "emax-gpu-submit",
+            ))),
+        );
+        assert_eq!(spine["failure"]["stage"], "spine_progress");
+        assert_eq!(spine["failure"]["reason"], "spine_thread_failed");
+        assert_eq!(spine["failure"]["hresult"], E_FAIL.0);
+        assert_eq!(spine["failure"]["message"], "emax-gpu-submit");
+
+        let timeout = report.finish(
+            Some(TestAdapter::Warp),
+            None,
+            Err(Failure::from_submission(GpuError::SubmissionTimedOut {
+                id: SubmissionId {
+                    queue: DIRECT,
+                    value: 1,
+                },
+            })),
+        );
+        assert_eq!(timeout["failure"]["stage"], "submission");
+        assert_eq!(timeout["failure"]["reason"], "deadline_exceeded");
+        assert!(timeout["failure"]["hresult"].is_null());
+        assert!(timeout["failure"]["message"].is_null());
+    }
+
+    #[test]
+    fn failure_after_held_retires_the_real_holder_only_after_the_direct_fence()
+    -> Result<(), GpuError> {
+        let device = create_device(TestAdapter::Warp)?;
+        device.clear_validation_messages()?;
+        let spine = Spine::new(&device, SpineConfig::default())?;
+        let sampler = MemoryBudgetSampler::new(&device);
+        let mut report = Report::default();
+        report.sample("baseline", &sampler, &spine, 0);
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let ticket = Arc::new(OnceLock::new());
+        let hooks = BurstHooks {
+            drop_probe: Some(Arc::clone(&drops)),
+            after_held: Some(Box::new({
+                let drops = Arc::clone(&drops);
+                let ticket = Arc::clone(&ticket);
+                move |spine: &Spine, report: &Report, ticket_value| {
+                    let _ = ticket.set(ticket_value);
+                    // Two sentinels guarantee a completion-thread iteration collected the
+                    // retirement queued below while the gated Direct copy still owned the
+                    // holder, so a premature drop would show here.
+                    for _ in 0..2 {
+                        let sentinel = spine
+                            .submit(QueueKind::Compute, vec![Item::OnComplete(Box::new(|| {}))])
+                            .unwrap_or_else(|error| {
+                                panic!("the compute queue must accept a sentinel: {error}")
+                            });
+                        if let Err(error) = sentinel.wait(WORKLOAD_TIMEOUT) {
+                            panic!("the compute sentinel must complete: {error}");
+                        }
+                    }
+                    assert_eq!(
+                        drops.load(Ordering::SeqCst),
+                        0,
+                        "the gated Direct copy may still use the buffers, so retirement must \
+                         not have dropped the holder"
+                    );
+                    assert!(
+                        spine.completed()[DIRECT as usize] < ticket_value,
+                        "the Direct fence must not have reached the transferred value"
+                    );
+                    let Some(held) = report.samples.last() else {
+                        panic!("the held sample must precede the injected failure");
+                    };
+                    assert_eq!(held.stage, "held");
+                    assert_eq!(held.copy_payload_held_bytes, CopyBuffers::HELD_BYTES);
+                    assert_eq!(held.idle_direct_pairs, 0);
+                }
+            })),
+            fail_after_held: Some(Failure {
+                stage: "injected_failure",
+                reason: "test_injected_failure",
+                hresult: None,
+                message: None,
+            }),
+        };
+        let failure = match run_burst(&device, &spine, &sampler, &mut report, hooks) {
+            Err(failure) => failure,
+            Ok(()) => panic!("the injected failure must return before the gate release"),
+        };
+
+        // The helper's early return dropped the gate, so the queue can move; the report still
+        // contains only the measured stages.
+        assert_eq!(failure.stage, "injected_failure");
+        assert_eq!(report.retirement, RetirementState::Unconfirmed);
+        let json = report.finish(Some(TestAdapter::Warp), Some(&device), Err(failure));
+        assert_eq!(json["status"], "partial");
+        assert_eq!(json["retirement"], "unconfirmed");
+        assert_eq!(json["samples"].as_array().map(Vec::len), Some(2));
+        assert_eq!(json["samples"][1]["stage"], "held");
+        assert!(json["samples"][2].is_null());
+        assert!(json.get("observed_max").is_some());
+
+        let Some(ticket_value) = ticket.get().copied() else {
+            panic!("the held hook must record the transferred Direct value");
+        };
+        wait_until("the Direct fence to reach the transferred value", || {
+            spine.completed()[DIRECT as usize] >= ticket_value
+        });
+        wait_until("the retired holder to drop once", || {
+            drops.load(Ordering::SeqCst) == 1
+        });
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            1,
+            "the retired holder must drop exactly once after the fence"
+        );
+
+        drop(spine);
+        let errors = device.validation_errors()?;
+        assert!(errors.is_empty(), "validation errors: {errors:#?}");
+        Ok(())
+    }
+
+    #[test]
     fn dropping_the_gate_releases_pending_work() -> Result<(), GpuError> {
         let device = create_device(TestAdapter::Warp)?;
         let fence = TitleFence::new(&device)?;
@@ -485,6 +744,14 @@ mod tests {
         };
         let ticket = spine.submit(DIRECT, vec![Item::Wait(fence, 1)])?;
         drop(gate);
-        ticket.wait(TIMEOUT)
+        ticket.wait(WORKLOAD_TIMEOUT)
+    }
+
+    fn wait_until(what: &str, condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !condition() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 }
