@@ -10,6 +10,7 @@
 use std::any::Any;
 use std::mem::ManuallyDrop;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -20,10 +21,11 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandAllocator, ID3D12Device,
     ID3D12GraphicsCommandList, ID3D12PipelineState,
 };
+use windows::core::Interface;
 
 use crate::device::GpuDevice;
 use crate::error::GpuError;
-use crate::ownership::QueueKind;
+use crate::ownership::{QueueKind, Retire};
 
 /// The workers' thread names, with their index appended, and the name a failed worker pool
 /// reports itself under.
@@ -36,8 +38,37 @@ type Job = Box<dyn FnOnce(&ID3D12GraphicsCommandList) -> Result<(), GpuError> + 
 /// or the error that replaced both.
 type Outcome = Result<(ID3D12GraphicsCommandList, Allocator), GpuError>;
 
+/// The identity of the recorder that made a [`Recorded`]. A managed window recording is accepted
+/// only by its originating spine, so a window's buffer cannot execute on another spine's queues.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RecorderIdentity(u64);
+
+impl RecorderIdentity {
+    fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// The device a [`Recorder`] was created on, as the raw `ID3D12Device` pointer.
+///
+/// This is pointer identity, not an adapter or LUID: a command list is tied to the exact
+/// `ID3D12Device` object that created it. While both devices are alive, the D3D12 runtime
+/// returns one device object per adapter, so equal values mean the same device and unequal
+/// values mean distinct devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DeviceId(usize);
+
+impl DeviceId {
+    fn of(device: &ID3D12Device) -> Self {
+        Self(device.as_raw() as usize)
+    }
+}
+
 /// Closes command lists on a fixed pool of threads.
 pub struct Recorder {
+    identity: RecorderIdentity,
+    device: DeviceId,
     jobs: Mutex<Option<Sender<Request>>>,
     workers: Vec<JoinHandle<()>>,
     /// The pools the workers take allocator and list pairs from. Kept here only so a test can
@@ -51,6 +82,7 @@ impl Recorder {
     /// recording can be left waiting for a thread that does not exist.
     pub fn new(dev: &GpuDevice, workers: usize) -> Result<Self, GpuError> {
         let workers = workers.max(1);
+        let device = DeviceId::of(&dev.device);
         let pools = Arc::new(Pools::new(&dev.device));
         let (sender, receiver) = mpsc::channel();
         let receiver = Arc::new(Mutex::new(receiver));
@@ -74,6 +106,8 @@ impl Recorder {
             }
         }
         Ok(Self {
+            identity: RecorderIdentity::next(),
+            device,
             jobs: Mutex::new(Some(sender)),
             workers: handles,
             #[cfg(feature = "test-memory")]
@@ -81,23 +115,81 @@ impl Recorder {
         })
     }
 
-    /// Queues a job and returns the handle that waits for it. The job runs on a worker, never on
-    /// the caller's thread.
+    /// Queues an ordinary job and returns the handle that waits for it. The job runs on a worker,
+    /// never on the caller's thread. Any spine created on the same device may execute the
+    /// recording.
     pub fn record(&self, queue: QueueKind, job: Job) -> Recorded {
+        self.enqueue(queue, None, false, job)
+    }
+
+    /// Queues a managed job that must keep `hold` alive until the queue has passed its fence. The
+    /// hold travels with the request to the worker and, on success, with the allocator the spine
+    /// retires; every failure path releases it only once the worker is done.
+    ///
+    /// The recording is managed: only the spine whose recorder made it may execute it, because
+    /// `hold` carries a window placed on this device.
+    pub(crate) fn record_holding(
+        &self,
+        queue: QueueKind,
+        hold: Box<dyn Retire>,
+        job: Job,
+    ) -> Recorded {
+        self.enqueue(queue, Some(hold), true, job)
+    }
+
+    fn enqueue(
+        &self,
+        queue: QueueKind,
+        hold: Option<Box<dyn Retire>>,
+        managed: bool,
+        job: Job,
+    ) -> Recorded {
         let (reply, outcome) = mpsc::channel();
-        let request = Request { queue, job, reply };
-        let sent = self
-            .lock_jobs()
-            .as_ref()
-            .is_some_and(|jobs| jobs.send(request).is_ok());
-        if sent {
-            Recorded {
-                queue,
-                outcome: OutcomeSlot::Pending(outcome),
+        let request = Request {
+            queue,
+            hold,
+            job,
+            reply,
+        };
+        let unsent = match self.lock_jobs().as_ref() {
+            Some(jobs) => jobs.send(request).err().map(|error| error.0),
+            None => Some(request),
+        };
+        match unsent {
+            Some(request) => {
+                // The request never reached a worker, so nothing can execute its job or hold.
+                drop(request);
+                failed(
+                    queue,
+                    GpuError::SpineThread(THREAD_NAME),
+                    self.identity,
+                    self.device,
+                    managed,
+                )
             }
-        } else {
-            failed(queue, GpuError::SpineThread(THREAD_NAME))
+            None => Recorded {
+                queue,
+                identity: self.identity,
+                device: self.device,
+                managed,
+                outcome: OutcomeSlot::Pending(outcome),
+            },
         }
+    }
+
+    /// Test hook: closes the job queue, so this recorder's workers exit and every recording made
+    /// afterwards is a request that never reaches one.
+    #[cfg(feature = "test-memory")]
+    #[doc(hidden)]
+    pub fn disconnect_jobs_for_test(&self) {
+        let _ = self.lock_jobs().take();
+    }
+
+    /// Test hook: the device identity every recording this recorder makes carries.
+    #[cfg(feature = "test-memory")]
+    #[doc(hidden)]
+    pub fn device_id_for_test(&self) -> usize {
+        self.device.0
     }
 
     /// Test hook: how many allocator and list pairs wait in `kind`'s pool.
@@ -132,6 +224,11 @@ impl Drop for Recorder {
 /// One recording in flight: the closed list and its allocator, or the error that replaced them.
 pub struct Recorded {
     queue: QueueKind,
+    identity: RecorderIdentity,
+    device: DeviceId,
+    /// Whether the recording holds a managed window. A managed recording is accepted only by
+    /// its originating spine; an ordinary one by any spine on its device.
+    managed: bool,
     outcome: OutcomeSlot,
 }
 
@@ -142,9 +239,18 @@ enum OutcomeSlot {
 
 /// The `Recorded` for a request that never reached a worker. It keeps the caller's queue, so a
 /// later queue check can still name the intended queue.
-fn failed(queue: QueueKind, error: GpuError) -> Recorded {
+fn failed(
+    queue: QueueKind,
+    error: GpuError,
+    identity: RecorderIdentity,
+    device: DeviceId,
+    managed: bool,
+) -> Recorded {
     Recorded {
         queue,
+        identity,
+        device,
+        managed,
         outcome: OutcomeSlot::Failed(error),
     }
 }
@@ -154,6 +260,36 @@ impl Recorded {
     /// for the worker.
     pub(crate) fn queue_kind(&self) -> QueueKind {
         self.queue
+    }
+
+    /// Whether this recording may run on a spine whose recorder is `host`, or the error that
+    /// rejects it.
+    ///
+    /// A managed window recording belongs to the spine whose recorder made it: its buffer is
+    /// placed on that spine's device, so another spine must refuse it even when it runs on the
+    /// same device. An ordinary recording belongs to its device: any recorder created on that
+    /// device admits it, because its list was made by the same device object.
+    pub(crate) fn admission(&self, host: &Recorder) -> Result<(), GpuError> {
+        self.admitted_by(host.identity, host.device)
+    }
+
+    /// The decision behind [`Recorded::admission`], split out so tests can fake device ids.
+    fn admitted_by(
+        &self,
+        host_identity: RecorderIdentity,
+        host_device: DeviceId,
+    ) -> Result<(), GpuError> {
+        if self.managed {
+            if self.identity == host_identity {
+                Ok(())
+            } else {
+                Err(GpuError::WindowRecordingMismatch)
+            }
+        } else if self.device == host_device {
+            Ok(())
+        } else {
+            Err(GpuError::RecordingDeviceMismatch)
+        }
     }
 
     /// Waits for the job to close its list. A job that returns `Err` or panics becomes
@@ -171,6 +307,8 @@ impl Recorded {
 
 struct Request {
     queue: QueueKind,
+    /// What must stay alive until the queue has passed the recording's fence, if anything.
+    hold: Option<Box<dyn Retire>>,
     job: Job,
     reply: Sender<Outcome>,
 }
@@ -234,6 +372,7 @@ impl Pool {
         Ok(Allocator {
             pieces: ManuallyDrop::new(pieces),
             pool: Arc::clone(self),
+            hold: None,
         })
     }
 
@@ -297,6 +436,8 @@ fn reset(pieces: &Pieces) -> Result<(), GpuError> {
 pub(crate) struct Allocator {
     pieces: ManuallyDrop<Pieces>,
     pool: Arc<Pool>,
+    /// What must outlive the queue's use of the list, released when this allocator retires.
+    hold: Option<Box<dyn Retire>>,
 }
 
 impl Allocator {
@@ -331,18 +472,25 @@ fn work(receiver: &Mutex<Receiver<Request>>, pools: &Pools) {
 }
 
 fn run(request: Request, pools: &Pools) {
-    let Request { queue, job, reply } = request;
-    let allocator = match pools.for_kind(queue).acquire() {
+    let Request {
+        queue,
+        hold,
+        job,
+        reply,
+    } = request;
+    let mut allocator = match pools.for_kind(queue).acquire() {
         Ok(allocator) => allocator,
         Err(err) => {
+            // The hold never reached a list, and this worker is the only thing that could have
+            // used it, so it releases here.
             let _ = reply.send(Err(err));
             return;
         }
     };
-    let list = allocator.list();
+    let list = allocator.list().clone();
     // The job is never reused after a panic and its pair is reset before it is handed out
     // again, so nothing a panic leaves half-done can cross this boundary.
-    let recorded = catch_unwind(AssertUnwindSafe(|| job(list)));
+    let recorded = catch_unwind(AssertUnwindSafe(|| job(&list)));
     // Closed exactly once, whatever the job did: a list left in the recording state keeps its
     // allocator from being reset, so a failed or panicking job still gets its pair back.
     // SAFETY: the list is in the recording state, and only this worker has touched it.
@@ -350,8 +498,10 @@ fn run(request: Request, pools: &Pools) {
     let outcome = match recorded {
         Ok(Ok(())) => match closed {
             Ok(()) => {
-                let closed = list.clone();
-                Ok((closed, allocator))
+                // The hold travels with the allocator: the spine retires it against the fence
+                // covering this list, and only then may it drop.
+                allocator.hold = hold;
+                Ok((list, allocator))
             }
             Err(cause) => Err(GpuError::Record(format!(
                 "closing the command list failed: {cause}"
@@ -365,6 +515,8 @@ fn run(request: Request, pools: &Pools) {
             Err(GpuError::Record(message))
         }
     };
+    // A failed outcome drops the hold here, after the job and the list are done: no GPU
+    // execution can reach the window it held.
     let _ = reply.send(outcome);
 }
 
@@ -383,11 +535,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recorded_queue_kind() {
+    fn recorded_queue_kind_and_origin() {
         for queue in [QueueKind::Direct, QueueKind::Compute, QueueKind::Copy] {
+            let origin = RecorderIdentity::next();
+            let device = DeviceId(7);
             let (_reply, outcome) = mpsc::channel();
             let pending = Recorded {
                 queue,
+                identity: origin,
+                device,
+                managed: false,
                 outcome: OutcomeSlot::Pending(outcome),
             };
             assert_eq!(
@@ -396,12 +553,104 @@ mod tests {
                 "a pending recording must report the queue it was recorded for"
             );
 
-            let failure = failed(queue, GpuError::SpineThread(THREAD_NAME));
-            assert_eq!(
-                failure.queue_kind(),
-                queue,
-                "an already-failed recording must keep its queue, never a default kind"
-            );
+            for managed in [false, true] {
+                let failure = failed(
+                    queue,
+                    GpuError::SpineThread(THREAD_NAME),
+                    origin,
+                    device,
+                    managed,
+                );
+                assert_eq!(
+                    failure.queue_kind(),
+                    queue,
+                    "an already-failed recording must keep its queue, never a default kind"
+                );
+                assert_eq!(
+                    failure.identity, origin,
+                    "a failed recording must keep the recorder that made it"
+                );
+                assert_eq!(
+                    failure.device, device,
+                    "a failed recording must keep the recorder's device"
+                );
+                assert_eq!(
+                    failure.managed, managed,
+                    "a failed recording must keep whether it was managed"
+                );
+            }
         }
+    }
+
+    fn recorded(
+        queue: QueueKind,
+        identity: RecorderIdentity,
+        device: DeviceId,
+        managed: bool,
+    ) -> Recorded {
+        let (_reply, outcome) = mpsc::channel();
+        Recorded {
+            queue,
+            identity,
+            device,
+            managed,
+            outcome: OutcomeSlot::Pending(outcome),
+        }
+    }
+
+    #[test]
+    fn ordinary_recording_is_admitted_by_another_recorder_on_the_same_device() {
+        let recording = recorded(
+            QueueKind::Direct,
+            RecorderIdentity::next(),
+            DeviceId(7),
+            false,
+        );
+        assert!(
+            recording
+                .admitted_by(RecorderIdentity::next(), DeviceId(7))
+                .is_ok(),
+            "an ordinary recording from another recorder on the same device must be admitted"
+        );
+    }
+
+    #[test]
+    fn ordinary_recording_from_another_device_is_rejected() {
+        let recording = recorded(
+            QueueKind::Direct,
+            RecorderIdentity::next(),
+            DeviceId(7),
+            false,
+        );
+        match recording.admitted_by(RecorderIdentity::next(), DeviceId(8)) {
+            Err(GpuError::RecordingDeviceMismatch) => {}
+            other => panic!(
+                "a cross-device ordinary recording must fail with RecordingDeviceMismatch, got \
+                 {other:?}"
+            ),
+        }
+    }
+
+    #[test]
+    fn managed_recording_requires_its_originating_recorder() {
+        let identity = RecorderIdentity::next();
+        let recording = recorded(QueueKind::Direct, identity, DeviceId(7), true);
+        assert!(
+            recording.admitted_by(identity, DeviceId(7)).is_ok(),
+            "a managed recording's originating recorder must admit it"
+        );
+        match recording.admitted_by(RecorderIdentity::next(), DeviceId(7)) {
+            Err(GpuError::WindowRecordingMismatch) => {}
+            other => {
+                panic!("a same-device foreign spine must refuse a managed recording, got {other:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn recorder_identities_are_unique() {
+        let first = RecorderIdentity::next();
+        let second = RecorderIdentity::next();
+        assert_ne!(first, second, "two recorders must never share an identity");
     }
 }

@@ -103,18 +103,58 @@ impl Ledger {
     /// the largest value per queue.
     pub fn touch(&self, id: ResourceId, queue: QueueKind, value: u64) {
         let mut state = self.lock();
-        match state.resources.get_mut(&id) {
-            Some(entry) => {
-                let last_use = &mut entry.last_use[queue_index(queue)];
-                *last_use = (*last_use).max(value);
+        let _ = touch_locked(&mut state, id, queue, value);
+    }
+
+    /// Applies one submission's declared touches and claims and keeps the state lock until the
+    /// [`StagedBatch`] is committed or dropped, so no reader observes half a batch or a batch
+    /// from an enqueue that was not accepted.
+    ///
+    /// The claims are appended in submission order and the touched resources keep the largest
+    /// value per queue, exactly like [`Ledger::touch`] and [`Ledger::claim`]. An unknown resource
+    /// is ignored with the same warning [`Ledger::touch`] gives.
+    #[must_use = "a staged batch is rolled back unless it is committed"]
+    pub(crate) fn stage(
+        &self,
+        submission: u64,
+        queue: QueueKind,
+        value: u64,
+        touches: &[ResourceId],
+        claims: &[(u64, u64)],
+    ) -> StagedBatch<'_> {
+        let state = self.lock();
+        // The batch owns the guard before anything is applied, so a panic anywhere below still
+        // rolls back what this batch staged. The realistic panic is a tracing subscriber that
+        // unwinds on the unknown-resource warning; an unwinding `stage` without the batch would
+        // otherwise leave the batch applied with no owner to restore it.
+        let mut batch = StagedBatch {
+            touched: Vec::with_capacity(touches.len()),
+            first_claim: state.claims.len(),
+            state,
+            committed: false,
+        };
+        for &id in touches {
+            // Record the value this touch replaces before the first mutation of the resource, so
+            // the rollback stays exact. A second touch of the same resource changes nothing it
+            // has not already recorded.
+            if !batch.touched.iter().any(|(seen, _)| *seen == id) {
+                let prior = batch.state.resources.get(&id).map(|entry| entry.last_use);
+                if let Some(prior) = prior {
+                    batch.touched.push((id, prior));
+                }
             }
-            None => warn!(
-                resource = id.0,
-                queue = ?queue,
-                value,
-                "touched an unknown resource"
-            ),
+            let _ = touch_locked(&mut batch.state, id, queue, value);
         }
+        for &(va, len) in claims {
+            batch.state.claims.push(Claim {
+                submission,
+                queue,
+                value,
+                va,
+                len,
+            });
+        }
+        batch
     }
 
     /// The resource's last use per queue, or `None` for an unknown resource.
@@ -204,6 +244,45 @@ impl Default for Ledger {
     }
 }
 
+/// A submission's declared ledger effects, applied at enqueue acceptance.
+///
+/// The batch holds the ledger's state lock from [`Ledger::stage`] until it is committed or
+/// dropped. A reader therefore sees the whole batch or none of it: an enqueue that never reaches
+/// the submit thread rolls the batch back under the same lock, and a reader racing that enqueue
+/// blocks until the outcome is known.
+pub(crate) struct StagedBatch<'a> {
+    state: MutexGuard<'a, State>,
+    /// Every touched resource with the value the batch replaced, once per resource.
+    touched: Vec<(ResourceId, Values)>,
+    /// Where the batch's first claim starts; dropping truncates back to it.
+    first_claim: usize,
+    committed: bool,
+}
+
+impl StagedBatch<'_> {
+    /// Publishes the batch. Dropping it without this restores everything it staged.
+    pub(crate) fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for StagedBatch<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        // The state lock has been held since staging, so no other writer or reader of the state
+        // can have intervened: the saved values and the claim count are exactly what this batch
+        // replaced, and truncating keeps every earlier accepted claim.
+        self.state.claims.truncate(self.first_claim);
+        for (id, last_use) in self.touched.drain(..) {
+            if let Some(entry) = self.state.resources.get_mut(&id) {
+                entry.last_use = last_use;
+            }
+        }
+    }
+}
+
 /// An object that may be retired: dropped only after every queue has passed its last use.
 ///
 /// Every `Send` type is retirable; retirement never touches the object except to drop it.
@@ -286,6 +365,28 @@ impl Default for Retirement {
 
 fn queue_index(queue: QueueKind) -> usize {
     queue as usize
+}
+
+/// Applies one touch under the state lock and returns the value it replaced, or `None` for an
+/// unknown resource, which is ignored with a warning.
+fn touch_locked(state: &mut State, id: ResourceId, queue: QueueKind, value: u64) -> Option<Values> {
+    match state.resources.get_mut(&id) {
+        Some(entry) => {
+            let prior = entry.last_use;
+            let last_use = &mut entry.last_use[queue_index(queue)];
+            *last_use = (*last_use).max(value);
+            Some(prior)
+        }
+        None => {
+            warn!(
+                resource = id.0,
+                queue = ?queue,
+                value,
+                "touched an unknown resource"
+            );
+            None
+        }
+    }
 }
 
 fn idle(last_use: &Values, completed: &Values) -> bool {

@@ -18,6 +18,13 @@ filter = 'package(emax-formats) & binary(warp_standard_swizzle)'
 test-group = "gpu"
 slow-timeout = { period = "60s", terminate-after = 2 }
 
+# The A2–G1 acceptance fixture opens a real device, a window and a copy, so it shares the serial GPU
+# group with the emax-gpu tests.
+[[profile.default.overrides]]
+filter = 'package(emax-hle) & binary(a2_g1_lifetime)'
+test-group = "gpu"
+slow-timeout = { period = "60s", terminate-after = 2 }
+
 [[profile.default.overrides]]
 filter = 'test(/test_title/)'
 test-group = "test_title"

@@ -34,12 +34,14 @@ fn error_stage(error: &GpuError) -> &'static str {
         GpuError::ShaderCompile(_) => "shader_compile",
         GpuError::Unsupported(_) | GpuError::WindowKindGated(_) => "unsupported",
         GpuError::BadRange { .. } | GpuError::WindowOverlap { .. } => "bad_range",
+        GpuError::UnknownWindow { .. } | GpuError::WindowRecordingMismatch => "window",
         GpuError::TooManyWindows | GpuError::CommitHeadroom { .. } => "limits",
         GpuError::OpenHeap(_) => "open_heap",
         GpuError::DeviceRemoved(_) => "device_removed",
         GpuError::SpineThread(_)
         | GpuError::Record(_)
         | GpuError::QueueMismatch { .. }
+        | GpuError::RecordingDeviceMismatch
         | GpuError::SubmissionTimedOut { .. }
         | GpuError::SubmissionAbandoned { .. } => "submission",
         GpuError::Busy => "busy",
@@ -78,7 +80,8 @@ pub fn failed_outcome(name: ProbeName, runtime: RuntimeKind, error: &GpuError) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Foundation::E_FAIL;
+    use crate::memory::WindowId;
+    use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
     use windows::core::HRESULT;
 
     fn error_with(code: i32) -> windows::core::Error {
@@ -156,6 +159,39 @@ mod tests {
                 ProbeStatus::Failed {
                     stage: "debug_layer".to_owned(),
                     hresult: E_FAIL.0
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn window_recording_errors_report_a_window_stage() {
+        for runtime in [RuntimeKind::Os, RuntimeKind::Agility] {
+            assert_eq!(
+                status(runtime, &GpuError::UnknownWindow { id: WindowId(3) }),
+                ProbeStatus::Failed {
+                    stage: "window".to_owned(),
+                    hresult: E_INVALIDARG.0,
+                }
+            );
+            assert_eq!(
+                status(runtime, &GpuError::WindowRecordingMismatch),
+                ProbeStatus::Failed {
+                    stage: "window".to_owned(),
+                    hresult: E_INVALIDARG.0,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_cross_device_recording_error_reports_a_submission_stage() {
+        for runtime in [RuntimeKind::Os, RuntimeKind::Agility] {
+            assert_eq!(
+                status(runtime, &GpuError::RecordingDeviceMismatch),
+                ProbeStatus::Failed {
+                    stage: "submission".to_owned(),
+                    hresult: E_INVALIDARG.0,
                 }
             );
         }

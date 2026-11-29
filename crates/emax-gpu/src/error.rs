@@ -4,7 +4,7 @@ use std::fmt;
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY};
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_NOT_FOUND;
 
-use crate::memory::WindowKind;
+use crate::memory::{WindowId, WindowKind};
 use crate::ownership::QueueKind;
 use crate::submit::SubmissionId;
 
@@ -39,6 +39,10 @@ pub enum GpuError {
     },
     /// No window slot is free.
     TooManyWindows,
+    /// The window id is not open in this table: it was never opened, or it has been closed.
+    UnknownWindow {
+        id: WindowId,
+    },
     /// Committing `need` bytes would leave less than the commit margin free.
     CommitHeadroom {
         need: u64,
@@ -56,6 +60,12 @@ pub enum GpuError {
         recorded: QueueKind,
         requested: QueueKind,
     },
+    /// A managed window recording was made on another device, or submitted through a spine other
+    /// than the one whose recorder admitted it.
+    WindowRecordingMismatch,
+    /// An ordinary recording was made by a recorder created on a different device than the
+    /// spine's.
+    RecordingDeviceMismatch,
     /// The caller's wait for this submission expired; its accepted work may still be running.
     SubmissionTimedOut {
         id: SubmissionId,
@@ -93,6 +103,7 @@ impl fmt::Display for GpuError {
                 write!(f, "a window overlaps the one at {va:#x}")
             }
             GpuError::TooManyWindows => f.write_str("too many windows open"),
+            GpuError::UnknownWindow { id } => write!(f, "window {} is not open", id.0),
             GpuError::CommitHeadroom { need, available } => write!(
                 f,
                 "not enough commit headroom: need {need} bytes, {available} available"
@@ -109,6 +120,12 @@ impl fmt::Display for GpuError {
                 "a command list recorded for the {recorded:?} queue cannot run on the \
                  {requested:?} queue"
             ),
+            GpuError::WindowRecordingMismatch => f.write_str(
+                "a managed window recording must be used with its originating device and spine",
+            ),
+            GpuError::RecordingDeviceMismatch => {
+                f.write_str("an ordinary recording was made on a different device")
+            }
             GpuError::SubmissionTimedOut { id } => {
                 write!(
                     f,
@@ -145,7 +162,10 @@ impl GpuError {
             GpuError::Unsupported(_) | GpuError::WindowKindGated(_) => E_NOTIMPL.0,
             GpuError::BadRange { .. }
             | GpuError::WindowOverlap { .. }
-            | GpuError::QueueMismatch { .. } => E_INVALIDARG.0,
+            | GpuError::UnknownWindow { .. }
+            | GpuError::QueueMismatch { .. }
+            | GpuError::WindowRecordingMismatch
+            | GpuError::RecordingDeviceMismatch => E_INVALIDARG.0,
             GpuError::CommitHeadroom { .. } => E_OUTOFMEMORY.0,
             GpuError::ShaderCompile(_)
             | GpuError::TooManyWindows
@@ -175,11 +195,14 @@ impl Error for GpuError {
             | GpuError::BadRange { .. }
             | GpuError::WindowOverlap { .. }
             | GpuError::TooManyWindows
+            | GpuError::UnknownWindow { .. }
             | GpuError::CommitHeadroom { .. }
             | GpuError::DeviceRemoved(_)
             | GpuError::SpineThread(_)
             | GpuError::Record(_)
             | GpuError::QueueMismatch { .. }
+            | GpuError::WindowRecordingMismatch
+            | GpuError::RecordingDeviceMismatch
             | GpuError::SubmissionTimedOut { .. }
             | GpuError::SubmissionAbandoned { .. }
             | GpuError::Busy => None,
@@ -214,6 +237,7 @@ mod tests {
             },
             GpuError::WindowOverlap { va: 0x1000 },
             GpuError::TooManyWindows,
+            GpuError::UnknownWindow { id: WindowId(3) },
             GpuError::CommitHeadroom {
                 need: 3 << 30,
                 available: 1 << 30,
@@ -225,6 +249,8 @@ mod tests {
                 recorded: QueueKind::Compute,
                 requested: QueueKind::Direct,
             },
+            GpuError::WindowRecordingMismatch,
+            GpuError::RecordingDeviceMismatch,
             GpuError::SubmissionTimedOut { id },
             GpuError::SubmissionAbandoned { id },
             GpuError::Busy,
@@ -338,7 +364,15 @@ mod tests {
         let abandoned = GpuError::SubmissionAbandoned { id }.to_string();
         assert!(abandoned.contains("Compute"), "{abandoned}");
         assert!(abandoned.contains('7'), "{abandoned}");
+        let unknown = GpuError::UnknownWindow { id: WindowId(3) }.to_string();
+        assert!(unknown.contains('3'), "{unknown}");
         assert!(!GpuError::TooManyWindows.to_string().is_empty());
+        assert!(!GpuError::WindowRecordingMismatch.to_string().is_empty());
+        assert!(
+            GpuError::RecordingDeviceMismatch
+                .to_string()
+                .contains("different device")
+        );
         assert!(!GpuError::Busy.to_string().is_empty());
     }
 
@@ -367,6 +401,10 @@ mod tests {
         );
         assert_eq!(GpuError::WindowOverlap { va: 0 }.hresult(), E_INVALIDARG.0);
         assert_eq!(
+            GpuError::UnknownWindow { id: WindowId(1) }.hresult(),
+            E_INVALIDARG.0
+        );
+        assert_eq!(
             GpuError::QueueMismatch {
                 recorded: QueueKind::Copy,
                 requested: QueueKind::Direct,
@@ -374,6 +412,8 @@ mod tests {
             .hresult(),
             E_INVALIDARG.0
         );
+        assert_eq!(GpuError::WindowRecordingMismatch.hresult(), E_INVALIDARG.0);
+        assert_eq!(GpuError::RecordingDeviceMismatch.hresult(), E_INVALIDARG.0);
         assert_eq!(
             GpuError::CommitHeadroom {
                 need: 1,

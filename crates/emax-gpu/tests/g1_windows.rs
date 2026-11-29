@@ -3,7 +3,8 @@
 #![allow(clippy::expect_used)]
 
 use std::mem::ManuallyDrop;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use emax_core::TitleVa;
@@ -38,6 +39,8 @@ const COPY_BYTES: usize = 1 << 20;
 const COPY_OFFSET: u64 = 64 << 10;
 const GRANULARITY: u64 = 64 << 10;
 const FENCE_WAIT_MS: u32 = 10_000;
+/// The deadline for one managed-lifetime wait.
+const WAIT: Duration = Duration::from_secs(30);
 
 fn device() -> GpuDevice {
     create_device(TestAdapter::from_env().expect("EMAX_TEST_ADAPTER must be valid"))
@@ -240,6 +243,97 @@ fn wait_for_values(spine: &Spine, ids: &[emax_gpu::submit::SubmissionId]) {
             "the submitted fence values must be reached"
         );
         std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// An upload buffer holding `bytes`. The caller keeps it alive until every GPU copy that names
+/// it has finished.
+fn upload_of(dev: &GpuDevice, bytes: &[u8]) -> ID3D12Resource {
+    let upload = committed(
+        dev,
+        D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+        bytes.len() as u64,
+    );
+    let mut mapped = std::ptr::null_mut();
+    // SAFETY: `mapped` is a valid out slot; subresource 0 of a buffer is its only one.
+    unsafe { upload.Map(0, None, Some(&mut mapped)) }.expect("an upload buffer must map");
+    // SAFETY: Map succeeded, so `mapped` points at `bytes.len()` writable bytes that stay mapped
+    // until the Unmap below; nothing else references them.
+    unsafe { std::slice::from_raw_parts_mut(mapped.cast::<u8>(), bytes.len()) }
+        .copy_from_slice(bytes);
+    // SAFETY: the buffer is mapped (above) and the slice is not used past this point.
+    unsafe { upload.Unmap(0, None) };
+    upload
+}
+
+/// Releases a fixture worker held behind a gate when it drops, so an assertion that fires while
+/// the worker is parked cannot make the recorder's shutdown wait forever.
+struct ReleaseOnDrop(mpsc::Sender<()>);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+/// Signals a fixture title fence from the copy queue when it drops or is released, so an
+/// assertion that fires while a submission is blocked cannot leave the spine draining a queue
+/// that never moves.
+struct SignalTitleOnDrop<'a> {
+    spine: &'a Spine,
+    fence: Option<TitleFence>,
+    value: u64,
+}
+
+impl<'a> SignalTitleOnDrop<'a> {
+    fn new(spine: &'a Spine, fence: TitleFence, value: u64) -> Self {
+        Self {
+            spine,
+            fence: Some(fence),
+            value,
+        }
+    }
+
+    fn release(&mut self) {
+        if let Some(fence) = self.fence.take() {
+            let _ = self
+                .spine
+                .submit(QueueKind::Copy, vec![Item::Signal(fence, self.value)]);
+        }
+    }
+}
+
+impl Drop for SignalTitleOnDrop<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Injects the removal path when it drops, so an assertion that fires while a frame waiter is
+/// blocked cannot leave that waiter joining a spine that never fails.
+struct InjectRemovalOnDrop<'a>(&'a Spine);
+
+impl Drop for InjectRemovalOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.inject_device_removed();
+    }
+}
+
+/// Waits for the spine's recorded fatal cause.
+fn wait_for_spine_failure(spine: &Spine) -> GpuError {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        match spine.wait_frames_ahead(0) {
+            Err(error) => return error,
+            Ok(()) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the spine failure must be observed"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
     }
 }
 
@@ -648,6 +742,7 @@ fn bad_ranges_are_refused_with_their_reason() {
         "a range overlapping an open window must be refused"
     );
     table.close(id, &spine);
+    wait_for_unpinned(&memory, whole);
 
     for _ in 0..MAX_WINDOWS {
         let va = memory
@@ -1206,6 +1301,11 @@ fn a_held_lease_keeps_the_range_pinned_past_close() {
         "the lease's share must be the range's only hold"
     );
 
+    assert!(
+        matches!(table.open(va, MIB), Err(GpuError::WindowOverlap { .. })),
+        "the closing range must stay reserved while the lease holds its pin"
+    );
+
     drop(buffer);
     wait_for_unpinned(&memory, va);
     assert_eq!(
@@ -1225,6 +1325,845 @@ fn a_held_lease_keeps_the_range_pinned_past_close() {
         memory.free_whole(va),
         "the last release must let the title free the allocation"
     );
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    assert!(errors.is_empty(), "validation errors: {errors:#?}");
+}
+
+/// A managed recording admitted before close submits afterwards, writes through the window and
+/// holds the pin until its private fence passes.
+#[test]
+fn managed_window_record_outlives_close() {
+    let dev = device();
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+    let memory = Arc::new(TestTitleMemory::new());
+    let va = memory
+        .alloc_whole(TEST_WINDOW_BYTES)
+        .expect("a whole allocation");
+    let table = WindowTable::new(&dev, memory.clone(), WindowPolicy::SHIPPING);
+    let spine = Spine::new(&dev, SpineConfig::default()).expect("the spine must start");
+    let gate = TitleFence::new(&dev).expect("the title fence must be created");
+    let upload = upload_of(&dev, &pattern());
+
+    let id = table
+        .open(va, TEST_WINDOW_BYTES)
+        .expect("a whole window must open");
+    let (started, started_rx) = mpsc::channel();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let release = ReleaseOnDrop(gate_tx);
+    let job_upload = upload.clone();
+    let recording = table
+        .record_window(
+            &spine,
+            id,
+            QueueKind::Direct,
+            Box::new(move |list, buffer| {
+                let _ = started.send(());
+                let _ = gate_rx.recv_timeout(WAIT);
+                // SAFETY: the list is recording, `buffer` is the window's live placed buffer,
+                // and `job_upload` is a live upload buffer the test keeps until the fence below.
+                unsafe {
+                    list.CopyBufferRegion(buffer, COPY_OFFSET, &job_upload, 0, COPY_BYTES as u64)
+                };
+                Ok(())
+            }),
+        )
+        .expect("the open window must admit a managed recording");
+    started_rx
+        .recv_timeout(WAIT)
+        .expect("the recording must reach its worker");
+    assert_eq!(
+        memory.events(),
+        vec![(Event::Pinned, va)],
+        "the open window pins its range"
+    );
+
+    table.close(id, &spine);
+    assert!(
+        table.buffer(id).is_none(),
+        "a closed window is gone from discovery"
+    );
+    assert_eq!(
+        table.translate(va, 4096),
+        None,
+        "a closed window translates no range"
+    );
+    match table.record_window(&spine, id, QueueKind::Direct, Box::new(|_, _| Ok(()))) {
+        Err(GpuError::UnknownWindow { id: unknown }) => assert_eq!(unknown, id),
+        Err(other) => panic!("a closed window must report UnknownWindow, got {other:?}"),
+        Ok(_) => panic!("a closed window must not admit a recording"),
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        memory.events(),
+        vec![(Event::Pinned, va)],
+        "an admitted recording must hold the window after close"
+    );
+
+    drop(release);
+    let ticket = spine
+        .submit(
+            QueueKind::Direct,
+            vec![Item::Wait(gate.clone(), 1), Item::Lists(vec![recording])],
+        )
+        .expect("the admitted recording must still submit");
+    let submitted = ticket.id();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        spine.completed()[QueueKind::Direct as usize],
+        0,
+        "the private fence must still be blocked on the title fence"
+    );
+    assert_eq!(
+        memory.events(),
+        vec![(Event::Pinned, va)],
+        "the window must stay pinned while its private fence is held"
+    );
+
+    let mut release_gate = SignalTitleOnDrop::new(&spine, gate, 1);
+    release_gate.release();
+    drop(release_gate);
+    wait_for_values(&spine, &[submitted]);
+    wait_for_unpinned(&memory, va);
+    assert_eq!(
+        memory.events(),
+        vec![(Event::Pinned, va), (Event::Unpinned, va)],
+        "retirement must release the one acquire the window made"
+    );
+    assert_eq!(
+        title_bytes(TitleVa::new(va.get() + COPY_OFFSET), COPY_BYTES),
+        pattern(),
+        "the admitted recording must perform its real write"
+    );
+
+    drop(spine);
+    drop(table);
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    assert!(errors.is_empty(), "validation errors: {errors:#?}");
+}
+
+/// An abandoned recording holds its window until its worker is done; a local failure and a
+/// rejected enqueue release it without consuming a private fence value.
+#[test]
+fn managed_window_releases_after_abandoned_recording() {
+    let dev = device();
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+    let memory = Arc::new(TestTitleMemory::new());
+    let table = WindowTable::new(&dev, memory.clone(), WindowPolicy::SHIPPING);
+    let spine = Spine::new(&dev, SpineConfig::default()).expect("the spine must start");
+
+    // An abandoned handle: the queued request keeps the window until its worker is done.
+    let va = memory.alloc_whole(MIB).expect("a whole allocation");
+    let id = table.open(va, MIB).expect("a whole window must open");
+    let (started, started_rx) = mpsc::channel();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let release = ReleaseOnDrop(gate_tx);
+    let abandoned = table
+        .record_window(
+            &spine,
+            id,
+            QueueKind::Copy,
+            Box::new(move |_list, _buffer| {
+                let _ = started.send(());
+                let _ = gate_rx.recv_timeout(WAIT);
+                Ok(())
+            }),
+        )
+        .expect("the open window must admit a recording");
+    started_rx
+        .recv_timeout(WAIT)
+        .expect("the recording must reach its worker");
+    drop(abandoned);
+    table.close(id, &spine);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        memory.events(),
+        vec![(Event::Pinned, va)],
+        "an abandoned recording must hold its window until its worker is done"
+    );
+    drop(release);
+    wait_for_unpinned(&memory, va);
+    assert_eq!(
+        memory.events(),
+        vec![(Event::Pinned, va), (Event::Unpinned, va)],
+        "the abandoned recording must release the window once its worker is done"
+    );
+
+    // A local recording failure surfaces as the ticket's recording error, and its window
+    // releases only after the failed worker is done.
+    let va2 = memory.alloc_whole(MIB).expect("a whole allocation");
+    let id2 = table.open(va2, MIB).expect("a whole window must open");
+    let failing = table
+        .record_window(
+            &spine,
+            id2,
+            QueueKind::Direct,
+            Box::new(|_list, _buffer| {
+                Err(GpuError::Record("intentional managed failure".to_owned()))
+            }),
+        )
+        .expect("the open window must admit a recording");
+    let failed = spine
+        .submit(QueueKind::Direct, vec![Item::Lists(vec![failing])])
+        .expect("the failing recording must still be accepted");
+    match failed.wait(WAIT) {
+        Err(GpuError::Record(message)) => assert!(
+            message.contains("intentional managed failure"),
+            "the local failure must carry its own message: {message}"
+        ),
+        other => panic!("a local managed recording failure must surface, got {other:?}"),
+    }
+    table.close(id2, &spine);
+    wait_for_unpinned(&memory, va2);
+    assert_eq!(
+        memory
+            .events()
+            .into_iter()
+            .filter(|(_, at)| *at == va2)
+            .collect::<Vec<_>>(),
+        vec![(Event::Pinned, va2), (Event::Unpinned, va2)],
+        "a locally failed recording must release its window after the worker is done"
+    );
+
+    // A rejected enqueue releases the window and consumes no private fence value.
+    let va3 = memory.alloc_whole(MIB).expect("a whole allocation");
+    let id3 = table.open(va3, MIB).expect("a whole window must open");
+    let wrong = table
+        .record_window(
+            &spine,
+            id3,
+            QueueKind::Direct,
+            Box::new(|_list, _buffer| Ok(())),
+        )
+        .expect("the open window must admit a recording");
+    match spine.submit(QueueKind::Compute, vec![Item::Lists(vec![wrong])]) {
+        Err(GpuError::QueueMismatch {
+            recorded,
+            requested,
+        }) => {
+            assert_eq!(recorded, QueueKind::Direct);
+            assert_eq!(requested, QueueKind::Compute);
+        }
+        Err(other) => panic!("a managed recording on the wrong queue must be refused: {other:?}"),
+        Ok(_) => panic!("a managed recording on the wrong queue must not be accepted"),
+    }
+    let next = spine
+        .submit(QueueKind::Compute, vec![Item::OnComplete(Box::new(|| {}))])
+        .expect("the next valid submission must be accepted");
+    assert_eq!(
+        next.id().value,
+        1,
+        "a rejected enqueue must not consume a private fence value"
+    );
+    next.wait(WAIT)
+        .expect("the next valid submission must complete");
+    table.close(id3, &spine);
+    wait_for_unpinned(&memory, va3);
+
+    drop(spine);
+    drop(table);
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    assert!(errors.is_empty(), "validation errors: {errors:#?}");
+}
+
+/// What a recording job saw of its window as the job was dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct JobCleanup {
+    pinned: usize,
+    heaps_released: usize,
+}
+
+/// A recording job that must never run: dropping it is the job cleanup, so it records whether
+/// the window's heap and pin were still held at that moment.
+struct JobCleanupProbe {
+    memory: Arc<TestTitleMemory>,
+    releases: Arc<ReleaseLog>,
+    va: TitleVa,
+    observed: Arc<Mutex<Option<JobCleanup>>>,
+}
+
+impl Drop for JobCleanupProbe {
+    fn drop(&mut self) {
+        let cleanup = JobCleanup {
+            pinned: self.memory.pinned_len(),
+            heaps_released: self
+                .releases
+                .count(self.va, GpuObject::Heap, ObjectChange::Released),
+        };
+        let mut observed = match self.observed.lock() {
+            Ok(observed) => observed,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *observed = Some(cleanup);
+    }
+}
+
+/// A recording admitted before its window leaves the table but never delivered to a worker keeps
+/// the window through the request's cleanup: the job's own reference holds the buffer's heap and
+/// the pin until the job is dropped, even though the request's retirement hold drops first.
+#[test]
+fn managed_window_job_keeps_the_window_through_request_cleanup() {
+    let dev = device();
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+    let memory = Arc::new(TestTitleMemory::new());
+    let releases = Arc::new(ReleaseLog::default());
+    let ordered: Arc<dyn TitleMemory> = Arc::new(OrderingMemory {
+        inner: Arc::clone(&memory),
+        releases: Arc::clone(&releases),
+    });
+    let va = memory.alloc_whole(MIB).expect("a whole allocation");
+    let table = WindowTable::new(&dev, ordered, WindowPolicy::SHIPPING);
+    let observer: Arc<dyn ReleaseObserver> = Arc::clone(&releases) as Arc<dyn ReleaseObserver>;
+    table.observe_releases_for_test(observer);
+    let spine = Spine::new(&dev, SpineConfig::default()).expect("the spine must start");
+    let id = table.open(va, MIB).expect("a whole window must open");
+
+    // The recorder accepts no further work, so the admitted request below is dropped by the
+    // enqueue exactly as a request that never reaches a worker is.
+    spine.recorder().disconnect_jobs_for_test();
+
+    let observed = Arc::new(Mutex::new(None));
+    let job_memory = Arc::clone(&memory);
+    let job_releases = Arc::clone(&releases);
+    let job_observed = Arc::clone(&observed);
+    let _undelivered = std::thread::scope(|scope| {
+        let table = &table;
+        let spine = &spine;
+        let (admitted, admitted_rx) = mpsc::channel();
+        let (resume, resume_rx) = mpsc::channel::<()>();
+        // Dropping this guard releases the pause if an assertion below fails, so the scope's join
+        // cannot wait out the pause's timeout.
+        let resume = ReleaseOnDrop(resume);
+        table.pause_next_admission_for_test(Box::new(move || {
+            let _ = admitted.send(());
+            let _ = resume_rx.recv_timeout(WAIT);
+        }));
+        let recording = scope.spawn(move || {
+            let probe = JobCleanupProbe {
+                memory: job_memory,
+                releases: job_releases,
+                va,
+                observed: job_observed,
+            };
+            table
+                .record_window(
+                    spine,
+                    id,
+                    QueueKind::Direct,
+                    Box::new(move |_list, _buffer| {
+                        // The recorder is disconnected, so this job never runs; moving the probe
+                        // into it leaves the request's drop as the probe's only cleanup.
+                        drop(probe);
+                        Ok(())
+                    }),
+                )
+                .expect("the open window must admit a recording")
+        });
+        admitted_rx
+            .recv_timeout(WAIT)
+            .expect("the admission must pause before its request is queued");
+        // `close_without_spine_for_test` is the synchronous close its precondition allows: no
+        // queue work can reach this window because the recorder is disconnected and this request
+        // is still paused before its enqueue.
+        table.close_without_spine_for_test(id);
+        assert_eq!(
+            memory.pinned_len(),
+            1,
+            "the in-progress admission must hold the window after the table releases it"
+        );
+        assert_eq!(
+            releases.count(va, GpuObject::Heap, ObjectChange::Released),
+            0,
+            "the in-progress admission must hold the window's heap"
+        );
+        drop(resume);
+        recording
+            .join()
+            .expect("the recording thread must not panic")
+    });
+
+    let cleanup = observed
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+        .expect("the never-run job must have been dropped");
+    assert_eq!(
+        cleanup,
+        JobCleanup {
+            pinned: 1,
+            heaps_released: 0,
+        },
+        "the window must stay alive until its job is dropped"
+    );
+    assert_eq!(
+        memory.events(),
+        vec![(Event::Pinned, va), (Event::Unpinned, va)],
+        "the window must release once its job cleanup is done"
+    );
+    assert_eq!(
+        releases.count(va, GpuObject::Heap, ObjectChange::Created),
+        1,
+        "the window must have opened one heap"
+    );
+    // `Window::drop` releases the buffer before the heap and the job captured no clone, so this
+    // is the buffer→heap half of the teardown order; `OrderingMemory` checks the heap→pin half.
+    assert_eq!(
+        releases.count(va, GpuObject::Heap, ObjectChange::Released),
+        1,
+        "the heap must be released after the job and before the range"
+    );
+    assert_eq!(
+        releases.violations(),
+        Vec::<String>::new(),
+        "every GPU object must be released before its range"
+    );
+
+    drop(spine);
+    drop(table);
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    assert!(errors.is_empty(), "validation errors: {errors:#?}");
+}
+
+/// A recording may only submit to the spine whose recorder admitted it, and a window may only
+/// admit recordings made on its own device.
+#[test]
+fn managed_window_rejects_foreign_spine() {
+    let dev = device();
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+    let memory = Arc::new(TestTitleMemory::new());
+    let va = memory.alloc_whole(MIB).expect("a whole allocation");
+    let table = WindowTable::new(&dev, memory.clone(), WindowPolicy::SHIPPING);
+    let first = Spine::new(&dev, SpineConfig::default()).expect("the first spine must start");
+    let second = Spine::new(&dev, SpineConfig::default()).expect("the second spine must start");
+    let id = table.open(va, MIB).expect("a whole window must open");
+
+    let foreign = table
+        .record_window(
+            &first,
+            id,
+            QueueKind::Direct,
+            Box::new(|_list, _buffer| Ok(())),
+        )
+        .expect("the open window must admit a recording");
+    match second.submit(QueueKind::Direct, vec![Item::Lists(vec![foreign])]) {
+        Err(GpuError::WindowRecordingMismatch) => {}
+        Err(other) => panic!("a foreign spine must refuse the recording, got {other:?}"),
+        Ok(_) => panic!("a foreign spine must not accept another spine's recording"),
+    }
+    assert_eq!(
+        second.completed()[QueueKind::Direct as usize],
+        0,
+        "a foreign recording must never reach the queue"
+    );
+    let accepted = second
+        .submit(QueueKind::Direct, vec![Item::OnComplete(Box::new(|| {}))])
+        .expect("the second spine must still accept its own submissions");
+    assert_eq!(
+        accepted.id().value,
+        1,
+        "a foreign recording must not consume a private fence value"
+    );
+    accepted
+        .wait(WAIT)
+        .expect("the second spine's own submission must complete");
+
+    // A list that is both wrong-kind and foreign reports its queue mismatch.
+    let both = table
+        .record_window(
+            &first,
+            id,
+            QueueKind::Compute,
+            Box::new(|_list, _buffer| Ok(())),
+        )
+        .expect("the open window must admit a recording");
+    match second.submit(QueueKind::Direct, vec![Item::Lists(vec![both])]) {
+        Err(GpuError::QueueMismatch {
+            recorded,
+            requested,
+        }) => {
+            assert_eq!(recorded, QueueKind::Compute);
+            assert_eq!(requested, QueueKind::Direct);
+        }
+        Err(other) => panic!("a wrong-kind foreign list must report QueueMismatch, got {other:?}"),
+        Ok(_) => panic!("a wrong-kind foreign list must not be accepted"),
+    }
+
+    // A distinct device object refuses the recording before its job or worker runs. The D3D12
+    // runtime hands back the same device object for every creation on one adapter, so the probe
+    // needs another adapter: WARP is always present, and hardware is probed for a WARP device. A
+    // machine with only one adapter cannot exercise this branch.
+    let candidates = [
+        create_device(TestAdapter::Warp),
+        create_device(TestAdapter::Hardware),
+    ];
+    if let Some(other_device) = candidates
+        .into_iter()
+        .flatten()
+        .find(|candidate| candidate.device.as_raw() != dev.device.as_raw())
+    {
+        let other_spine = Spine::new(&other_device, SpineConfig::default())
+            .expect("the second device's spine must start");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        match table.record_window(
+            &other_spine,
+            id,
+            QueueKind::Direct,
+            Box::new(move |_list, _buffer| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+        ) {
+            Err(GpuError::WindowRecordingMismatch) => {}
+            Err(other) => panic!("a foreign device must refuse the recording, got {other:?}"),
+            Ok(_) => panic!("a window on another device must not admit a recording"),
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "a device mismatch must be refused before its job runs"
+        );
+    }
+
+    table.close(id, &first);
+    wait_for_unpinned(&memory, va);
+
+    drop(first);
+    drop(second);
+    drop(table);
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    assert!(errors.is_empty(), "validation errors: {errors:#?}");
+}
+
+/// A fatal spine retains a window whose accepted work may still run, even after the spine and
+/// table are dropped. The deliberate leak is process-local: the retained window keeps the
+/// provider alive, so its debug-build drop check never observes the pin.
+#[test]
+fn managed_window_retains_pin_on_fatal() {
+    let dev = device();
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+    let memory = Arc::new(TestTitleMemory::new());
+    let va = memory.alloc_whole(MIB).expect("a whole allocation");
+    let table = WindowTable::new(&dev, memory.clone(), WindowPolicy::SHIPPING);
+    let spine = Spine::new(&dev, SpineConfig::default()).expect("the spine must start");
+    let gate = TitleFence::new(&dev).expect("the title fence must be created");
+    let id = table.open(va, MIB).expect("a whole window must open");
+    let recording = table
+        .record_window(
+            &spine,
+            id,
+            QueueKind::Direct,
+            Box::new(|_list, _buffer| Ok(())),
+        )
+        .expect("the open window must admit a recording");
+    spine
+        .submit(
+            QueueKind::Direct,
+            vec![Item::Wait(gate.clone(), 1), Item::Lists(vec![recording])],
+        )
+        .expect("the pending window work must be accepted");
+    spine.end_frame();
+
+    std::thread::scope(|scope| {
+        let _removal = InjectRemovalOnDrop(&spine);
+        let waiter = scope.spawn(|| spine.wait_frames_ahead(0));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !waiter.is_finished(),
+            "the accepted window work must be pending on its title fence"
+        );
+        spine.inject_device_removed();
+        match waiter.join().expect("the frame waiter must not panic") {
+            Err(GpuError::DeviceRemoved(_)) => {}
+            other => panic!("the removal must fail the frame waiter, got {other:?}"),
+        }
+    });
+
+    table.close(id, &spine);
+    drop(spine);
+    drop(table);
+    assert_eq!(
+        memory.events(),
+        vec![(Event::Pinned, va)],
+        "a fatal spine must retain a window whose GPU work may still run"
+    );
+    assert_eq!(memory.pinned_len(), 1, "the retained window keeps its pin");
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    assert!(errors.is_empty(), "validation errors: {errors:#?}");
+    std::mem::forget(memory);
+}
+
+/// A locally failed list leaves the valid list and the title signal intact, keeps the valid
+/// window through its private fence, and an unwind after dispatch retains ownership that had
+/// already entered retirement. The deliberate leak is process-local.
+#[test]
+fn managed_window_retains_pin_on_mixed_failure() {
+    let dev = device();
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+    let memory = Arc::new(TestTitleMemory::new());
+    let table = WindowTable::new(&dev, memory.clone(), WindowPolicy::SHIPPING);
+    // One record worker makes the pool traffic deterministic, so the unwound submission's pair
+    // can be told apart from the pairs earlier recordings returned.
+    let spine = Spine::new(&dev, SpineConfig { record_workers: 1 }).expect("the spine must start");
+    let gate = TitleFence::new(&dev).expect("the title fence must be created");
+    let title = TitleFence::new(&dev).expect("the title signal fence must be created");
+    let upload = upload_of(&dev, &pattern());
+
+    let va = memory.alloc_whole(MIB).expect("a whole allocation");
+    let id = table.open(va, MIB).expect("a whole window must open");
+    let failed = table
+        .record_window(
+            &spine,
+            id,
+            QueueKind::Direct,
+            Box::new(|_list, _buffer| {
+                Err(GpuError::Record("intentional mixed failure".to_owned()))
+            }),
+        )
+        .expect("the open window must admit a failing recording");
+    let job_upload = upload.clone();
+    let valid = table
+        .record_window(
+            &spine,
+            id,
+            QueueKind::Direct,
+            Box::new(move |list, buffer| {
+                // SAFETY: the list is recording, `buffer` is the window's live placed buffer,
+                // and `job_upload` is a live upload buffer the test keeps until the fence below.
+                unsafe { list.CopyBufferRegion(buffer, 0, &job_upload, 0, COPY_BYTES as u64) };
+                Ok(())
+            }),
+        )
+        .expect("the open window must admit a valid recording");
+    let ticket = spine
+        .submit(
+            QueueKind::Direct,
+            vec![
+                Item::Wait(gate.clone(), 1),
+                Item::Lists(vec![failed]),
+                Item::Lists(vec![valid]),
+                Item::Signal(title.clone(), 1),
+            ],
+        )
+        .expect("the mixed submission must be accepted");
+    let submitted = ticket.id();
+    let mut release_gate = SignalTitleOnDrop::new(&spine, gate, 1);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        spine.completed()[QueueKind::Direct as usize],
+        0,
+        "the mixed submission must still be blocked on its title fence"
+    );
+    table.close(id, &spine);
+    assert_eq!(
+        memory.events(),
+        vec![(Event::Pinned, va)],
+        "the valid list must keep its window through the private fence"
+    );
+
+    release_gate.release();
+    drop(release_gate);
+    match ticket.wait(WAIT) {
+        Err(GpuError::Record(message)) => assert!(
+            message.contains("intentional mixed failure"),
+            "the mixed submission must report its recording failure: {message}"
+        ),
+        other => panic!("a mixed submission must report its recording failure, got {other:?}"),
+    }
+    wait_for_values(&spine, &[submitted]);
+    wait_for_unpinned(&memory, va);
+    assert_eq!(
+        title.completed(),
+        1,
+        "the title signal after the valid list must still run"
+    );
+    assert_eq!(
+        title_bytes(va, COPY_BYTES),
+        pattern(),
+        "the valid list must still perform its copy"
+    );
+    assert_eq!(
+        memory.events(),
+        vec![(Event::Pinned, va), (Event::Unpinned, va)],
+        "the valid list's window must release once its private fence passes"
+    );
+
+    // An unwind after the lists are dispatched must find the window already in retirement: the
+    // window is closed first, so the allocator's keepalive is the only reference left.
+    let va2 = memory.alloc_whole(MIB).expect("a whole allocation");
+    let id2 = table.open(va2, MIB).expect("a whole window must open");
+    // The job parks after its allocator has left the pool, so `baseline` is the settled count
+    // with the unwinding recording's pair already out. That pair must never come back.
+    let (started, started_rx) = mpsc::channel();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let release = ReleaseOnDrop(gate_tx);
+    let unwound = table
+        .record_window(
+            &spine,
+            id2,
+            QueueKind::Direct,
+            Box::new(move |_list, _buffer| {
+                let _ = started.send(());
+                let _ = gate_rx.recv_timeout(WAIT);
+                Ok(())
+            }),
+        )
+        .expect("the open window must admit a recording");
+    started_rx
+        .recv_timeout(WAIT)
+        .expect("the unwinding recording must reach its worker");
+    let baseline = spine.recorder().free_pairs(QueueKind::Direct);
+    drop(release);
+    table.close(id2, &spine);
+    spine.inject_panic_after_dispatch();
+    let _ = spine
+        .submit(QueueKind::Direct, vec![Item::Lists(vec![unwound])])
+        .expect("the submission must be accepted before the seam fires");
+    match wait_for_spine_failure(&spine) {
+        GpuError::SpineThread(name) => assert_eq!(name, "emax-gpu-submit"),
+        other => panic!("the injected unwind must fail the spine, got {other:?}"),
+    }
+    assert_eq!(
+        spine.recorder().free_pairs(QueueKind::Direct),
+        baseline,
+        "an unwinding submission must not return its retired allocator"
+    );
+    drop(spine);
+    drop(table);
+    assert_eq!(
+        memory
+            .events()
+            .into_iter()
+            .filter(|(_, at)| *at == va2)
+            .collect::<Vec<_>>(),
+        vec![(Event::Pinned, va2)],
+        "an unwind after dispatch must retain the window it had already retired"
+    );
+    assert_eq!(memory.pinned_len(), 1, "the unwound window keeps its pin");
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    assert!(errors.is_empty(), "validation errors: {errors:#?}");
+    std::mem::forget(memory);
+}
+
+/// A closing window counts against the window cap and keeps its range reserved until its last
+/// reference releases it.
+#[test]
+fn managed_window_counts_closing_entries_until_release() {
+    let dev = device();
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+    let memory = Arc::new(TestTitleMemory::new());
+    let table = WindowTable::new(&dev, memory.clone(), WindowPolicy::SHIPPING);
+    let spine = Spine::new(&dev, SpineConfig::default()).expect("the spine must start");
+
+    let mut ids = Vec::with_capacity(MAX_WINDOWS);
+    let mut vas = Vec::with_capacity(MAX_WINDOWS);
+    for _ in 0..MAX_WINDOWS {
+        let va = memory
+            .alloc_whole(GRANULARITY)
+            .expect("a whole 64 KiB allocation");
+        ids.push(
+            table
+                .open(va, GRANULARITY)
+                .expect("a whole 64 KiB window must open"),
+        );
+        vas.push(va);
+    }
+
+    // A managed recording keeps its window's last reference alive past close, so the closing
+    // tombstone must count towards the cap and keep the range reserved.
+    let (started, started_rx) = mpsc::channel();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let release = ReleaseOnDrop(gate_tx);
+    let held = table
+        .record_window(
+            &spine,
+            ids[0],
+            QueueKind::Copy,
+            Box::new(move |_list, _buffer| {
+                let _ = started.send(());
+                let _ = gate_rx.recv_timeout(WAIT);
+                Ok(())
+            }),
+        )
+        .expect("the open window must admit a recording");
+    started_rx
+        .recv_timeout(WAIT)
+        .expect("the recording must reach its worker");
+    table.close(ids[0], &spine);
+    drop(release);
+    assert!(
+        table.buffer(ids[0]).is_none(),
+        "a closed window is gone from discovery"
+    );
+
+    let extra = memory
+        .alloc_whole(GRANULARITY)
+        .expect("a whole 64 KiB allocation");
+    assert!(
+        matches!(
+            table.open(extra, GRANULARITY),
+            Err(GpuError::TooManyWindows)
+        ),
+        "a closing window must count against the window cap"
+    );
+    assert!(
+        matches!(
+            table.open(vas[0], GRANULARITY),
+            Err(GpuError::WindowOverlap { va: overlap }) if overlap == vas[0].get()
+        ),
+        "a closing range must stay reserved until its last reference releases it"
+    );
+
+    drop(held);
+    wait_for_unpinned(&memory, vas[0]);
+    let deadline = Instant::now() + WAIT;
+    let reopened = loop {
+        match table.open(vas[0], GRANULARITY) {
+            Ok(id) => break id,
+            Err(GpuError::WindowOverlap { .. }) => {
+                assert!(Instant::now() < deadline, "a released range must reopen");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(err) => panic!("a released range must reopen: {err:?}"),
+        }
+    };
+
+    assert!(
+        table.buffer(reopened).is_some(),
+        "the reopened window must be open before the close"
+    );
+    table.close_all(&spine);
+    for va in &vas {
+        wait_for_unpinned(&memory, *va);
+    }
+    wait_for_unpins(&memory, vas[0], 2);
+    assert!(
+        table.translate(vas[0], 4096).is_none(),
+        "the reopened window must be closed with the rest"
+    );
+
+    drop(spine);
+    drop(table);
     let errors = dev
         .validation_errors()
         .expect("the info queue must be available");

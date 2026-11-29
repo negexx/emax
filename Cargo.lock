@@ -82,6 +82,8 @@ dependencies = [
 name = "emax-hle"
 version = "0.0.0"
 dependencies = [
+ "emax-core",
+ "emax-gpu",
  "windows",
 ]
 

@@ -59,9 +59,11 @@ pub enum Item {
     Signal(TitleFence, u64),
     /// Wait on the GPU until the title's fence reaches this value.
     Wait(TitleFence, u64),
-    /// Record that the submission uses this resource at its value.
+    /// Record that the submission uses this resource at its value. Published when the enqueue is
+    /// accepted, under the ledger lock, before the submit thread can see the submission.
     Touch(ResourceId),
-    /// Declare that the submission may write `[va, va + len)`.
+    /// Declare that the submission may write `[va, va + len)`, published under the same
+    /// acceptance rule as [`Item::Touch`].
     Claim { va: u64, len: u64 },
     /// Run this on the completion thread once the queue has passed the submission's value.
     OnComplete(Box<dyn FnOnce() + Send>),
@@ -98,15 +100,33 @@ enum Step {
     Execute(Vec<ID3D12CommandList>),
     Signal(TitleFence, u64),
     Wait(TitleFence, u64),
-    Touch(ResourceId),
-    Claim { va: u64, len: u64 },
     OnComplete(Box<dyn FnOnce() + Send>),
 }
+
+/// One armed gate for [`Spine::hold_staged_enqueue`]: the enqueue that stages a declaration batch
+/// signals `staged` and then waits up to [`STAGED_HOLD_TIMEOUT`] for `release`.
+#[cfg(feature = "test-memory")]
+struct EnqueueHold {
+    staged: Sender<()>,
+    release: Receiver<()>,
+}
+
+/// How long a test-gated enqueue waits for its release before sending anyway. The hold is only a
+/// test seam; a leaked release sender must delay an enqueue, never hang it.
+#[cfg(feature = "test-memory")]
+const STAGED_HOLD_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The flags both threads share.
 pub(super) struct Shared {
     stopping: AtomicBool,
     injected_removal: AtomicBool,
+    /// Whether the next dispatched list unwinds the submit thread; a `test-memory` seam.
+    #[cfg(feature = "test-memory")]
+    panic_after_dispatch: AtomicBool,
+    /// Whether the next enqueue that stages a declaration batch unwinds before its send; a
+    /// `test-memory` seam.
+    #[cfg(feature = "test-memory")]
+    panic_after_stage: AtomicBool,
     watchdog_events: AtomicU64,
     /// How long the completion thread waits per wait, in milliseconds: [`SLICE_MS`] except in
     /// the wake-up tests ([`Spine::with_completion_slice`]).
@@ -118,6 +138,10 @@ impl Shared {
         Self {
             stopping: AtomicBool::new(false),
             injected_removal: AtomicBool::new(false),
+            #[cfg(feature = "test-memory")]
+            panic_after_dispatch: AtomicBool::new(false),
+            #[cfg(feature = "test-memory")]
+            panic_after_stage: AtomicBool::new(false),
             watchdog_events: AtomicU64::new(0),
             slice_ms,
         }
@@ -142,6 +166,19 @@ impl Shared {
     fn watchdog_events(&self) -> u64 {
         self.watchdog_events.load(Ordering::SeqCst)
     }
+
+    /// Whether a test has asked the submit thread to unwind after its next dispatched list. A
+    /// shipping build has no seam and never unwinds here.
+    fn panic_after_dispatch(&self) -> bool {
+        #[cfg(feature = "test-memory")]
+        {
+            self.panic_after_dispatch.load(Ordering::SeqCst)
+        }
+        #[cfg(not(feature = "test-memory"))]
+        {
+            false
+        }
+    }
 }
 
 /// The title's handle on the submission spine. Dropping it drains the queues, collects the
@@ -160,6 +197,14 @@ pub struct Spine {
     shared: Arc<Shared>,
     next_value: Arc<[AtomicU64; QUEUES]>,
     jobs: Mutex<Option<Sender<Submission>>>,
+    /// Test hook: the real job sender while [`Spine::disconnect_jobs`] has the live slot holding
+    /// one whose receiver is gone, so [`Spine::restore_jobs`] can put it back.
+    #[cfg(feature = "test-memory")]
+    detached_jobs: Mutex<Option<Sender<Submission>>>,
+    /// Test hook: one armed [`Spine::hold_staged_enqueue`] gate, taken by the next enqueue that
+    /// stages a declaration batch.
+    #[cfg(feature = "test-memory")]
+    staged_hold: Mutex<Option<EnqueueHold>>,
     submit_thread: Option<JoinHandle<()>>,
     complete_thread: Option<JoinHandle<()>>,
 }
@@ -208,14 +253,11 @@ impl Spine {
             let shared = Arc::clone(&shared);
             let progress = Arc::clone(&progress);
             let queues = Arc::clone(&queues);
-            let ledger = Arc::clone(&ledger);
             let retirement = Arc::clone(&retirement);
             match thread::Builder::new()
                 .name(SUBMIT_THREAD.to_owned())
                 .spawn(move || {
-                    run_submit(
-                        job_rx, shared, progress, queues, ledger, retirement, notice_tx,
-                    );
+                    run_submit(job_rx, shared, progress, queues, retirement, notice_tx);
                 }) {
                 Ok(thread) => thread,
                 Err(_) => return Err(GpuError::SpineThread(SUBMIT_THREAD)),
@@ -256,6 +298,10 @@ impl Spine {
             shared,
             next_value,
             jobs: Mutex::new(Some(jobs)),
+            #[cfg(feature = "test-memory")]
+            detached_jobs: Mutex::new(None),
+            #[cfg(feature = "test-memory")]
+            staged_hold: Mutex::new(None),
             submit_thread: Some(submit_thread),
             complete_thread: Some(complete_thread),
         })
@@ -272,14 +318,28 @@ impl Spine {
         &self.device
     }
 
-    /// The ledger the submit thread fills as submissions run.
+    /// The ledger of every GPU-visible resource. Accepted submissions publish their `Touch` and
+    /// `Claim` items here before they reach the submit thread.
     pub fn ledger(&self) -> &Ledger {
         &self.ledger
     }
 
     /// Assigns the submission's fence value and enqueues it. The value is fixed here, in call
     /// order per queue, so the queue runs submissions in the order the title called. This never
-    /// waits for a recording, the driver or the GPU.
+    /// waits for a recording, the driver or the GPU. A preflight rejection, a staging unwind or a
+    /// failed send consumes no value: the next accepted submission on the queue gets the next
+    /// consecutive one.
+    ///
+    /// The value is published as part of accepting the enqueue, so a last-submitted snapshot
+    /// taken after this call returns includes it; an unsynchronized concurrent reader may still
+    /// observe the previous value until the acceptance publishes the new one.
+    ///
+    /// The submission's [`Item::Touch`] and [`Item::Claim`] effects are published to the ledger
+    /// as part of accepting the enqueue, before the submit thread can see the submission: a
+    /// worker blocked in an earlier recording never hides accepted writes or last use. The
+    /// ledger's state lock is held from staging through the send, so a reader sees the whole
+    /// batch or none of it, and a batch whose send fails is rolled back before the lock is
+    /// released. A submission with neither item takes no ledger lock at all.
     ///
     /// The returned [`SubmissionTicket`] resolves once the queue's private fence reaches the
     /// assigned value. Dropping it is ordinary lifecycle and changes nothing else.
@@ -287,8 +347,8 @@ impl Spine {
         if let Some(error) = self.progress.error() {
             return Err(error);
         }
-        // Validation, the value assignment and the enqueue are one ordered step under the jobs
-        // lock. Taking a value without reaching the channel in the same order would let the
+        // Validation, the value computation and the enqueue are one ordered step under the jobs
+        // lock. Publishing a value without reaching the channel in the same order would let the
         // queue signal 6 before 5, and retirement would then free what 5 still uses. The send
         // is non-blocking (unbounded channel), and validation only reads record-time kinds, so
         // the lock is never held across a recording.
@@ -312,25 +372,84 @@ impl Spine {
                 }
             }
         }
+        // A managed window recording may only run on the spine whose recorder made it; an
+        // ordinary recording may run on any spine whose recorder was created on the same device.
+        // Checked after every queue kind, so a list that is both wrong-kind and foreign reports
+        // its queue mismatch.
+        for item in &items {
+            if let Item::Lists(recordings) = item {
+                for recording in recordings {
+                    recording.admission(&self.recorder)?;
+                }
+            }
+        }
+        let mut touches: Vec<ResourceId> = Vec::new();
+        let mut claims: Vec<(u64, u64)> = Vec::new();
+        for item in &items {
+            match item {
+                Item::Touch(id) => touches.push(*id),
+                Item::Claim { va, len } => claims.push((*va, *len)),
+                Item::Lists(_) | Item::Signal(..) | Item::Wait(..) | Item::OnComplete(_) => {}
+            }
+        }
         let (outcome, published) = completion::channel();
+        // The value is computed here, under the jobs lock, but published only once the channel
+        // accepts the submission: a staging unwind or a failed send must leave the queue's last
+        // value unchanged, so the next accepted submission still gets the next consecutive one.
         let id = SubmissionId {
             queue,
-            value: self.next_value[queue as usize].fetch_add(1, Ordering::SeqCst) + 1,
+            value: self.next_value[queue as usize]
+                .load(Ordering::SeqCst)
+                .wrapping_add(1),
         };
-        sender
-            .send(Submission {
-                queue,
-                value: id.value,
-                items,
-                outcome,
-            })
-            .map_err(|_| GpuError::SpineThread(SUBMIT_THREAD))?;
-        Ok(SubmissionTicket::new(
-            id,
-            published,
-            Arc::clone(&self.progress),
-            Arc::clone(&self.shared),
-        ))
+        // Staged under the ledger lock, which is held through the send below. A submission with
+        // no declarations skips this entirely: the ordinary workload never touches the ledger.
+        let mut staged = if touches.is_empty() && claims.is_empty() {
+            None
+        } else {
+            Some(
+                self.ledger
+                    .stage(id.value, queue, id.value, &touches, &claims),
+            )
+        };
+        #[cfg(feature = "test-memory")]
+        if staged.is_some() {
+            self.wait_at_staged_hold();
+            self.panic_after_stage();
+        }
+        let sent = sender.send(Submission {
+            queue,
+            value: id.value,
+            items,
+            outcome,
+        });
+        match sent {
+            Ok(()) => {
+                // The channel accepted the submission, so its value is now the queue's last.
+                // Published before the batch commit: the submit thread may already be executing
+                // the submission, and `last_submitted` must not lag an accepted value.
+                self.publish_value(queue, id.value);
+                if let Some(batch) = staged.take() {
+                    batch.commit();
+                }
+                drop(jobs);
+                Ok(SubmissionTicket::new(
+                    id,
+                    published,
+                    Arc::clone(&self.progress),
+                    Arc::clone(&self.shared),
+                ))
+            }
+            Err(error) => {
+                // Roll the batch back and release both locks before the unsent submission is
+                // dropped: its callbacks and recordings may run arbitrary drop code, which must
+                // not happen under either lock.
+                drop(staged);
+                drop(jobs);
+                drop(error);
+                Err(GpuError::SpineThread(SUBMIT_THREAD))
+            }
+        }
     }
 
     /// Holds `object` until every queue has passed `last_use`. After removal the GPU's state is
@@ -349,6 +468,8 @@ impl Spine {
     }
 
     /// Records every queue's last submitted value as the end of a frame and returns its number.
+    /// A frame recorded after its `submit` calls returned includes those submissions; one
+    /// accepted concurrently on another thread may still be missing from the snapshot.
     pub fn end_frame(&self) -> u64 {
         self.progress.end_frame(self.last_submitted())
     }
@@ -365,6 +486,87 @@ impl Spine {
         self.shared.injected_removal.store(true, Ordering::SeqCst);
     }
 
+    /// Test hook: unwinds the submit thread right after it dispatches the next non-empty list,
+    /// before the submission finishes, so a test can prove ownership entered retirement before
+    /// the queue operations ran.
+    #[cfg(feature = "test-memory")]
+    #[doc(hidden)]
+    pub fn inject_panic_after_dispatch(&self) {
+        self.shared
+            .panic_after_dispatch
+            .store(true, Ordering::SeqCst);
+    }
+
+    /// Test hook: panics the next enqueue that stages a declaration batch, after the batch is
+    /// staged and before the send, so a test can exercise the staging unwind path.
+    #[cfg(feature = "test-memory")]
+    #[doc(hidden)]
+    pub fn inject_panic_after_stage(&self) {
+        self.shared.panic_after_stage.store(true, Ordering::SeqCst);
+    }
+
+    /// Test hook: swaps the jobs sender for one whose receiver is gone, so the next enqueue fails
+    /// at the send deterministically. The real sender is kept for [`Spine::restore_jobs`]; holding
+    /// it keeps the submit thread's channel open, so only the live slot is disconnected.
+    #[cfg(feature = "test-memory")]
+    #[doc(hidden)]
+    pub fn disconnect_jobs(&self) {
+        let (sender, receiver) = mpsc::channel();
+        drop(receiver);
+        let current = {
+            let mut jobs = self.lock_jobs();
+            let current = jobs.take();
+            *jobs = Some(sender);
+            current
+        };
+        *self.lock_detached_jobs() = current;
+    }
+
+    /// Test hook: puts back the sender [`Spine::disconnect_jobs`] removed.
+    #[cfg(feature = "test-memory")]
+    #[doc(hidden)]
+    pub fn restore_jobs(&self) {
+        let original = self.lock_detached_jobs().take();
+        if let Some(original) = original {
+            *self.lock_jobs() = Some(original);
+        }
+    }
+
+    /// Test hook: holds the next enqueue that declares ledger items between staging its batch and
+    /// sending the job. Returns the receiver that signals the staged point and the sender that
+    /// releases the hold; dropping the sender also releases it. An unheld enqueue is unaffected,
+    /// and a hold that is never released expires after [`STAGED_HOLD_TIMEOUT`].
+    #[cfg(feature = "test-memory")]
+    #[doc(hidden)]
+    pub fn hold_staged_enqueue(&self) -> (Receiver<()>, Sender<()>) {
+        let (staged, staged_rx) = mpsc::channel();
+        let (release_tx, release) = mpsc::channel();
+        *self.lock_staged_hold() = Some(EnqueueHold { staged, release });
+        (staged_rx, release_tx)
+    }
+
+    /// Blocks a declaring enqueue at its staged point, if a test armed a hold. The caller holds
+    /// the jobs and ledger locks, so a concurrent ledger reader blocks until the send outcome.
+    #[cfg(feature = "test-memory")]
+    fn wait_at_staged_hold(&self) {
+        let hold = self.lock_staged_hold().take();
+        let Some(hold) = hold else {
+            return;
+        };
+        let _ = hold.staged.send(());
+        let _ = hold.release.recv_timeout(STAGED_HOLD_TIMEOUT);
+    }
+
+    /// Panics at the staged point if a test armed [`Spine::inject_panic_after_stage`]. The caller
+    /// holds the jobs and ledger locks; the batch rolls back and the candidate value is never
+    /// published.
+    #[cfg(feature = "test-memory")]
+    fn panic_after_stage(&self) {
+        if self.shared.panic_after_stage.swap(false, Ordering::SeqCst) {
+            panic!("injected panic after staging a declaration batch");
+        }
+    }
+
     /// Test hook: how many stalls the watchdog has logged.
     #[doc(hidden)]
     pub fn watchdog_events(&self) -> u64 {
@@ -372,13 +574,44 @@ impl Spine {
     }
 
     /// Every queue's last submitted value, the fence value a window retired now must wait for.
+    /// A snapshot taken after an accepted `submit` returns includes that submission's value; a
+    /// concurrent reader may observe the previous one until the acceptance publishes the new
+    /// value.
     pub(crate) fn last_submitted(&self) -> Values {
         std::array::from_fn(|index| self.next_value[index].load(Ordering::SeqCst))
+    }
+
+    /// Publishes an accepted submission's value. The caller holds the jobs lock, so this is the
+    /// queue's only writer and the stored value follows the last accepted one.
+    fn publish_value(&self, queue: QueueKind, value: u64) {
+        let slot = &self.next_value[queue as usize];
+        debug_assert_eq!(
+            slot.load(Ordering::SeqCst).wrapping_add(1),
+            value,
+            "an accepted value must follow the last published one"
+        );
+        slot.store(value, Ordering::SeqCst);
     }
 
     fn lock_jobs(&self) -> MutexGuard<'_, Option<Sender<Submission>>> {
         match self.jobs.lock() {
             Ok(jobs) => jobs,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    #[cfg(feature = "test-memory")]
+    fn lock_detached_jobs(&self) -> MutexGuard<'_, Option<Sender<Submission>>> {
+        match self.detached_jobs.lock() {
+            Ok(jobs) => jobs,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    #[cfg(feature = "test-memory")]
+    fn lock_staged_hold(&self) -> MutexGuard<'_, Option<EnqueueHold>> {
+        match self.staged_hold.lock() {
+            Ok(hold) => hold,
             Err(poisoned) => poisoned.into_inner(),
         }
     }
@@ -389,6 +622,12 @@ impl Drop for Spine {
         // Close the job channel first: the submit thread finishes what it holds, then exits.
         let jobs = self.lock_jobs().take();
         drop(jobs);
+        // A disconnected sender kept for a test must not keep the channel open past this point,
+        // or closing the live slot would never reach the submit thread.
+        #[cfg(feature = "test-memory")]
+        let detached = self.lock_detached_jobs().take();
+        #[cfg(feature = "test-memory")]
+        drop(detached);
         if let Some(thread) = self.submit_thread.take() {
             if thread.join().is_err() {
                 error!(thread = SUBMIT_THREAD, "the submit thread panicked");
@@ -527,7 +766,6 @@ fn run_submit(
     shared: Arc<Shared>,
     progress: Arc<Progress>,
     queues: Arc<Queues>,
-    ledger: Arc<Ledger>,
     retirement: Arc<Retirement>,
     notices: Sender<Notice>,
 ) {
@@ -544,7 +782,7 @@ fn run_submit(
         if shared.stopping() || progress.error().is_some() {
             break;
         }
-        if let Err(cause) = execute(submission, &queues, &ledger, &retirement, &notices) {
+        if let Err(cause) = execute(submission, &shared, &queues, &retirement, &notices) {
             error!(%cause, "the submit thread stopped on a queue failure");
             progress.fail(cause);
             break;
@@ -554,10 +792,13 @@ fn run_submit(
 }
 
 /// Executes one submission on its queue, in the order the title listed its items.
+///
+/// `Item::Touch` and `Item::Claim` have no step here: the accepting enqueue published them to the
+/// ledger before the submission could reach this thread.
 fn execute(
     submission: Submission,
+    shared: &Shared,
     queues: &Queues,
-    ledger: &Ledger,
     retirement: &Retirement,
     notices: &Sender<Notice>,
 ) -> Result<(), GpuError> {
@@ -603,14 +844,23 @@ fn execute(
                 waits.push(at);
                 steps.push(Step::Wait(fence, at));
             }
-            Item::Touch(id) => steps.push(Step::Touch(id)),
-            Item::Claim { va, len } => steps.push(Step::Claim { va, len }),
+            Item::Touch(_) | Item::Claim { .. } => {}
             Item::OnComplete(callback) => steps.push(Step::OnComplete(callback)),
         }
     }
 
-    // Step 2 to 4: ledger work and one queue operation per item, in order, so a `Wait` listed
-    // before a copy keeps the copy behind the GPU-side wait.
+    // Step 2: retire every resolved allocator, and the window each holds, against this
+    // submission's private value before any queue operation runs. An unwind or a failed queue
+    // operation after this point then leaks them instead of dropping them while their lists may
+    // still execute.
+    let mut last_use = [0; QUEUES];
+    last_use[queue as usize] = value;
+    for allocator in allocators {
+        retirement.retire(Box::new(allocator), last_use);
+    }
+
+    // Step 3 to 5: one queue operation per item, in order, so a `Wait` listed before a copy keeps
+    // the copy behind the GPU-side wait.
     let mut callbacks = Vec::new();
     let mut queue_ops = Ok(());
     for step in steps {
@@ -624,9 +874,14 @@ fn execute(
                 // executing every submission's lists together would break.
                 let execute: Vec<Option<ID3D12CommandList>> = lists.into_iter().map(Some).collect();
                 // SAFETY: every list is closed by its record worker, and every allocator that
-                // owns one stays in `allocators` until the queue has passed `value`; the call
-                // only enqueues the lists and never waits on the GPU.
+                // owns one is already retired against `value`; the call only enqueues the lists
+                // and never waits on the GPU.
                 unsafe { queues.queue(queue).ExecuteCommandLists(&execute) };
+                if shared.panic_after_dispatch() {
+                    // A `test-memory` seam: the lists are dispatched, and everything they use
+                    // must already be in retirement for the unwinding fatal path to leak it.
+                    panic!("injected submit-thread panic after queue dispatch");
+                }
             }
             Step::Signal(fence, at) => {
                 // SAFETY: the title fence and the queue are live; this enqueues a GPU-side
@@ -644,13 +899,11 @@ fn execute(
                     break;
                 }
             }
-            Step::Touch(id) => ledger.touch(id, queue, value),
-            Step::Claim { va, len } => ledger.claim(value, queue, value, va, len),
             Step::OnComplete(callback) => callbacks.push(callback),
         }
     }
 
-    // Step 5: publish the notice before the queue's fence is signalled. The completion thread
+    // Step 6: publish the notice before the queue's fence is signalled. The completion thread
     // may read the fence as passed the moment the signal executes; a notice sent after the
     // signal can miss the wake that observation costs, and the callback then waits out the
     // completion thread's slice. Sent first, the notice is in the channel whenever the fence
@@ -664,20 +917,13 @@ fn execute(
         outcome,
     });
 
-    // Step 6: signal the queue's own fence with the submission's value, after the notice.
+    // Step 7: signal the queue's own fence with the submission's value, after the notice.
     if queue_ops.is_ok() {
         // SAFETY: the queue and its own fence are live; this enqueues the signal after every
         // operation above and never waits.
         if let Err(cause) = unsafe { queues.queue(queue).Signal(queues.fence(queue), value) } {
             queue_ops = Err(GpuError::Fence(cause));
         }
-    }
-
-    // Step 7: the command lists may stay alive only until their queue passes this value.
-    let mut last_use = [0; QUEUES];
-    last_use[queue as usize] = value;
-    for allocator in allocators {
-        retirement.retire(Box::new(allocator), last_use);
     }
 
     queue_ops

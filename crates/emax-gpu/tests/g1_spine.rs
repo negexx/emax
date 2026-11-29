@@ -3,6 +3,7 @@
 
 #![allow(clippy::expect_used)]
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -13,7 +14,7 @@ use emax_gpu::memory::{BufferLease, Event, TestTitleMemory, WindowPolicy, Window
 use emax_gpu::ownership::{Home, QueueKind};
 use emax_gpu::probe::commit_status;
 use emax_gpu::submit::test_support::raw;
-use emax_gpu::submit::{Item, Spine, SpineConfig, SubmissionId, TitleFence, WATCHDOG};
+use emax_gpu::submit::{Item, Recorder, Spine, SpineConfig, SubmissionId, TitleFence, WATCHDOG};
 use emax_gpu::{GpuDevice, GpuError, create_device};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_READBACK,
@@ -559,6 +560,22 @@ impl Drop for SignalFenceOnDrop<'_> {
     }
 }
 
+/// Signals a fixture title fence from the CPU when it drops, so a test that fails while work is
+/// blocked on it still drains instead of waiting out the spine's drain cap per queue. Unlike
+/// [`SignalFenceOnDrop`] it needs no working jobs channel.
+struct SignalRawOnDrop<'a> {
+    fence: &'a TitleFence,
+    value: u64,
+}
+
+impl Drop for SignalRawOnDrop<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the title fence outlives the guard; this only sets its value on the CPU and
+        // leaves any GPU-side wait on it to be satisfied by the queue.
+        let _ = unsafe { raw(self.fence).Signal(self.value) };
+    }
+}
+
 #[test]
 fn queue_mismatch_is_rejected_before_fence_assignment() {
     let dev = device();
@@ -662,6 +679,48 @@ fn queue_mismatch_is_rejected_before_fence_assignment() {
         "a rejected submission must never execute its title signal"
     );
 
+    drop(spine);
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    assert!(errors.is_empty(), "validation errors: {errors:#?}");
+}
+
+#[test]
+fn standalone_same_device_recording_submits() {
+    let dev = device();
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+    let spine = spine(&dev);
+    let standalone = Recorder::new(&dev, 1).expect("the standalone recorder must start");
+    assert_eq!(
+        spine.recorder().device_id_for_test(),
+        standalone.device_id_for_test(),
+        "a second recorder on the same device must report the spine recorder's device id"
+    );
+    let callbacks = Arc::new(AtomicUsize::new(0));
+
+    let recording = standalone.record(QueueKind::Direct, Box::new(|_| Ok(())));
+    let callback = Arc::clone(&callbacks);
+    let ticket = spine
+        .submit(
+            QueueKind::Direct,
+            vec![
+                Item::Lists(vec![recording]),
+                Item::OnComplete(Box::new(move || {
+                    callback.fetch_add(1, Ordering::SeqCst);
+                })),
+            ],
+        )
+        .expect("a recording made on the spine's device must be accepted");
+    ticket
+        .wait(WAIT)
+        .expect("a standalone same-device recording must complete");
+    wait_until("the standalone recording's callback", || {
+        callbacks.load(Ordering::SeqCst) == 1
+    });
+
+    drop(standalone);
     drop(spine);
     let errors = dev
         .validation_errors()
@@ -1265,6 +1324,454 @@ fn an_idle_submission_never_waits_for_the_slice() {
             index + 1
         );
     }
+
+    drop(spine);
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    assert!(errors.is_empty(), "validation errors: {errors:#?}");
+}
+
+#[test]
+fn accepted_ledger_metadata_visible_before_worker_progress() {
+    let dev = device();
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+    let spine = spine(&dev);
+    let id = spine.ledger().register(Home::Vram, 0x1000);
+    let parked_va = 0x40_0000;
+    let later_va = 0x50_0000;
+    let later_va_2 = 0x50_1000;
+    let len = 0x1000;
+
+    // Park the submit thread inside the first submission's recording wait: the record worker
+    // does not finish until the gate is released, so nothing the later submission enqueues can
+    // have run when `submit` returns.
+    let (started, started_rx) = std::sync::mpsc::channel();
+    let (gate, gate_rx) = std::sync::mpsc::channel();
+    let release = ReleaseOnDrop(gate);
+    let parked_recording = spine.recorder().record(
+        QueueKind::Compute,
+        Box::new(move |_| {
+            let _ = started.send(());
+            let _ = gate_rx.recv();
+            Ok(())
+        }),
+    );
+    let parked = spine
+        .submit(
+            QueueKind::Compute,
+            vec![
+                Item::Lists(vec![parked_recording]),
+                Item::Touch(id),
+                Item::Claim { va: parked_va, len },
+            ],
+        )
+        .expect("the parked submission must be accepted");
+    started_rx
+        .recv_timeout(WAIT)
+        .expect("the parked recording must reach its worker");
+
+    let later = spine
+        .submit(
+            QueueKind::Direct,
+            vec![
+                Item::Touch(id),
+                Item::Claim { va: later_va, len },
+                Item::Claim {
+                    va: later_va_2,
+                    len,
+                },
+            ],
+        )
+        .expect("work queued behind the parked recording must still be accepted");
+    let parked_id = parked.id();
+    let later_id = later.id();
+
+    // The moment the later enqueue returns, both accepted batches are in the ledger even though
+    // the submit thread has not executed either of them. A reader needs no worker progress.
+    let completed = spine.completed();
+    assert_eq!(
+        completed,
+        [0, 0, 0],
+        "the parked recording cannot have completed a queue"
+    );
+    assert_eq!(
+        spine.ledger().last_use(id),
+        Some([later_id.value, parked_id.value, 0]),
+        "both accepted touches must be visible, each on its own queue"
+    );
+    assert!(
+        spine.ledger().writes_in_flight(parked_va, len, &completed),
+        "the parked submission's accepted claim must survive a later enqueue"
+    );
+    assert!(
+        spine.ledger().writes_in_flight(later_va, len, &completed),
+        "a later submission's first claim must be in flight as soon as it is accepted"
+    );
+    assert!(
+        spine.ledger().writes_in_flight(later_va_2, len, &completed),
+        "a later submission's second claim must be in flight as soon as it is accepted"
+    );
+
+    // Release the recording, let both queues pass their values, and watch the claims clear.
+    drop(release);
+    parked
+        .wait(WAIT)
+        .expect("the parked submission must complete");
+    later
+        .wait(WAIT)
+        .expect("the later submission must complete");
+    wait_for_values(&spine, &[parked_id, later_id]);
+    assert_eq!(
+        spine.ledger().last_use(id),
+        Some([later_id.value, parked_id.value, 0]),
+        "a completed touch stays recorded at its submission's value"
+    );
+    let completed = spine.completed();
+    assert!(
+        !spine.ledger().writes_in_flight(parked_va, len, &completed),
+        "the parked claim must clear once its queue passes it"
+    );
+    assert!(
+        !spine.ledger().writes_in_flight(later_va, len, &completed),
+        "the later claim must clear once its queue passes it"
+    );
+    assert!(
+        !spine.ledger().writes_in_flight(later_va_2, len, &completed),
+        "the later second claim must clear once its queue passes it"
+    );
+
+    drop(spine);
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    assert!(errors.is_empty(), "validation errors: {errors:#?}");
+}
+
+#[test]
+fn rejected_enqueue_leaves_ledger_unchanged() {
+    let dev = device();
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+    let spine = spine(&dev);
+    let id = spine.ledger().register(Home::Vram, 0x1000);
+    let fence = TitleFence::new(&dev).expect("the title fence must be created");
+    let release_fence = SignalRawOnDrop {
+        fence: &fence,
+        value: 1,
+    };
+    let phantom_va = 0x60_0000;
+    let prior_va = 0x70_0000;
+    let len = 0x1000;
+
+    let direct = spine
+        .submit(
+            QueueKind::Direct,
+            vec![Item::Wait(fence.clone(), 1), Item::Touch(id)],
+        )
+        .expect("the blocked submission must be accepted");
+    let direct_id = direct.id();
+    assert_eq!(
+        spine.ledger().last_use(id),
+        Some([direct_id.value, 0, 0]),
+        "an accepted touch is visible before the worker runs it"
+    );
+
+    // (a) A wrong-kind recording rejects the whole enqueue before anything is published.
+    let (started, started_rx) = std::sync::mpsc::channel();
+    let (gate, gate_rx) = std::sync::mpsc::channel();
+    let release_recording = ReleaseOnDrop(gate);
+    let wrong = spine.recorder().record(
+        QueueKind::Compute,
+        Box::new(move |_| {
+            let _ = started.send(());
+            let _ = gate_rx.recv();
+            Ok(())
+        }),
+    );
+    started_rx
+        .recv_timeout(WAIT)
+        .expect("the wrong-kind recording must reach its worker");
+    let rejected = spine.submit(
+        QueueKind::Direct,
+        vec![
+            Item::Touch(id),
+            Item::Claim {
+                va: phantom_va,
+                len,
+            },
+            Item::Lists(vec![wrong]),
+        ],
+    );
+    match rejected {
+        Err(GpuError::QueueMismatch {
+            recorded,
+            requested,
+        }) => {
+            assert_eq!(recorded, QueueKind::Compute);
+            assert_eq!(requested, QueueKind::Direct);
+        }
+        other => panic!("a wrong-kind list must fail with QueueMismatch, got {other:?}"),
+    }
+    assert_eq!(
+        spine.ledger().last_use(id),
+        Some([direct_id.value, 0, 0]),
+        "a preflight rejection must not touch the resource at its would-be value"
+    );
+    assert!(
+        !spine.ledger().writes_in_flight(phantom_va, len, &[0, 0, 0]),
+        "a preflight rejection must not publish a claim"
+    );
+    drop(release_recording);
+
+    // (b) A jobs channel whose receiver is gone rejects the enqueue at the send. The staged
+    // batch must be rolled back under the ledger lock, and a concurrent reader must not see it.
+    let prior = spine
+        .submit(
+            QueueKind::Compute,
+            vec![
+                Item::Wait(fence.clone(), 1),
+                Item::Claim { va: prior_va, len },
+            ],
+        )
+        .expect("the prior claim must be accepted");
+    let prior_id = prior.id();
+    assert!(
+        spine.ledger().writes_in_flight(prior_va, len, &[0, 0, 0]),
+        "the prior claim is in flight from its own acceptance"
+    );
+
+    spine.disconnect_jobs();
+    let (staged, release_send) = spine.hold_staged_enqueue();
+    let release_send = ReleaseOnDrop(release_send);
+    let accepted_use = [direct_id.value, 0, 0];
+
+    std::thread::scope(|scope| {
+        let (outcome_tx, outcome_rx) = std::sync::mpsc::channel();
+        let spine = &spine;
+        let submitter = scope.spawn(move || {
+            let _ = outcome_tx.send(spine.submit(
+                QueueKind::Direct,
+                vec![
+                    Item::Touch(id),
+                    Item::Claim {
+                        va: phantom_va,
+                        len,
+                    },
+                ],
+            ));
+        });
+        staged
+            .recv_timeout(WAIT)
+            .expect("the failed enqueue must stage its batch before sending");
+
+        let (attempting, attempting_rx) = std::sync::mpsc::channel();
+        let (observed_tx, observed_rx) = std::sync::mpsc::channel();
+        let reader = scope.spawn(move || {
+            let _ = attempting.send(());
+            // Two sequential queries, each taking and releasing the ledger lock. A reader must
+            // see neither a claim nor a larger last use from a staged batch.
+            let in_flight = spine.ledger().writes_in_flight(phantom_va, len, &[0, 0, 0]);
+            let last_use = spine.ledger().last_use(id);
+            let _ = observed_tx.send((in_flight, last_use));
+        });
+        attempting_rx
+            .recv_timeout(WAIT)
+            .expect("the reader must attempt its query");
+
+        // The submit thread holds the ledger lock from staging through the send, so the reader
+        // cannot observe the staged claim or touch. A reader that finishes here either saw a
+        // phantom effect or ran before the batch was staged; the message says which.
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < deadline {
+            if reader.is_finished() {
+                match observed_rx.try_recv() {
+                    Ok((true, _)) => panic!(
+                        "the reader observed a phantom claim from an enqueue that was not accepted"
+                    ),
+                    Ok((false, Some(values))) if values != accepted_use => panic!(
+                        "the reader observed a phantom last use {values:?} from an enqueue that \
+                         was not accepted; the prior accepted value is {accepted_use:?}"
+                    ),
+                    Ok((false, Some(_))) => panic!(
+                        "the reader finished before the enqueue outcome was known; the ledger lock \
+                         was not held across the staged window"
+                    ),
+                    Ok((false, None)) => panic!(
+                        "the reader lost the registered resource while the enqueue was staged"
+                    ),
+                    Err(_) => panic!(
+                        "the reader finished before the enqueue outcome was known; the ledger lock \
+                         was not held across the staged window"
+                    ),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        drop(release_send);
+        let result = outcome_rx
+            .recv_timeout(WAIT)
+            .expect("the failed enqueue must return");
+        match result {
+            Err(GpuError::SpineThread(thread)) => assert_eq!(thread, "emax-gpu-submit"),
+            other => panic!("a disconnected jobs channel must fail the enqueue, got {other:?}"),
+        }
+        let (observed_claim, observed_use) = observed_rx
+            .recv_timeout(WAIT)
+            .expect("the reader must finish after the rollback");
+        assert!(
+            !observed_claim,
+            "a rollback must leave no claim for a reader to observe"
+        );
+        assert_eq!(
+            observed_use,
+            Some(accepted_use),
+            "a rollback must restore the prior accepted last use, never the rejected enqueue's \
+             larger one"
+        );
+        submitter.join().expect("the submitter must not panic");
+        reader.join().expect("the reader must not panic");
+    });
+
+    assert_eq!(
+        spine.ledger().last_use(id),
+        Some(accepted_use),
+        "a rejected send must not publish its touch"
+    );
+    assert!(
+        !spine.ledger().writes_in_flight(phantom_va, len, &[0, 0, 0]),
+        "a rejected send must leave no claim behind"
+    );
+    assert!(
+        spine.ledger().writes_in_flight(prior_va, len, &[0, 0, 0]),
+        "a prior accepted claim must survive a rejected enqueue"
+    );
+
+    // The failed send never reached the channel, so it consumed no private value: the next
+    // accepted submission on the queue follows the last accepted one.
+    spine.restore_jobs();
+    let next = spine
+        .submit(QueueKind::Direct, vec![Item::OnComplete(Box::new(|| {}))])
+        .expect("the restored spine must accept work")
+        .id();
+    assert_eq!(
+        next.value,
+        direct_id.value + 1,
+        "a rejected send must not consume its private value"
+    );
+
+    // Let the accepted work finish: the guard signals the fence the two blocked submissions wait
+    // on, then the spine drains every queue.
+    drop(release_fence);
+    wait_for_values(&spine, &[direct_id, prior_id, next]);
+    assert_eq!(
+        spine.ledger().last_use(id),
+        Some([direct_id.value, 0, 0]),
+        "the accepted touch stays at its submission's value"
+    );
+    let completed = spine.completed();
+    assert!(
+        !spine.ledger().writes_in_flight(prior_va, len, &completed),
+        "the prior claim clears once its queue passes it"
+    );
+
+    drop(spine);
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    assert!(errors.is_empty(), "validation errors: {errors:#?}");
+}
+
+#[test]
+fn staging_unwind_leaves_the_next_private_value_consecutive() {
+    let dev = device();
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+    let spine = spine(&dev);
+    let id = spine.ledger().register(Home::Vram, 0x1000);
+    let phantom_va = 0x80_0000;
+    let len = 0x1000;
+
+    // N: an accepted submission whose touch is the resource's prior last use.
+    let first = spine
+        .submit(QueueKind::Direct, vec![Item::Touch(id)])
+        .expect("the first submission must be accepted");
+    let first_id = first.id();
+    let n = first_id.value;
+    first
+        .wait(WAIT)
+        .expect("the first submission must complete");
+    wait_for_values(&spine, &[first_id]);
+    assert_eq!(
+        spine.ledger().last_use(id),
+        Some([n, 0, 0]),
+        "the accepted touch is the resource's prior last use"
+    );
+
+    // A declaration batch that unwinds between staging and the send must roll back and consume
+    // no private value. The hold proves the batch reached `Ledger::stage` before the seam fired:
+    // the staged signal is sent from the point where the batch is applied under the ledger lock,
+    // so observing it means the rollback assertions below cover an applied batch.
+    let (staged, release_send) = spine.hold_staged_enqueue();
+    spine.inject_panic_after_stage();
+    std::thread::scope(|scope| {
+        let spine = &spine;
+        let submitter = scope.spawn(move || {
+            catch_unwind(AssertUnwindSafe(|| {
+                spine.submit(
+                    QueueKind::Direct,
+                    vec![
+                        Item::Touch(id),
+                        Item::Claim {
+                            va: phantom_va,
+                            len,
+                        },
+                    ],
+                )
+            }))
+        });
+        staged
+            .recv_timeout(WAIT)
+            .expect("the unwinding enqueue must stage its batch before it unwinds");
+        // Let the staged enqueue proceed; the seam now panics before the send.
+        drop(release_send);
+        let unwound = submitter
+            .join()
+            .expect("the submitter must not panic outside the caught submission");
+        assert!(unwound.is_err(), "the staged enqueue must unwind");
+    });
+
+    let completed = spine.completed();
+    assert_eq!(
+        spine.ledger().last_use(id),
+        Some([n, 0, 0]),
+        "the unwound enqueue must restore the prior accepted last use"
+    );
+    assert!(
+        !spine.ledger().writes_in_flight(phantom_va, len, &completed),
+        "the unwound enqueue must not publish its claim"
+    );
+
+    // The unwind poisoned the jobs and ledger mutexes; both recover, and the next accepted
+    // submission gets N + 1, exactly as if the unwound enqueue never existed.
+    let next = spine
+        .submit(QueueKind::Direct, vec![Item::Touch(id)])
+        .expect("the spine must accept work after the unwind");
+    let next_id = next.id();
+    assert_eq!(
+        next_id.value,
+        n + 1,
+        "the unwound enqueue must not consume a private value"
+    );
+    next.wait(WAIT).expect("the next submission must complete");
+    assert_eq!(
+        spine.ledger().last_use(id),
+        Some([next_id.value, 0, 0]),
+        "the next accepted touch is published at its own value"
+    );
+    wait_for_values(&spine, &[first_id, next_id]);
 
     drop(spine);
     let errors = dev

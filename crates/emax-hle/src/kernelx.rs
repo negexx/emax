@@ -1,16 +1,19 @@
-//! kernelx forwards for slice A1: the imports the rule table binds to own HLE.
+//! kernelx forwards for slices A1 and A2: the imports the rule table binds to own HLE.
 //!
 //! A1 forwards each to the Win32 function of the same name, with Win32's x64 signature, so a title calling through its
-//! import address table gets the real Win32 behaviour; faithful kernelx memory and thread semantics are A2's work.
-//! This crate never calls into the loader: the dependency runs loader → hle, because the rule table lives here.
+//! import address table gets the real Win32 behaviour. A2 routes the memory mutations through the process title-memory
+//! registry, which refuses a call that would invalidate a live whole-allocation pin while preserving ordinary Win32
+//! behaviour for unpinned and untracked memory. This crate never calls into the loader: the dependency runs
+//! loader → hle, because the rule table lives here.
 #![allow(non_snake_case)]
 
-use std::ffi::c_void;
+mod title_memory;
 
+use std::ffi::c_void;
+use std::sync::Arc;
+
+use emax_gpu::memory::TitleMemory;
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::System::Memory::{
-    PAGE_PROTECTION_FLAGS, VIRTUAL_ALLOCATION_TYPE, VirtualAlloc as win32_virtual_alloc,
-};
 use windows::Win32::System::Threading::WaitForSingleObject as win32_wait_for_single_object;
 
 /// The thread entry a title declares: the shape of `LPTHREAD_START_ROUTINE`.
@@ -42,7 +45,16 @@ mod kernel32 {
     windows::core::link!("kernel32.dll" "system" fn Sleep(dwmilliseconds: u32));
 }
 
-/// Forwards to `VirtualAlloc` (public Win32 docs), including its null-address "let Windows choose" case.
+/// The one process-wide title-memory provider every bound kernelx memory entry point consults.
+///
+/// The child host process runs one title, so the registry lives as long as the process does. Every wrapper and every
+/// held range sees this same instance.
+pub fn title_memory() -> Arc<dyn TitleMemory> {
+    title_memory::process_registry()
+}
+
+/// Forwards to `VirtualAlloc` (public Win32 docs), including its null-address "let Windows choose" case, and registers
+/// a successful whole private read-write allocation with the process title-memory registry.
 ///
 /// The loader writes this function's address into the title's import slot, so the `extern "system"` signature is the
 /// ABI: the allocation type and protection cross as the `u32` values the title's import declares.
@@ -56,21 +68,47 @@ pub unsafe extern "system" fn VirtualAlloc(
     allocation_type: u32,
     protect: u32,
 ) -> *mut c_void {
-    // A title's null is Win32's "let the system choose", which the `windows` wrapper spells as `None`.
-    let address = if address.is_null() {
-        None
-    } else {
-        Some(address.cast_const())
-    };
-    // SAFETY: the caller upholds `VirtualAlloc`'s contract; `size` and the flags are passed through unchanged.
-    unsafe {
-        win32_virtual_alloc(
-            address,
-            size,
-            VIRTUAL_ALLOCATION_TYPE(allocation_type),
-            PAGE_PROTECTION_FLAGS(protect),
-        )
-    }
+    // SAFETY: the caller upholds `VirtualAlloc`'s contract; the registry forwards the same arguments and publishes
+    // only the registry metadata for the returned allocation.
+    unsafe { title_memory::registry().virtual_alloc(address, size, allocation_type, protect) }
+}
+
+/// Forwards to `VirtualFree` (public Win32 docs), refusing a free that would invalidate a live title-memory pin.
+///
+/// The loader writes this function's address into the title's import slot, so the `extern "system"` signature is the
+/// ABI: `i32` is the Win32 `BOOL` the title's import declares. A refused call returns 0 and sets `ERROR_BUSY`.
+///
+/// # Safety
+/// As `VirtualFree`: `address` is a valid allocation address or null, `size` follows the `free_type` rules, and
+/// `free_type` is `MEM_DECOMMIT` or `MEM_RELEASE`.
+pub unsafe extern "system" fn VirtualFree(
+    address: *mut c_void,
+    size: usize,
+    free_type: u32,
+) -> i32 {
+    // SAFETY: the caller upholds `VirtualFree`'s contract; the registry refuses a mutation that would invalidate a
+    // pin and otherwise forwards the arguments unchanged.
+    unsafe { title_memory::registry().virtual_free(address, size, free_type) }
+}
+
+/// Forwards to `VirtualProtect` (public Win32 docs), refusing a protection change that would invalidate a live
+/// title-memory pin. A refusal leaves `*old_protect` unchanged.
+///
+/// The loader writes this function's address into the title's import slot, so the `extern "system"` signature is the
+/// ABI: `i32` is the Win32 `BOOL` the title's import declares.
+///
+/// # Safety
+/// As `VirtualProtect`: `address` is an address in this process, `size` a region size, `new_protect` documented flags
+/// and `old_protect` a valid writable pointer.
+pub unsafe extern "system" fn VirtualProtect(
+    address: *mut c_void,
+    size: usize,
+    new_protect: u32,
+    old_protect: *mut u32,
+) -> i32 {
+    // SAFETY: the caller upholds `VirtualProtect`'s contract; the registry refuses a mutation that would invalidate a
+    // pin and otherwise forwards the arguments unchanged.
+    unsafe { title_memory::registry().virtual_protect(address, size, new_protect, old_protect) }
 }
 
 /// Forwards to `CreateThread` (public Win32 docs).
@@ -151,9 +189,7 @@ pub unsafe extern "system" fn Sleep(milliseconds: u32) {
 mod tests {
     use super::*;
 
-    use windows::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualFree,
-    };
+    use windows::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
     use windows::Win32::System::Threading::{GetCurrentThread, INFINITE};
 
     /// `WAIT_OBJECT_0`: the wait was satisfied by the object.
@@ -181,8 +217,8 @@ mod tests {
 
         // SAFETY: `region` is the allocation just made here and this is its only release; MEM_RELEASE takes the base
         // of the allocation and a size of 0.
-        let released = unsafe { VirtualFree(region, 0, MEM_RELEASE) };
-        assert!(released.is_ok(), "the region is released");
+        let released = unsafe { VirtualFree(region, 0, MEM_RELEASE.0) };
+        assert_ne!(released, 0, "the region is released");
     }
 
     #[test]

@@ -1,10 +1,10 @@
 //! The A1 import rule table: `(dll, name-or-ordinal)` → how the loader resolves the import.
 //!
 //! One table searched linearly. The resolver's order of precedence (config alias → own HLE → pass-through → title's own
-//! DLL → allowlisted system DLL → logging stub, from `.claude/rules/loader-hle.md`) is what [`RuleKind`] names; A1 has
-//! one row per `(dll, key)`, so no two rules can compete for the same import yet. A1 fills only the three kinds the test
-//! title needs (`Hle`, `SystemDll`, `Stub`); a missing row is [`None`], which the loader binds to a trap, so an import
-//! never silently does nothing. A new title needs rows here, not code.
+//! DLL → allowlisted system DLL → logging stub, from `.claude/rules/loader-hle.md`) is what [`RuleKind`] names; the
+//! table has one row per `(dll, key)`, so no two rules can compete for the same import yet. The table fills only the
+//! three kinds the test title needs (`Hle`, `SystemDll`, `Stub`); a missing row is [`None`], which the loader binds to
+//! a trap, so an import never silently does nothing. A new title needs rows here, not code.
 //!
 //! The table is Rust data, so `emax-hle` never calls into `emax-loader`: the dependency runs loader → hle.
 
@@ -89,11 +89,23 @@ struct RuleTable(&'static [ImportRule]);
 unsafe impl Sync for RuleTable {}
 
 static TABLE: RuleTable = RuleTable(&[
-    // kernelx memory and threads: plain Win32 forwards for A1 (faithful semantics are A2).
+    // kernelx memory and threads. The three memory mutations are the only supported title mutation entry points: they
+    // share one registry, and the table has no kernel32/kernelbase alias row, so a title import under those names
+    // still takes the unknown-import trap instead of reaching a mutation that bypasses it.
     ImportRule {
         dll: "kernelx",
         key: Key::Name("VirtualAlloc"),
         rule: Rule::Hle(kernelx::VirtualAlloc as *const ()),
+    },
+    ImportRule {
+        dll: "kernelx",
+        key: Key::Name("VirtualFree"),
+        rule: Rule::Hle(kernelx::VirtualFree as *const ()),
+    },
+    ImportRule {
+        dll: "kernelx",
+        key: Key::Name("VirtualProtect"),
+        rule: Rule::Hle(kernelx::VirtualProtect as *const ()),
     },
     ImportRule {
         dll: "kernelx",
@@ -202,6 +214,8 @@ mod tests {
     fn lookup_matches_dll_names_case_insensitively_with_or_without_suffix() {
         for (name, address) in [
             ("VirtualAlloc", kernelx::VirtualAlloc as *const ()),
+            ("VirtualFree", kernelx::VirtualFree as *const ()),
+            ("VirtualProtect", kernelx::VirtualProtect as *const ()),
             ("CreateThread", kernelx::CreateThread as *const ()),
             (
                 "WaitForSingleObject",
