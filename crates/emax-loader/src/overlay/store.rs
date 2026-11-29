@@ -261,8 +261,10 @@ impl Overlay {
             check_state_dir(&root.join(name), volume_serial, StateDirCheck::Create)?;
         }
         remove_record_tmp(&root)?;
-        publish_record(&root, roots.base_identity())?;
+        // Validate and clean staging under the lock before publishing the record. A refused cleanup must
+        // leave the root unbound so the caller can repair it and retry initialization.
         discard_staging(&root.join(STAGING_NAME), volume_serial)?;
+        publish_record(&root, roots.base_identity())?;
         Ok(Self::from_parts(roots, lock))
     }
 
@@ -445,6 +447,12 @@ fn read_record(roots: &CheckedRoots) -> Result<Option<RootIdentity>, OverlayErro
     if info.is_reparse() || info.is_directory() {
         return Err(unsupported(&path, "the root record is not a regular file"));
     }
+    if info.links > 1 {
+        return Err(unsupported(
+            &path,
+            "the root record has more than one hard link",
+        ));
+    }
     if info.size != RECORD_LEN as u64 {
         return Err(unsupported(&path, "the root record is not 32 bytes"));
     }
@@ -554,6 +562,12 @@ fn check_root_file(path: &Path, detail: &'static str) -> Result<(), OverlayError
     };
     if info.is_reparse() || info.is_directory() {
         return Err(unsupported(path, detail));
+    }
+    if info.links > 1 {
+        return Err(unsupported(
+            path,
+            "a fixed overlay root entry has more than one hard link",
+        ));
     }
     Ok(())
 }
@@ -716,13 +730,39 @@ fn discard_staging(staging: &Path, volume_serial: u32) -> Result<(), OverlayErro
                 "the staged entry is not on the overlay volume",
             ));
         }
-        discard.push(path);
+        if is_unpublished_staging_name(&entry.file_name()) {
+            discard.push(path);
+        }
     }
     for path in discard {
         fs::remove_file(&path)
             .map_err(|error| io_error("discard a staged entry", &path, &error))?;
     }
     Ok(())
+}
+
+/// Whether `name` is one of this format's staged work names.
+///
+/// The staging area is private, but cleanup still discards only objects this format can identify. Unknown regular
+/// files are preserved rather than removed, which also keeps an interrupted init from deleting unrelated content.
+fn is_unpublished_staging_name(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let Some(stem) = name.strip_suffix(".tmp") else {
+        return false;
+    };
+    let Some(rest) = stem
+        .strip_prefix("copy-")
+        .or_else(|| stem.strip_prefix("whiteout-"))
+    else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    bytes.len() == 25
+        && bytes[8] == b'-'
+        && bytes[..8].iter().all(u8::is_ascii_hexdigit)
+        && bytes[9..].iter().all(u8::is_ascii_hexdigit)
 }
 
 fn staging_refusal(path: PathBuf, detail: &'static str) -> OverlayError {
@@ -1064,6 +1104,138 @@ mod tests {
     }
 
     #[test]
+    fn root_metadata_refuses_hard_links() {
+        let tree = TempTree::new("metadata-links");
+        let base = tree.dir("base");
+        let overlay = tree.dir("overlay");
+        drop(open(&base, &overlay));
+        let outside = tree.dir("outside");
+
+        let record_before = record_bytes(&overlay);
+        tree.hard_link("overlay/.record", "outside/record-link");
+        let before = tree.manifest("");
+        match Overlay::open(&base, &overlay) {
+            Err(OverlayError::UnsupportedFormat { path, .. }) => assert!(
+                file_name_matches(&path, RECORD_FILE),
+                "the refusal names the linked root record, got {}",
+                path.display()
+            ),
+            Ok(_) => panic!("a linked root record must be refused"),
+            Err(error) => panic!("a linked root record must be a format refusal, got {error}"),
+        }
+        assert_eq!(record_bytes(&overlay), record_before);
+        assert_eq!(tree.read("outside/record-link"), record_before);
+        assert_eq!(
+            tree.manifest(""),
+            before,
+            "refusing a linked record changes nothing"
+        );
+        fs::remove_file(outside.join("record-link")).expect("remove the record link");
+
+        tree.hard_link("overlay/.lock", "outside/lock-link");
+        let before = tree.manifest("");
+        match Overlay::open(&base, &overlay) {
+            Err(OverlayError::UnsupportedFormat { path, .. }) => assert!(
+                file_name_matches(&path, LOCK_FILE),
+                "the refusal names the linked session lock, got {}",
+                path.display()
+            ),
+            Ok(_) => panic!("a linked session lock must be refused"),
+            Err(error) => panic!("a linked session lock must be a format refusal, got {error}"),
+        }
+        assert_eq!(
+            tree.manifest(""),
+            before,
+            "refusing a linked lock changes nothing"
+        );
+        fs::remove_file(outside.join("lock-link")).expect("remove the lock link");
+
+        let partial = tree.dir("partial");
+        tree.dir("partial/data");
+        tree.dir("partial/whiteouts");
+        tree.dir("partial/staging");
+        tree.file("partial/.lock", b"");
+        let pending = tree.file("partial/.record.tmp", b"unpublished record");
+        tree.hard_link("partial/.record.tmp", "outside/tmp-link");
+        let before = tree.manifest("");
+        match Overlay::open(&base, &partial) {
+            Err(OverlayError::UnsupportedFormat { path, .. }) => assert!(
+                file_name_matches(&path, RECORD_TMP_FILE),
+                "the refusal names the linked unpublished record, got {}",
+                path.display()
+            ),
+            Ok(_) => panic!("a linked unpublished record must be refused"),
+            Err(error) => {
+                panic!("a linked unpublished record must be a format refusal, got {error}")
+            }
+        }
+        assert_eq!(tree.read("outside/tmp-link"), b"unpublished record");
+        assert_eq!(tree.read("partial/.record.tmp"), b"unpublished record");
+        assert!(
+            !tree.join("partial/.record").exists(),
+            "no record was published"
+        );
+        assert_eq!(
+            tree.manifest(""),
+            before,
+            "refusing a linked tmp changes nothing"
+        );
+        fs::remove_file(outside.join("tmp-link")).expect("remove the tmp link");
+        drop(pending);
+
+        drop(open(&base, &partial));
+        assert!(tree.join("partial/.record").is_file());
+    }
+
+    #[test]
+    fn initialization_refuses_invalid_staging_before_binding() {
+        let tree = TempTree::new("staging-before-bind");
+        let base = tree.dir("base");
+        let overlay = tree.dir("overlay");
+        tree.dir("overlay/data");
+        tree.dir("overlay/whiteouts");
+        tree.dir("overlay/staging");
+        tree.file("overlay/.lock", b"");
+        let outside = tree.dir("outside");
+        let sentinel = tree.off_root_sentinel();
+        tree.junction("outside", "overlay/staging/hop");
+        let outside_before = manifest(&outside);
+        let before = tree.manifest("");
+
+        match Overlay::open(&base, &overlay) {
+            Err(OverlayError::StagingEntry { path, .. }) => assert!(
+                file_name_matches(&path, "hop"),
+                "the refusal names the invalid staged object, got {}",
+                path.display()
+            ),
+            Ok(_) => panic!("invalid staging must not be published as a session"),
+            Err(error) => panic!("invalid staging must be a staging refusal, got {error}"),
+        }
+        assert!(
+            !overlay.join(".record").exists(),
+            "a failed initialization leaves the root unbound"
+        );
+        assert_eq!(
+            tree.manifest(""),
+            before,
+            "a failed initialization changes no root or staging bytes"
+        );
+        assert_eq!(
+            manifest(&outside),
+            outside_before,
+            "the staged reparse target is unchanged"
+        );
+        assert_eq!(tree.read("outside/sentinel.txt"), sentinel);
+
+        fs::remove_dir(overlay.join("staging/hop")).expect("remove the staged junction");
+        drop(open(&base, &overlay));
+        assert!(
+            overlay.join(".record").is_file(),
+            "recovery publishes the record after the invalid entry is removed"
+        );
+    }
+
+    #[test]
     fn overlay_init_refuses_unknown_state_without_modifying_it() {
         let tree = TempTree::new("unknown-init");
         let base = tree.dir("base");
@@ -1266,8 +1438,15 @@ mod tests {
 
         tree.file("overlay/data/keep.bin", b"published overlay bytes");
         tree.file("overlay/whiteouts/title.bin", b"");
-        tree.file("overlay/staging/partial.bin", b"an unpublished copy");
-        tree.file("overlay/staging/empty.tmp", b"");
+        tree.file(
+            "overlay/staging/copy-00000000-0000000000000002.tmp",
+            b"an unpublished copy",
+        );
+        tree.file(
+            "overlay/staging/whiteout-00000000-0000000000000003.tmp",
+            b"",
+        );
+        tree.file("overlay/staging/notes.txt", b"not this format's work");
         let outside = tree.dir("outside");
         let sentinel = tree.off_root_sentinel();
         let data_before = tree.manifest("overlay/data");
@@ -1277,8 +1456,13 @@ mod tests {
         let reopened = open(&base, &overlay);
         assert_eq!(
             staged_names(&overlay.join(STAGING_DIR)),
-            Vec::<String>::new(),
-            "regular unpublished staging files are discarded"
+            vec!["notes.txt".to_owned()],
+            "only identifiable unpublished staging files are discarded"
+        );
+        assert_eq!(
+            tree.read("overlay/staging/notes.txt"),
+            b"not this format's work",
+            "an unknown staging entry is preserved"
         );
         assert_eq!(
             tree.manifest("overlay/data"),
@@ -1298,7 +1482,10 @@ mod tests {
         drop(reopened);
 
         tree.junction("outside", "overlay/staging/hop");
-        tree.file("overlay/staging/pending.bin", b"a valid staged file");
+        tree.file(
+            "overlay/staging/copy-00000000-0000000000000004.tmp",
+            b"a valid staged file",
+        );
         let outside_before = manifest(&outside);
         let before = tree.manifest("");
         match Overlay::open(&base, &overlay) {
@@ -1324,21 +1511,31 @@ mod tests {
         );
         assert_eq!(tree.read("outside/sentinel.txt"), sentinel);
         fs::remove_dir(overlay.join("staging").join("hop")).expect("remove the staged junction");
-        fs::remove_file(overlay.join("staging").join("pending.bin"))
-            .expect("remove the staged file");
+        fs::remove_file(
+            overlay
+                .join("staging")
+                .join("copy-00000000-0000000000000004.tmp"),
+        )
+        .expect("remove the staged file");
 
-        tree.file("overlay/staging/shared.bin", b"shared staged bytes");
-        tree.hard_link(
-            "overlay/staging/shared.bin",
-            "overlay/staging/shared-hard.bin",
+        tree.file(
+            "overlay/staging/copy-00000000-0000000000000005.tmp",
+            b"shared staged bytes",
         );
-        tree.file("overlay/staging/pending.bin", b"a valid staged file");
+        tree.hard_link(
+            "overlay/staging/copy-00000000-0000000000000005.tmp",
+            "overlay/staging/copy-00000000-0000000000000006.tmp",
+        );
+        tree.file(
+            "overlay/staging/copy-00000000-0000000000000007.tmp",
+            b"a valid staged file",
+        );
         let before = tree.manifest("");
         match Overlay::open(&base, &overlay) {
             Err(OverlayError::StagingEntry { path, .. }) => {
                 assert!(
-                    file_name_matches(&path, "shared.bin")
-                        || file_name_matches(&path, "shared-hard.bin"),
+                    file_name_matches(&path, "copy-00000000-0000000000000005.tmp")
+                        || file_name_matches(&path, "copy-00000000-0000000000000006.tmp"),
                     "the refusal names one of the linked staged files, got {}",
                     path.display()
                 );
@@ -1352,20 +1549,28 @@ mod tests {
             "a refused reopen discards nothing"
         );
         assert!(
-            overlay.join("staging/pending.bin").exists(),
+            overlay
+                .join("staging/copy-00000000-0000000000000007.tmp")
+                .exists(),
             "a regular staged file survives a refused reopen"
         );
         assert_eq!(
-            tree.read("overlay/staging/shared.bin"),
+            tree.read("overlay/staging/copy-00000000-0000000000000005.tmp"),
             b"shared staged bytes",
             "a linked staged file keeps its bytes"
         );
-        fs::remove_file(overlay.join("staging/shared-hard.bin")).expect("remove the second link");
-        fs::remove_file(overlay.join("staging/shared.bin")).expect("remove the shared file");
-        fs::remove_file(overlay.join("staging/pending.bin")).expect("remove the valid staged file");
+        fs::remove_file(overlay.join("staging/copy-00000000-0000000000000006.tmp"))
+            .expect("remove the second link");
+        fs::remove_file(overlay.join("staging/copy-00000000-0000000000000005.tmp"))
+            .expect("remove the shared file");
+        fs::remove_file(overlay.join("staging/copy-00000000-0000000000000007.tmp"))
+            .expect("remove the valid staged file");
 
         tree.dir("overlay/staging/unpublished-dir");
-        tree.file("overlay/staging/pending.bin", b"another valid staged file");
+        tree.file(
+            "overlay/staging/copy-00000000-0000000000000008.tmp",
+            b"another valid staged file",
+        );
         let before = tree.manifest("");
         match Overlay::open(&base, &overlay) {
             Err(OverlayError::StagingEntry { path, .. }) => {
@@ -1384,7 +1589,9 @@ mod tests {
             "a refused reopen discards nothing"
         );
         assert!(
-            overlay.join("staging/pending.bin").exists(),
+            overlay
+                .join("staging/copy-00000000-0000000000000008.tmp")
+                .exists(),
             "a regular staged file survives a refused reopen"
         );
         fs::remove_dir(overlay.join("staging/unpublished-dir"))
@@ -1393,8 +1600,8 @@ mod tests {
         let reopened = open(&base, &overlay);
         assert_eq!(
             staged_names(&overlay.join(STAGING_DIR)),
-            Vec::<String>::new(),
-            "the remaining regular staged file is discarded"
+            vec!["notes.txt".to_owned()],
+            "the remaining identifiable staged file is discarded and the unknown entry is preserved"
         );
         assert_eq!(
             tree.manifest("overlay/data"),

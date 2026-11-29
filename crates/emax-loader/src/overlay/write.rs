@@ -795,6 +795,62 @@ mod tests {
     }
 
     #[test]
+    fn append_writes_go_to_end_after_seek_and_read() {
+        let _serial = serial();
+        let tree = TempTree::new("write-append-position");
+        let base = tree.dir("base");
+        let payload = rows(64);
+        tree.file("base/append-copy.bin", &payload);
+        let overlay_dir = tree.dir("overlay");
+        let overlay = open(&base, &overlay_dir);
+
+        reset();
+        let mut copied = opened(
+            &overlay,
+            "append-copy.bin",
+            WriteDisposition::OpenExisting,
+            WriteAccess::Append,
+        );
+        assert_eq!(stats(), (1, payload.len() as u64));
+        assert_eq!(copied.seek(SeekFrom::Start(0)).expect("seek start"), 0);
+        let mut head = [0u8; 4];
+        copied.read_exact(&mut head).expect("read the first bytes");
+        assert_eq!(head, payload[..4], "reading moves the cursor");
+        write(&mut copied, b"-tail");
+        drop(copied);
+        let mut expected = payload.clone();
+        expected.extend_from_slice(b"-tail");
+        assert_eq!(
+            tree.read("overlay/data/append-copy.bin"),
+            expected,
+            "an append write after a seek/read still lands at EOF"
+        );
+
+        tree.file("overlay/data/append-published.bin", b"published head");
+        reset();
+        let mut published = opened(
+            &overlay,
+            "append-published.bin",
+            WriteDisposition::OpenExisting,
+            WriteAccess::Append,
+        );
+        assert_eq!(stats(), (0, 0));
+        assert_eq!(published.seek(SeekFrom::Start(0)).expect("seek start"), 0);
+        let mut prefix = [0u8; 3];
+        published
+            .read_exact(&mut prefix)
+            .expect("read the published prefix");
+        assert_eq!(&prefix, b"pub");
+        write(&mut published, b" added");
+        drop(published);
+        assert_eq!(
+            tree.read("overlay/data/append-published.bin"),
+            b"published head added",
+            "an already-published append handle also writes at EOF"
+        );
+    }
+
+    #[test]
     fn truncate_and_replace_copy_zero_base_bytes() {
         let _serial = serial();
         let tree = TempTree::new("write-empty");

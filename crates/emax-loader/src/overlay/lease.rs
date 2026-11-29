@@ -290,4 +290,56 @@ mod tests {
             Err(error) => panic!("the path lease is released with the final handle: {error}"),
         }
     }
+
+    #[test]
+    fn supplementary_case_pairs_have_distinct_listings_and_leases() {
+        let tree = TempTree::new("lease-supplementary");
+        let base = tree.dir("base");
+        let lower = "\u{10428}.bin";
+        let upper = "\u{10400}.bin";
+        tree.file(&format!("base/{lower}"), b"lower");
+        tree.file(&format!("base/{upper}"), b"upper");
+        let overlay_dir = tree.dir("overlay");
+        let overlay = open(&base, &overlay_dir);
+
+        let names: Vec<String> = match overlay.list_dir(&OverlayPath::root()) {
+            Ok(entries) => entries.into_iter().map(|entry| entry.name).collect(),
+            Err(error) => panic!("listing the merged root failed: {error}"),
+        };
+        assert!(
+            names.contains(&lower.to_owned()),
+            "the lowercase supplementary name is listed: {names:?}"
+        );
+        assert!(
+            names.contains(&upper.to_owned()),
+            "the uppercase supplementary name is listed: {names:?}"
+        );
+
+        let session = overlay.session();
+        let lower_lease = match session.try_read_lease(&parse(lower)) {
+            Ok(lease) => lease,
+            Err(error) => panic!("the lowercase supplementary name gets a lease: {error}"),
+        };
+        let upper_lease = match session.try_read_lease(&parse(upper)) {
+            Ok(lease) => lease,
+            Err(error) => panic!("the uppercase supplementary name gets a lease: {error}"),
+        };
+        drop(lower_lease);
+        let lower_write = match session.try_write_lease(&parse(lower)) {
+            Err(OverlayError::Busy { .. }) => {
+                panic!("the two supplementary names share one lease key")
+            }
+            Ok(lease) => lease,
+            Err(error) => panic!("the lowercase writer should be independent: {error}"),
+        };
+        drop(upper_lease);
+        let upper_write = match session.try_write_lease(&parse(upper)) {
+            Err(OverlayError::Busy { .. }) => {
+                panic!("the two supplementary names share one lease key")
+            }
+            Ok(lease) => lease,
+            Err(error) => panic!("the uppercase writer should be independent: {error}"),
+        };
+        drop((lower_write, upper_write));
+    }
 }

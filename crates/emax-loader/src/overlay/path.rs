@@ -234,16 +234,57 @@ fn is_reserved_name(component: &[u16]) -> bool {
 }
 
 /// The invariant-locale uppercase of one component, or `None` when the result is not representable as text.
+///
+/// Windows ordinal comparison and NTFS's upcase table do not case-fold supplementary-plane code points, while
+/// `LCMapStringEx` performs full Unicode casing (for example Deseret U+10428 to U+10400). Mapping only the BMP runs
+/// and copying surrogate pairs verbatim keeps the key aligned with the comparison Windows actually performs.
 fn uppercase(component: &[u16]) -> Option<String> {
     if component.is_empty() {
         return Some(String::new());
     }
-    // SAFETY: `component` is a live slice of UTF-16 code units and the call reads only its stated length.
+    let mut mapped = Vec::with_capacity(component.len());
+    let mut start = 0;
+    let mut index = 0;
+    while index < component.len() {
+        if is_high_surrogate(component[index])
+            && index + 1 < component.len()
+            && is_low_surrogate(component[index + 1])
+        {
+            if start < index {
+                mapped.extend(uppercase_bmp(&component[start..index])?);
+            }
+            mapped.extend_from_slice(&component[index..index + 2]);
+            index += 2;
+            start = index;
+        } else {
+            index += 1;
+        }
+    }
+    if start < component.len() {
+        mapped.extend(uppercase_bmp(&component[start..])?);
+    }
+    String::from_utf16(&mapped).ok()
+}
+
+fn is_high_surrogate(unit: u16) -> bool {
+    (0xD800..=0xDBFF).contains(&unit)
+}
+
+fn is_low_surrogate(unit: u16) -> bool {
+    (0xDC00..=0xDFFF).contains(&unit)
+}
+
+/// The invariant-locale uppercase of a nonempty BMP run.
+fn uppercase_bmp(units: &[u16]) -> Option<Vec<u16>> {
+    if units.is_empty() {
+        return Some(Vec::new());
+    }
+    // SAFETY: `units` is a live slice of UTF-16 code units and the call reads only its stated length.
     let needed = unsafe {
         LCMapStringEx(
             LOCALE_NAME_INVARIANT,
             LCMAP_UPPERCASE,
-            component,
+            units,
             None,
             None,
             None,
@@ -259,7 +300,7 @@ fn uppercase(component: &[u16]) -> Option<String> {
         LCMapStringEx(
             LOCALE_NAME_INVARIANT,
             LCMAP_UPPERCASE,
-            component,
+            units,
             Some(&mut mapped),
             None,
             None,
@@ -270,7 +311,7 @@ fn uppercase(component: &[u16]) -> Option<String> {
         return None;
     }
     mapped.truncate(usize::try_from(written).ok()?);
-    String::from_utf16(&mapped).ok()
+    Some(mapped)
 }
 
 /// Windows ordinal comparison with case ignored; an empty string equals only an empty string.
@@ -458,6 +499,7 @@ mod tests {
 
         let distinct = [
             ("straße.bin", "strasse.bin"),
+            ("\u{10428}.bin", "\u{10400}.bin"),
             (r"data\file.bin", r"data\file.bin2"),
         ];
         for (left, right) in distinct {
