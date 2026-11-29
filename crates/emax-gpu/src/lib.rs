@@ -5,6 +5,8 @@ mod device;
 mod error;
 pub mod memory;
 pub mod ownership;
+#[cfg(test)]
+mod presentation;
 pub mod probe;
 pub mod submit;
 
