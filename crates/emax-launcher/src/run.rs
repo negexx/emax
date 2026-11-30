@@ -308,6 +308,20 @@ pub fn run_title(
     scratch: &Path,
     options: RunOptions<'_>,
 ) -> Result<RunReport, RunError> {
+    run_title_with_overlay(title_dir, exe, host, scratch, options, None)
+}
+
+/// [`run_title`] with the operator's overlay root carried in the bootstrap descriptor, which moves it to the overlay
+/// schema. The root is not resolved or canonicalised here: the descriptor keeps the spelling the operator gave, so the
+/// core's mount checks see every component.
+pub(crate) fn run_title_with_overlay(
+    title_dir: &Path,
+    exe: Option<&str>,
+    host: &Path,
+    scratch: &Path,
+    options: RunOptions<'_>,
+    overlay_root: Option<&Path>,
+) -> Result<RunReport, RunError> {
     let image = resolve_image(title_dir, exe)?;
     let title_exe = image
         .file_name()
@@ -347,6 +361,10 @@ pub fn run_title(
         manifest.writer.value(),
         snapshot.value(),
     );
+    let descriptor = match overlay_root {
+        Some(root) => descriptor.with_overlay_root(root),
+        None => descriptor,
+    };
     let descriptor_path = descriptor.write(&scratch).map_err(RunError::Boot)?;
     let environment = Environment::minimal(&system_root, &cwd, &descriptor_path);
 
@@ -475,7 +493,7 @@ fn check_scratch(title_dir: &Path, scratch: &Path) -> Result<(), RunError> {
 
 /// `path` canonicalised even when it does not exist yet: the longest existing prefix is resolved (symlinks and all)
 /// and the missing components are appended, `..` and `.` applied lexically.
-fn canonicalize_allow_missing(path: &Path) -> Result<PathBuf, RunError> {
+pub(crate) fn canonicalize_allow_missing(path: &Path) -> Result<PathBuf, RunError> {
     let absolute = std::path::absolute(path).map_err(|source| RunError::Io {
         path: path.to_path_buf(),
         source,

@@ -4,9 +4,10 @@
 //! in the run's scratch directory. Everything else about the run — the title image, the scratch directory, the base
 //! policy and the inherited IPC handles — is in that file, so the child's own command line belongs to the title.
 //!
-//! The file is bounded at [`DESCRIPTOR_BUDGET`] bytes and versioned at [`DESCRIPTOR_SCHEMA_VERSION`]; an unknown
-//! version, an unknown field, a relative path or a zero handle is refused before anything is opened. The host reads it
-//! once, scrubs `EMAX_BOOT` from its environment and only then prepares title code.
+//! The file is bounded at [`DESCRIPTOR_BUDGET`] bytes and versioned: [`DESCRIPTOR_SCHEMA_VERSION`] for a run with no
+//! overlay, [`DESCRIPTOR_OVERLAY_SCHEMA_VERSION`] for one with an overlay root. An unknown version, a version and
+//! overlay root that disagree, an unknown field, a relative path or a zero handle is refused before anything is
+//! opened. The host reads it once, scrubs `EMAX_BOOT` from its environment and only then prepares title code.
 
 use emax_loader::BasePolicy;
 use emax_loader::exit::SNAPSHOT_BYTES;
@@ -21,8 +22,10 @@ pub const BOOTSTRAP_VARIABLE: &str = emax_core::switches::BOOT;
 pub const DESCRIPTOR_FILE_NAME: &str = "emax-boot.json";
 /// The cap on the descriptor's encoding. It carries four paths and four numbers, so this is generous.
 pub const DESCRIPTOR_BUDGET: u64 = 64 * 1024;
-/// The only descriptor schema this launcher and host speak.
+/// The descriptor schema for a run with no overlay. It does not write the `overlay_root` field at all.
 pub const DESCRIPTOR_SCHEMA_VERSION: u32 = 1;
+/// The descriptor schema for a run with an overlay root: version 1 plus the required `overlay_root` field.
+pub const DESCRIPTOR_OVERLAY_SCHEMA_VERSION: u32 = 2;
 
 /// What the launcher tells the host about one run. Everything here is host-only: none of it is the title's command
 /// line or the title's environment.
@@ -33,6 +36,8 @@ pub struct BootDescriptor {
     pub image: PathBuf,
     /// The run's own scratch directory, absolute.
     pub scratch: PathBuf,
+    /// The operator's overlay root, absolute and in the spelling it was given. `None` for a run with no overlay.
+    pub overlay_root: Option<PathBuf>,
     /// Where the loader may place the image.
     pub base_policy: BasePolicy,
     /// The inherited write end of the dedicated manifest pipe, as the value the child sees.
@@ -56,11 +61,20 @@ impl BootDescriptor {
             schema_version: DESCRIPTOR_SCHEMA_VERSION,
             image: image.to_path_buf(),
             scratch: scratch.to_path_buf(),
+            overlay_root: None,
             base_policy,
             manifest_handle,
             snapshot_handle,
             snapshot_bytes: SNAPSHOT_BYTES as u64,
         }
+    }
+
+    /// Adds the operator's overlay root and moves the descriptor to [`DESCRIPTOR_OVERLAY_SCHEMA_VERSION`]. The root is
+    /// kept in the spelling it was given, never canonicalised: the core's mount checks must see every component.
+    pub fn with_overlay_root(mut self, root: &Path) -> Self {
+        self.schema_version = DESCRIPTOR_OVERLAY_SCHEMA_VERSION;
+        self.overlay_root = Some(root.to_path_buf());
+        self
     }
 
     /// Where a run's descriptor lives: the private scratch directory the launcher created for it.
@@ -71,24 +85,29 @@ impl BootDescriptor {
     /// Structural checks the host can make before using any field. A relative path would name a different file in the
     /// child, a zero handle names no object, and a snapshot of the wrong length is not the fixed layout.
     pub fn validate(&self) -> Result<(), BootError> {
-        if self.schema_version != DESCRIPTOR_SCHEMA_VERSION {
+        let overlay_required = match self.schema_version {
+            DESCRIPTOR_SCHEMA_VERSION => false,
+            DESCRIPTOR_OVERLAY_SCHEMA_VERSION => true,
+            other => {
+                return Err(BootError::Schema {
+                    message: format!("schema version {other}"),
+                });
+            }
+        };
+        if self.overlay_root.is_some() != overlay_required {
             return Err(BootError::Schema {
-                message: format!("schema version {}", self.schema_version),
+                message: if overlay_required {
+                    "version 2 without an overlay root".to_owned()
+                } else {
+                    "version 1 with an overlay root".to_owned()
+                },
             });
         }
         for (what, path) in [("image", &self.image), ("scratch", &self.scratch)] {
-            if !path.is_absolute() {
-                return Err(BootError::Relative {
-                    what,
-                    path: path.to_path_buf(),
-                });
-            }
-            if path.to_str().is_none() {
-                return Err(BootError::NotUnicode { what });
-            }
-            if path.to_string_lossy().contains('\0') {
-                return Err(BootError::Invalid { what });
-            }
+            check_path(what, path)?;
+        }
+        if let Some(root) = &self.overlay_root {
+            check_path("overlay root", root)?;
         }
         for (what, handle) in [
             ("manifest handle", self.manifest_handle),
@@ -257,13 +276,16 @@ impl std::error::Error for BootError {
     }
 }
 
-/// The on-disk shape. `deny_unknown_fields` makes a future field a refusal instead of a silent default.
+/// The on-disk shape. `deny_unknown_fields` makes a future field a refusal instead of a silent default; `overlay_root`
+/// is omitted when absent, so a version 1 descriptor keeps its exact pre-overlay encoding.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Wire {
     schema_version: u32,
     image: String,
     scratch: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overlay_root: Option<String>,
     base_policy: String,
     manifest_handle: u64,
     snapshot_handle: u64,
@@ -276,6 +298,11 @@ impl Wire {
             schema_version: descriptor.schema_version,
             image: text("image", &descriptor.image)?,
             scratch: text("scratch", &descriptor.scratch)?,
+            overlay_root: descriptor
+                .overlay_root
+                .as_deref()
+                .map(|root| text("overlay root", root))
+                .transpose()?,
             base_policy: base_policy_token(descriptor.base_policy).to_owned(),
             manifest_handle: descriptor.manifest_handle,
             snapshot_handle: descriptor.snapshot_handle,
@@ -291,6 +318,7 @@ impl Wire {
             schema_version: self.schema_version,
             image: PathBuf::from(self.image),
             scratch: PathBuf::from(self.scratch),
+            overlay_root: self.overlay_root.map(PathBuf::from),
             base_policy,
             manifest_handle: self.manifest_handle,
             snapshot_handle: self.snapshot_handle,
@@ -315,6 +343,23 @@ fn text(what: &'static str, path: &Path) -> Result<String, BootError> {
     path.to_str()
         .map(str::to_owned)
         .ok_or(BootError::NotUnicode { what })
+}
+
+/// One carried path must be absolute, expressible as text and free of a NUL, whichever field it belongs to.
+fn check_path(what: &'static str, path: &Path) -> Result<(), BootError> {
+    if !path.is_absolute() {
+        return Err(BootError::Relative {
+            what,
+            path: path.to_path_buf(),
+        });
+    }
+    if path.to_str().is_none() {
+        return Err(BootError::NotUnicode { what });
+    }
+    if path.to_string_lossy().contains('\0') {
+        return Err(BootError::Invalid { what });
+    }
+    Ok(())
 }
 
 /// The base-policy token the descriptor carries.
@@ -525,6 +570,214 @@ mod tests {
             BootDescriptor::read(&oversized),
             Err(BootError::OverBudget { .. })
         ));
+    }
+
+    #[test]
+    fn descriptor_overlay_schema_round_trips() {
+        let dir = with_title("descriptor-overlay");
+        let image = dir.path().join("title").join("basic.exe");
+        let plain_scratch = dir.path().join("run-plain");
+        let overlay_scratch = dir.path().join("run-overlay");
+        std::fs::create_dir_all(&plain_scratch).expect("create the plain run scratch");
+        std::fs::create_dir_all(&overlay_scratch).expect("create the overlay run scratch");
+
+        // No overlay: still version 1, and the field is not written at all.
+        let plain = descriptor(&image, &plain_scratch);
+        assert_eq!(plain.schema_version, DESCRIPTOR_SCHEMA_VERSION);
+        assert_eq!(plain.overlay_root, None);
+        let plain_path = plain
+            .write(&plain_scratch)
+            .expect("the version 1 descriptor is written");
+        let plain_raw =
+            std::fs::read_to_string(&plain_path).expect("read the version 1 descriptor");
+        assert!(
+            !plain_raw.contains("overlay_root"),
+            "version 1 does not write the field: {plain_raw}"
+        );
+        let plain_value: serde_json::Value =
+            serde_json::from_str(&plain_raw).expect("the version 1 descriptor is JSON");
+        assert_eq!(plain_value["schema_version"], 1);
+        assert!(plain_value.get("overlay_root").is_none(), "{plain_raw}");
+        assert_eq!(
+            BootDescriptor::read(&plain_path).expect("the version 1 descriptor round-trips"),
+            plain
+        );
+
+        // Version 1 with the field explicitly null still decodes as no overlay.
+        let null_path = plain_scratch.join("null-overlay.json");
+        let null_raw = plain_raw.replacen('{', "{\"overlay_root\":null,", 1);
+        std::fs::write(&null_path, &null_raw)
+            .expect("write a version 1 descriptor with a null root");
+        let null = BootDescriptor::read(&null_path).expect("a null overlay root is no overlay");
+        assert_eq!(null.overlay_root, None);
+        assert_eq!(null, plain);
+
+        // An overlay root moves the descriptor to version 2 and round-trips a path with spaces in the spelling given.
+        let root = dir.path().join("Overlay Root");
+        std::fs::create_dir_all(&root).expect("create the overlay root");
+        let overlayed = descriptor(&image, &overlay_scratch).with_overlay_root(&root);
+        assert_eq!(overlayed.schema_version, DESCRIPTOR_OVERLAY_SCHEMA_VERSION);
+        assert_eq!(overlayed.overlay_root.as_deref(), Some(root.as_path()));
+        let overlay_path = overlayed
+            .write(&overlay_scratch)
+            .expect("the version 2 descriptor is written");
+        let overlay_raw =
+            std::fs::read_to_string(&overlay_path).expect("read the version 2 descriptor");
+        let overlay_value: serde_json::Value =
+            serde_json::from_str(&overlay_raw).expect("the version 2 descriptor is JSON");
+        assert_eq!(overlay_value["schema_version"], 2);
+        assert_eq!(
+            overlay_value["overlay_root"],
+            root.to_str().expect("the fixture path is Unicode")
+        );
+        let read =
+            BootDescriptor::read(&overlay_path).expect("the version 2 descriptor round-trips");
+        assert_eq!(read, overlayed);
+        assert_eq!(
+            read.overlay_root.as_deref().and_then(Path::to_str),
+            root.to_str()
+        );
+    }
+
+    #[test]
+    fn descriptor_rejects_invalid_overlay_schema_pairings() {
+        let dir = with_title("descriptor-overlay-invalid");
+        let image = dir.path().join("title").join("basic.exe");
+        let scratch = dir.path().join("run");
+        std::fs::create_dir_all(&scratch).expect("create the run scratch");
+        let valid_path = descriptor(&image, &scratch)
+            .write(&scratch)
+            .expect("write a valid version 1 descriptor");
+        let valid = std::fs::read_to_string(&valid_path).expect("read the valid descriptor");
+        let write = |name: &str, text: &str| -> PathBuf {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).expect("write a descriptor");
+            path
+        };
+        let quote = |text: &str| serde_json::to_string(text).expect("text is JSON");
+
+        let root = dir.path().join("Overlay Root");
+        std::fs::create_dir_all(&root).expect("create the overlay root");
+        let root_field = format!(
+            "\"overlay_root\":{}",
+            quote(root.to_str().expect("the fixture path is Unicode"))
+        );
+
+        // Version 1 never carries a root.
+        let v1_root = valid.replacen('{', &format!("{{{root_field},"), 1);
+        let error = BootDescriptor::read(&write("v1-root.json", &v1_root))
+            .expect_err("version 1 with an overlay root is refused");
+        assert!(matches!(&error, BootError::Schema { .. }), "{error:?}");
+
+        // Version 2 always carries one.
+        let v2 = valid.replace("\"schema_version\":1", "\"schema_version\":2");
+        let error = BootDescriptor::read(&write("v2-absent.json", &v2))
+            .expect_err("version 2 without an overlay root is refused");
+        assert!(matches!(&error, BootError::Schema { .. }), "{error:?}");
+        let v2_null = valid.replace(
+            "\"schema_version\":1",
+            "\"schema_version\":2,\"overlay_root\":null",
+        );
+        let error = BootDescriptor::read(&write("v2-null.json", &v2_null))
+            .expect_err("a version 2 null overlay root is refused");
+        assert!(matches!(&error, BootError::Schema { .. }), "{error:?}");
+
+        // Only versions 1 and 2 are spoken.
+        let v3 = valid.replace(
+            "\"schema_version\":1",
+            &format!("\"schema_version\":3,{root_field}"),
+        );
+        let error = BootDescriptor::read(&write("v3.json", &v3))
+            .expect_err("an unsupported schema version is refused");
+        assert!(matches!(&error, BootError::Schema { .. }), "{error:?}");
+
+        // A version 2 root must be absolute, on the wire and in memory.
+        let relative = valid.replace(
+            "\"schema_version\":1",
+            "\"schema_version\":2,\"overlay_root\":\"relative root\"",
+        );
+        assert!(matches!(
+            BootDescriptor::read(&write("relative.json", &relative)),
+            Err(BootError::Relative {
+                what: "overlay root",
+                ..
+            })
+        ));
+        assert!(matches!(
+            descriptor(&image, &scratch)
+                .with_overlay_root(Path::new("relative root"))
+                .validate(),
+            Err(BootError::Relative {
+                what: "overlay root",
+                ..
+            })
+        ));
+
+        // A root with an embedded NUL cannot name a directory.
+        let nul_root = dir.path().join("overlay\0root");
+        let nul = valid.replace(
+            "\"schema_version\":1",
+            &format!(
+                "\"schema_version\":2,\"overlay_root\":{}",
+                quote(nul_root.to_str().expect("the fixture path is Unicode"))
+            ),
+        );
+        assert!(matches!(
+            BootDescriptor::read(&write("nul.json", &nul)),
+            Err(BootError::Invalid {
+                what: "overlay root"
+            })
+        ));
+        let unusable_scratch = dir.path().join("run-unusable");
+        std::fs::create_dir_all(&unusable_scratch).expect("create the unusable run scratch");
+        assert!(matches!(
+            descriptor(&image, &unusable_scratch)
+                .with_overlay_root(&nul_root)
+                .write(&unusable_scratch),
+            Err(BootError::Invalid {
+                what: "overlay root"
+            })
+        ));
+        assert!(
+            !unusable_scratch.join(DESCRIPTOR_FILE_NAME).exists(),
+            "a refused root writes no descriptor"
+        );
+
+        // A path that cannot be carried as text without loss is refused.
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+
+            let wide: Vec<u16> = r"C:\".encode_utf16().chain([0xD800u16]).collect();
+            let unpaired = PathBuf::from(std::ffi::OsString::from_wide(&wide));
+            assert!(
+                unpaired.is_absolute() && unpaired.to_str().is_none(),
+                "the fixture is an absolute path that is not Unicode"
+            );
+            assert!(matches!(
+                descriptor(&image, &scratch)
+                    .with_overlay_root(&unpaired)
+                    .validate(),
+                Err(BootError::NotUnicode {
+                    what: "overlay root"
+                })
+            ));
+        }
+
+        // A root that would push the encoding over the budget is refused before anything is written.
+        let oversized_scratch = dir.path().join("run-oversized");
+        std::fs::create_dir_all(&oversized_scratch).expect("create the oversized run scratch");
+        let oversized_root = dir.path().join("z".repeat(DESCRIPTOR_BUDGET as usize));
+        assert!(matches!(
+            descriptor(&image, &oversized_scratch)
+                .with_overlay_root(&oversized_root)
+                .write(&oversized_scratch),
+            Err(BootError::OverBudget { .. })
+        ));
+        assert!(
+            !oversized_scratch.join(DESCRIPTOR_FILE_NAME).exists(),
+            "an over-budget descriptor is not written"
+        );
     }
 
     /// The image path from its doubled-backslash JSON form.

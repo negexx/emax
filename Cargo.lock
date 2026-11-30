@@ -75,6 +75,7 @@ dependencies = [
  "emax-pe",
  "serde_json",
  "tracing",
+ "tracing-subscriber",
  "windows",
 ]
 
@@ -120,6 +121,7 @@ dependencies = [
 name = "emax-shader"
 version = "0.0.0"
 dependencies = [
+ "emax-formats",
  "insta",
 ]
 

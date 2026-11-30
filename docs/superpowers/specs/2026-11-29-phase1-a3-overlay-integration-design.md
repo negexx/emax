@@ -1,0 +1,41 @@
+# Phase 1 A3 overlay integration design
+
+**Status** Proposed for review. **Baseline** `main` at `7fb5390`, with A3 core, A5a/A5b tooling, and A2–G1 title-memory lifetime merged. The C4 branch can proceed independently.
+
+## Goal
+
+An opted-in launcher run gives the title a writable view of its read-only install through bound KERNELBASE imports. A generated title reads an unchanged base file, copies up and modifies another, creates a file, and deletes a base-only file. A second child sees the writes and the whiteout in the same overlay. A byte-for-byte manifest of the complete install matches before and after both runs, with an OS-enforced read-only ACL in effect throughout.
+
+The initial hook list comes from that synthetic workload. Use private A5 evidence to prioritize wider coverage when available. The A3 implementation and review use generated data.
+
+## Approaches
+
+| Approach | Tradeoff |
+|---|---|
+| Loader import hooks over the existing overlay, proposed | Reuses the two-pass binder and the core's path, lease and publication rules. Each supported title API can be proved through the IAT. Dynamically resolved APIs and additional DLL names require their own binding work. |
+| Process-wide Win32 interception | Covers more call sites, including native code outside the mapped image's import table. It would also intercept the host's own file opens and need recursion, initialization and teardown rules. |
+| Expose a merged filesystem through Windows | Offers broader native API compatibility. Requires a separate filesystem integration and deployment model. |
+
+## Launcher and host
+
+- `emax-launcher run <title-dir> --overlay <absolute-dir>` opts in. The operator supplies an existing private local NTFS directory, empty for a fresh profile or previously opened against this unchanged install. The chosen executable remains a direct child of the base. No profile is created automatically. Reuse one path for persistence and choose a fresh one after an in-place install update.
+- Pass the optional root via the bounded private boot descriptor. It stays out of title arguments, the title environment and structured reports. Preserve version 1 for descriptors with no overlay and introduce version 2 for descriptors with one. Write v1 without the field. Read v1 with an absent or null field and v2 with a valid root. Refuse malformed combinations. The launcher's scratch and report paths must be outside the overlay, and the overlay must be outside run scratch. Apply the existing canonical path checks before launcher writes, including Windows case aliases. Pass the original absolute overlay spelling to the core so its reparse checks still see all components.
+- Mount once inside the dedicated host, using the selected image's parent as the base and `Overlay::open` for root validation and exclusive ownership. A requested mount failure produces the bounded `overlay_unavailable` startup refusal, with no `Mapped` frame and no title code execution. Register the hook rules for this boot and publish the owned session before any title TLS callback or entry. The session lives through title detaches and OS process teardown. Preserve the default `run`, direct-host boot, CWD, timeout behavior and existing report schema.
+
+## Initial KERNELBASE contract
+
+Bind exact named imports for `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, `DeleteFileW` and `GetLastError` under `kernelbase` with the binder's ASCII case and optional `.dll` matching convention. Resolve those rows as `hle` using the existing normal and delay import path. Other spellings and symbols follow existing lookup and unresolved-import behavior. Keep the binding and mount in `emax-loader` to preserve the loader-to-HLE dependency direction.
+
+- Paths are ordinary UTF-16 title-relative names anchored to the mounted base. Host CWD still refers to scratch. Bound the NUL scan to the core path limit plus its terminator and pass the original spelling to `OverlayPath::parse`. Reject absolute, device, drive-relative, UNC, traversal and other paths the core rejects. Reparse points and backing aliases remain subject to core checks. A rejected path ends in a Win32 failure without native path fallback.
+- `CreateFileW` supports `GENERIC_READ` with `FILE_SHARE_READ` and `OPEN_EXISTING`, and `GENERIC_READ | GENERIC_WRITE` with share mode `0` and either `OPEN_EXISTING` or `CREATE_NEW`. Require null security and template arguments and flags `0` or `FILE_ATTRIBUTE_NORMAL`. Use `open_read` or `open_write` with `WriteAccess::ReadWrite` and the matching `WriteDisposition`. Return `INVALID_HANDLE_VALUE` on failure. Check the full option tuple before any core call.
+- Return the real synchronous file handle as a key into a process-local registry that owns the `OverlayFile`. Title `ReadFile`, `WriteFile`, and `CloseHandle` on this import surface accept registered handles only. Serialize I/O and close per handle. The registry lock covers membership only. A completed close releases the native handle before its lease and session reference. Reject foreign handles and a repeated close before Windows reuses the handle value. In-flight operations retain the original entry and cannot touch a subsequently registered file. Read-only opens cannot write. The supported ABI assumes synchronous calls and valid caller-provided buffers, as with other trusted title Win32 calls.
+- `ReadFile` and `WriteFile` require null `OVERLAPPED` and a non-null count output. Use the native synchronous ABI for file position, EOF, count and I/O failures. Keep caller output memory as a raw pointer at the boundary, including uninitialized read buffers. `DeleteFileW` uses `delete_file` with the same path validation and lease rules. Preserve the native error for a native failure and set the selected last error only after cleanup, so the immediately following `GetLastError` reads it on the calling thread.
+- Map invalid path syntax to `ERROR_INVALID_NAME`, overlength to `ERROR_FILENAME_EXCED_RANGE`, invalid argument shapes to `ERROR_INVALID_PARAMETER`, unsupported flags/dispositions to `ERROR_NOT_SUPPORTED`, missing visible names to `ERROR_FILE_NOT_FOUND`, create collisions to `ERROR_FILE_EXISTS`, busy leases to `ERROR_SHARING_VIOLATION`, foreign handles to `ERROR_INVALID_HANDLE`, and rights or rejected backing to `ERROR_ACCESS_DENIED`. Preserve available Win32 I/O errors and use a bounded generic I/O error if none is available. Use Win32 failure sentinels and zero a non-null synchronous count on failure. Successful calls carry no additional last-error guarantee in this subset.
+
+Full Win32 sharing, additional dispositions and access modes, directory APIs, seeks, renames, duplication, mapping, overlapped I/O, absolute paths, and additional DLL aliases need separate acceptance cases. A3 supports a trusted title on the configured import surface. The install ACL provides the independent write barrier. [CreateFileW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew) · [ReadFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-readfile) · [WriteFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-writefile) · [CloseHandle](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-closehandle)
+
+## Evidence and implementation choices
+
+- Build an overlay-enabled variant of the generated `basic` title under a separate artifact directory. Use real KERNELBASE IAT bindings and assert the manifest decisions. Keep the baseline fixture and inspect snapshot independently reproducible.
+- Prove root refusal before title code runs, path and flag rejection without mutation, case-insensitive lease conflicts, foreign-handle rejection, close versus in-flight I/O, and reopen across two child processes. The end-to-end check must fail if the ACL never took effect or if any supported call routes around its hook.
+- The proposed choices are an explicit per-profile directory, a small synchronous API subset, versioned descriptor transport, and native handle ownership behind the hook registry. The builder selects the registry and locking types, the exact test synchronization primitive, and how to share the synthetic ACL helper where it keeps the production surface small.

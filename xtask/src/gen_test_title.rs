@@ -1,5 +1,7 @@
-//! Builds the synthetic test title under `test-titles/` and copies the executable
-//! to `target/test-titles/basic/basic.exe`.
+//! Builds the synthetic test title under `test-titles/` twice: the baseline image to
+//! `target/test-titles/basic/basic.exe`, and the `overlay-fixture` variant to
+//! `target/test-titles/overlay/basic.exe` from its own build directory. The two builds are
+//! distinct so the baseline artifact never carries the overlay variant's `KERNELBASE` imports.
 //!
 //! The copied image is not the linker's output verbatim: [`patch_delay_import`] appends one read-write section
 //! carrying a delay-load import descriptor and patches the RVA the fixture's own delay-IAT call uses. That is how
@@ -12,7 +14,13 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 const MANIFEST: &str = "test-titles/basic/Cargo.toml";
+/// The baseline artifact's build directory.
 const BUILD_DIR: &str = "target/test-titles-build";
+/// The overlay variant's own build directory: a distinct tree, so a feature change can never leak the six
+/// `KERNELBASE` imports into the baseline image.
+const OVERLAY_BUILD_DIR: &str = "target/test-titles-build-overlay";
+/// The feature that adds the two overlay modes and the six real `KERNELBASE` imports.
+const OVERLAY_FEATURE: &str = "overlay-fixture";
 
 /// The 8-byte marker the fixture's `DELAY_IAT_RVA` static holds until this generator replaces it. The two constants
 /// are the same number on purpose: the fixture cannot share a constant with this crate, and a mismatch fails loudly
@@ -30,29 +38,49 @@ const DELAY_SECTION_LEN: u32 = 0x200;
 /// The delay descriptor's directory size: one descriptor and its all-zero terminator.
 const DELAY_DIRECTORY_LEN: u32 = 64;
 
-pub fn run(root: &Path) -> Result<PathBuf, Box<dyn Error>> {
+/// The two artifacts one generator run produces.
+pub struct Artifacts {
+    /// `target/test-titles/basic/basic.exe`: the baseline title, with its current build options and import table.
+    pub baseline: PathBuf,
+    /// `target/test-titles/overlay/basic.exe`: the same title built with [`OVERLAY_FEATURE`].
+    pub overlay: PathBuf,
+}
+
+pub fn run(root: &Path) -> Result<Artifacts, Box<dyn Error>> {
     let root = without_parent_components(root);
+    let baseline = build(&root, None, BUILD_DIR, "basic")?;
+    let overlay = build(&root, Some(OVERLAY_FEATURE), OVERLAY_BUILD_DIR, "overlay")?;
+    Ok(Artifacts { baseline, overlay })
+}
+
+/// Builds one variant, patches the delay section into it and installs it under `target/test-titles/<name>/`.
+fn build(
+    root: &Path,
+    feature: Option<&str>,
+    build_dir: &str,
+    name: &str,
+) -> Result<PathBuf, Box<dyn Error>> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let output = Command::new(cargo)
-        .current_dir(&root)
+    let mut command = Command::new(cargo);
+    command
+        .current_dir(root)
         .args(["build", "--release", "--manifest-path", MANIFEST])
-        .args(["--target-dir", BUILD_DIR])
-        .output()?;
+        .args(["--target-dir", build_dir]);
+    if let Some(feature) = feature {
+        command.args(["--features", feature]);
+    }
+    let output = command.output()?;
     if !output.status.success() {
         return Err(format!(
-            "cargo build of the test title failed ({}):\n{}",
+            "cargo build of the {name} test title failed ({}):\n{}",
             output.status,
             String::from_utf8_lossy(&output.stderr)
         )
         .into());
     }
 
-    let built = root
-        .join("target")
-        .join("test-titles-build")
-        .join("release")
-        .join("basic.exe");
-    let out_dir = root.join("target").join("test-titles").join("basic");
+    let built = root.join(build_dir).join("release").join("basic.exe");
+    let out_dir = root.join("target").join("test-titles").join(name);
     let mut bytes =
         fs::read(&built).map_err(|error| format!("cannot read {}: {error}", built.display()))?;
     patch_delay_import(&mut bytes)?;
@@ -308,6 +336,14 @@ mod tests {
         haystack
             .windows(needle.len())
             .any(|window| window == needle)
+    }
+
+    /// True when `haystack` holds `needle` under ASCII case. The linker writes a `raw-dylib` DLL name in its own case,
+    /// so a name check may not depend on the spelling the fixture source used.
+    fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
     }
 
     fn u16_at(bytes: &[u8], offset: usize) -> u16 {
@@ -629,13 +665,14 @@ mod tests {
     #[ignore = "builds the test title; run with --run-ignored"]
     fn generated_test_title_is_a_pe32plus_exe_with_console_imports() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let exe = run(&root).expect("gen-test-title succeeds");
+        let artifacts = run(&root).expect("gen-test-title succeeds");
+        let exe = &artifacts.baseline;
         assert!(
             !exe.components().any(|part| part == Component::ParentDir),
             "returned path has no `..`: {}",
             exe.display()
         );
-        let bytes = fs::read(&exe).expect("read generated exe");
+        let bytes = fs::read(exe).expect("read generated exe");
 
         assert_eq!(&bytes[..2], b"MZ");
         let e_lfanew = u32_at(&bytes, 0x3c) as usize;
@@ -724,5 +761,38 @@ mod tests {
             covered += 1;
         }
         assert!(covered > 0, "the title has callable unwind coverage");
+
+        // The overlay variant is a separate build, and the baseline image must not have gained its imports: the six
+        // KERNELBASE names and their DLL belong to `overlay-fixture` only.
+        assert!(
+            !contains_ignore_ascii_case(&bytes, b"kernelbase.dll"),
+            "the baseline artifact never imports from KERNELBASE"
+        );
+        assert!(
+            !artifacts
+                .overlay
+                .components()
+                .any(|part| part == Component::ParentDir),
+            "the overlay path has no `..`: {}",
+            artifacts.overlay.display()
+        );
+        let overlay = fs::read(&artifacts.overlay).expect("read the overlay artifact");
+        assert!(
+            contains_ignore_ascii_case(&overlay, b"kernelbase.dll"),
+            "the overlay artifact imports from KERNELBASE"
+        );
+        for name in [
+            "CreateFileW",
+            "ReadFile",
+            "WriteFile",
+            "CloseHandle",
+            "DeleteFileW",
+            "GetLastError",
+        ] {
+            assert!(
+                contains_ignore_ascii_case(&overlay, name.as_bytes()),
+                "the overlay artifact imports {name}"
+            );
+        }
     }
 }

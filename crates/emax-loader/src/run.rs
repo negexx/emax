@@ -36,13 +36,14 @@ use windows::Win32::System::SystemServices::{DLL_PROCESS_ATTACH, DLL_PROCESS_DET
 use windows::Win32::System::Threading::ExitProcess;
 
 use crate::LoaderError;
-use crate::bind::bind_imports_with_telemetry;
+use crate::bind::{bind_imports_with_overlay, bind_imports_with_telemetry};
 use crate::events::{
     Event, EventSink, FrozenManifest, ManifestFrame, RefusalReason, Telemetry, WIRE_VERSION,
     WireError, flush_stdout, terminate_without_detach,
 };
 use crate::exit::TerminalKind;
 use crate::map::{BasePolicy, MappedImage, ReservedImage, protection_length};
+use crate::overlay::{Overlay, OverlayError};
 use crate::tls::{TlsCallback, install, set_title_callbacks};
 
 /// `IMAGE_SCN_MEM_EXECUTE` (`winnt.h`): the section can be executed.
@@ -238,7 +239,7 @@ pub unsafe fn boot(
     sink: &'static dyn EventSink,
 ) -> Result<Infallible, LoaderError> {
     // SAFETY: this call adds only the process-lifetime IPC channels; the caller contract is the one documented here.
-    unsafe { boot_with_channels(options, sink, BootChannels::detached()) }
+    unsafe { boot_with_channels_and_overlay(options, sink, BootChannels::detached(), None) }
 }
 
 /// Prepares the supplied image and transfers control to it, writing the v2 startup manifest and the runtime snapshot
@@ -259,6 +260,30 @@ pub unsafe fn boot_with_channels(
     sink: &'static dyn EventSink,
     channels: BootChannels,
 ) -> Result<Infallible, LoaderError> {
+    // SAFETY: as above; this entry point adds no caller obligation beyond the one `boot` documents.
+    unsafe { boot_with_channels_and_overlay(options, sink, channels, None) }
+}
+
+/// [`boot_with_channels`] with an optional copy-on-write overlay mounted over the image's parent directory.
+///
+/// With `overlay_root` set, the overlay is mounted once after the image is parsed and validated, its hook state is
+/// published before any import is bound, and the six supported `kernelbase` imports resolve to the file hooks for
+/// this boot. A mount or publication failure returns [`LoaderError::Overlay`] and writes the bounded
+/// [`RefusalReason::OverlayUnavailable`] refusal in place of `Mapped`, so no title code runs against an unavailable
+/// view. `None` keeps the exact behaviour of the other entry points: no overlay, no hook publication, and the
+/// shipped import table only.
+///
+/// # Safety
+///
+/// As [`boot`]: the caller must be the dedicated, disposable host launched for exactly this one supplied, trusted,
+/// ABI-compatible title, and nothing may boot twice in one process. When `overlay_root` is set, the directory must be
+/// the operator's private overlay root: this process claims it exclusively for the life of the title.
+pub unsafe fn boot_with_channels_and_overlay(
+    options: BootOptions<'_>,
+    sink: &'static dyn EventSink,
+    channels: BootChannels,
+    overlay_root: Option<&Path>,
+) -> Result<Infallible, LoaderError> {
     if BOOT_ATTEMPTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return Err(LoaderError::AlreadyBooted);
     }
@@ -276,7 +301,7 @@ pub unsafe fn boot_with_channels(
             return Err(error);
         }
     };
-    let runnable = match prepare_with_reader(options, &mut reader, sink, channels) {
+    let runnable = match prepare_with_reader(options, &mut reader, sink, channels, overlay_root) {
         Ok(runnable) => runnable,
         Err(error) => {
             refuse_manifest(channels.manifest(), &error);
@@ -325,6 +350,7 @@ fn refusal_reason(error: &LoaderError) -> Option<crate::events::RefusalReason> {
         | LoaderError::UnwindChanged { .. }
         | LoaderError::UnwindRegister { .. } => Some(RefusalReason::MappingFailed),
         LoaderError::Bind(_) => Some(RefusalReason::BindingFailed),
+        LoaderError::Overlay(_) => Some(RefusalReason::OverlayUnavailable),
         LoaderError::Read { .. } | LoaderError::Parse(_) | LoaderError::AlreadyBooted => None,
     }
 }
@@ -488,8 +514,14 @@ impl Writable {
         pe: &PeImage<'_>,
         sink: &'static dyn EventSink,
         telemetry: Telemetry,
+        overlay_hooks: bool,
     ) -> Result<Bound, LoaderError> {
-        match bind_imports_with_telemetry(pe, &self.image, sink, telemetry) {
+        let bound = if overlay_hooks {
+            bind_imports_with_overlay(pe, &self.image, sink, telemetry)
+        } else {
+            bind_imports_with_telemetry(pe, &self.image, sink, telemetry)
+        };
+        match bound {
             // The thunk page is never freed and the process ends with the title, so only the manifest is kept. A later
             // failure releases only the mapping; the page is process-lifetime and the host exits on the error.
             Ok(imports) => Ok(Bound {
@@ -704,6 +736,7 @@ fn prepare_with_reader(
     reader: &mut dyn ImageReader,
     sink: &'static dyn EventSink,
     channels: BootChannels,
+    overlay_root: Option<&Path>,
 ) -> Result<Runnable, LoaderError> {
     let path = options.image;
     let file_len = reader.file_len().map_err(|source| LoaderError::Read {
@@ -759,13 +792,61 @@ fn prepare_with_reader(
             .map_err(LoaderError::LoadConfig)?;
     }
 
+    // The overlay mounts only once the image itself is parsed and validated, and its hooks are published before any
+    // import is bound: a mount failure returns here, with the reservation still uncommitted, so no title callback or
+    // entry can observe a half-mounted view.
+    let overlay_hooks = match overlay_root {
+        Some(overlay_root) => {
+            // A descriptor names an absolute image, so it always has a parent; the guard keeps a directly-called API
+            // from mounting over the process's working directory.
+            let Some(base) = path.parent() else {
+                return Err(LoaderError::Overlay(OverlayError::UnsupportedBacking {
+                    path: path.to_path_buf(),
+                    fault: crate::overlay::BackingFault::NotDirectory,
+                }));
+            };
+            let hooks = mount_overlay(base, overlay_root)?;
+            install_hooks(hooks, overlay_root)?;
+            true
+        }
+        None => false,
+    };
+
     let writable = Writable {
         image: reserved.commit(&pe)?,
     };
-    let bound = writable.bind(&pe, sink, channels.telemetry())?;
+    let bound = writable.bind(&pe, sink, channels.telemetry(), overlay_hooks)?;
     let installed = bound.install_tls(&pe, options.scratch)?;
     let protected = installed.protect(&pe)?;
     protected.validate(&pe)
+}
+
+/// Mounts one boot's overlay over `base` and returns the hook state it owns.
+///
+/// This is the exact mount [`boot_with_channels_and_overlay`] takes, kept as a narrow seam so the refusal cases can be
+/// tested without a second process-global boot: every failure is `LoaderError::Overlay` with the core's typed detail.
+fn mount_overlay(
+    base: &Path,
+    overlay_root: &Path,
+) -> Result<crate::file_hooks::FileHooks, LoaderError> {
+    let overlay = Overlay::open(base, overlay_root).map_err(LoaderError::Overlay)?;
+    Ok(crate::file_hooks::FileHooks::new(overlay))
+}
+
+/// Publishes the mounted hook state for the process's life.
+///
+/// The first publication wins; a process that already published one cannot own a second overlay session, so this is a
+/// boot failure. `install` drops the refused state, releasing its session lock, before the error is returned.
+fn install_hooks(
+    hooks: crate::file_hooks::FileHooks,
+    overlay_root: &Path,
+) -> Result<(), LoaderError> {
+    if crate::file_hooks::install(hooks) {
+        return Ok(());
+    }
+    Err(LoaderError::Overlay(OverlayError::Busy {
+        path: overlay_root.to_path_buf(),
+    }))
 }
 
 /// The title's TLS callbacks, rebased for where the image was actually mapped, each required to name title code.
@@ -933,6 +1014,7 @@ mod tests {
     use crate::exit::{RuntimeCounters, SNAPSHOT_WORDS};
     use crate::map::BasePolicy;
     use crate::map::map;
+    use crate::overlay::{BackingFault, Overlay, OverlayError};
 
     const OPTIONAL: usize = 0x58;
     const OPTIONAL_LEN: u16 = 0xF0;
@@ -1545,6 +1627,192 @@ mod tests {
         );
     }
 
+    /// A temporary tree this test owns: removed when dropped, created under the temp directory.
+    struct BootTree(std::path::PathBuf);
+
+    impl BootTree {
+        fn new(tag: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "emax-loader-overlay-boot-{}-{tag}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).expect("the fixture tree is created");
+            Self(root)
+        }
+
+        fn dir(&self, name: &str) -> std::path::PathBuf {
+            let path = self.0.join(name);
+            std::fs::create_dir_all(&path).expect("a fixture directory is created");
+            path
+        }
+
+        fn file(&self, name: &str, bytes: &[u8]) -> std::path::PathBuf {
+            let path = self.0.join(name);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("a fixture parent is created");
+            }
+            std::fs::write(&path, bytes).expect("a fixture file is written");
+            path
+        }
+    }
+
+    impl Drop for BootTree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Every path under `root` with a file's bytes, so a failed boot can be shown to have written nothing.
+    fn tree_snapshot(root: &Path) -> Vec<(String, Option<Vec<u8>>)> {
+        fn walk(root: &Path, directory: &Path, out: &mut Vec<(String, Option<Vec<u8>>)>) {
+            for entry in std::fs::read_dir(directory)
+                .expect("the fixture tree is readable")
+                .flatten()
+            {
+                let path = entry.path();
+                let relative = path
+                    .strip_prefix(root)
+                    .expect("every entry is under the fixture root")
+                    .to_string_lossy()
+                    .into_owned();
+                if path.is_dir() {
+                    out.push((relative, None));
+                    walk(root, &path, out);
+                } else {
+                    out.push((relative, std::fs::read(&path).ok()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, root, &mut out);
+        out.sort_by(|left, right| left.0.cmp(&right.0));
+        out
+    }
+
+    /// A directory junction from `link` to `target`, when this account may create one.
+    fn try_junction(target: &Path, link: &Path) -> bool {
+        std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn overlay_boot_refuses_unavailable_root() {
+        let tree = BootTree::new("refusal");
+        let base = tree.dir("base");
+        let image = tree.file("base/basic.exe", &text_image(0x6000_0020, 0x1000));
+        let overlay = tree.dir("overlay");
+
+        // Overlap: an overlay inside the base, and a base inside the overlay, are both refused by the mount helper
+        // the boot itself uses.
+        let inside = tree.dir("base/inside");
+        for (mount_base, root) in [(&base, &inside), (&inside, &base)] {
+            let Err(error) = mount_overlay(mount_base, root) else {
+                panic!("overlapping roots cannot be mounted");
+            };
+            assert!(
+                matches!(
+                    error,
+                    LoaderError::Overlay(OverlayError::RootOverlap { .. })
+                ),
+                "{error:?}"
+            );
+        }
+
+        // A path whose traversed component is a reparse point is refused before any state is created. Junction
+        // creation is a fixture privilege, so a machine that cannot create one skips only this case.
+        let real = tree.dir("real-overlay");
+        tree.dir("real-overlay/inner");
+        let junction = tree.0.join("junction");
+        if try_junction(&real, &junction) {
+            let Err(error) = mount_overlay(&base, &junction.join("inner")) else {
+                panic!("a traversed reparse component is refused");
+            };
+            assert!(
+                matches!(
+                    error,
+                    LoaderError::Overlay(OverlayError::UnsupportedBacking {
+                        fault: BackingFault::ReparsePoint,
+                        ..
+                    })
+                ),
+                "{error:?}"
+            );
+        }
+
+        // An already locked root: one live session holds the overlay, and the one boot this process may attempt must
+        // refuse without publishing anything.
+        let held = Overlay::open(&base, &overlay).expect("the test holds the overlay session");
+        let base_before = tree_snapshot(&base);
+        let overlay_before = tree_snapshot(&overlay);
+        let manifest: &'static RecordingManifest =
+            Box::leak(Box::new(RecordingManifest::default()));
+        let sink: &'static RecordingSink = Box::leak(Box::new(RecordingSink::new()));
+        let scratch = tree.dir("scratch");
+
+        // SAFETY: the overlay root is locked by this test, so the boot fails at the mount after parsing the image and
+        // before binding, TLS, protection, callbacks or the entry point; no title code can run.
+        let error = unsafe {
+            boot_with_channels_and_overlay(
+                BootOptions {
+                    image: &image,
+                    scratch: &scratch,
+                    base_policy: BasePolicy::AllowRelocate,
+                },
+                sink,
+                BootChannels::attach(Telemetry::detached(), manifest),
+                Some(&overlay),
+            )
+        }
+        .expect_err("a locked overlay root cannot be mounted");
+
+        assert!(
+            matches!(error, LoaderError::Overlay(OverlayError::Busy { .. })),
+            "{error:?}"
+        );
+        assert_eq!(
+            refusal_reason(&error),
+            Some(RefusalReason::OverlayUnavailable),
+            "a mount refusal is the bounded readiness token"
+        );
+        assert_eq!(
+            manifest.frames(),
+            [
+                ManifestFrame::Session {
+                    version: WIRE_VERSION
+                },
+                ManifestFrame::Refused {
+                    reason: RefusalReason::OverlayUnavailable
+                },
+            ],
+            "the complete refusal replaces the terminal Mapped frame"
+        );
+        assert!(manifest.finished(), "the manifest is closed on the refusal");
+        assert!(
+            sink.events().is_empty(),
+            "no bound, mapped or trap event may be published: {:?}",
+            sink.events()
+        );
+        assert_eq!(tree_snapshot(&base), base_before, "the base is unchanged");
+        assert_eq!(
+            tree_snapshot(&overlay),
+            overlay_before,
+            "the rejected overlay is unchanged"
+        );
+
+        // No session was published: if the failed boot had installed hooks, the process-lifetime state would still
+        // hold the root's session lock and this reopen would be Busy.
+        drop(held);
+        let reopened =
+            Overlay::open(&base, &overlay).expect("a failed boot publishes no file-hook session");
+        drop(reopened);
+    }
+
     #[test]
     fn boot_reports_a_missing_image_as_a_typed_error() {
         let sink: &'static RecordingSink = Box::leak(Box::new(RecordingSink::new()));
@@ -1858,6 +2126,7 @@ mod tests {
             reader,
             &crate::events::StdoutSink,
             BootChannels::detached(),
+            None,
         )
     }
 
@@ -2183,6 +2452,7 @@ mod tests {
             &mut FakeReader::new(bytes),
             sink,
             BootChannels::detached(),
+            None,
         )
         .expect_err("a guarded image is refused");
 

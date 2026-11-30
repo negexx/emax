@@ -89,8 +89,9 @@ fn run_gen_isa(root: &Path, args: &[String]) -> u8 {
 
 fn run_gen_test_title(root: &Path) -> u8 {
     match gen_test_title::run(root) {
-        Ok(path) => {
-            println!("{}", path.display());
+        Ok(artifacts) => {
+            println!("{}", artifacts.baseline.display());
+            println!("{}", artifacts.overlay.display());
             0
         }
         Err(error) => {
