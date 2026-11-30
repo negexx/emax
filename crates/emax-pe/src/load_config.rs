@@ -162,9 +162,10 @@ impl LoadConfig {
     /// backed storage.
     ///
     /// `Ok` is metadata-only eligibility: the loader performs no guard initialization. A `GuardFlags == 0` table may
-    /// name coherent, backed CFG, XFG and CastGuard metadata, but the CF table's entries are never interpreted and the
-    /// slots' contents are never read. Any active flags, unresolved guard shape, dynamic relocation or
-    /// hybrid-machine requirement is a typed blocker.
+    /// name coherent, backed CFG, XFG and CastGuard metadata, either with a coherent CF table or with the table absent
+    /// and a zero count (the verified zero-table profile); the CF table's entries are never interpreted and the slots'
+    /// contents are never read. Any active flags, unresolved guard shape, dynamic relocation or hybrid-machine
+    /// requirement is a typed blocker.
     pub fn boot_support(&self, image: &PeImage<'_>) -> Result<(), UnsupportedLoadConfig> {
         match self.guard_flags {
             Some(flags) if flags != 0 => {

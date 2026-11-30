@@ -658,7 +658,7 @@ mod tests {
             "boot's static preflight accepts the same zero-table profile"
         );
 
-        // The same profile with an unbacked CFG check pointer refuses in both places.
+        // The zero-table pair with an unbacked check pointer refuses in both places.
         let zero_table_unbacked = zero_table_unbacked_check_image();
         assert_readiness_agrees(
             "zero-table-unbacked.exe",
