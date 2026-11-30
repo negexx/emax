@@ -1072,6 +1072,43 @@ mod tests {
         bytes[offset..offset + value.len()].copy_from_slice(value);
     }
 
+    /// A plain x64 image whose load config declares a CF table one byte into `.text`'s remaining span with 28 entries:
+    /// their four-byte extent needs one byte more than the section holds, which the shared classification refuses
+    /// before any title code.
+    fn short_cfg_table_image() -> Vec<u8> {
+        let mut bytes = text_image(0x6000_0020, 0x1000);
+        // A load config directory (slot 10) at RVA 0x1200 with Size 0x94 and coherent zero-flag guard metadata.
+        put(
+            &mut bytes,
+            OPTIONAL + 112 + 8 * 10,
+            &0x1200u32.to_le_bytes(),
+        );
+        put(
+            &mut bytes,
+            OPTIONAL + 112 + 8 * 10 + 4,
+            &0x94u32.to_le_bytes(),
+        );
+        put(&mut bytes, TEXT + 0x200, &0x94u32.to_le_bytes());
+        put(
+            &mut bytes,
+            TEXT + 0x200 + 0x70,
+            &0x1_4000_1000u64.to_le_bytes(),
+        );
+        put(
+            &mut bytes,
+            TEXT + 0x200 + 0x78,
+            &0x1_4000_1008u64.to_le_bytes(),
+        );
+        put(
+            &mut bytes,
+            TEXT + 0x200 + 0x80,
+            &0x1_4000_1391u64.to_le_bytes(),
+        );
+        put(&mut bytes, TEXT + 0x200 + 0x88, &28u64.to_le_bytes());
+        put(&mut bytes, TEXT + 0x200 + 0x90, &0u32.to_le_bytes());
+        bytes
+    }
+
     /// A plain x64 image whose size-valid load config declares CFG instrumentation, which this slice refuses before
     /// any title code.
     fn guarded_image() -> Vec<u8> {
@@ -2536,6 +2573,45 @@ mod tests {
                 error,
                 LoaderError::LoadConfig(emax_pe::UnsupportedLoadConfig::GuardTable {
                     what: "GuardFlags"
+                })
+            ),
+            "{error:?}"
+        );
+        assert!(
+            !CALLBACKS_READY.load(Ordering::SeqCst),
+            "failed readiness must not mark callbacks ready"
+        );
+        assert!(
+            sink.events().is_empty(),
+            "failed readiness must not publish any event"
+        );
+    }
+
+    #[test]
+    fn short_cf_table_extent_is_refused_before_callbacks_are_ready() {
+        CALLBACKS_READY.store(false, Ordering::SeqCst);
+        let bytes = short_cfg_table_image();
+        let sink: &'static RecordingSink = Box::leak(Box::new(RecordingSink::new()));
+        let scratch = std::env::temp_dir();
+
+        let error = prepare_with_reader(
+            BootOptions {
+                image: std::path::Path::new("emax-short-cf-table-test.exe"),
+                scratch: &scratch,
+                base_policy: BasePolicy::AllowRelocate,
+            },
+            &mut FakeReader::new(bytes),
+            sink,
+            BootChannels::detached(),
+            None,
+        )
+        .expect_err("a CF table extent past its section is refused");
+
+        assert!(
+            matches!(
+                error,
+                LoaderError::LoadConfig(emax_pe::UnsupportedLoadConfig::GuardTable {
+                    what: "GuardCFFunctionCount"
                 })
             ),
             "{error:?}"

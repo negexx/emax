@@ -380,6 +380,7 @@ pub fn inactive_guard_image() -> Vec<u8> {
         Some(GuardProfile {
             config_len: 0x140,
             out_of_image_check: false,
+            short_cf_table: false,
         }),
     )
 }
@@ -394,6 +395,7 @@ pub fn out_of_image_guard_check_image() -> Vec<u8> {
         Some(GuardProfile {
             config_len: 0x140,
             out_of_image_check: true,
+            short_cf_table: false,
         }),
     )
 }
@@ -409,6 +411,23 @@ pub fn guard_fields_without_flags_image() -> Vec<u8> {
         Some(GuardProfile {
             config_len: 0x90,
             out_of_image_check: false,
+            short_cf_table: false,
+        }),
+    )
+}
+
+/// The same image whose CF table starts one byte later than the accepted profile's, leaving 0x6F bytes in `.gdata`
+/// while the declared 28 four-byte entries need 0x70: one byte short of the entries' extent is refused.
+pub fn short_cfg_table_image() -> Vec<u8> {
+    a5_image_with_guard(
+        0x140,
+        0,
+        &[0x1000, 0x1008],
+        12,
+        Some(GuardProfile {
+            config_len: 0x140,
+            out_of_image_check: false,
+            short_cf_table: true,
         }),
     )
 }
@@ -418,6 +437,8 @@ struct GuardProfile {
     /// The declared load-config size; fields past it are absent.
     config_len: u32,
     out_of_image_check: bool,
+    /// Shift the CF table one byte into the section and declare 28 four-byte entries, one byte past its end.
+    short_cf_table: bool,
 }
 
 /// The same image with one callback outside `SizeOfImage`: `emax-pe` accepts it, a boot refuses it.
@@ -653,8 +674,17 @@ fn guard_section(profile: &GuardProfile) -> Vec<u8> {
         },
     );
     put_u64(&mut gdata, 0x78, slot(DISPATCH));
-    put_u64(&mut gdata, 0x80, slot(TABLE));
-    put_u64(&mut gdata, 0x88, 4);
+    let table = if profile.short_cf_table {
+        TABLE + 1
+    } else {
+        TABLE
+    };
+    put_u64(&mut gdata, 0x80, slot(table));
+    put_u64(
+        &mut gdata,
+        0x88,
+        if profile.short_cf_table { 28 } else { 4 },
+    );
     if profile.config_len >= 0x94 {
         put_u32(&mut gdata, 0x90, 0);
     }

@@ -212,6 +212,7 @@ mod tests {
         guard_fields_without_flags_image, guarded_a5_image, inactive_guard_image,
         malformed_exception_image, out_of_image_guard_check_image, outside_callback_image,
         over_cap_relocation_image, pe32plus_with_export_dir, prefix_overflow_image,
+        short_cfg_table_image,
     };
     use emax_loader::{BindError, CarrierError, LoaderError};
     use emax_pe::{
@@ -642,6 +643,26 @@ mod tests {
                     refusal,
                     LoaderError::LoadConfig(UnsupportedLoadConfig::GuardTable {
                         what: "GuardCFCheckFunctionPointer"
+                    })
+                )
+            },
+        );
+
+        // A CF table whose four-byte entries need one byte more than its section holds refuses in both places.
+        let short_table = short_cfg_table_image();
+        assert_readiness_agrees(
+            "short-cfg-table.exe",
+            &short_table,
+            ReadinessBlocker::LoadConfig {
+                feature: Some(LoadConfigFeature::GuardTable {
+                    field: "GuardCFFunctionCount",
+                }),
+            },
+            |refusal| {
+                matches!(
+                    refusal,
+                    LoaderError::LoadConfig(UnsupportedLoadConfig::GuardTable {
+                        what: "GuardCFFunctionCount"
                     })
                 )
             },

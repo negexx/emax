@@ -41,6 +41,9 @@ const GUARD_XFG_DISPATCH_AT: usize = 0x120;
 const GUARD_XFG_TABLE_DISPATCH_AT: usize = 0x128;
 const CAST_GUARD_FAILURE_MODE_AT: usize = 0x130;
 const GUARD_MEMCPY_AT: usize = 0x138;
+/// A CF table entry's size in the supported profile: a four-byte RVA, without the metadata byte a nonzero
+/// `IMAGE_GUARD_CF_FUNCTION_TABLE_SIZE_MASK` would add.
+const CF_ENTRY_BYTES: u64 = 4;
 
 /// One structurally valid `IMAGE_LOAD_CONFIG_DIRECTORY64`. Every field is `None` unless the table's declared size
 /// includes it; a present zero VA is normalised to `None`.
@@ -210,7 +213,8 @@ impl LoadConfig {
     }
 
     /// The CFG group is all absent/zero or all present. Check and dispatch name eight backed bytes; the table start is
-    /// backed, and the count is bounded by the table section's remaining virtual span. The entries are not read.
+    /// backed, and the count, in four-byte entries, is bounded by the table section's remaining virtual span. The
+    /// entries are not read.
     fn check_cfg_group(&self, image: &PeImage<'_>) -> Result<(), UnsupportedLoadConfig> {
         let check = self.guard_cf_check_function_pointer;
         let dispatch = self.guard_cf_dispatch_function_pointer;
@@ -262,7 +266,7 @@ impl LoadConfig {
                 what: "GuardCFFunctionTable",
             });
         };
-        if count > remaining {
+        if count > remaining / CF_ENTRY_BYTES {
             return Err(UnsupportedLoadConfig::GuardTable {
                 what: "GuardCFFunctionCount",
             });
@@ -858,25 +862,75 @@ mod tests {
             })
         );
 
-        // The count is bounded by the table section's remaining virtual span, not the file length.
+        // The count is bounded by the table section's remaining virtual span in four-byte entries, not by the file
+        // length.
         let remaining = u64::from(DATA_END_RVA - CF_TABLE_RVA);
         let mut config = inactive_guard_config();
-        put_u64(&mut config, 0x88, remaining);
+        put_u64(&mut config, 0x88, remaining / 4);
         let bytes = image_with_config(&config, 0x140);
         assert_eq!(
             support(&bytes),
             Ok(()),
-            "a count at the section bound is structurally possible; entries are not interpreted"
+            "a count at the section's entry bound is structurally possible; entries are not interpreted"
         );
 
         let mut config = inactive_guard_config();
-        put_u64(&mut config, 0x88, remaining + 1);
+        put_u64(&mut config, 0x88, remaining / 4 + 1);
         let bytes = image_with_config(&config, 0x140);
         assert_eq!(
             support(&bytes),
             Err(UnsupportedLoadConfig::GuardTable {
                 what: "GuardCFFunctionCount"
             })
+        );
+    }
+
+    #[test]
+    fn cfg_table_count_at_the_exact_byte_extent_is_accepted() {
+        // The table starts eight bytes before the section ends: two four-byte entries fit exactly.
+        let mut config = inactive_guard_config();
+        put_u64(&mut config, 0x80, IMAGE_BASE + u64::from(DATA_END_RVA - 8));
+        put_u64(&mut config, 0x88, 2);
+        let bytes = image_with_config(&config, 0x140);
+
+        assert_eq!(
+            support(&bytes),
+            Ok(()),
+            "a count whose entries exactly fill the remaining span is accepted"
+        );
+    }
+
+    #[test]
+    fn cfg_table_count_one_entry_past_the_byte_extent_is_refused() {
+        // The table starts one byte later, leaving 0x6F bytes; 28 four-byte entries need 0x70.
+        let mut config = inactive_guard_config();
+        put_u64(&mut config, 0x80, IMAGE_BASE + u64::from(CF_TABLE_RVA + 1));
+        put_u64(&mut config, 0x88, 28);
+        let bytes = image_with_config(&config, 0x140);
+
+        assert_eq!(
+            support(&bytes),
+            Err(UnsupportedLoadConfig::GuardTable {
+                what: "GuardCFFunctionCount"
+            }),
+            "one byte short of the entries' byte extent is refused"
+        );
+    }
+
+    #[test]
+    fn cfg_table_count_one_with_one_byte_left_is_refused() {
+        // The table starts at the section's last byte: even one four-byte entry cannot fit.
+        let mut config = inactive_guard_config();
+        put_u64(&mut config, 0x80, IMAGE_BASE + u64::from(DATA_END_RVA - 1));
+        put_u64(&mut config, 0x88, 1);
+        let bytes = image_with_config(&config, 0x140);
+
+        assert_eq!(
+            support(&bytes),
+            Err(UnsupportedLoadConfig::GuardTable {
+                what: "GuardCFFunctionCount"
+            }),
+            "one entry with only one byte left is refused"
         );
     }
 
