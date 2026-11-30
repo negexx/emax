@@ -12,6 +12,14 @@ use emax_shader::native::{ContainerLayer, NativeCompute, NativeShaderError, pars
 
 use native_fixture::{container, dxbc, dxil_part, fssm, fssm_at, xbch};
 
+#[cfg(feature = "shader-oracle")]
+use emax_shader::lower::translate_compute;
+#[cfg(feature = "shader-oracle")]
+use emax_shader_tests::harness::{Harness, WINDOW_WORDS};
+
+#[cfg(feature = "shader-oracle")]
+use on_warp::{ORACLE_HLSL, RSRC2, parsed_interface, program, raw_interface};
+
 const FSSM_HEADER: usize = 0x10;
 const RECORD: usize = 0x68;
 const STAGE: usize = RECORD + 0x54;
@@ -532,4 +540,197 @@ fn validates_register_and_thread_limits() {
         }
         expect_malformed(parse_wrapped(&blob), ContainerLayer::Fssm);
     }
+}
+
+/// Fixtures for the C2b WARP acceptance: the raw program and the two interfaces the container's
+/// program is compared through. Gated with the test, because only `shader-oracle` builds a device.
+#[cfg(feature = "shader-oracle")]
+mod on_warp {
+    use emax_shader::generated::{Encoding, Opcode};
+    use emax_shader::isa::{Instr, encode};
+    use emax_shader::lower::ComputeInterface;
+    use emax_shader::native::NativeCompute;
+
+    /// The VGPR count the fixture's compute record declares.
+    const VGPRS: u16 = 32;
+    /// The fixture's compute stage `RSRC2`, carried as metadata by this slice.
+    pub(super) const RSRC2: u32 = 0x80;
+    /// The fixture records no user-data layout, so the caller supplies the binding itself.
+    const USER_SGPRS: u8 = 0;
+    const THREADS: [u32; 3] = [1, 1, 1];
+
+    fn instr(opcode: Opcode, fields: &[(&str, u32)]) -> Instr {
+        let mut instr = Instr::canonical(opcode);
+        for (name, value) in fields {
+            assert!(instr.fields.set(name, *value), "no field {name}");
+        }
+        instr
+    }
+
+    fn lit_v(dst: u8, value: u32) -> Instr {
+        let mut instr = Instr::new(Opcode::VMovB32, Encoding::Vop1InstLiteral);
+        assert!(instr.fields.set("VDST", u32::from(dst)));
+        assert!(instr.fields.set_literal(value));
+        instr
+    }
+
+    /// A load through the null scalar base, whose address is the VGPR pair starting at `addr`.
+    fn global_load(addr: u8, dst: u8, offset: u32) -> Instr {
+        instr(
+            Opcode::GlobalLoadDword,
+            &[
+                ("ADDR", u32::from(addr)),
+                ("VDST", u32::from(dst)),
+                ("SADDR", 125),
+                ("OFFSET", offset),
+            ],
+        )
+    }
+
+    /// A store through the null scalar base, whose address is the VGPR pair starting at `addr`.
+    fn global_store(addr: u8, data: u8, offset: u32) -> Instr {
+        instr(
+            Opcode::GlobalStoreDword,
+            &[
+                ("ADDR", u32::from(addr)),
+                ("DATA", u32::from(data)),
+                ("SADDR", 125),
+                ("OFFSET", offset),
+            ],
+        )
+    }
+
+    /// `dst = src + addend`, with `addend` as an inline integer constant: codes `128..=192`
+    /// stand for `0..=64`, so the VOP2 source field carries `128 + addend`.
+    fn add_inline(dst: u8, addend: i32, src: u8) -> Instr {
+        assert!(
+            (0..=64).contains(&addend),
+            "the inline integer table stops at 64, not {addend}"
+        );
+        instr(
+            Opcode::VAddNcU32,
+            &[
+                ("VDST", u32::from(dst)),
+                ("SRC0", 128 + addend as u32),
+                ("VSRC1", u32::from(src)),
+            ],
+        )
+    }
+
+    /// Read window 0 word 0, add the inline constant, write the sum to window 1 word 1, end.
+    ///
+    /// `v[0:1]` is the 64-bit global address: `v0` is its low dword (the byte within a window)
+    /// and `v1` its high dword (the window, ADR 0003).
+    pub(super) fn program(addend: i32) -> Vec<u32> {
+        let instrs = [
+            lit_v(0, 0),          // byte 0 of window 0
+            lit_v(1, 0),          // window 0: the input
+            global_load(0, 2, 0), // v2 = input word 0
+            instr(Opcode::SWaitcnt, &[("SIMM16", 0)]),
+            add_inline(2, addend, 2), // v2 = addend + v2
+            lit_v(1, 1),              // window 1: the output; v0 stays 0
+            global_store(0, 2, 4),    // window 1 byte 4 is output word 1
+            Instr::canonical(Opcode::SEndpgm),
+        ];
+        instrs.iter().flat_map(encode).collect()
+    }
+
+    /// The raw words' interface, written out from the fixture's declared metadata by hand.
+    pub(super) fn raw_interface() -> ComputeInterface {
+        ComputeInterface {
+            wave64: false,
+            vgprs: VGPRS,
+            user_sgprs: USER_SGPRS,
+            threads: THREADS,
+        }
+    }
+
+    /// The container's interface: what it returns, with the user-data binding supplied by the
+    /// caller because the first slice interprets no resource or root-layout table.
+    pub(super) fn parsed_interface(parsed: &NativeCompute) -> ComputeInterface {
+        ComputeInterface {
+            wave64: parsed.wave64,
+            vgprs: parsed.vgprs,
+            user_sgprs: USER_SGPRS,
+            threads: parsed.threads,
+        }
+    }
+
+    pub(super) const ORACLE_HLSL: &str = r#"
+[numthreads(1, 1, 1)]
+void main()
+{
+    RWByteAddressBuffer input = ResourceDescriptorHeap[NonUniformResourceIndex(0)];
+    RWByteAddressBuffer output = ResourceDescriptorHeap[NonUniformResourceIndex(1)];
+    output.Store(4, input.Load(0) + 7u);
+}
+"#;
+}
+
+/// On WARP, the program the container parser returns must translate and run exactly like the raw
+/// dwords and like an independently written HLSL shader.
+#[cfg(feature = "shader-oracle")]
+#[test]
+fn parsed_compute_matches_raw_code_and_hlsl_on_warp() {
+    let code = program(7);
+    let bytes = container(&code);
+    let parsed = parse_compute(&bytes).expect("the generated container parses");
+    assert_eq!(
+        parsed.code, code,
+        "the container returns the dwords the fixture wrapped"
+    );
+
+    let raw_iface = raw_interface();
+    let parsed_iface = parsed_interface(&parsed);
+    assert_eq!(
+        parsed_iface, raw_iface,
+        "the parsed metadata matches the independently written interface"
+    );
+    assert_eq!(parsed.rsrc2, RSRC2, "the fixture's raw compute-stage RSRC2");
+
+    let raw = translate_compute(&code, &raw_iface).expect("the raw dwords translate");
+    let from_container =
+        translate_compute(&parsed.code, &parsed_iface).expect("the parsed dwords translate");
+    assert_eq!(
+        from_container, raw,
+        "the whole translated program is the same from either input"
+    );
+
+    // Input word 0 is 40, so the translated program and the HLSL both write 47 to word 1 and
+    // nothing anywhere else.
+    let mut expected = vec![0u32; WINDOW_WORDS];
+    expected[1] = 47;
+
+    let harness = Harness::new().expect("the WARP differential harness starts");
+    let (raw_lowered, raw_oracle) = harness
+        .run_with_hlsl(&code, &raw_iface, &[40], &[], ORACLE_HLSL)
+        .unwrap_or_else(|error| panic!("the raw program: {error}"));
+    let (parsed_lowered, parsed_oracle) = harness
+        .run_with_hlsl(&parsed.code, &parsed_iface, &[40], &[], ORACLE_HLSL)
+        .unwrap_or_else(|error| panic!("the parsed program: {error}"));
+
+    assert_eq!(
+        raw_lowered, expected,
+        "raw: the translated program's whole output window"
+    );
+    assert_eq!(
+        raw_oracle, expected,
+        "raw: the independent HLSL's whole output window"
+    );
+    assert_eq!(
+        parsed_lowered, expected,
+        "parsed: the translated program's whole output window"
+    );
+    assert_eq!(
+        parsed_oracle, expected,
+        "parsed: the independent HLSL's whole output window"
+    );
+    assert_eq!(
+        raw_lowered, parsed_lowered,
+        "the raw and parsed translated windows agree"
+    );
+    assert_eq!(
+        raw_oracle, parsed_oracle,
+        "the raw and parsed oracle windows agree"
+    );
 }
