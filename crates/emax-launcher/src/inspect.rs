@@ -212,7 +212,7 @@ mod tests {
         guard_fields_without_flags_image, guarded_a5_image, inactive_guard_image,
         malformed_exception_image, out_of_image_guard_check_image, outside_callback_image,
         over_cap_relocation_image, pe32plus_with_export_dir, prefix_overflow_image,
-        short_cfg_table_image,
+        short_cfg_table_image, zero_table_guard_image, zero_table_unbacked_check_image,
     };
     use emax_loader::{BindError, CarrierError, LoaderError};
     use emax_pe::{
@@ -626,6 +626,56 @@ mod tests {
         assert!(
             static_boot_refusal(&inactive).is_none(),
             "boot's static preflight accepts the same profile"
+        );
+
+        // The verified zero-table profile is the same decision: the backed CFG check/dispatch pair is complete with
+        // the table absent and the count zero, so inspect and boot both accept it.
+        let zero_table = zero_table_guard_image();
+        let dir = ScratchDir::new("zero-table-guard");
+        dir.write("zero-table-guard.exe", &zero_table);
+        let report = inspect_dir(dir.path()).expect("inspect succeeds");
+        let image = ok_image(&report);
+        let Outcome::Value(Some(config)) = &image.load_config else {
+            panic!("the zero-table load config should parse");
+        };
+        assert_eq!(config.guard_flags.as_deref(), Some("0x00000000"));
+        assert!(
+            config.guard_cf_function_table.is_none(),
+            "the CF table field is absent"
+        );
+        assert_eq!(config.guard_cf_function_count, Some(0));
+        assert!(config.guard_cf_check_function_pointer.is_some());
+        assert!(config.guard_cf_dispatch_function_pointer.is_some());
+        assert!(config.guard_xfg_check_function_pointer.is_some());
+        assert!(config.cast_guard_os_determined_failure_mode.is_some());
+        assert_eq!(
+            image.loader_readiness,
+            ReadinessReport::StaticEligible,
+            "the verified zero-table profile adds no load-config blocker"
+        );
+        assert!(
+            static_boot_refusal(&zero_table).is_none(),
+            "boot's static preflight accepts the same zero-table profile"
+        );
+
+        // The same profile with an unbacked CFG check pointer refuses in both places.
+        let zero_table_unbacked = zero_table_unbacked_check_image();
+        assert_readiness_agrees(
+            "zero-table-unbacked.exe",
+            &zero_table_unbacked,
+            ReadinessBlocker::LoadConfig {
+                feature: Some(LoadConfigFeature::GuardTable {
+                    field: "GuardCFCheckFunctionPointer",
+                }),
+            },
+            |refusal| {
+                matches!(
+                    refusal,
+                    LoaderError::LoadConfig(UnsupportedLoadConfig::GuardTable {
+                        what: "GuardCFCheckFunctionPointer"
+                    })
+                )
+            },
         );
 
         // The same profile with an unbacked CFG check pointer refuses in both places.

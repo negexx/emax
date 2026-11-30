@@ -3,8 +3,10 @@
 //! The plain control has no load config directory, so [`probe`] returns `None` and its behavior is unchanged. The
 //! guarded artifacts carry one: the probe parses its own mapped headers from the process-attach callback's module
 //! handle, requires `GuardFlags == 0`, and compares the CFG, XFG and CastGuard fields and the nonzero slot contents
-//! with `actual base + expected RVA`. The expected RVAs are generator-patched sentinels, so the fixture and
-//! `cargo xtask gen-test-title` cannot silently disagree. The slots are read, never called through.
+//! with `actual base + expected RVA`. The CFG group is either the table profile (a sentinel table field and count 1)
+//! or the verified zero-table profile (both zero); any other mix is a distinct failure. The expected RVAs are
+//! generator-patched sentinels, so the fixture and `cargo xtask gen-test-title` cannot silently disagree. The slots
+//! are read, never called through.
 
 use core::ptr::{addr_of, read_unaligned, read_volatile};
 
@@ -88,6 +90,7 @@ const CF_CHECK_FIELD: u32 = 0x53;
 const CF_DISPATCH_FIELD: u32 = 0x54;
 const CF_TABLE_FIELD: u32 = 0x55;
 const CF_TABLE_COUNT: u32 = 0x56;
+const CF_TABLE_SHAPE: u32 = 0x61;
 const CF_CHECK_SLOT: u32 = 0x57;
 const CF_DISPATCH_SLOT: u32 = 0x58;
 const XFG_CHECK_FIELD: u32 = 0x59;
@@ -146,11 +149,19 @@ pub(crate) fn probe() -> Option<u32> {
     if let Some(code) = field(2, CF_DISPATCH_AT, CF_DISPATCH_FIELD) {
         return Some(code);
     }
-    if let Some(code) = field(3, CF_TABLE_AT, CF_TABLE_FIELD) {
-        return Some(code);
-    }
-    if read_u64(config, CF_COUNT_AT) != 1 {
-        return Some(CF_TABLE_COUNT);
+    let table = read_u64(config, CF_TABLE_AT);
+    let count = read_u64(config, CF_COUNT_AT);
+    if table == 0 && count == 0 {
+        // The verified zero-table profile: the backed check/dispatch pair is the whole CFG group.
+    } else if table == 0 || count == 0 {
+        return Some(CF_TABLE_SHAPE);
+    } else {
+        if let Some(code) = field(3, CF_TABLE_AT, CF_TABLE_FIELD) {
+            return Some(code);
+        }
+        if count != 1 {
+            return Some(CF_TABLE_COUNT);
+        }
     }
     if let Some(code) = slot(base, image_size, 1, 4, CF_CHECK_SLOT) {
         return Some(code);

@@ -9,8 +9,10 @@
 //!
 //! Two further artifacts derive from the baseline bytes: [`patch_guard_metadata`] appends a read-only section holding
 //! the accepted `GuardFlags == 0` load config, its slots and one opaque CF-table entry, with `DIR64` relocations for
-//! every VA field and nonzero slot content. `target/test-titles/guarded/basic.exe` is the accepted profile and
-//! `target/test-titles/guarded-active/basic.exe` sets `GuardFlags = 0x100` for the typed pre-entry refusal.
+//! every VA field and nonzero slot content. `target/test-titles/guarded/basic.exe` is the accepted table profile,
+//! `target/test-titles/guarded-active/basic.exe` sets `GuardFlags = 0x100` for the typed pre-entry refusal, and
+//! `target/test-titles/guarded-zero-table/basic.exe` carries the verified zero-table profile: the backed CFG
+//! check/dispatch pair with the table field absent and the count zero.
 
 use std::error::Error;
 use std::fs;
@@ -116,40 +118,75 @@ const XFG_TABLE_DISPATCH_AT: usize = 0x128;
 const CAST_GUARD_AT: usize = 0x130;
 
 /// The `DIR64` relocation offsets: every load-config VA field and every nonzero slot content, in table order.
-const fn guard_relocation_offsets() -> [usize; 13] {
-    [
-        SECURITY_COOKIE_AT,
-        CF_CHECK_AT,
-        CF_DISPATCH_AT,
-        CF_TABLE_AT,
-        XFG_CHECK_AT,
-        XFG_DISPATCH_AT,
-        XFG_TABLE_DISPATCH_AT,
-        CAST_GUARD_AT,
-        CF_CHECK_SLOT_OFFSET as usize,
-        CF_DISPATCH_SLOT_OFFSET as usize,
-        XFG_CHECK_SLOT_OFFSET as usize,
-        XFG_DISPATCH_SLOT_OFFSET as usize,
-        XFG_TABLE_DISPATCH_SLOT_OFFSET as usize,
-    ]
+const GUARD_RELOCATION_OFFSETS: [usize; 13] = [
+    SECURITY_COOKIE_AT,
+    CF_CHECK_AT,
+    CF_DISPATCH_AT,
+    CF_TABLE_AT,
+    XFG_CHECK_AT,
+    XFG_DISPATCH_AT,
+    XFG_TABLE_DISPATCH_AT,
+    CAST_GUARD_AT,
+    CF_CHECK_SLOT_OFFSET as usize,
+    CF_DISPATCH_SLOT_OFFSET as usize,
+    XFG_CHECK_SLOT_OFFSET as usize,
+    XFG_DISPATCH_SLOT_OFFSET as usize,
+    XFG_TABLE_DISPATCH_SLOT_OFFSET as usize,
+];
+
+/// The relocation offsets one guard variant carries. The zero-table profile's table field stays zero on disk, so it
+/// has no relocation; every other VA field and nonzero slot content is still covered.
+fn guard_relocation_offsets(variant: GuardVariant) -> Vec<usize> {
+    GUARD_RELOCATION_OFFSETS
+        .into_iter()
+        .filter(|offset| !(variant.zero_table() && *offset == CF_TABLE_AT))
+        .collect()
 }
+
 /// `IMAGE_GUARD_CF_INSTRUMENTED` (`winnt.h`): the active control's flags, refused before entry.
 const ACTIVE_GUARD_FLAGS: u32 = 0x100;
+
+/// The guard artifacts the generator derives from the baseline bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GuardVariant {
+    /// The accepted table profile: one opaque CF-table entry, `GuardFlags = 0`.
+    Table,
+    /// The same table profile with `GuardFlags = 0x100`, refused before entry.
+    Active,
+    /// The verified zero-table profile: the backed CF check/dispatch pair, table absent and count zero, flags zero.
+    ZeroTable,
+}
+
+impl GuardVariant {
+    fn zero_table(self) -> bool {
+        self == Self::ZeroTable
+    }
+
+    fn flags(self) -> u32 {
+        match self {
+            Self::Active => ACTIVE_GUARD_FLAGS,
+            Self::Table | Self::ZeroTable => 0,
+        }
+    }
+}
+
 /// `IMAGE_DLLCHARACTERISTICS_GUARD_CF` (`winnt.h`): the observed shape sets it.
 const GUARD_CF_DLL_CHARACTERISTIC: u16 = 0x4000;
 /// `IMAGE_REL_BASED_DIR64` and `IMAGE_REL_BASED_ABSOLUTE` (`winnt.h`).
 const KIND_DIR64: u16 = 10;
 
-/// The four artifacts one generator run produces.
+/// The five artifacts one generator run produces.
 pub struct Artifacts {
     /// `target/test-titles/basic/basic.exe`: the baseline title, with its current build options and import table.
     pub baseline: PathBuf,
     /// `target/test-titles/overlay/basic.exe`: the same title built with [`OVERLAY_FEATURE`].
     pub overlay: PathBuf,
-    /// `target/test-titles/guarded/basic.exe`: the baseline bytes with the accepted inactive guard metadata.
+    /// `target/test-titles/guarded/basic.exe`: the baseline bytes with the accepted inactive guard table profile.
     pub guarded: PathBuf,
     /// `target/test-titles/guarded-active/basic.exe`: the same image with `GuardFlags = 0x100`.
     pub guarded_active: PathBuf,
+    /// `target/test-titles/guarded-zero-table/basic.exe`: the verified zero-table profile.
+    pub guarded_zero_table: PathBuf,
 }
 
 pub fn run(root: &Path) -> Result<Artifacts, Box<dyn Error>> {
@@ -158,12 +195,14 @@ pub fn run(root: &Path) -> Result<Artifacts, Box<dyn Error>> {
     let (overlay_built, overlay_bytes) =
         build(&root, Some(OVERLAY_FEATURE), OVERLAY_BUILD_DIR, "overlay")?;
 
-    // Patch both guard variants before installing anything: a failed patch leaves the last complete artifact set in
-    // place instead of a fresh baseline/overlay beside stale guard artifacts.
+    // Patch all three guard variants before installing anything: a failed patch leaves the last complete artifact set
+    // in place instead of a fresh baseline/overlay beside stale guard artifacts.
     let mut guarded_bytes = baseline_bytes.clone();
-    patch_guard_metadata(&mut guarded_bytes, false)?;
+    patch_guard_metadata(&mut guarded_bytes, GuardVariant::Table)?;
     let mut guarded_active_bytes = baseline_bytes.clone();
-    patch_guard_metadata(&mut guarded_active_bytes, true)?;
+    patch_guard_metadata(&mut guarded_active_bytes, GuardVariant::Active)?;
+    let mut guarded_zero_table_bytes = baseline_bytes.clone();
+    patch_guard_metadata(&mut guarded_zero_table_bytes, GuardVariant::ZeroTable)?;
 
     let out_dir = |name: &str| root.join("target").join("test-titles").join(name);
     let baseline = install_bytes(&baseline_bytes, &baseline_built, &out_dir("basic"))?;
@@ -174,12 +213,18 @@ pub fn run(root: &Path) -> Result<Artifacts, Box<dyn Error>> {
         &baseline_built,
         &out_dir("guarded-active"),
     )?;
+    let guarded_zero_table = install_bytes(
+        &guarded_zero_table_bytes,
+        &baseline_built,
+        &out_dir("guarded-zero-table"),
+    )?;
 
     Ok(Artifacts {
         baseline,
         overlay,
         guarded,
         guarded_active,
+        guarded_zero_table,
     })
 }
 
@@ -352,12 +397,13 @@ fn patch_delay_import(bytes: &mut Vec<u8>) -> Result<u32, Box<dyn Error>> {
 }
 
 /// Appends the guard section, its load config and the relocations that rebase it, then patches the fixture's expected
-/// RVAs. `active` writes `GuardFlags = 0x100` for the pre-entry refusal control; the accepted profile is `false`.
+/// RVAs. [`GuardVariant::Active`] writes `GuardFlags = 0x100` for the pre-entry refusal control; the accepted table
+/// profile is [`GuardVariant::Table`], and [`GuardVariant::ZeroTable`] omits the CF table field and its relocation.
 ///
 /// The section is ordinary read-only initialised data. Every VA field and every nonzero slot content carries a `DIR64`
 /// relocation, so the loader's ordinary relocation pass rebases them before the section is protected; no runtime guard
 /// initialisation is expected.
-fn patch_guard_metadata(bytes: &mut Vec<u8>, active: bool) -> Result<(), Box<dyn Error>> {
+fn patch_guard_metadata(bytes: &mut Vec<u8>, variant: GuardVariant) -> Result<(), Box<dyn Error>> {
     let nt = read_u32(bytes, 0x3c)? as usize;
     if bytes.get(nt..nt + 4) != Some(b"PE\0\0") {
         return Err("the generated image has no PE signature".into());
@@ -448,13 +494,11 @@ fn patch_guard_metadata(bytes: &mut Vec<u8>, active: bool) -> Result<(), Box<dyn
     write_u64(&mut section, SECURITY_COOKIE_AT, va(SECURITY_COOKIE_OFFSET))?;
     write_u64(&mut section, CF_CHECK_AT, va(CF_CHECK_SLOT_OFFSET))?;
     write_u64(&mut section, CF_DISPATCH_AT, va(CF_DISPATCH_SLOT_OFFSET))?;
-    write_u64(&mut section, CF_TABLE_AT, va(CF_TABLE_OFFSET))?;
-    write_u64(&mut section, CF_COUNT_AT, 1)?;
-    write_u32(
-        &mut section,
-        GUARD_FLAGS_AT,
-        if active { ACTIVE_GUARD_FLAGS } else { 0 },
-    )?;
+    if !variant.zero_table() {
+        write_u64(&mut section, CF_TABLE_AT, va(CF_TABLE_OFFSET))?;
+        write_u64(&mut section, CF_COUNT_AT, 1)?;
+    }
+    write_u32(&mut section, GUARD_FLAGS_AT, variant.flags())?;
     write_u64(&mut section, XFG_CHECK_AT, va(XFG_CHECK_SLOT_OFFSET))?;
     write_u64(&mut section, XFG_DISPATCH_AT, va(XFG_DISPATCH_SLOT_OFFSET))?;
     write_u64(
@@ -472,7 +516,9 @@ fn patch_guard_metadata(bytes: &mut Vec<u8>, active: bool) -> Result<(), Box<dyn
     ] {
         write_u64(&mut section, offset as usize, target)?;
     }
-    write_u32(&mut section, CF_TABLE_OFFSET as usize, entry_rva)?;
+    if !variant.zero_table() {
+        write_u32(&mut section, CF_TABLE_OFFSET as usize, entry_rva)?;
+    }
 
     let new_count = u16::try_from(sections + 1)
         .map_err(|_| "the generated image has more sections than a PE header can number")?;
@@ -495,7 +541,7 @@ fn patch_guard_metadata(bytes: &mut Vec<u8>, active: bool) -> Result<(), Box<dyn
         dll_characteristics | GUARD_CF_DLL_CHARACTERISTIC,
     )?;
 
-    let mut entries: Vec<u16> = guard_relocation_offsets()
+    let mut entries: Vec<u16> = guard_relocation_offsets(variant)
         .into_iter()
         .map(|offset| (KIND_DIR64 << 12) | (offset as u16 & 0xFFF))
         .collect();
@@ -1043,7 +1089,7 @@ mod tests {
     #[test]
     fn guard_patch_writes_the_inactive_profile_and_its_relocations() {
         let mut bytes = guard_image();
-        patch_guard_metadata(&mut bytes, false).expect("the guard metadata patches");
+        patch_guard_metadata(&mut bytes, GuardVariant::Table).expect("the guard metadata patches");
 
         let nt = u32_at(&bytes, 0x3c) as usize;
         let coff = nt + 4;
@@ -1200,7 +1246,7 @@ mod tests {
         let entries: Vec<u16> = (0..14)
             .map(|index| u16_at(&bytes, block_at + 8 + 2 * index))
             .collect();
-        let expected_entries: Vec<u16> = guard_relocation_offsets()
+        let expected_entries: Vec<u16> = guard_relocation_offsets(GuardVariant::Table)
             .into_iter()
             .map(|offset| (KIND_DIR64 << 12) | (offset as u16 & 0xFFF))
             .collect();
@@ -1218,9 +1264,102 @@ mod tests {
     }
 
     #[test]
+    fn guard_patch_writes_the_zero_table_profile_and_its_relocations() {
+        let mut bytes = guard_image();
+        patch_guard_metadata(&mut bytes, GuardVariant::ZeroTable)
+            .expect("the zero-table metadata patches");
+
+        let nt = u32_at(&bytes, 0x3c) as usize;
+        let coff = nt + 4;
+        let optional = coff + 20;
+        let preferred = u64_at(&bytes, optional + 24);
+        let entry = u32_at(&bytes, optional + 16);
+        let guard_rva = 0x4000u64;
+        let config = rva_to_offset(&bytes, 0x4000, LOAD_CONFIG_LEN).expect("the config is backed");
+        assert_eq!(u32_at(&bytes, config), LOAD_CONFIG_LEN);
+        assert_eq!(
+            u32_at(&bytes, config + GUARD_FLAGS_AT),
+            0,
+            "inactive guard flags"
+        );
+        let field = |offset: usize| u64_at(&bytes, config + offset);
+        assert_eq!(field(CF_TABLE_AT), 0, "the CF table field is absent");
+        assert_eq!(field(CF_COUNT_AT), 0, "the CF table count is zero");
+        for (offset, slot) in [
+            (SECURITY_COOKIE_AT, SECURITY_COOKIE_OFFSET),
+            (CF_CHECK_AT, CF_CHECK_SLOT_OFFSET),
+            (CF_DISPATCH_AT, CF_DISPATCH_SLOT_OFFSET),
+            (XFG_CHECK_AT, XFG_CHECK_SLOT_OFFSET),
+            (XFG_DISPATCH_AT, XFG_DISPATCH_SLOT_OFFSET),
+            (XFG_TABLE_DISPATCH_AT, XFG_TABLE_DISPATCH_SLOT_OFFSET),
+            (CAST_GUARD_AT, CAST_GUARD_SLOT_OFFSET),
+        ] {
+            assert_eq!(
+                field(offset),
+                preferred + guard_rva + u64::from(slot),
+                "field {offset:#x} names its in-image slot"
+            );
+        }
+        assert_eq!(field(GUARD_MEMCPY_AT), 0, "no GuardMemcpy");
+
+        let slot = |rva: u32| {
+            u64_at(
+                &bytes,
+                rva_to_offset(&bytes, rva, 8).expect("the slot is backed"),
+            )
+        };
+        let target = preferred + u64::from(entry);
+        for (offset, what) in [
+            (CF_CHECK_SLOT_OFFSET, "CF check"),
+            (CF_DISPATCH_SLOT_OFFSET, "CF dispatch"),
+            (XFG_CHECK_SLOT_OFFSET, "XFG check"),
+            (XFG_DISPATCH_SLOT_OFFSET, "XFG dispatch"),
+            (XFG_TABLE_DISPATCH_SLOT_OFFSET, "XFG table dispatch"),
+        ] {
+            assert_eq!(slot(guard_rva as u32 + offset), target, "{what} slot");
+        }
+        assert_eq!(
+            slot(guard_rva as u32 + CF_TABLE_OFFSET),
+            0,
+            "the CF table area stays unused"
+        );
+        assert!(
+            !contains(&bytes, &sentinel_block()),
+            "the fixture's expected RVAs were patched"
+        );
+
+        let (reloc_rva, reloc_size) = directory(&bytes, 5);
+        assert_eq!(reloc_rva, 0x3000);
+        assert_eq!(
+            reloc_size, 0x28,
+            "the zero-table block extends the directory"
+        );
+        let block_at =
+            rva_to_offset(&bytes, reloc_rva + 8, reloc_size - 8).expect("the new block is backed");
+        assert_eq!(u32_at(&bytes, block_at), 0x4000, "the block's page");
+        assert_eq!(u32_at(&bytes, block_at + 4), 0x20, "the block's size");
+        let entries: Vec<u16> = (0..12)
+            .map(|index| u16_at(&bytes, block_at + 8 + 2 * index))
+            .collect();
+        let expected_entries: Vec<u16> = guard_relocation_offsets(GuardVariant::ZeroTable)
+            .into_iter()
+            .map(|offset| (KIND_DIR64 << 12) | (offset as u16 & 0xFFF))
+            .collect();
+        assert_eq!(
+            entries, expected_entries,
+            "every VA field except the absent table field and every nonzero slot content has a DIR64 entry"
+        );
+        assert!(
+            !expected_entries.contains(&((KIND_DIR64 << 12) | (CF_TABLE_AT as u16 & 0xFFF))),
+            "the absent table field has no relocation"
+        );
+    }
+
+    #[test]
     fn guard_patch_sets_the_active_control_flags() {
         let mut bytes = guard_image();
-        patch_guard_metadata(&mut bytes, true).expect("the active guard metadata patches");
+        patch_guard_metadata(&mut bytes, GuardVariant::Active)
+            .expect("the active guard metadata patches");
 
         let config = rva_to_offset(&bytes, 0x4000, LOAD_CONFIG_LEN).expect("the config is backed");
         assert_eq!(u32_at(&bytes, config + 0x90), ACTIVE_GUARD_FLAGS);
@@ -1231,7 +1370,7 @@ mod tests {
         let mut bytes = guard_image();
         bytes[0x280] ^= 0xFF;
 
-        let message = patch_guard_metadata(&mut bytes, false)
+        let message = patch_guard_metadata(&mut bytes, GuardVariant::Table)
             .expect_err("an image the fixture cannot be found in is refused")
             .to_string();
 
@@ -1244,7 +1383,7 @@ mod tests {
         let block = sentinel_block();
         bytes[0x400..0x400 + block.len()].copy_from_slice(&block);
 
-        let message = patch_guard_metadata(&mut bytes, false)
+        let message = patch_guard_metadata(&mut bytes, GuardVariant::Table)
             .expect_err("two sentinel blocks name no single static")
             .to_string();
 
@@ -1263,7 +1402,7 @@ mod tests {
         )
         .expect("load config directory");
 
-        let message = patch_guard_metadata(&mut bytes, false)
+        let message = patch_guard_metadata(&mut bytes, GuardVariant::Table)
             .expect_err("a second load config is refused")
             .to_string();
 
@@ -1454,13 +1593,17 @@ mod tests {
         );
         let guarded = fs::read(&artifacts.guarded).expect("read the guarded artifact");
         let active = fs::read(&artifacts.guarded_active).expect("read the active artifact");
-        assert_guard_artifact(&guarded, &bytes, 0);
-        assert_guard_artifact(&active, &bytes, ACTIVE_GUARD_FLAGS);
+        let zero_table =
+            fs::read(&artifacts.guarded_zero_table).expect("read the zero-table artifact");
+        assert_guard_artifact(&guarded, &bytes, GuardVariant::Table);
+        assert_guard_artifact(&active, &bytes, GuardVariant::Active);
+        assert_guard_artifact(&zero_table, &bytes, GuardVariant::ZeroTable);
     }
 
     /// The generated guard artifact's profile: a read-only `.emaxgd` section whose load config names the slots and whose
-    /// relocations rebase every VA field and every nonzero slot content.
-    fn assert_guard_artifact(bytes: &[u8], baseline: &[u8], flags: u32) {
+    /// relocations rebase every VA field and every nonzero slot content. The zero-table variant has no CF table field
+    /// (and no relocation for it) and a zero count.
+    fn assert_guard_artifact(bytes: &[u8], baseline: &[u8], variant: GuardVariant) {
         let nt = u32_at(bytes, 0x3c) as usize;
         let coff = nt + 4;
         let optional = coff + 20;
@@ -1493,13 +1636,18 @@ mod tests {
         let config =
             rva_to_offset(bytes, guard_rva as u32, LOAD_CONFIG_LEN).expect("the config is backed");
         assert_eq!(u32_at(bytes, config), LOAD_CONFIG_LEN);
-        assert_eq!(u32_at(bytes, config + GUARD_FLAGS_AT), flags, "GuardFlags");
         assert_eq!(
-            u64_at(bytes, config + CF_COUNT_AT),
-            1,
-            "one opaque table entry"
+            u32_at(bytes, config + GUARD_FLAGS_AT),
+            variant.flags(),
+            "GuardFlags"
         );
         let field = |offset: usize| u64_at(bytes, config + offset);
+        if variant.zero_table() {
+            assert_eq!(field(CF_TABLE_AT), 0, "the CF table field is absent");
+            assert_eq!(field(CF_COUNT_AT), 0, "the CF table count is zero");
+        } else {
+            assert_eq!(field(CF_COUNT_AT), 1, "one opaque table entry");
+        }
         for (offset, slot) in [
             (SECURITY_COOKIE_AT, SECURITY_COOKIE_OFFSET),
             (CF_CHECK_AT, CF_CHECK_SLOT_OFFSET),
@@ -1510,6 +1658,9 @@ mod tests {
             (XFG_TABLE_DISPATCH_AT, XFG_TABLE_DISPATCH_SLOT_OFFSET),
             (CAST_GUARD_AT, CAST_GUARD_SLOT_OFFSET),
         ] {
+            if variant.zero_table() && offset == CF_TABLE_AT {
+                continue;
+            }
             assert_eq!(
                 field(offset),
                 preferred + guard_rva + u64::from(slot),
@@ -1541,20 +1692,40 @@ mod tests {
             0,
             "the CastGuard slot is inert"
         );
+        let table_at = rva_to_offset(bytes, guard_rva as u32 + CF_TABLE_OFFSET, 4)
+            .expect("the table area is backed");
+        if variant.zero_table() {
+            assert_eq!(u32_at(bytes, table_at), 0, "the CF table area stays unused");
+        } else {
+            assert_eq!(
+                u32_at(bytes, table_at),
+                entry,
+                "the table entry is the opaque target RVA"
+            );
+        }
         let (reloc_rva, reloc_size) = directory(bytes, 5);
         assert_eq!(reloc_rva, 0x8000);
-        assert_eq!(reloc_size, 0x48, "the new block extends the directory");
-        let block_at = rva_to_offset(bytes, reloc_rva + 0x24, 0x24).expect("the block is backed");
+        let (expected_reloc_size, block_size, entry_count) = if variant.zero_table() {
+            (0x44, 0x20, 12)
+        } else {
+            (0x48, 0x24, 14)
+        };
+        assert_eq!(
+            reloc_size, expected_reloc_size,
+            "the new block extends the directory"
+        );
+        let block_at =
+            rva_to_offset(bytes, reloc_rva + 0x24, block_size).expect("the block is backed");
         assert_eq!(
             u32_at(bytes, block_at),
             guard_rva as u32,
             "the block's page"
         );
-        assert_eq!(u32_at(bytes, block_at + 4), 0x24, "the block's size");
-        let entries: Vec<u16> = (0..14)
+        assert_eq!(u32_at(bytes, block_at + 4), block_size, "the block's size");
+        let entries: Vec<u16> = (0..entry_count)
             .map(|index| u16_at(bytes, block_at + 8 + 2 * index))
             .collect();
-        let expected_entries: Vec<u16> = guard_relocation_offsets()
+        let expected_entries: Vec<u16> = guard_relocation_offsets(variant)
             .into_iter()
             .map(|offset| (KIND_DIR64 << 12) | (offset as u16 & 0xFFF))
             .collect();

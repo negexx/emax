@@ -193,6 +193,7 @@ impl LoadConfig {
     }
 
     /// The proven `GuardFlags == 0` profile: every present guard pointer is backed and the CFG/XFG groups are coherent.
+    /// The CFG group may name a backed table with a coherent count, or the verified zero-table pair with neither.
     /// Nothing here is initialized at run time.
     fn check_inactive_guards(&self, image: &PeImage<'_>) -> Result<(), UnsupportedLoadConfig> {
         self.check_cfg_group(image)?;
@@ -212,9 +213,9 @@ impl LoadConfig {
         Ok(())
     }
 
-    /// The CFG group is all absent/zero or all present. Check and dispatch name eight backed bytes; the table start is
-    /// backed, and the count, in four-byte entries, is bounded by the table section's remaining virtual span. The
-    /// entries are not read.
+    /// The CFG group is all absent/zero, the verified zero-table profile, or the coherent table profile. Check and
+    /// dispatch name eight backed bytes. When a table is present, its start is backed, and the count, in four-byte
+    /// entries, is bounded by the table section's remaining virtual span. The entries are not read.
     fn check_cfg_group(&self, image: &PeImage<'_>) -> Result<(), UnsupportedLoadConfig> {
         let check = self.guard_cf_check_function_pointer;
         let dispatch = self.guard_cf_dispatch_function_pointer;
@@ -246,11 +247,6 @@ impl LoadConfig {
                 what: "GuardCFDispatchFunctionPointer",
             });
         };
-        let Some(table) = table else {
-            return Err(UnsupportedLoadConfig::GuardTable {
-                what: "GuardCFFunctionTable",
-            });
-        };
         if !image.va_is_backed(check, 8) {
             return Err(UnsupportedLoadConfig::GuardTable {
                 what: "GuardCFCheckFunctionPointer",
@@ -261,6 +257,11 @@ impl LoadConfig {
                 what: "GuardCFDispatchFunctionPointer",
             });
         }
+        let Some(table) = table else {
+            // The verified zero-table profile: both slots are backed and the count is zero, so there is no table to
+            // bound and nothing to interpret. Windows performs no guard initialization for this shape.
+            return Ok(());
+        };
         let Some(remaining) = section_remaining(image, table) else {
             return Err(UnsupportedLoadConfig::GuardTable {
                 what: "GuardCFFunctionTable",
@@ -678,6 +679,15 @@ mod tests {
         );
     }
 
+    /// The verified zero-table profile: the same backed check/dispatch, XFG and CastGuard metadata with the CF table
+    /// field absent and the count zero.
+    fn zero_table_guard_config() -> Vec<u8> {
+        let mut config = inactive_guard_config();
+        put_u64(&mut config, 0x80, 0);
+        put_u64(&mut config, 0x88, 0);
+        config
+    }
+
     #[test]
     fn inactive_guard_metadata_with_zero_flags_is_supported() {
         let bytes = image_with_config(&inactive_guard_config(), 0x140);
@@ -693,6 +703,32 @@ mod tests {
             parsed.boot_support(&image),
             Ok(()),
             "the proven metadata-only profile needs no runtime guard setup"
+        );
+    }
+
+    #[test]
+    fn zero_table_inactive_guard_metadata_is_supported() {
+        let bytes = image_with_config(&zero_table_guard_config(), 0x140);
+        let (image, parsed) = parsed(&bytes);
+
+        assert_eq!(parsed.guard_flags, Some(0));
+        assert_eq!(
+            parsed.guard_cf_function_table, None,
+            "the CF table field is absent"
+        );
+        assert_eq!(parsed.guard_cf_function_count, Some(0));
+        assert_eq!(
+            parsed.guard_cf_check_function_pointer,
+            Some(TitleVa::new(IMAGE_BASE + u64::from(CHECK_SLOT_RVA)))
+        );
+        assert_eq!(
+            parsed.guard_cf_dispatch_function_pointer,
+            Some(TitleVa::new(IMAGE_BASE + u64::from(DISPATCH_SLOT_RVA)))
+        );
+        assert_eq!(
+            parsed.boot_support(&image),
+            Ok(()),
+            "Windows performs no guard initialization for the verified zero-table profile"
         );
     }
 
@@ -744,6 +780,30 @@ mod tests {
         put_u64(&mut config, 0x78, IMAGE_BASE + 0x9000);
         let bytes = image_with_config(&config, 0x140);
 
+        assert_eq!(
+            support(&bytes),
+            Err(UnsupportedLoadConfig::GuardTable {
+                what: "GuardCFDispatchFunctionPointer"
+            })
+        );
+    }
+
+    #[test]
+    fn zero_table_cfg_with_an_unbacked_check_or_dispatch_is_refused() {
+        // The backing checks must run before the zero-table acceptance, or this pair would slip through.
+        let mut config = zero_table_guard_config();
+        put_u64(&mut config, 0x70, IMAGE_BASE + 0x9000);
+        let bytes = image_with_config(&config, 0x140);
+        assert_eq!(
+            support(&bytes),
+            Err(UnsupportedLoadConfig::GuardTable {
+                what: "GuardCFCheckFunctionPointer"
+            })
+        );
+
+        let mut config = zero_table_guard_config();
+        put_u64(&mut config, 0x78, IMAGE_BASE + 0x9000);
+        let bytes = image_with_config(&config, 0x140);
         assert_eq!(
             support(&bytes),
             Err(UnsupportedLoadConfig::GuardTable {
@@ -827,20 +887,42 @@ mod tests {
             })
         );
 
-        // The check and dispatch slots without a table and count.
-        let mut check_and_dispatch = config(0x140);
+        // A lone check slot without the dispatch slot, table or count.
+        let mut check_only = config(0x140);
         put_u64(
-            &mut check_and_dispatch,
+            &mut check_only,
             0x70,
             IMAGE_BASE + u64::from(CHECK_SLOT_RVA),
         );
+        put_u32(&mut check_only, 0x90, 0);
+        let bytes = image_with_config(&check_only, 0x140);
+        assert_eq!(
+            support(&bytes),
+            Err(UnsupportedLoadConfig::GuardTable {
+                what: "GuardCFDispatchFunctionPointer"
+            })
+        );
+
+        // A lone dispatch slot without the check slot, table or count.
+        let mut dispatch_only = config(0x140);
         put_u64(
-            &mut check_and_dispatch,
+            &mut dispatch_only,
             0x78,
             IMAGE_BASE + u64::from(DISPATCH_SLOT_RVA),
         );
-        put_u32(&mut check_and_dispatch, 0x90, 0);
-        let bytes = image_with_config(&check_and_dispatch, 0x140);
+        put_u32(&mut dispatch_only, 0x90, 0);
+        let bytes = image_with_config(&dispatch_only, 0x140);
+        assert_eq!(
+            support(&bytes),
+            Err(UnsupportedLoadConfig::GuardTable {
+                what: "GuardCFCheckFunctionPointer"
+            })
+        );
+
+        // A count without a table stays a mismatch even with the backed check/dispatch pair.
+        let mut count_without_table = zero_table_guard_config();
+        put_u64(&mut count_without_table, 0x88, 4);
+        let bytes = image_with_config(&count_without_table, 0x140);
         assert_eq!(
             support(&bytes),
             Err(UnsupportedLoadConfig::GuardTable {
