@@ -735,6 +735,76 @@ mod tests {
     }
 
     #[test]
+    fn out_of_image_guard_dispatch_pointer_is_refused() {
+        let mut config = inactive_guard_config();
+        put_u64(&mut config, 0x78, IMAGE_BASE + 0x9000);
+        let bytes = image_with_config(&config, 0x140);
+
+        assert_eq!(
+            support(&bytes),
+            Err(UnsupportedLoadConfig::GuardTable {
+                what: "GuardCFDispatchFunctionPointer"
+            })
+        );
+    }
+
+    #[test]
+    fn out_of_image_guard_table_is_refused() {
+        let mut config = inactive_guard_config();
+        put_u64(&mut config, 0x80, IMAGE_BASE + 0x9000);
+        let bytes = image_with_config(&config, 0x140);
+
+        assert_eq!(
+            support(&bytes),
+            Err(UnsupportedLoadConfig::GuardTable {
+                what: "GuardCFFunctionTable"
+            })
+        );
+    }
+
+    #[test]
+    fn out_of_image_xfg_check_pointer_is_refused() {
+        let mut config = inactive_guard_config();
+        put_u64(&mut config, 0x118, IMAGE_BASE + 0x9000);
+        let bytes = image_with_config(&config, 0x140);
+
+        assert_eq!(
+            support(&bytes),
+            Err(UnsupportedLoadConfig::GuardTable {
+                what: "GuardXFGCheckFunctionPointer"
+            })
+        );
+    }
+
+    #[test]
+    fn out_of_image_xfg_dispatch_pointer_is_refused() {
+        let mut config = inactive_guard_config();
+        put_u64(&mut config, 0x120, IMAGE_BASE + 0x9000);
+        let bytes = image_with_config(&config, 0x140);
+
+        assert_eq!(
+            support(&bytes),
+            Err(UnsupportedLoadConfig::GuardTable {
+                what: "GuardXFGDispatchFunctionPointer"
+            })
+        );
+    }
+
+    #[test]
+    fn out_of_image_xfg_table_dispatch_pointer_is_refused() {
+        let mut config = inactive_guard_config();
+        put_u64(&mut config, 0x128, IMAGE_BASE + 0x9000);
+        let bytes = image_with_config(&config, 0x140);
+
+        assert_eq!(
+            support(&bytes),
+            Err(UnsupportedLoadConfig::GuardTable {
+                what: "GuardXFGTableDispatchFunctionPointer"
+            })
+        );
+    }
+
+    #[test]
     fn incomplete_cfg_groups_are_refused() {
         // A table and count without the check and dispatch slots.
         let mut table_and_count = config(0x140);

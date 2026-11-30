@@ -302,6 +302,43 @@ fn guard_artifact_with_a_wrong_cf_check_field(scratch: &Scratch) -> PathBuf {
     title
 }
 
+/// Copies the accepted guard artifact into `scratch`, zeroing the CFG check slot's content at
+/// `load_config_rva + 0x140`. The classifier never reads slot contents, so the image is accepted; the fixture's probe
+/// must compare the zeroed slot and reject it.
+fn guard_artifact_with_a_zero_cf_check_slot(scratch: &Scratch) -> PathBuf {
+    let source = guarded_title_dir().join("basic.exe");
+    let mut bytes = std::fs::read(&source).expect("read the guarded artifact");
+    let image = emax_pe::PeImage::parse(&bytes).expect("the guarded artifact parses");
+    let config = image
+        .load_config()
+        .expect("the guarded artifact's load config parses")
+        .expect("the guarded artifact carries a load config");
+    let slot_rva = config
+        .rva
+        .0
+        .checked_add(0x140)
+        .expect("the CF check slot RVA fits");
+    assert_eq!(
+        config.guard_cf_check_function_pointer.map(|va| va.get()),
+        Some(
+            image
+                .headers()
+                .preferred_base
+                .get()
+                .wrapping_add(u64::from(slot_rva))
+        ),
+        "the CF check field names the slot this test zeroes"
+    );
+    let slot_at = image
+        .rva_to_offset(emax_pe::Rva(slot_rva), 8)
+        .expect("the CF check slot is file-backed");
+    bytes[slot_at..slot_at + 8].fill(0);
+    let title = scratch.path().join("title");
+    std::fs::create_dir_all(&title).expect("create the broken title folder");
+    std::fs::write(title.join("basic.exe"), bytes).expect("write the broken title");
+    title
+}
+
 #[test]
 #[ignore = "needs cargo xtask gen-test-title"]
 fn run_test_title_guarded_metadata_boots_at_preferred_base() {
@@ -499,6 +536,41 @@ fn run_test_title_guarded_probe_reports_a_wrong_cf_check_field() {
     );
     assert_eq!(report.outcome, "returned", "{report:#?}");
     assert_eq!(report.child_exit_code, Some(0x53), "{report:#?}");
+    assert!(
+        report.mapped,
+        "the modified image was mapped and entered, so the code came from the title: {report:#?}"
+    );
+    assert!(report.traps.is_empty(), "{:?}", report.traps);
+    assert_eq!(
+        before,
+        tree_digest(&title),
+        "the title folder is byte-identical after a run"
+    );
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn run_test_title_guarded_probe_reports_a_zeroed_cf_check_slot() {
+    // The slot-path negative control: the classifier accepts the image because it never reads slot contents, so only
+    // the probe's mapped slot comparison can turn the zeroed check slot into `0x57`. A `slot()` that always returned
+    // `None` would let this run finish at `0x45`.
+    let scratch = Scratch::new("guarded-zero-slot");
+    let title = guard_artifact_with_a_zero_cf_check_slot(&scratch);
+    let before = tree_digest(&title);
+
+    let report = run_in(
+        &title,
+        &scratch,
+        emax_loader::BasePolicy::AllowRelocate,
+        &[],
+    );
+
+    assert_eq!(
+        report.exit_code, 0x57,
+        "the probe compared the mapped CF check slot's content: {report:#?}"
+    );
+    assert_eq!(report.outcome, "returned", "{report:#?}");
+    assert_eq!(report.child_exit_code, Some(0x57), "{report:#?}");
     assert!(
         report.mapped,
         "the modified image was mapped and entered, so the code came from the title: {report:#?}"

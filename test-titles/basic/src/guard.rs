@@ -97,6 +97,7 @@ const XFG_CHECK_SLOT: u32 = 0x5c;
 const XFG_DISPATCH_SLOT: u32 = 0x5d;
 const CAST_GUARD_FIELD: u32 = 0x5e;
 const UNPATCHED: u32 = 0x5f;
+const XFG_TABLE_DISPATCH_SLOT: u32 = 0x60;
 
 /// Checks the guarded artifact's own load config. `None` means the image has no load config directory (the plain
 /// control) or every check passed, so the caller continues to the happy path. `Some(code)` is the first failed check.
@@ -170,6 +171,9 @@ pub(crate) fn probe() -> Option<u32> {
         return Some(code);
     }
     if let Some(code) = slot(base, image_size, 7, 10, XFG_DISPATCH_SLOT) {
+        return Some(code);
+    }
+    if let Some(code) = slot(base, image_size, 8, 10, XFG_TABLE_DISPATCH_SLOT) {
         return Some(code);
     }
     if let Some(code) = field(11, CAST_GUARD_AT, CAST_GUARD_FIELD) {
