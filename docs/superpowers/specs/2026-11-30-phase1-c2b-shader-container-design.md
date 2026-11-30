@@ -1,0 +1,36 @@
+# Phase 1 C2b shader container design
+
+**Planning baseline** `origin/main` at `1789f6f22f7e`, with A3 and the first C4 slice merged. Track B and the memory baseline can continue in their worktrees.
+
+## Goal
+
+Read one native RDNA2 compute program from a console shader container. On WARP, prove that a synthetic container produces the same translated program and exact output as the existing raw-dword path. C2b moves Track C from encoder-built inputs to a byte format that later pipeline code can consume. [Track C design](2026-11-27-track-c-shader-compiler-design.md#part-2--comparison-with-victory)
+
+The chosen approach is a bounded, read-only parser in `emax-shader` that uses `emax-formats::inflate_exact`. A `DXIL`-part-only parser would leave DXBC directory validation to the first caller. A fuller parser that also builds `ComputeInterface` would require decisions about console resource and user-data binding that belong to Track B and C5. C2b returns owned dwords and verified compute metadata through one public entry point. Keep the current `translate_compute` API as the next step for callers that know the binding layout.
+
+## Supported layout and limits
+
+The wire fields below are little-endian. The layout comes from the public GPL-3.0-or-later VIctory reference at `4c60466140f4`. Retain the upstream URL, the pinned commit abbreviation, the licence, the relevant source paths and a summary of the changes in the parser's attribution header. Use generated fixtures for the implementation and tests. [DXBC directory reference](https://github.com/fxceless/victory-fork/blob/4c60466140f4/crates/victory-shader/src/dxbc.rs) · [Native program reference](https://github.com/fxceless/victory-fork/blob/4c60466140f4/crates/victory-shader/src/native.rs)
+
+| Layer | Accepted shape |
+|---|---|
+| DXBC | `DXBC` magic, major/minor `1.0` at `0x14`/`0x16`, total size at `0x18` equal to the supplied slice, and a part count at `0x1c` of at most 256. The container is at most 32 MiB. Starting at `0x20`, the `u32` directory entries point to container-relative part headers with FourCC and `u32` payload size. Require exactly one `DXIL` part. Check every part's full span, including its eight-byte header. Reject overlap with the header/directory or another part. Permit gaps, unordered offsets and opaque additional FourCCs. The digest is opaque for this reader. |
+| XDAT | `XDAT` at offset `0x18` in the **DXIL part payload**. The count is the `u32` at `0x1c`, capped at 64. The `u32` at `0x20` is opaque. From `0x24`, entries are three `u32`s for kind, part-payload-relative offset and size. Validate the entire table and all spans, checking the table end as their minimum offset. Empty opaque spans are accepted within bounds and do not overlap. Require exactly one kind `0x0d`, with a nonempty body. Other kinds are opaque. Multiple packed entries are an unsupported shape. |
+| XBCH | `XBCH` magic, version `3`, packed length and unpacked length as `u64`s at offsets `0x08` and `0x10`. The packed field must occupy exactly the bytes from `0x18` to the selected entry's end. The unpacked length is capped at 16 MiB before inflation. Use exact output size and the existing zlib checksum and truncation behavior. Bytes after the complete zlib stream, including its checksum, follow `inflate_exact`'s existing behavior when they are **within the declared packed field**. Bytes outside that field are rejected. |
+| FSSM | `FSSM` magic, version `0x101`, and a `u64` size at `0x08` equal to the bytes after the `0x10` header. In the payload, the `u64` at zero is `6`. Graphics slot pointers at `0x08` through `0x30` in eight-byte steps and the mesh slot at `0x48` must all be the absent marker `0xDEAD_BEEF_DEAD_BEEF`. The compute slot at `0x60` must point to a record. An all-absent table has no compute program. |
+
+### Compute record
+
+- Require the `0x54`-byte compute record plus the first `0x34` bytes of its stage data to fit in the FSSM payload, outside its `0x68`-byte slot table. The record's `u64` code offset and byte length at `0x00` and `0x08` are payload-relative. Both are dword-aligned, the length is positive, and the range may overlap neither the slot table nor the compute record and required stage fields. Relative alignment is sufficient. An unaligned address for the caller's slice is supported.
+- Return the code as owned little-endian `u32` words, `wave64` as the inverse of record flags bit 5 at `0x14`, `vgprs` from bits 0–9 of the `u32` at `0x50`, raw `rsrc2` from stage data `+0x24`, and three `u32` group dimensions from stage data `+0x28`. Accept 0 through 256 VGPRs and a group with positive dimensions, X and Y at most 1024, Z at most 64, and at most 1024 total threads. Use checked products. [Microsoft compute shader limits](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/sm5-attributes-numthreads)
+- The first slice accepts records with root-layout and used-resource counts both zero at record offsets `0x38` and `0x3c`. The corresponding table pointers are ignored when their counts are zero. A nonzero count in either table is an unsupported shape. `rsrc2` remains metadata for a future caller. The WARP test supplies its known user-SGPR layout explicitly.
+
+## Parser contract
+
+- Bound tables before iterating, use checked conversions and ranges before indexing, and cap inflation before any allocation based on an unpacked size. An offset from one layer cannot read into a neighboring part, entry, or payload. Use Rust byte reads and little-endian dword conversion. The parser uses no `unsafe` or eager allocation based on an unbounded declaration.
+- Return typed errors for malformed data, unsupported version or shape, missing required records, size or count limits, and inflate failures. Preserve the underlying `InflateError` as the source. Errors use fixed context and may convey numeric limits and compression error details. Keep raw shader words, bytes and paths out of diagnostics. A supported container with unsupported RDNA2 instructions can still be parsed. Decoding and lowering retain their current error types.
+- C2b covers one packed compute blob, ends at shader extraction and leaves graphics, unpacked native blobs, root/resource table interpretation and automatic binding for separate slices. Keep product edits in `emax-shader` plus its dependency edge to the existing `emax-formats` package. Use the current Rust 1.85 floor. Keep the acceptance test in `emax-shader-tests` and reuse its test-only DXC and DXIL validator. Keep game files, captures and snapshots out of this slice.
+
+## Acceptance
+
+On Windows, default-feature tests exercise generated inputs, both wave flags, nested range and count failures, decompression errors, and duplicate or unsupported shapes. The feature-gated WARP test encodes a small one-thread program that reads a runtime dword, adds seven, and writes output word 1. It parses a fixture wrapping those words, translates both inputs with independently checked metadata, and compares each entire output window against an independent HLSL shader and a hand-computed expectation. It exercises the existing DXIL validator and D3D12 debug checks. C3 and C4 shader-oracle regressions run in the same suite. [Existing oracle harness](../../../crates/emax-shader-tests/src/harness.rs)
