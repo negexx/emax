@@ -1,6 +1,6 @@
 #![allow(clippy::expect_used)]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use emax_core::switches::TestAdapter;
@@ -13,13 +13,15 @@ fn adapter() -> TestAdapter {
 }
 
 /// Builds the example on demand because examples have no `CARGO_BIN_EXE_<name>` variable, and
-/// returns the exe path. The build is limited to the example, so it never recurses into tests.
+/// returns the exe path Cargo reports. The build is limited to the example, so it never recurses
+/// into tests, and the artifact path comes from Cargo's JSON messages rather than a guessed
+/// target layout.
 fn built_example() -> PathBuf {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut build = Command::new(cargo);
     build.args([
         "build",
-        "-q",
+        "--message-format=json",
         "-p",
         "emax-gpu",
         "--example",
@@ -33,44 +35,55 @@ fn built_example() -> PathBuf {
     let build = build
         .output()
         .expect("cargo must start to build the memory_budget example");
-    assert!(
-        build.status.success(),
-        "building the memory_budget example failed:\n{}",
-        String::from_utf8_lossy(&build.stderr)
-    );
 
-    let profile = if cfg!(debug_assertions) {
-        "debug"
-    } else {
-        "release"
-    };
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let current_exe = std::env::current_exe().expect("the test executable path");
-    let mut candidates = Vec::new();
-    if let Some(target) = std::env::var_os("CARGO_TARGET_DIR") {
-        candidates.push(
-            PathBuf::from(target)
-                .join(profile)
-                .join("examples")
-                .join("memory_budget.exe"),
-        );
-    }
-    candidates.push(
-        manifest
-            .join("../../target")
-            .join(profile)
-            .join("examples")
-            .join("memory_budget.exe"),
-    );
-    if let Some(profile_dir) = current_exe.parent().and_then(Path::parent) {
-        candidates.push(profile_dir.join("examples").join("memory_budget.exe"));
-    }
-    match candidates.iter().find(|path| path.is_file()) {
-        Some(path) => path.clone(),
-        None => {
-            panic!("cargo built the memory_budget example but no candidate exists: {candidates:?}")
+    let stdout = String::from_utf8_lossy(&build.stdout);
+    let mut artifact = None;
+    let mut rendered = String::new();
+    for line in stdout.lines() {
+        let Ok(message) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        match message["reason"].as_str() {
+            Some("compiler-artifact") => {
+                let target = &message["target"];
+                let is_example = target["kind"]
+                    .as_array()
+                    .is_some_and(|kinds| kinds.iter().any(|kind| kind.as_str() == Some("example")));
+                if target["name"].as_str() == Some("memory_budget") && is_example {
+                    if let Some(executable) = message["executable"].as_str() {
+                        artifact = Some(PathBuf::from(executable));
+                    }
+                }
+            }
+            Some("compiler-message") => {
+                if let Some(text) = message["message"]["rendered"].as_str() {
+                    rendered.push_str(text);
+                }
+            }
+            _ => {}
         }
     }
+
+    let diagnostics = || {
+        format!(
+            "compiler messages:\n{rendered}\nstderr:\n{}\nstdout:\n{stdout}",
+            String::from_utf8_lossy(&build.stderr)
+        )
+    };
+    if !build.status.success() {
+        panic!(
+            "building the memory_budget example failed ({}):\n{}",
+            build.status,
+            diagnostics()
+        );
+    }
+    let Some(path) = artifact else {
+        panic!(
+            "cargo reported success but no executable artifact for the memory_budget example:\n{}",
+            diagnostics()
+        );
+    };
+    path
 }
 
 /// Spawns the real example with `selection` set on the child only, leaving this process'
