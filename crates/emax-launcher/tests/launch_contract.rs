@@ -6,6 +6,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use emax_launcher::boot::BootDescriptor;
 use emax_launcher::run::{RunOptions, RunReport, run_title};
 use emax_loader::BasePolicy;
 
@@ -530,6 +531,52 @@ fn bogus_direct_host_configuration_is_a_typed_bad_arguments_status() {
     assert_eq!(
         missing_descriptor.status.code().map(|code| code as u32),
         Some(emax_loader::ExitCode::BadArguments as u32)
+    );
+}
+
+#[test]
+fn a_configured_overlay_root_reaches_the_loader_bootstrap() {
+    // The temporary host rejection is gone: a descriptor that carries an overlay root now proceeds into the loader's
+    // own startup chain. The fixture's fake handles stop it at the snapshot takeover, which is the next step after the
+    // descriptor is read — nowhere near a title. Task 4's generated-title test exercises the mounted path end to end.
+    let scratch = Scratch::new("overlay-bootstrap");
+    let title = scratch.title();
+    let run = scratch.path().join("run");
+    std::fs::create_dir_all(&run).expect("create the run directory");
+    let overlay = scratch.path().join("overlay");
+    std::fs::create_dir_all(&overlay).expect("create the overlay root");
+    let descriptor = BootDescriptor::new(
+        &title.join("basic.exe"),
+        &run,
+        BasePolicy::AllowRelocate,
+        0x104,
+        0x108,
+    )
+    .with_overlay_root(&overlay);
+    let descriptor_path = descriptor.write(&run).expect("the descriptor is written");
+
+    let output = std::process::Command::new(HOST)
+        .env("EMAX_BOOT", &descriptor_path)
+        .output()
+        .expect("the host starts");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code().map(|code| code as u32),
+        Some(emax_loader::ExitCode::BadArguments as u32),
+        "stderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("overlay unavailable"),
+        "the temporary host rejection must be gone: {stderr}"
+    );
+    assert!(
+        stderr.contains("runtime snapshot"),
+        "the host proceeded past the overlay gate into the loader's startup chain: {stderr}"
+    );
+    assert!(
+        !stderr.contains(overlay.to_str().expect("the fixture path is Unicode")),
+        "the diagnostic does not carry the operator's path: {stderr}"
     );
 }
 

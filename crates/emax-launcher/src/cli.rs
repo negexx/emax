@@ -1,12 +1,13 @@
 //! Command-line front end: `emax-launcher inspect <title-dir> [--out <path>]`,
-//! `emax-launcher run <title-dir> [--exe <file>] [--out <path>] [--require-preferred] [--timeout <seconds>] [--relocate] [-- <title args...>]`
+//! `emax-launcher run <title-dir> [--exe <file>] [--out <path>] [--require-preferred] [--timeout <seconds>]
+//! [--relocate] [--overlay <absolute-dir>] [-- <title args...>]`
 //! and `emax-launcher summarize <run-report.json> [--out <path>]`.
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -18,7 +19,7 @@ use crate::run::{self, DEFAULT_TIMEOUT, RunError, RunReport};
 use crate::summary::{self, SummaryError};
 
 const USAGE: &str = "usage: emax-launcher inspect <title-dir> [--out <path>]\n       \
-emax-launcher run <title-dir> [--exe <file>] [--out <path>] [--require-preferred] [--timeout <seconds>] [--relocate] [-- <title args...>]\n       \
+emax-launcher run <title-dir> [--exe <file>] [--out <path>] [--require-preferred] [--timeout <seconds>] [--relocate] [--overlay <absolute-dir>] [-- <title args...>]\n       \
 emax-launcher summarize <run-report.json> [--out <path>]";
 const DEFAULT_INSPECT_OUT: &str = "report.json";
 const DEFAULT_RUN_OUT: &str = "run-report.json";
@@ -117,6 +118,7 @@ pub fn run_with<W: Write, E: Write>(
             base_policy,
             timeout,
             title_args,
+            overlay,
         }) => run_title(
             &title_dir,
             exe.as_deref(),
@@ -126,6 +128,7 @@ pub fn run_with<W: Write, E: Write>(
                 timeout,
                 title_args: &title_args,
             },
+            overlay.as_deref(),
             stdout,
             stderr,
         ),
@@ -297,6 +300,7 @@ fn run_title<W: Write, E: Write>(
     exe: Option<&str>,
     out: &Path,
     options: run::RunOptions<'_>,
+    overlay: Option<&Path>,
     stdout: &mut W,
     stderr: &mut E,
 ) -> Result<u32, CliError> {
@@ -307,10 +311,93 @@ fn run_title<W: Write, E: Write>(
         )));
     }
     check_out(title_dir, out)?;
+    let overlay = overlay.map(resolve_overlay_root).transpose()?;
     let scratch = scratch_dir();
+    if let Some(root) = &overlay {
+        check_overlay_paths(out, root, &scratch)?;
+    }
     let host = host_path()?;
-    let report = run::run_title(title_dir, exe, &host, &scratch, options).map_err(CliError::Run)?;
+    let report =
+        run::run_title_with_overlay(title_dir, exe, &host, &scratch, options, overlay.as_deref())
+            .map_err(CliError::Run)?;
     finish_run(report, out, stdout, stderr)
+}
+
+/// The operator's overlay root exactly as given: absolute and an existing directory, never canonicalised, so the
+/// core's mount checks see every component of the spelling that was typed.
+fn resolve_overlay_root(root: &Path) -> Result<PathBuf, CliError> {
+    if !root.is_absolute() {
+        return Err(CliError::Usage(format!(
+            "--overlay must be absolute: {}",
+            root.display()
+        )));
+    }
+    if !root.is_dir() {
+        return Err(CliError::Usage(format!(
+            "--overlay is not an existing directory: {}",
+            root.display()
+        )));
+    }
+    Ok(root.to_path_buf())
+}
+
+/// Refuses a run whose report or scratch directory would land inside the overlay, or whose overlay would land inside
+/// the run's scratch directory. Every side is the resolved spelling the launcher and the host actually use, and the
+/// prefix comparison is case-insensitive on Windows, where two spellings one case apart name the same directory.
+fn check_overlay_paths(out: &Path, overlay: &Path, scratch: &Path) -> Result<(), CliError> {
+    let root = fs::canonicalize(overlay).map_err(|source| {
+        CliError::Run(RunError::Io {
+            path: overlay.to_path_buf(),
+            source,
+        })
+    })?;
+    let out_path = canonical_allow_missing(out).map_err(|source| CliError::Write {
+        path: out.to_path_buf(),
+        source,
+    })?;
+    if path_is_within(&out_path, &root) {
+        return Err(CliError::Usage(format!(
+            "refusing to write the run report {} inside the overlay {}",
+            out.display(),
+            overlay.display()
+        )));
+    }
+    let scratch_path = run::canonicalize_allow_missing(scratch).map_err(CliError::Run)?;
+    if path_is_within(&scratch_path, &root) {
+        return Err(CliError::Usage(format!(
+            "refusing to use the run scratch directory {} inside the overlay {}",
+            scratch.display(),
+            overlay.display()
+        )));
+    }
+    if path_is_within(&root, &scratch_path) {
+        return Err(CliError::Usage(format!(
+            "refusing to use the overlay {} inside the run scratch directory {}",
+            overlay.display(),
+            scratch.display()
+        )));
+    }
+    Ok(())
+}
+
+/// True when `inner` is `outer` or lies inside it, comparing components case-insensitively on Windows, where the file
+/// system is.
+fn path_is_within(inner: &Path, outer: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let inner: Vec<Component<'_>> = inner.components().collect();
+        let outer: Vec<Component<'_>> = outer.components().collect();
+        inner.len() >= outer.len()
+            && inner.iter().zip(&outer).all(|(a, b)| {
+                a.as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+            })
+    }
+    #[cfg(not(windows))]
+    {
+        inner.starts_with(outer)
+    }
 }
 
 /// Writes `report` and its summary, then returns the code the launcher ends with: the run's own, unless the complete
@@ -549,13 +636,20 @@ impl BoundedWrite {
     }
 }
 
-/// Serialises `value` as pretty JSON with a trailing newline, refusing to write more than `budget` bytes.
+/// Serialises `value` as pretty JSON with a trailing newline, refusing to write more than `budget` bytes, and
+/// publishes it through a temporary file in `out`'s parent directory that is renamed over `out` once it is complete.
+///
+/// The destination is never opened for writing, so an `out` that is a hard link into the overlay cannot truncate the
+/// file it names: the rename replaces only the link's directory entry and leaves the overlay's copy untouched. A
+/// refusal, a serialization or I/O failure, or an over-budget encoding removes the temporary file and leaves the
+/// destination as it was.
 fn write_bounded<T: serde::Serialize + ?Sized>(
     out: &Path,
     value: &T,
     budget: u64,
 ) -> Result<(), BoundedWrite> {
-    let file = fs::File::create(out).map_err(BoundedWrite::Io)?;
+    let (temp_path, file) = create_temp_beside(out).map_err(BoundedWrite::Io)?;
+    let temp = TempOutput(temp_path);
     let mut writer = BudgetWriter {
         file,
         written: 0,
@@ -579,7 +673,10 @@ fn write_bounded<T: serde::Serialize + ?Sized>(
             } else {
                 BoundedWrite::Io(error)
             }
-        })
+        })?;
+    // The handle must be closed before the rename replaces the destination's name.
+    drop(writer);
+    fs::rename(&temp.0, out).map_err(BoundedWrite::Io)
 }
 
 /// A file writer that fails with `FileTooLarge` at the budget, before it writes the byte that would cross it.
@@ -660,6 +757,7 @@ struct RunArgs {
     base_policy: BasePolicy,
     timeout: Duration,
     title_args: Vec<OsString>,
+    overlay: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -723,6 +821,7 @@ fn parse_run(args: &[OsString]) -> Result<Command, CliError> {
     let mut title_dir = None;
     let mut exe = None;
     let mut out = None;
+    let mut overlay = None;
     let mut require_preferred = false;
     let mut relocate = false;
     let mut timeout = DEFAULT_TIMEOUT;
@@ -748,6 +847,13 @@ fn parse_run(args: &[OsString]) -> Result<Command, CliError> {
         if arg == "--out" {
             let value = rest.next().ok_or_else(usage)?;
             if out.replace(PathBuf::from(value)).is_some() {
+                return Err(usage());
+            }
+            continue;
+        }
+        if arg == "--overlay" {
+            let value = rest.next().ok_or_else(usage)?;
+            if overlay.replace(PathBuf::from(value)).is_some() {
                 return Err(usage());
             }
             continue;
@@ -797,6 +903,7 @@ fn parse_run(args: &[OsString]) -> Result<Command, CliError> {
         base_policy,
         timeout,
         title_args,
+        overlay,
     }))
 }
 
@@ -1298,6 +1405,145 @@ mod tests {
     }
 
     #[test]
+    fn overlay_option_is_launcher_only() {
+        for args in [
+            vec!["run", "some/title", "--overlay"],
+            vec!["run", "some/title", "--overlay", "a", "--overlay", "b"],
+            vec!["inspect", "some/title", "--overlay", "a"],
+            vec!["summarize", "report.json", "--overlay", "a"],
+        ] {
+            let error = parse(&args).expect_err("--overlay is one option of the run command");
+            assert!(matches!(error, CliError::Usage(_)), "{args:?}");
+            assert_eq!(error.exit_code(), 2, "{args:?}");
+        }
+
+        // Everything after `--` belongs to the title, including the same spelling.
+        let Command::Run(args) =
+            parse(&["run", "some/title", "--", "--overlay", "a"]).expect("the run command parses")
+        else {
+            panic!("expected a run command");
+        };
+        assert_eq!(args.overlay, None);
+        assert_eq!(
+            args.title_args,
+            vec![OsString::from("--overlay"), OsString::from("a")]
+        );
+
+        assert!(USAGE.contains("--overlay <absolute-dir>"), "{USAGE}");
+
+        // A root that is not an absolute existing directory is a usage error.
+        let dir = ScratchDir::new("overlay-option");
+        for root in [PathBuf::from("relative"), dir.path().join("missing")] {
+            let error = resolve_overlay_root(&root).expect_err("an unusable root is refused");
+            assert!(matches!(error, CliError::Usage(_)), "{root:?}: {error:?}");
+            assert_eq!(error.exit_code(), 2, "{root:?}");
+        }
+
+        // An absolute existing root is accepted in the spelling it was given, which is what the descriptor carries.
+        let root = dir.path().join("Overlay Root");
+        std::fs::create_dir_all(&root).expect("create the overlay root");
+        let spelling = root
+            .parent()
+            .expect("the root has a parent")
+            .join(".")
+            .join("Overlay Root");
+        let accepted =
+            resolve_overlay_root(&spelling).expect("an absolute existing directory is accepted");
+        assert_eq!(
+            accepted.to_str(),
+            spelling.to_str(),
+            "the root is not canonicalised"
+        );
+
+        let image = dir.write("title/basic.exe", b"MZ");
+        let scratch = dir.path().join("run");
+        std::fs::create_dir_all(&scratch).expect("create the run scratch");
+        let descriptor = crate::boot::BootDescriptor::new(
+            &image,
+            &scratch,
+            BasePolicy::AllowRelocate,
+            0x104,
+            0x108,
+        )
+        .with_overlay_root(&accepted);
+        let path = descriptor
+            .write(&scratch)
+            .expect("the descriptor is written");
+        let transported = crate::boot::BootDescriptor::read(&path)
+            .expect("the descriptor round-trips")
+            .overlay_root
+            .expect("the descriptor carries the overlay root");
+        assert_eq!(
+            transported.to_str(),
+            spelling.to_str(),
+            "transport keeps the operator's spelling"
+        );
+    }
+
+    #[test]
+    fn overlay_paths_cannot_overlap_run_outputs() {
+        let dir = ScratchDir::new("overlay-overlap");
+        dir.write("title/basic.exe", b"MZ");
+        let title = dir.path().join("title");
+        let root = dir.path().join("Overlay Root");
+        std::fs::create_dir_all(&root).expect("create the overlay root");
+        let title_text = title.to_str().expect("the fixture path is Unicode");
+        let root_text = root.to_str().expect("the fixture path is Unicode");
+
+        // A report path under the overlay is refused before the report is written.
+        let out = root.join("run-report.json");
+        let error = run_args(&[
+            OsStr::new("run"),
+            OsStr::new(title_text),
+            OsStr::new("--out"),
+            out.as_os_str(),
+            OsStr::new("--overlay"),
+            OsStr::new(root_text),
+        ])
+        .expect_err("a report inside the overlay is refused");
+        assert!(matches!(error, CliError::Usage(_)), "{error:?}");
+        assert_eq!(error.exit_code(), 2);
+        assert!(!out.exists(), "no report is written");
+
+        // A scratch directory inside the overlay is refused, and the check creates nothing.
+        let inside_scratch = root.join("run").join("one");
+        let error = check_overlay_paths(&dir.path().join("report.json"), &root, &inside_scratch)
+            .expect_err("a scratch inside the overlay is refused");
+        assert!(matches!(error, CliError::Usage(_)), "{error:?}");
+        assert!(!inside_scratch.exists(), "the check writes nothing");
+
+        // The overlay may not be inside the run's scratch directory either.
+        let scratch = dir.path().join("scratch");
+        std::fs::create_dir_all(&scratch).expect("create the scratch directory");
+        let nested_root = scratch.join("Overlay Root");
+        std::fs::create_dir_all(&nested_root).expect("create the nested overlay root");
+        let error = check_overlay_paths(&dir.path().join("report.json"), &nested_root, &scratch)
+            .expect_err("an overlay inside the scratch is refused");
+        assert!(matches!(error, CliError::Usage(_)), "{error:?}");
+
+        // A root beside the run's scratch and report is accepted.
+        check_overlay_paths(
+            &dir.path().join("report.json"),
+            &root,
+            &dir.path().join("run"),
+        )
+        .expect("a disjoint root is accepted");
+
+        // A Windows case alias names the same directory.
+        #[cfg(windows)]
+        {
+            let alias_out = dir.path().join("OVERLAY ROOT").join("run-report.json");
+            let error = check_overlay_paths(&alias_out, &root, &dir.path().join("run"))
+                .expect_err("a case alias of the overlay is refused");
+            assert!(matches!(error, CliError::Usage(_)), "{error:?}");
+            assert!(
+                !alias_out.exists(),
+                "no report is written through the alias"
+            );
+        }
+    }
+
+    #[test]
     fn launcher_failures_exit_one_and_usage_errors_exit_two() {
         for launcher in [
             CliError::Run(RunError::Boot(crate::boot::BootError::Invalid {
@@ -1419,6 +1665,161 @@ mod tests {
                 .expect("the small report is JSON");
         assert_eq!(value["outcome"], "returned");
         assert!(value.get("incomplete").is_none() || value["incomplete"].is_null());
+    }
+
+    /// The `.emax-*.tmp` families the replacing writers create beside their destination.
+    fn temp_files(parent: &Path) -> Vec<String> {
+        std::fs::read_dir(parent)
+            .expect("read the destination's directory")
+            .map(|entry| {
+                entry
+                    .expect("read one directory entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|name| name.starts_with(".emax-") && name.ends_with(".tmp"))
+            .collect()
+    }
+
+    /// A mount-refusal report: what the launcher persists when the host cannot open the overlay, so no image mapped
+    /// and the child ended with the reserved loader-failure status.
+    fn refusal_report() -> run::RunReport {
+        let mut report = sample_report();
+        report.outcome = "refused".to_owned();
+        report.refusal = Some("overlay_unavailable".to_owned());
+        report.exit_code = emax_loader::ExitCode::LoaderFailed as u32;
+        report.child_exit_code = Some(emax_loader::ExitCode::LoaderFailed as u32);
+        report.protocol_complete = true;
+        report.mapped = false;
+        report.preferred_base = 0;
+        report.actual_base = 0;
+        report.relocated = false;
+        report.import_count = None;
+        report.imports.clear();
+        report.stub_total = 0;
+        report.stub_calls.clear();
+        report.incomplete = None;
+        report
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bounded_report_replacing_a_hard_link_keeps_the_overlay_file_intact() {
+        let dir = ScratchDir::new("bounded-report-hard-link");
+        let overlay_bytes = b"overlay profile bytes that a report must never replace";
+        let overlay = dir.write("overlay/profile.bin", overlay_bytes);
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("create the off-tree directory");
+        let link = outside.join("run-report.json");
+        if let Err(error) = std::fs::hard_link(&overlay, &link) {
+            panic!(
+                "this test requires a hard-link-capable Windows filesystem (NTFS) and must not \
+                 skip: std::fs::hard_link({}, {}) failed: {error}",
+                overlay.display(),
+                link.display()
+            );
+        }
+        let report = refusal_report();
+
+        let persisted = write_run_report_with_budget(&link, &report, RUN_REPORT_LIMIT)
+            .expect("the refusal report is published under the link's name");
+
+        assert_eq!(persisted.code, emax_loader::ExitCode::LoaderFailed as u32);
+        assert_eq!(persisted.over_budget, None);
+        assert_eq!(
+            std::fs::read(&overlay).expect("the overlay file stays readable"),
+            overlay_bytes,
+            "publishing the report must not truncate the file the --out link names"
+        );
+        let value: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&link).expect("read the report at the link path"),
+        )
+        .expect("the link path holds the report");
+        assert_eq!(
+            value["schema_version"],
+            crate::protocol::RUN_REPORT_SCHEMA_VERSION
+        );
+        assert_eq!(value["outcome"], "refused");
+        assert_eq!(value["refusal"], "overlay_unavailable");
+        assert_eq!(value["mapped"], false);
+        assert_eq!(
+            value["exit_code"],
+            emax_loader::ExitCode::LoaderFailed as u32
+        );
+        assert_eq!(
+            value["child_exit_code"],
+            emax_loader::ExitCode::LoaderFailed as u32
+        );
+        let leftovers = temp_files(&outside);
+        assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+    }
+
+    #[test]
+    fn bounded_report_over_budget_preserves_the_destination_and_leaves_no_temp() {
+        let dir = ScratchDir::new("bounded-report-over-budget");
+        let out = dir.path().join("run-report.json");
+        std::fs::write(&out, b"previous report").expect("write the previous report");
+        let mut report = sample_report();
+        report.imports = (0..1024)
+            .map(|index| run::ImportRow {
+                id: index,
+                dll: "d".repeat(256),
+                import: "i".repeat(256),
+                rule: "stub".to_owned(),
+                calls: 1,
+            })
+            .collect();
+
+        let failure = write_bounded(&out, &report, 4096);
+
+        assert!(
+            matches!(failure, Err(BoundedWrite::OverBudget)),
+            "an over-budget report is refused, not partially written"
+        );
+        assert_eq!(
+            std::fs::read(&out).expect("the destination stays readable"),
+            b"previous report",
+            "an over-budget write must leave the destination untouched"
+        );
+        let leftovers = temp_files(dir.path());
+        assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+    }
+
+    /// A rename that fails after the complete report reached the temporary file: the destination is an existing empty
+    /// directory, which Windows cannot replace with a file, so the only cleanup is `TempOutput` removing the temporary.
+    #[test]
+    fn bounded_report_rename_failure_removes_the_complete_temporary() {
+        let dir = ScratchDir::new("bounded-report-rename-failure");
+        let out = dir.path().join("run-report-dir");
+        std::fs::create_dir(&out).expect("create the destination directory");
+
+        let (path, source) =
+            match write_run_report_with_budget(&out, &sample_report(), RUN_REPORT_LIMIT) {
+                Ok(_) => panic!("a rename over an existing directory must fail"),
+                Err(CliError::Write { path, source }) => (path, source),
+                Err(other) => panic!("the failed rename is reported as a write error: {other}"),
+            };
+
+        assert_eq!(path, out, "the write error names the destination");
+        assert_ne!(
+            source.kind(),
+            std::io::ErrorKind::FileTooLarge,
+            "a rename failure is an I/O error, not a budget refusal: {source}"
+        );
+        assert!(
+            out.is_dir(),
+            "the failed rename must leave the destination directory in place"
+        );
+        assert_eq!(
+            std::fs::read_dir(&out)
+                .expect("read the destination directory")
+                .count(),
+            0,
+            "the failed rename must not write into the destination directory"
+        );
+        let leftovers = temp_files(dir.path());
+        assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
     }
 
     #[test]

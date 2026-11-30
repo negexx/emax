@@ -102,6 +102,9 @@ impl OverlayPath {
     pub(crate) fn identity(&self) -> &str {
         &self.identity
     }
+
+    /// The longest path Win32's wide-character API addresses, exposed for the file hook's bounded NUL scan.
+    pub(crate) const MAX_PATH_UNITS: usize = MAX_PATH_UNITS;
 }
 
 impl PartialEq for OverlayPath {

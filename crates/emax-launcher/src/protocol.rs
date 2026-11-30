@@ -1367,6 +1367,40 @@ mod tests {
     }
 
     #[test]
+    fn an_overlay_mount_refusal_decodes_as_a_complete_mapped_false_refusal() {
+        // The host's overlay-unavailable refusal is an ordinary `Refused` terminal frame: the normal fold decodes its
+        // token without any new wire rule, and the report says startup never mapped the image.
+        let refused = stream(&[
+            session(),
+            ManifestFrame::Refused {
+                reason: RefusalReason::OverlayUnavailable,
+            },
+        ]);
+
+        let report = fold_outcome(
+            decode_manifest(&refused[..]),
+            None,
+            ChildStatus::Exited {
+                code: ExitCode::LoaderFailed as u32,
+            },
+        );
+
+        assert_eq!(
+            report.outcome,
+            RunOutcome::Refused {
+                reason: RefusalReason::OverlayUnavailable
+            }
+        );
+        assert_eq!(report.outcome.refusal(), Some("overlay_unavailable"));
+        assert!(report.protocol_complete, "the refusal stream is complete");
+        assert!(
+            report.mapped.is_none(),
+            "no title image was mapped before the refusal"
+        );
+        assert!(report.imports.is_empty());
+    }
+
+    #[test]
     fn terminal_record_requires_matching_status_and_declared_rule() {
         // No terminal word: the process exiting is not a confirmed return.
         let report = fold_outcome(

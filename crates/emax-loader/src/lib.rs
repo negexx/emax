@@ -39,6 +39,7 @@ pub mod carrier_writer;
 mod error;
 pub mod events;
 pub mod exit;
+mod file_hooks;
 pub mod map;
 pub mod overlay;
 pub mod run;

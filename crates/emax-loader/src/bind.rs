@@ -16,7 +16,7 @@
 
 use std::mem::size_of;
 
-use emax_hle::imports::{E_FAIL, ImportKey, Rule, lookup};
+use emax_hle::imports::{E_FAIL, ImportKey, Rule, RuleSource, lookup};
 use emax_pe::{ImportEntry, ImportModule, PeImage};
 
 use windows::Win32::Foundation::GetLastError;
@@ -50,6 +50,26 @@ pub(crate) fn bind_imports_with_telemetry(
     telemetry: Telemetry,
 ) -> Result<BoundImports, BindError> {
     bind_imports_with(pe, image, sink, lookup, telemetry)
+}
+
+/// [`bind_imports_with_telemetry`] for a boot opted into the file overlay: the six supported `kernelbase` imports
+/// resolve to the hook wrappers first, and every other import keeps the shipped table's rule (or its trap).
+///
+/// The normal and delay-import tables still go through the one plan `bind_imports_with` builds, so an opted-in boot
+/// cannot end up with two different resolutions for the same import.
+pub(crate) fn bind_imports_with_overlay(
+    pe: &PeImage<'_>,
+    image: &MappedImage,
+    sink: &'static dyn EventSink,
+    telemetry: Telemetry,
+) -> Result<BoundImports, BindError> {
+    bind_imports_with(pe, image, sink, lookup_with_file_hooks, telemetry)
+}
+
+/// The opted-in lookup: the file-hook bridge answers its six supported imports; everything else is the shipped
+/// lookup, including its explicit trap for an unknown import.
+fn lookup_with_file_hooks(dll: &str, key: ImportKey<'_>) -> Option<RuleSource> {
+    crate::file_hooks::lookup(dll, key).or_else(|| lookup(dll, key))
 }
 
 /// [`bind_imports`] with the rule lookup injected, so a test can bind a rule the shipped table does not hold.
@@ -1028,6 +1048,88 @@ mod tests {
         bytes
     }
 
+    /// `KERNELBASE.dll` with the six supported names, an unknown symbol and ordinal 7 in the normal table, then a
+    /// mixed-case `kErNeLbAsE.DlL` delay descriptor with a supported name and ordinal 1.
+    ///
+    /// `.idata` layout: the normal descriptor at +0x000, its lookup table at +0x040 (nine entries), its address table
+    /// at +0x090, the DLL name at +0x0E0 and hint/name entries at +0x110; the delay descriptor at +0x180, the delay
+    /// DLL name at +0x1C0, its lookup table at +0x1D0, its address table at +0x1F0 and its hint/name entry at +0x210.
+    /// The fixture is mapped at its preferred base, so the relocation block at +0x100 is not applied.
+    fn overlay_imports_image() -> Vec<u8> {
+        const SUPPORTED: [&str; 7] = [
+            "CreateFileW",
+            "ReadFile",
+            "WriteFile",
+            "CloseHandle",
+            "DeleteFileW",
+            "GetLastError",
+            "NoSuchImport",
+        ];
+
+        let mut bytes = skeletal_image();
+        // The normal import directory: one descriptor at RVA 0x2000 and its terminator.
+        put(&mut bytes, OPTIONAL + 112 + 8, &0x2000u32.to_le_bytes());
+        put(&mut bytes, OPTIONAL + 112 + 12, &40u32.to_le_bytes());
+        put(&mut bytes, IDATA, &0x2040u32.to_le_bytes());
+        put(&mut bytes, IDATA + 12, &0x20E0u32.to_le_bytes());
+        put(&mut bytes, IDATA + 16, &0x2090u32.to_le_bytes());
+        for (index, _) in SUPPORTED.iter().enumerate() {
+            let hint = 0x2110 + 0x10 * index as u32;
+            put(
+                &mut bytes,
+                IDATA + 0x40 + 8 * index,
+                &u64::from(hint).to_le_bytes(),
+            );
+            put(
+                &mut bytes,
+                IDATA + 0x90 + 8 * index,
+                &u64::from(hint).to_le_bytes(),
+            );
+        }
+        // The ordinal row, in both the lookup and the address table.
+        put(
+            &mut bytes,
+            IDATA + 0x40 + 8 * 7,
+            &((1u64 << 63) | 7).to_le_bytes(),
+        );
+        put(
+            &mut bytes,
+            IDATA + 0x90 + 8 * 7,
+            &((1u64 << 63) | 7).to_le_bytes(),
+        );
+        put(&mut bytes, IDATA + 0xE0, b"KERNELBASE.dll");
+        bytes[IDATA + 0xE0 + "KERNELBASE.dll".len()] = 0;
+        for (index, name) in SUPPORTED.iter().enumerate() {
+            let offset = IDATA + 0x110 + 0x10 * index;
+            put(&mut bytes, offset + 2, name.as_bytes());
+            bytes[offset + 2 + name.len()] = 0;
+        }
+        // The delay import directory: one RVA-attribute descriptor at RVA 0x2180 and its terminator.
+        put(
+            &mut bytes,
+            OPTIONAL + 112 + 8 * 13,
+            &0x2180u32.to_le_bytes(),
+        );
+        put(
+            &mut bytes,
+            OPTIONAL + 112 + 8 * 13 + 4,
+            &64u32.to_le_bytes(),
+        );
+        put(&mut bytes, IDATA + 0x180, &1u32.to_le_bytes());
+        put(&mut bytes, IDATA + 0x184, &0x21C0u32.to_le_bytes());
+        put(&mut bytes, IDATA + 0x18C, &0x21F0u32.to_le_bytes());
+        put(&mut bytes, IDATA + 0x190, &0x21D0u32.to_le_bytes());
+        put(&mut bytes, IDATA + 0x1C0, b"kErNeLbAsE.DlL");
+        bytes[IDATA + 0x1C0 + "kErNeLbAsE.DlL".len()] = 0;
+        put(&mut bytes, IDATA + 0x1D0, &0x2210u64.to_le_bytes());
+        put(&mut bytes, IDATA + 0x1D8, &((1u64 << 63) | 1).to_le_bytes());
+        put(&mut bytes, IDATA + 0x1F0, &0x2210u64.to_le_bytes());
+        put(&mut bytes, IDATA + 0x1F8, &((1u64 << 63) | 1).to_le_bytes());
+        put(&mut bytes, IDATA + 0x212, b"CreateFileW");
+        bytes[IDATA + 0x212 + "CreateFileW".len()] = 0;
+        bytes
+    }
+
     /// Two HLE rows and a delay import with no rule (the trap).
     fn sample_rules(dll: &str, key: ImportKey<'_>) -> Option<RuleSource> {
         match (dll, key) {
@@ -1365,6 +1467,131 @@ mod tests {
         // SAFETY: the caller guarantees the slot is inside the mapping; the read is unaligned because the image does
         // not promise the alignment.
         unsafe { std::ptr::read_unaligned((image.base().get() + rva) as *const u64) }
+    }
+
+    /// The address a name resolves to under the file-hook bridge, required to be one of the six hook wrappers.
+    fn hook_address(name: &str) -> u64 {
+        match crate::file_hooks::lookup("KERNELBASE.dll", ImportKey::Name(name)) {
+            Some(RuleSource {
+                rule: Rule::Hle(address),
+                ..
+            }) => address as usize as u64,
+            other => panic!("{name} is not a file hook: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn overlay_boot_binding_is_explicit() {
+        // The six supported names are not in the shipped table, so a boot that has not opted into the overlay must
+        // keep binding them to the existing trap. An opted-in boot resolves the same rows to the hook wrappers.
+        const NORMAL_IAT: u64 = 0x2090;
+        const DELAY_IAT: u64 = 0x21F0;
+        const SUPPORTED: [&str; 6] = [
+            "CreateFileW",
+            "ReadFile",
+            "WriteFile",
+            "CloseHandle",
+            "DeleteFileW",
+            "GetLastError",
+        ];
+
+        let bytes = overlay_imports_image();
+        let pe = PeImage::parse(&bytes).expect("the fixture parses");
+        let image = map(&pe, false).expect("the fixture maps at its preferred base");
+
+        // The default boot: every row, including the six names and the delay copy, keeps the existing trap fallback.
+        let default_sink = sink();
+        let default = bind_imports_with_telemetry(&pe, &image, default_sink, Telemetry::detached())
+            .expect("the fixture binds without an overlay");
+        let entries = default.manifest().entries();
+        assert_eq!(entries.len(), 10, "{entries:#?}");
+        assert!(
+            entries.iter().all(|entry| entry.rule == BindRule::Trap),
+            "a boot without an overlay changes no binding: {entries:#?}"
+        );
+        assert_eq!(entries[6].import, "NoSuchImport");
+        assert_eq!(entries[7].import, "#7");
+        assert_eq!(entries[8].dll, "kErNeLbAsE.DlL");
+        assert_eq!(entries[9].import, "#1");
+        for (index, name) in SUPPORTED.iter().enumerate() {
+            // SAFETY: the fixture's address table is inside the mapping and binding has just written it.
+            let slot = unsafe { read_slot(&image, NORMAL_IAT + 8 * index as u64) };
+            assert_ne!(
+                slot,
+                hook_address(name),
+                "{name} must not reach the bridge without an overlay"
+            );
+        }
+        assert!(
+            default_sink
+                .events()
+                .iter()
+                .all(|event| matches!(event, Event::Bound { rule: "trap", .. })),
+            "the existing unresolved-import diagnostic still names the row a trap: {:?}",
+            default_sink.events()
+        );
+
+        // The opted-in boot: the six exact names and the mixed-case delay copy resolve to the hooks, while the ordinal
+        // and the unknown symbol keep the trap. One plan covers both the normal and the delay table.
+        let overlay_sink = sink();
+        let opted = bind_imports_with_overlay(&pe, &image, overlay_sink, Telemetry::detached())
+            .expect("the fixture binds with the overlay bridge");
+        let entries = opted.manifest().entries();
+        for (index, name) in SUPPORTED.iter().enumerate() {
+            assert_eq!(entries[index].rule, BindRule::Hle, "{name}");
+            // SAFETY: as above; binding has just written the opted-in row's slot.
+            assert_eq!(
+                unsafe { read_slot(&image, NORMAL_IAT + 8 * index as u64) },
+                hook_address(name),
+                "the IAT slot holds {name}'s hook wrapper itself"
+            );
+        }
+        assert_eq!(entries[6].rule, BindRule::Trap, "unknown symbol");
+        assert_eq!(entries[7].rule, BindRule::Trap, "ordinal");
+        assert_eq!(entries[8].rule, BindRule::Hle, "delay copy");
+        // SAFETY: the delay address table's first slot is inside the mapping and just written.
+        assert_eq!(
+            unsafe { read_slot(&image, DELAY_IAT) },
+            hook_address("CreateFileW"),
+            "the delay table resolves through the same plan"
+        );
+        assert_eq!(entries[9].rule, BindRule::Trap, "delay ordinal");
+        let bound = overlay_sink.events();
+        for name in SUPPORTED {
+            assert!(
+                bound
+                    .iter()
+                    .any(|event| matches!(event, Event::Bound { import, rule: "hle", .. } if import == name)),
+                "{name} is reported as an HLE binding: {bound:?}"
+            );
+        }
+        for import in ["NoSuchImport", "#7", "#1"] {
+            assert!(
+                bound
+                    .iter()
+                    .any(|event| matches!(event, Event::Bound { import: row, rule: "trap", .. } if row == import)),
+                "{import} keeps the trap diagnostic: {bound:?}"
+            );
+        }
+
+        // A supported name under a different DLL is not part of the contract and keeps the trap.
+        let bytes = import_image("kernel32.dll", "CreateFileW", 0x2050);
+        let pe = PeImage::parse(&bytes).expect("the second fixture parses");
+        let image = map(&pe, true).expect("the second fixture maps elsewhere");
+        let different_sink = sink();
+        let different =
+            bind_imports_with_overlay(&pe, &image, different_sink, Telemetry::detached())
+                .expect("the second fixture binds");
+        assert_eq!(
+            different.manifest().entries()[0].rule,
+            BindRule::Trap,
+            "only KERNELBASE.dll opts into the file hooks"
+        );
+        // SAFETY: `0x2050` is inside the mapping and binding has just written it.
+        assert_ne!(
+            unsafe { read_slot(&image, 0x2050) },
+            hook_address("CreateFileW")
+        );
     }
 
     // --- hand-built PE32+ fixtures -------------------------------------------------------------------------------
