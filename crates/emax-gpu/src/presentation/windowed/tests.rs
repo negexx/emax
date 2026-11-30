@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::DXGI_STATUS_OCCLUDED;
 use windows::Win32::Foundation::{E_FAIL, S_FALSE, S_OK};
 use windows::Win32::Graphics::Direct3D12::D3D12_AUTO_BREADCRUMB_NODE;
-use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
+use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET};
 
 use super::dred::{self, DredError};
 use super::{
@@ -91,6 +91,8 @@ impl WindowTarget for ScriptedTarget {
     fn validate(&mut self) -> Result<(), FirstFrameCause> {
         Ok(())
     }
+
+    fn log_removal(&mut self, _first_failure: Option<&FirstFrameFailure>) {}
 
     fn release(self) {}
 
@@ -213,6 +215,7 @@ enum Step {
     Minimized,
     Drain,
     Validate,
+    LogRemoval,
     Release,
     Retain,
 }
@@ -220,10 +223,14 @@ enum Step {
 struct SequencedTarget {
     log: Arc<Mutex<Vec<Step>>>,
     drops: Arc<AtomicUsize>,
+    removals: Arc<Mutex<Vec<Option<FirstFrameFailure>>>>,
     index: u32,
     present_limit: usize,
     presents: usize,
+    present_status: windows::core::HRESULT,
+    render_cause: Option<FirstFrameCause>,
     drain_error: Option<FirstFrameCause>,
+    validation_error: Option<FirstFrameCause>,
     minimize_after_presents: Option<usize>,
     minimizing: bool,
 }
@@ -244,10 +251,14 @@ impl SequencedTarget {
         Self {
             log: Arc::clone(log),
             drops: Arc::clone(drops),
+            removals: Arc::new(Mutex::new(Vec::new())),
             index: 0,
             present_limit,
             presents: 0,
+            present_status: S_OK,
+            render_cause: None,
             drain_error,
+            validation_error: None,
             minimize_after_presents: None,
             minimizing: false,
         }
@@ -274,13 +285,16 @@ impl WindowTarget for SequencedTarget {
 
     fn render(&mut self, _index: u32, _color: [f32; 4]) -> Result<(), FirstFrameCause> {
         self.record(Step::Render);
-        Ok(())
+        match self.render_cause.take() {
+            Some(cause) => Err(cause),
+            None => Ok(()),
+        }
     }
 
     fn present(&mut self) -> windows::core::HRESULT {
         self.record(Step::Present);
         self.presents += 1;
-        S_OK
+        self.present_status
     }
 
     fn end_frame(&mut self) {
@@ -314,7 +328,18 @@ impl WindowTarget for SequencedTarget {
 
     fn validate(&mut self) -> Result<(), FirstFrameCause> {
         self.record(Step::Validate);
-        Ok(())
+        match self.validation_error.clone() {
+            Some(cause) => Err(cause),
+            None => Ok(()),
+        }
+    }
+
+    fn log_removal(&mut self, first_failure: Option<&FirstFrameFailure>) {
+        self.record(Step::LogRemoval);
+        self.removals
+            .lock()
+            .expect("the test removal log must not be poisoned")
+            .push(first_failure.cloned());
     }
 
     fn release(self) {
@@ -657,28 +682,195 @@ fn dred_breadcrumb_summary_is_bounded() {
         operation: FirstFrameOperation::Render,
         cause: FirstFrameCause::DeviceRemoved(DXGI_ERROR_DEVICE_REMOVED.0),
     };
-    let returned = dred::log_collection(
-        original.clone(),
+    let report = dred::log_removal(
+        DXGI_ERROR_DEVICE_REMOVED,
+        Some(&original),
         Err(DredError::Query(windows::core::Error::from_hresult(E_FAIL))),
     );
+    let first = report
+        .first_failure
+        .expect("a collection failure must keep the first failure");
     assert_eq!(
-        returned.accepted, original.accepted,
-        "a collection failure must not change the original error"
+        first.accepted, original.accepted,
+        "a collection failure must not change the accepted count"
     );
     assert_eq!(
-        returned.operation, original.operation,
-        "a collection failure must not change the original operation"
+        first.operation, original.operation,
+        "a collection failure must not change the operation"
     );
     assert_eq!(
-        returned.hresult(),
+        first.hresult(),
         original.hresult(),
         "a collection failure must not change the original HRESULT"
     );
 
-    let returned = dred::log_collection(original.clone(), Ok(summary));
+    let report = dred::log_removal(DXGI_ERROR_DEVICE_REMOVED, Some(&original), Ok(summary));
+    let first = report
+        .first_failure
+        .expect("a successful collection must keep the first failure");
     assert_eq!(
-        returned.hresult(),
+        first.hresult(),
         original.hresult(),
         "a successful collection must not change the original error"
     );
+}
+
+#[test]
+fn a_removal_diagnostic_keeps_the_device_hresult_and_the_first_failure() {
+    let original = FirstFrameFailure {
+        accepted: 42,
+        operation: FirstFrameOperation::Present,
+        cause: FirstFrameCause::Gpu(crate::error::GpuError::DeviceRemoved(E_FAIL.0)),
+    };
+    assert_ne!(
+        E_FAIL, DXGI_ERROR_DEVICE_REMOVED,
+        "the synthetic original must not reuse the device's own removal code"
+    );
+    let summary = dred::summarize([dred::NodeProgress {
+        breadcrumbs: 3,
+        progress: Some(1),
+    }]);
+
+    let report = dred::log_removal(
+        DXGI_ERROR_DEVICE_REMOVED,
+        Some(&original),
+        Ok(summary.clone()),
+    );
+    assert_eq!(
+        report.device_hresult, DXGI_ERROR_DEVICE_REMOVED,
+        "the report must carry the device's own removal HRESULT"
+    );
+    let first = report
+        .first_failure
+        .expect("the report must keep the run's first failure");
+    assert_eq!(first.operation, FirstFrameOperation::Present);
+    assert_eq!(first.hresult(), Some(E_FAIL.0));
+    assert_eq!(first.accepted, 42);
+    assert_eq!(
+        report
+            .breadcrumbs
+            .as_ref()
+            .expect("a successful collection must keep the summary"),
+        &summary
+    );
+
+    let report = dred::log_removal(
+        DXGI_ERROR_DEVICE_REMOVED,
+        Some(&original),
+        Err(DredError::Query(windows::core::Error::from_hresult(E_FAIL))),
+    );
+    assert_eq!(
+        report.device_hresult, DXGI_ERROR_DEVICE_REMOVED,
+        "a DRED failure must not suppress the device HRESULT"
+    );
+    let first = report
+        .first_failure
+        .expect("a DRED failure must keep the run's first failure");
+    assert_eq!(first.operation, FirstFrameOperation::Present);
+    assert_eq!(first.hresult(), Some(E_FAIL.0));
+    assert_eq!(first.accepted, 42);
+    assert!(matches!(report.breadcrumbs, Err(DredError::Query(_))));
+}
+
+fn observe_removal(
+    present_limit: usize,
+    configure: impl FnOnce(&mut SequencedTarget),
+) -> (
+    FirstFrameFailure,
+    Vec<Step>,
+    Vec<Option<FirstFrameFailure>>,
+    usize,
+) {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut target = SequencedTarget::new(&log, &drops, present_limit, None);
+    target.validation_error = Some(FirstFrameCause::DeviceRemoved(DXGI_ERROR_DEVICE_RESET.0));
+    configure(&mut target);
+    let removals = Arc::clone(&target.removals);
+    let failure = drive(target).expect_err("the configured failure must stop the run");
+    let steps = log
+        .lock()
+        .expect("the test log must not be poisoned")
+        .clone();
+    let logged = removals
+        .lock()
+        .expect("the test removal log must not be poisoned")
+        .clone();
+    (failure, steps, logged, drops.load(Ordering::SeqCst))
+}
+
+fn assert_logged_first_failure(logged: &[Option<FirstFrameFailure>], expected: &FirstFrameFailure) {
+    assert_eq!(logged.len(), 1, "the removal must be logged once");
+    let logged = logged[0]
+        .as_ref()
+        .expect("the logger must receive the run's first failure");
+    assert_eq!(logged.operation, expected.operation);
+    assert_eq!(logged.hresult(), expected.hresult());
+    assert_eq!(logged.accepted, expected.accepted);
+    assert_eq!(
+        format!("{:?}", logged.cause),
+        format!("{:?}", expected.cause),
+        "the first failure's cause must be preserved"
+    );
+}
+
+fn position(steps: &[Step], step: Step) -> usize {
+    steps
+        .iter()
+        .position(|candidate| *candidate == step)
+        .unwrap_or_else(|| panic!("the log must contain {step:?}"))
+}
+
+#[test]
+fn a_first_failure_survives_a_later_removal_and_is_logged_before_teardown() {
+    let (failure, steps, logged, drops) =
+        observe_removal(1, |target| target.present_status = E_FAIL);
+    assert_eq!(failure.operation, FirstFrameOperation::Present);
+    assert_eq!(failure.hresult(), Some(E_FAIL.0));
+    assert_eq!(failure.accepted, 0);
+    assert_logged_first_failure(&logged, &failure);
+    assert!(
+        position(&steps, Step::LogRemoval) < position(&steps, Step::Release),
+        "the removal must be logged before the owners are released"
+    );
+    assert_eq!(
+        drops, 1,
+        "a confirmed drain releases the owner after logging"
+    );
+
+    let (failure, steps, logged, drops) = observe_removal(1, |target| {
+        target.render_cause = Some(FirstFrameCause::Gpu(crate::error::GpuError::DeviceRemoved(
+            E_FAIL.0,
+        )));
+    });
+    assert_eq!(failure.operation, FirstFrameOperation::Render);
+    assert_eq!(failure.accepted, 0);
+    assert_logged_first_failure(&logged, &failure);
+    assert!(
+        position(&steps, Step::LogRemoval) < position(&steps, Step::Release),
+        "a render failure must be logged before the owners are released"
+    );
+    assert_eq!(
+        drops, 1,
+        "a confirmed drain releases the owner after logging"
+    );
+
+    let (failure, steps, logged, drops) = observe_removal(FRAMES as usize, |target| {
+        target.drain_error = Some(FirstFrameCause::Gpu(crate::error::GpuError::DeviceRemoved(
+            E_FAIL.0,
+        )));
+    });
+    assert_eq!(failure.operation, FirstFrameOperation::Drain);
+    assert_eq!(failure.accepted, FRAMES);
+    assert_eq!(failure.hresult(), Some(E_FAIL.0));
+    assert_logged_first_failure(&logged, &failure);
+    assert!(
+        position(&steps, Step::LogRemoval) < position(&steps, Step::Retain),
+        "a drain failure must be logged before the owners are retained"
+    );
+    assert!(
+        !steps.contains(&Step::Release),
+        "a failed drain must not release the owners"
+    );
+    assert_eq!(drops, 0, "an unconfirmed drain retains the owner");
 }

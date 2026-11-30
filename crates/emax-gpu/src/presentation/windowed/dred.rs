@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_AUTO_BREADCRUMB_NODE, D3D12_DRED_ENABLEMENT_FORCED_ON, D3D12GetDebugInterface,
     ID3D12Device, ID3D12DeviceRemovedExtendedData, ID3D12DeviceRemovedExtendedDataSettings,
 };
-use windows::core::Interface;
+use windows::core::{HRESULT, Interface};
 
 use super::FirstFrameFailure;
 
@@ -154,29 +154,68 @@ pub(super) fn summarize(nodes: impl IntoIterator<Item = NodeProgress>) -> Breadc
     BreadcrumbSummary { entries, truncated }
 }
 
-/// Logs whatever DRED produced and returns `original` unchanged. A failed collection is a
-/// warning, never a replacement for the error that prompted it.
-pub(super) fn log_collection(
-    original: FirstFrameFailure,
-    collected: Result<BreadcrumbSummary, DredError>,
-) -> FirstFrameFailure {
-    match collected {
-        Ok(summary) => {
-            tracing::error!(
-                nodes = summary.entries.len(),
-                truncated = summary.truncated,
-                "DRED auto breadcrumb summary"
-            );
-            for entry in &summary.entries {
+/// The logged removal diagnostic: the device's own removal HRESULT, the run's first failure, and
+/// either the bounded breadcrumbs or why they are unavailable.
+pub(super) struct RemovalDiagnostic<'a> {
+    pub(super) device_hresult: HRESULT,
+    pub(super) first_failure: Option<&'a FirstFrameFailure>,
+    pub(super) breadcrumbs: Result<BreadcrumbSummary, DredError>,
+}
+
+impl RemovalDiagnostic<'_> {
+    /// Emits the device HRESULT before the first failure and the breadcrumbs, so an unavailable
+    /// DRED interface can never hide why the device went away.
+    fn log(&self) {
+        tracing::error!(
+            device_hresult = %self.device_hresult,
+            "the device was removed"
+        );
+        match self.first_failure {
+            Some(failure) => {
+                let hresult = failure.hresult().map(HRESULT);
                 tracing::error!(
-                    label = entry.label,
-                    breadcrumbs = entry.breadcrumbs,
-                    progress = ?entry.progress,
-                    "DRED auto breadcrumb"
+                    operation = ?failure.operation,
+                    hresult = ?hresult,
+                    accepted = failure.accepted,
+                    "the run's first failure"
                 );
             }
+            None => tracing::warn!("the device removal has no recorded first failure"),
         }
-        Err(error) => tracing::warn!(%error, "DRED auto breadcrumbs unavailable"),
+        match &self.breadcrumbs {
+            Ok(summary) => {
+                tracing::error!(
+                    nodes = summary.entries.len(),
+                    truncated = summary.truncated,
+                    "DRED auto breadcrumb summary"
+                );
+                for entry in &summary.entries {
+                    tracing::error!(
+                        label = entry.label,
+                        breadcrumbs = entry.breadcrumbs,
+                        progress = ?entry.progress,
+                        "DRED auto breadcrumb"
+                    );
+                }
+            }
+            Err(error) => tracing::warn!(%error, "DRED auto breadcrumbs unavailable"),
+        }
     }
-    original
+}
+
+/// Logs the removal diagnostic and returns it unchanged. The device HRESULT is emitted first,
+/// before anything that can fail, and the first failure keeps its operation, HRESULT and accepted
+/// count. A failed collection is a warning, never a replacement for the errors that prompted it.
+pub(super) fn log_removal<'a>(
+    device_hresult: HRESULT,
+    first_failure: Option<&'a FirstFrameFailure>,
+    collected: Result<BreadcrumbSummary, DredError>,
+) -> RemovalDiagnostic<'a> {
+    let diagnostic = RemovalDiagnostic {
+        device_hresult,
+        first_failure,
+        breadcrumbs: collected,
+    };
+    diagnostic.log();
+    diagnostic
 }

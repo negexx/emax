@@ -224,6 +224,10 @@ trait WindowTarget {
     fn minimized(&mut self) -> bool;
     fn drain(&mut self) -> Result<(), FirstFrameCause>;
     fn validate(&mut self) -> Result<(), FirstFrameCause>;
+    /// Log the device's removal reason and DRED breadcrumbs while every GPU owner is alive.
+    /// `first_failure` is the run's first error, including a Present, render or drain failure
+    /// that keeps precedence over a removal later found by `validate`.
+    fn log_removal(&mut self, first_failure: Option<&FirstFrameFailure>);
     /// Release the window and its GPU owners, in that order, after a confirmed drain.
     fn release(self);
     /// Keep every owner alive through process exit because the drain was not confirmed.
@@ -368,6 +372,7 @@ fn drive(target: impl WindowTarget) -> Result<FirstFrameReport, FirstFrameFailur
             FirstFrameCause::BackBufferUnseen(seen),
         ));
     }
+    target.log_removal(failure.as_ref());
     let report = FirstFrameReport {
         adapter: target.adapter_name().to_owned(),
         accepted,
@@ -546,13 +551,6 @@ impl WindowTarget for WindowedTarget {
     fn validate(&mut self) -> Result<(), FirstFrameCause> {
         let reason = self.device.removed_reason();
         if reason != S_OK {
-            // Keep the original removal error; the DRED summary is diagnostic only.
-            let original = FirstFrameFailure::new(
-                0,
-                FirstFrameOperation::Validate,
-                FirstFrameCause::DeviceRemoved(reason.0),
-            );
-            let _ = dred::log_collection(original, dred::collect(&self.device.device));
             return Err(FirstFrameCause::DeviceRemoved(reason.0));
         }
         match self.device.validation_errors() {
@@ -567,6 +565,15 @@ impl WindowTarget for WindowedTarget {
             }
             Err(cause) => Err(FirstFrameCause::Gpu(cause)),
         }
+    }
+
+    fn log_removal(&mut self, first_failure: Option<&FirstFrameFailure>) {
+        let reason = self.device.removed_reason();
+        if reason == S_OK {
+            return;
+        }
+        let collected = dred::collect(&self.device.device);
+        dred::log_removal(reason, first_failure, collected);
     }
 
     fn release(self) {
