@@ -59,5 +59,9 @@ name = "g1_measure"
 required-features = ["test-memory"]
 
 [[example]]
+name = "memory_budget"
+required-features = ["test-memory"]
+
+[[example]]
 name = "first_frame"
 required-features = ["presentation-smoke"]

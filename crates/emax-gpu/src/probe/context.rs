@@ -154,18 +154,28 @@ pub struct CommitStatus {
 
 /// Reads the system commit figures; `None` if either query fails.
 pub fn commit_status() -> Option<CommitStatus> {
+    let (total_bytes, limit_bytes) = commit_totals().ok()?;
+    Some(CommitStatus {
+        free_bytes: commit_headroom()?,
+        total_bytes,
+        limit_bytes,
+    })
+}
+
+/// System commit charge and limit from one performance snapshot, independent
+/// of the process's available commit.
+pub(super) fn commit_totals() -> windows::core::Result<(u64, u64)> {
     let mut info = PERFORMANCE_INFORMATION {
         cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
         ..Default::default()
     };
     // SAFETY: `info` is a valid out slot and `cb` is its size, as the call requires.
-    unsafe { GetPerformanceInfo(&mut info, info.cb) }.ok()?;
+    unsafe { GetPerformanceInfo(&mut info, info.cb) }?;
     let page = info.PageSize as u64;
-    Some(CommitStatus {
-        free_bytes: commit_headroom()?,
-        total_bytes: info.CommitTotal as u64 * page,
-        limit_bytes: info.CommitLimit as u64 * page,
-    })
+    Ok((
+        info.CommitTotal as u64 * page,
+        info.CommitLimit as u64 * page,
+    ))
 }
 
 /// Records the system commit figures under `commit_free_<label>`, `commit_total_<label>` and
@@ -216,13 +226,17 @@ fn luid_from_u64(luid: u64) -> LUID {
     }
 }
 
-pub(super) fn adapter_for(dev: &GpuDevice) -> Result<IDXGIAdapter1, GpuError> {
+pub(super) fn adapter_by_luid(luid: u64) -> Result<IDXGIAdapter1, GpuError> {
     // SAFETY: plain factory creation with an empty flags value; no pointers are passed.
     let factory: IDXGIFactory4 =
         unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.map_err(GpuError::Dxgi)?;
     // SAFETY: `factory` is live and the LUID is a plain value.
-    unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid_from_u64(dev.adapter().luid)) }
+    unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid_from_u64(luid)) }
         .map_err(GpuError::Dxgi)
+}
+
+pub(super) fn adapter_for(dev: &GpuDevice) -> Result<IDXGIAdapter1, GpuError> {
+    adapter_by_luid(dev.device_luid())
 }
 
 fn format_driver_version(raw: i64) -> String {
