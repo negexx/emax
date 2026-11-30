@@ -7,3 +7,4 @@ pub mod generated;
 pub mod ir;
 pub mod isa;
 pub mod lower;
+pub mod native;

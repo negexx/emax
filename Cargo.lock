@@ -120,6 +120,7 @@ dependencies = [
 name = "emax-shader"
 version = "0.0.0"
 dependencies = [
+ "emax-formats",
  "insta",
 ]
 
