@@ -75,6 +75,7 @@ dependencies = [
  "emax-pe",
  "serde_json",
  "tracing",
+ "tracing-subscriber",
  "windows",
 ]
 
