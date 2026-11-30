@@ -66,23 +66,29 @@ pub fn container(code: &[u32]) -> Vec<u8> {
 /// `0x20` (wave32), 32 of 31 SGPRs in the packed register field, group `[1, 1, 1]`,
 /// `rsrc2` `0x80`, zero root/used counts, and every other stage absent.
 pub fn fssm(code_bytes: &[u8]) -> Vec<u8> {
-    let payload_len = CODE + code_bytes.len();
+    fssm_at(code_bytes, RECORD, CODE)
+}
+
+/// An FSSM payload like `fssm`, but with the compute record and code at the given
+/// payload-relative offsets, so a test can place the code before the record.
+pub fn fssm_at(code_bytes: &[u8], record: usize, code: usize) -> Vec<u8> {
+    let payload_len = (record + RECORD_BYTES + STAGE_BYTES).max(code + code_bytes.len());
     let mut payload = vec![0u8; payload_len];
     put_u64(&mut payload, 0, 6);
     for at in [0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x48] {
         put_u64(&mut payload, at, ABSENT);
     }
-    put_u64(&mut payload, 0x60, RECORD as u64);
-    put_u64(&mut payload, RECORD, CODE as u64);
-    put_u64(&mut payload, RECORD + 0x08, code_bytes.len() as u64);
-    put_u32(&mut payload, RECORD + 0x14, 0x20);
-    put_u32(&mut payload, RECORD + 0x50, 32 | (31 << 20));
-    let stage = RECORD + RECORD_BYTES;
+    put_u64(&mut payload, 0x60, record as u64);
+    put_u64(&mut payload, record, code as u64);
+    put_u64(&mut payload, record + 0x08, code_bytes.len() as u64);
+    put_u32(&mut payload, record + 0x14, 0x20);
+    put_u32(&mut payload, record + 0x50, 32 | (31 << 20));
+    let stage = record + RECORD_BYTES;
     put_u32(&mut payload, stage + 0x24, 0x80);
     put_u32(&mut payload, stage + 0x28, 1);
     put_u32(&mut payload, stage + 0x2C, 1);
     put_u32(&mut payload, stage + 0x30, 1);
-    payload[CODE..].copy_from_slice(code_bytes);
+    payload[code..code + code_bytes.len()].copy_from_slice(code_bytes);
 
     let mut out = b"FSSM".to_vec();
     out.extend_from_slice(&0x101u32.to_le_bytes());

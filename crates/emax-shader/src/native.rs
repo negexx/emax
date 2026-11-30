@@ -367,17 +367,18 @@ fn xdat_blob(dxil: &[u8]) -> Result<&[u8], NativeShaderError> {
                 "XDAT entry extends past the DXIL part",
             ));
         }
-        if size != 0
-            && spans
+        if size != 0 {
+            if spans
                 .iter()
                 .any(|&(other_start, other_end)| offset < other_end && other_start < end)
-        {
-            return Err(NativeShaderError::malformed(
-                ContainerLayer::Xdat,
-                "XDAT entries overlap",
-            ));
+            {
+                return Err(NativeShaderError::malformed(
+                    ContainerLayer::Xdat,
+                    "XDAT entries overlap",
+                ));
+            }
+            spans.push((offset, end));
         }
-        spans.push((offset, end));
         if kind == XDAT_NATIVE_KIND {
             packed_count += 1;
             if size == 0 {

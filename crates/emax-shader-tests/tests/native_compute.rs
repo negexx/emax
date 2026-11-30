@@ -10,7 +10,7 @@ use std::error::Error;
 
 use emax_shader::native::{ContainerLayer, NativeCompute, NativeShaderError, parse_compute};
 
-use native_fixture::{container, dxbc, dxil_part, fssm, xbch};
+use native_fixture::{container, dxbc, dxil_part, fssm, fssm_at, xbch};
 
 const FSSM_HEADER: usize = 0x10;
 const RECORD: usize = 0x68;
@@ -59,9 +59,18 @@ fn le64(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(value)
 }
 
-fn expect_malformed(result: Result<NativeCompute, NativeShaderError>, layer: ContainerLayer) {
+fn expect_malformed(
+    result: Result<NativeCompute, NativeShaderError>,
+    layer: ContainerLayer,
+) -> &'static str {
     match result {
-        Err(NativeShaderError::Malformed { layer: actual, .. }) => assert_eq!(actual, layer),
+        Err(NativeShaderError::Malformed {
+            layer: actual,
+            what,
+        }) => {
+            assert_eq!(actual, layer);
+            what
+        }
         other => panic!("expected Malformed/{layer:?}, got {other:?}"),
     }
 }
@@ -270,6 +279,28 @@ fn validates_xdat_before_selecting_a_blob() {
         code
     );
 
+    let empty_first = dxil_part(&[(0x07, &b""[..]), (0x0d, &native)]);
+    let packed_at = le32(&empty_first, 0x34) as usize;
+    let mut empty_first = empty_first;
+    patch_u32(&mut empty_first, 0x28, (packed_at + 4) as u32);
+    assert_eq!(
+        parse_compute(&wrap_part(&empty_first))
+            .expect("an empty opaque entry inside a later packed entry parses")
+            .code,
+        code
+    );
+
+    let empty_last = dxil_part(&[(0x0d, &native), (0x07, &b""[..])]);
+    let packed_at = le32(&empty_last, 0x28) as usize;
+    let mut empty_last = empty_last;
+    patch_u32(&mut empty_last, 0x34, (packed_at + 4) as u32);
+    assert_eq!(
+        parse_compute(&wrap_part(&empty_last))
+            .expect("an empty opaque entry after a packed entry parses")
+            .code,
+        code
+    );
+
     expect_missing(
         parse_compute(&wrap_part(&[0u8; 0x24])),
         ContainerLayer::Xdat,
@@ -416,11 +447,23 @@ fn validates_fssm_record_and_code_spans() {
         patch_u64(blob, FSSM_HEADER + 0x60, u64::MAX);
     });
 
-    let mut missing_byte = valid.clone();
-    missing_byte.pop();
-    let missing_payload = (missing_byte.len() - FSSM_HEADER) as u64;
-    patch_u64(&mut missing_byte, 8, missing_payload);
-    expect_malformed(parse_wrapped(&missing_byte), ContainerLayer::Fssm);
+    let raw = code_bytes(&[0x0123_4567u32, 0x89ab_cdef]);
+    let before_record = fssm_at(&raw, 0x70, 0x68);
+    assert_eq!(
+        parse_wrapped(&before_record)
+            .expect("the code-before-record fixture parses")
+            .code,
+        [0x0123_4567u32, 0x89ab_cdef]
+    );
+    let mut missing_metadata = before_record;
+    missing_metadata.pop();
+    let missing_payload = (missing_metadata.len() - FSSM_HEADER) as u64;
+    patch_u64(&mut missing_metadata, 8, missing_payload);
+    assert_eq!(
+        expect_malformed(parse_wrapped(&missing_metadata), ContainerLayer::Fssm),
+        "compute record or its stage data is truncated",
+        "the extent check must reject the missing stage byte before the stage reads or code span"
+    );
 
     reject_fssm(valid.clone(), |blob| patch_u64(blob, code_at, 0x20));
     reject_fssm(valid.clone(), |blob| patch_u64(blob, code_at, 0x70));
