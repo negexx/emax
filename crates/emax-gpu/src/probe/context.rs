@@ -226,13 +226,17 @@ fn luid_from_u64(luid: u64) -> LUID {
     }
 }
 
-pub(super) fn adapter_for(dev: &GpuDevice) -> Result<IDXGIAdapter1, GpuError> {
+pub(super) fn adapter_by_luid(luid: u64) -> Result<IDXGIAdapter1, GpuError> {
     // SAFETY: plain factory creation with an empty flags value; no pointers are passed.
     let factory: IDXGIFactory4 =
         unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.map_err(GpuError::Dxgi)?;
     // SAFETY: `factory` is live and the LUID is a plain value.
-    unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid_from_u64(dev.adapter().luid)) }
+    unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid_from_u64(luid)) }
         .map_err(GpuError::Dxgi)
+}
+
+pub(super) fn adapter_for(dev: &GpuDevice) -> Result<IDXGIAdapter1, GpuError> {
+    adapter_by_luid(dev.device_luid())
 }
 
 fn format_driver_version(raw: i64) -> String {
