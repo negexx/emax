@@ -258,6 +258,50 @@ fn run_in(
     .expect("the generated title runs")
 }
 
+/// Asserts the generated guard artifact really carries a nonzero load config directory, so a probe that silently
+/// skips a missing directory cannot pass a guarded boot test.
+fn assert_guarded_artifact_carries_a_load_config(title: &Path) {
+    let bytes = std::fs::read(title.join("basic.exe")).expect("read the guarded artifact");
+    let image = emax_pe::PeImage::parse(&bytes).expect("the guarded artifact parses");
+    let config = image
+        .load_config()
+        .expect("the guarded artifact's load config parses")
+        .expect("the guarded artifact carries a load config");
+    assert_ne!(config.rva.0, 0, "the load config directory is nonzero");
+    assert_eq!(config.size, 0x140, "the generated load config size");
+}
+
+/// Copies the accepted guard artifact into `scratch`, pointing its CFG check field at the dispatch slot instead of
+/// the check slot. The classifier still accepts the backed field; the fixture's probe must reject the wrong value.
+fn guard_artifact_with_a_wrong_cf_check_field(scratch: &Scratch) -> PathBuf {
+    let source = guarded_title_dir().join("basic.exe");
+    let mut bytes = std::fs::read(&source).expect("read the guarded artifact");
+    let image = emax_pe::PeImage::parse(&bytes).expect("the guarded artifact parses");
+    let config = image
+        .load_config()
+        .expect("the guarded artifact's load config parses")
+        .expect("the guarded artifact carries a load config");
+    let check = config
+        .guard_cf_check_function_pointer
+        .expect("the CF check field is present");
+    let dispatch = config
+        .guard_cf_dispatch_function_pointer
+        .expect("the CF dispatch field is present");
+    assert_ne!(
+        check.get(),
+        dispatch.get(),
+        "the check and dispatch slots differ"
+    );
+    let config_at = image
+        .rva_to_offset(config.rva, config.size)
+        .expect("the load config is file-backed");
+    bytes[config_at + 0x70..config_at + 0x78].copy_from_slice(&dispatch.get().to_le_bytes());
+    let title = scratch.path().join("title");
+    std::fs::create_dir_all(&title).expect("create the broken title folder");
+    std::fs::write(title.join("basic.exe"), bytes).expect("write the broken title");
+    title
+}
+
 #[test]
 #[ignore = "needs cargo xtask gen-test-title"]
 fn run_test_title_guarded_metadata_boots_at_preferred_base() {
@@ -265,6 +309,7 @@ fn run_test_title_guarded_metadata_boots_at_preferred_base() {
     // contents before the happy path, so `0x45` is only returned when every guard check passed.
     let scratch = Scratch::new("guarded-preferred");
     let title = guarded_title_dir();
+    assert_guarded_artifact_carries_a_load_config(&title);
     let before = tree_digest(&title);
     assert!(
         before.contains_key("basic.exe"),
@@ -302,6 +347,7 @@ fn run_test_title_guarded_metadata_boots_when_relocated() {
     // proves the ordinary relocation pass rebased them; no guard initialization is performed or expected.
     let scratch = Scratch::new("guarded-relocated");
     let title = guarded_title_dir();
+    assert_guarded_artifact_carries_a_load_config(&title);
     let before = tree_digest(&title);
 
     let report = run_in(
@@ -338,6 +384,7 @@ fn run_test_title_guarded_active_refuses_before_entry() {
     // metadata before mapping, so the report carries no binding, no stub call and no title code.
     let scratch = Scratch::new("guarded-active");
     let title = guarded_active_title_dir();
+    assert_guarded_artifact_carries_a_load_config(&title);
     let before = tree_digest(&title);
     let title_args = [OsString::from("--emax-mode=guard-marker")];
 
@@ -389,6 +436,74 @@ fn run_test_title_guarded_active_refuses_before_entry() {
         "{:?}",
         report.host_diagnostic
     );
+    assert_eq!(
+        before,
+        tree_digest(&title),
+        "the title folder is byte-identical after a run"
+    );
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn run_test_title_guarded_marker_counts_the_tls_callback() {
+    // The positive control for the active-refusal test's empty count: the same marker argument on the accepted
+    // artifact makes the process-attach callback call the delay stub once, and the happy path calls it once more.
+    let scratch = Scratch::new("guarded-marker");
+    let title = guarded_title_dir();
+    assert_guarded_artifact_carries_a_load_config(&title);
+    let mut title_args = happy_arguments(&scratch);
+    title_args.push(OsString::from("--emax-mode=guard-marker"));
+
+    let report = run_in(
+        &title,
+        &scratch,
+        emax_loader::BasePolicy::AllowRelocate,
+        &title_args,
+    );
+
+    assert_eq!(report.exit_code, 0x45, "{report:#?}");
+    assert_eq!(report.outcome, "returned", "{report:#?}");
+    assert_eq!(
+        calls_of(&report, "emax_synthetic_delay.dll", "DelayProbe"),
+        2,
+        "the process-attach callback's marker call plus the happy path's own call: {report:#?}"
+    );
+    assert_eq!(
+        report.stub_calls.get(DETACH_PROBE_ROW),
+        Some(&2),
+        "the fixed mapping counted both delay calls: {report:#?}"
+    );
+    assert!(report.traps.is_empty(), "{:?}", report.traps);
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn run_test_title_guarded_probe_reports_a_wrong_cf_check_field() {
+    // A real-launcher negative control for the probe itself: the copied artifact keeps a structurally valid,
+    // backed CF check field, but it names the dispatch slot instead of the check slot. Only the probe's mapped-image
+    // comparison can turn that into `0x53`; a probe that returned `None` unconditionally would return `0x45`.
+    let scratch = Scratch::new("guarded-wrong-check");
+    let title = guard_artifact_with_a_wrong_cf_check_field(&scratch);
+    let before = tree_digest(&title);
+
+    let report = run_in(
+        &title,
+        &scratch,
+        emax_loader::BasePolicy::AllowRelocate,
+        &[],
+    );
+
+    assert_eq!(
+        report.exit_code, 0x53,
+        "the probe read the mapped CF check field and named it: {report:#?}"
+    );
+    assert_eq!(report.outcome, "returned", "{report:#?}");
+    assert_eq!(report.child_exit_code, Some(0x53), "{report:#?}");
+    assert!(
+        report.mapped,
+        "the modified image was mapped and entered, so the code came from the title: {report:#?}"
+    );
+    assert!(report.traps.is_empty(), "{:?}", report.traps);
     assert_eq!(
         before,
         tree_digest(&title),

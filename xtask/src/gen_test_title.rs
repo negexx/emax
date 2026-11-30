@@ -154,26 +154,25 @@ pub struct Artifacts {
 
 pub fn run(root: &Path) -> Result<Artifacts, Box<dyn Error>> {
     let root = without_parent_components(root);
-    let (baseline, baseline_bytes) = build(&root, None, BUILD_DIR, "basic")?;
-    let (overlay, _) = build(&root, Some(OVERLAY_FEATURE), OVERLAY_BUILD_DIR, "overlay")?;
+    let (baseline_built, baseline_bytes) = build(&root, None, BUILD_DIR, "basic")?;
+    let (overlay_built, overlay_bytes) =
+        build(&root, Some(OVERLAY_FEATURE), OVERLAY_BUILD_DIR, "overlay")?;
 
+    // Patch both guard variants before installing anything: a failed patch leaves the last complete artifact set in
+    // place instead of a fresh baseline/overlay beside stale guard artifacts.
     let mut guarded_bytes = baseline_bytes.clone();
     patch_guard_metadata(&mut guarded_bytes, false)?;
-    let guarded = install_bytes(
-        &guarded_bytes,
-        &baseline,
-        &root.join("target").join("test-titles").join("guarded"),
-    )?;
+    let mut guarded_active_bytes = baseline_bytes.clone();
+    patch_guard_metadata(&mut guarded_active_bytes, true)?;
 
-    let mut active_bytes = baseline_bytes;
-    patch_guard_metadata(&mut active_bytes, true)?;
+    let out_dir = |name: &str| root.join("target").join("test-titles").join(name);
+    let baseline = install_bytes(&baseline_bytes, &baseline_built, &out_dir("basic"))?;
+    let overlay = install_bytes(&overlay_bytes, &overlay_built, &out_dir("overlay"))?;
+    let guarded = install_bytes(&guarded_bytes, &baseline_built, &out_dir("guarded"))?;
     let guarded_active = install_bytes(
-        &active_bytes,
-        &baseline,
-        &root
-            .join("target")
-            .join("test-titles")
-            .join("guarded-active"),
+        &guarded_active_bytes,
+        &baseline_built,
+        &out_dir("guarded-active"),
     )?;
 
     Ok(Artifacts {
@@ -184,9 +183,8 @@ pub fn run(root: &Path) -> Result<Artifacts, Box<dyn Error>> {
     })
 }
 
-/// Builds one variant, patches the delay section into it and installs it under `target/test-titles/<name>/`. The
-/// installed path and the patched bytes are returned together, so the guard artifacts derive from the exact baseline
-/// bytes without a second build.
+/// Builds one variant and patches the delay section into its bytes. Nothing is installed here: [`run`] installs every
+/// artifact only after both guard patches have succeeded.
 fn build(
     root: &Path,
     feature: Option<&str>,
@@ -213,12 +211,10 @@ fn build(
     }
 
     let built = root.join(build_dir).join("release").join("basic.exe");
-    let out_dir = root.join("target").join("test-titles").join(name);
     let mut bytes =
         fs::read(&built).map_err(|error| format!("cannot read {}: {error}", built.display()))?;
     patch_delay_import(&mut bytes)?;
-    let installed = install_bytes(&bytes, &built, &out_dir)?;
-    Ok((installed, bytes))
+    Ok((built, bytes))
 }
 
 /// Copies `built` to a staging name and renames it over `basic.exe`, so a reader
@@ -426,10 +422,11 @@ fn patch_guard_metadata(bytes: &mut Vec<u8>, active: bool) -> Result<(), Box<dyn
     if reloc_directory_size < 8 || reloc_directory_rva < reloc_rva {
         return Err("the generated image's relocation directory is unusable".into());
     }
-    let reloc_directory_end = reloc_directory_rva
+    let reloc_directory_offset = reloc_directory_rva - reloc_rva;
+    let reloc_directory_end = reloc_directory_offset
         .checked_add(reloc_directory_size)
         .ok_or("the relocation directory does not fit the image")?;
-    if reloc_directory_end > reloc_rva + reloc_raw_size {
+    if reloc_directory_end > reloc_raw_size {
         return Err("the generated image's relocation directory is not inside .reloc".into());
     }
 
@@ -514,11 +511,14 @@ fn patch_guard_metadata(bytes: &mut Vec<u8>, active: bool) -> Result<(), Box<dyn
         .ok_or("the relocation directory does not fit a u32")?;
     let block_at = usize::try_from(reloc_raw)
         .map_err(|_| "the relocation raw offset does not fit a usize")?
-        + usize::try_from(reloc_directory_rva - reloc_rva)
+        + usize::try_from(reloc_directory_offset)
             .map_err(|_| "the relocation directory offset does not fit a usize")?
         + usize::try_from(reloc_directory_size)
             .map_err(|_| "the relocation directory size does not fit a usize")?;
-    if reloc_rva + new_directory_size > reloc_rva + reloc_raw_size {
+    let new_directory_end = reloc_directory_offset
+        .checked_add(new_directory_size)
+        .ok_or("the relocation directory does not fit a u32")?;
+    if new_directory_end > reloc_raw_size {
         return Err("the generated image's .reloc has no room for another block".into());
     }
     write_u32(bytes, block_at, guard_rva)?;
@@ -527,8 +527,8 @@ fn patch_guard_metadata(bytes: &mut Vec<u8>, active: bool) -> Result<(), Box<dyn
         write_u16(bytes, block_at + 8 + 2 * index, *entry)?;
     }
     write_u32(bytes, directory(5) + 4, new_directory_size)?;
-    if reloc_virtual_size != 0 && reloc_virtual_size < new_directory_size {
-        write_u32(bytes, reloc_header + 8, new_directory_size)?;
+    if reloc_virtual_size != 0 && reloc_virtual_size < new_directory_end {
+        write_u32(bytes, reloc_header + 8, new_directory_end)?;
     }
 
     bytes.resize(new_raw as usize, 0);

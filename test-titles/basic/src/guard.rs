@@ -210,11 +210,15 @@ fn headers(base: usize) -> Option<(u32, u32, u32)> {
 /// eight bytes must lie inside `SizeOfImage`.
 fn slot(base: usize, image_size: u32, slot: usize, target: usize, code: u32) -> Option<u32> {
     let slot_rva = expected(slot);
-    let end = slot_rva.checked_add(8)?;
+    let Some(end) = slot_rva.checked_add(8) else {
+        return Some(HEADERS_UNREADABLE);
+    };
     if end > u64::from(image_size) {
         return Some(HEADERS_UNREADABLE);
     }
-    let offset = usize::try_from(slot_rva).ok()?;
+    let Ok(offset) = usize::try_from(slot_rva) else {
+        return Some(HEADERS_UNREADABLE);
+    };
     let content = read_u64(base.wrapping_add(offset), 0);
     (content != (base as u64).wrapping_add(expected(target))).then_some(code)
 }
