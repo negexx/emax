@@ -19,6 +19,16 @@ fn title_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-titles/basic")
 }
 
+/// The accepted inactive-guard artifact's folder.
+fn guarded_title_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-titles/guarded")
+}
+
+/// The active-guard artifact's folder, which the host must refuse before entry.
+fn guarded_active_title_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-titles/guarded-active")
+}
+
 /// A scratch directory under `target/`, removed when dropped. Never shared: a run writes a fixed carrier file name
 /// into the scratch directory, so two runs must not use one.
 struct Scratch(PathBuf);
@@ -224,6 +234,166 @@ fn run_test_title_relocated_exits_0x45() {
     );
     assert!(report.traps.is_empty(), "{:?}", report.traps);
     assert_title_bindings(&report);
+}
+
+/// Runs one of the guard artifacts through the real host. `title` is the artifact's folder; its single `basic.exe` is
+/// resolved by the launcher.
+fn run_in(
+    title: &Path,
+    scratch: &Scratch,
+    base_policy: emax_loader::BasePolicy,
+    title_args: &[OsString],
+) -> RunReport {
+    run_title(
+        title,
+        None,
+        Path::new(HOST),
+        scratch.path(),
+        RunOptions {
+            base_policy,
+            timeout: Duration::from_secs(30),
+            title_args,
+        },
+    )
+    .expect("the generated title runs")
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn run_test_title_guarded_metadata_boots_at_preferred_base() {
+    // The accepted `GuardFlags == 0` profile: the title's own guard probe checks its rebased load config and slot
+    // contents before the happy path, so `0x45` is only returned when every guard check passed.
+    let scratch = Scratch::new("guarded-preferred");
+    let title = guarded_title_dir();
+    let before = tree_digest(&title);
+    assert!(
+        before.contains_key("basic.exe"),
+        "the guarded artifact is there: {before:?}"
+    );
+
+    let report = run_in(
+        &title,
+        &scratch,
+        emax_loader::BasePolicy::AllowRelocate,
+        &happy_arguments(&scratch),
+    );
+
+    assert_eq!(
+        report.exit_code, 0x45,
+        "the guard probe and the happy path passed at the preferred base: {report:#?}"
+    );
+    assert_eq!(report.title_exe, "basic.exe");
+    assert_eq!(report.preferred_base, 0x1_4000_0000);
+    assert!(!report.relocated, "the preferred base was free");
+    assert_eq!(report.actual_base, report.preferred_base);
+    assert!(report.traps.is_empty(), "{:?}", report.traps);
+    assert_title_bindings(&report);
+    assert_eq!(
+        before,
+        tree_digest(&title),
+        "the title folder is byte-identical after a run"
+    );
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn run_test_title_guarded_metadata_boots_when_relocated() {
+    // The guard probe compares each field and nonzero slot content with `actual base + expected RVA`, so passing here
+    // proves the ordinary relocation pass rebased them; no guard initialization is performed or expected.
+    let scratch = Scratch::new("guarded-relocated");
+    let title = guarded_title_dir();
+    let before = tree_digest(&title);
+
+    let report = run_in(
+        &title,
+        &scratch,
+        emax_loader::BasePolicy::ForceRelocate,
+        &happy_arguments(&scratch),
+    );
+
+    assert_eq!(
+        report.exit_code, 0x45,
+        "the guard fields and slot contents were rebased to the actual base: {report:#?}"
+    );
+    assert!(report.relocated, "the image was forced elsewhere");
+    assert_ne!(report.actual_base, report.preferred_base);
+    assert_eq!(
+        report.actual_base % 0x1_0000,
+        0,
+        "an allocation granularity"
+    );
+    assert!(report.traps.is_empty(), "{:?}", report.traps);
+    assert_title_bindings(&report);
+    assert_eq!(
+        before,
+        tree_digest(&title),
+        "the title folder is byte-identical after a run"
+    );
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn run_test_title_guarded_active_refuses_before_entry() {
+    // The title argument arms a delay-stub call in the process-attach callback. The host must refuse the active
+    // metadata before mapping, so the report carries no binding, no stub call and no title code.
+    let scratch = Scratch::new("guarded-active");
+    let title = guarded_active_title_dir();
+    let before = tree_digest(&title);
+    let title_args = [OsString::from("--emax-mode=guard-marker")];
+
+    let report = run_in(
+        &title,
+        &scratch,
+        emax_loader::BasePolicy::AllowRelocate,
+        &title_args,
+    );
+
+    assert_eq!(report.outcome, "refused", "{report:#?}");
+    assert_eq!(
+        report.refusal.as_deref(),
+        Some("unsupported_load_config"),
+        "{report:#?}"
+    );
+    assert_eq!(
+        report.exit_code,
+        emax_loader::ExitCode::LoaderFailed as u32,
+        "{report:#?}"
+    );
+    assert_eq!(
+        report.child_exit_code,
+        Some(emax_loader::ExitCode::LoaderFailed as u32),
+        "{report:#?}"
+    );
+    assert!(
+        !report.mapped,
+        "the load config is refused before the reservation is committed: {report:#?}"
+    );
+    assert!(report.protocol_complete, "{report:#?}");
+    assert!(report.incomplete.is_none(), "{report:#?}");
+    assert!(report.traps.is_empty(), "{:?}", report.traps);
+    assert!(
+        report.imports.is_empty(),
+        "nothing was bound before the refusal: {:#?}",
+        report.imports
+    );
+    assert!(
+        report.stub_calls.is_empty(),
+        "the callback marker was never called: {:?}",
+        report.stub_calls
+    );
+    assert!(
+        report
+            .host_diagnostic
+            .as_deref()
+            .is_some_and(|message| message.contains("guard flags 0x100")),
+        "{:?}",
+        report.host_diagnostic
+    );
+    assert_eq!(
+        before,
+        tree_digest(&title),
+        "the title folder is byte-identical after a run"
+    );
 }
 
 #[test]

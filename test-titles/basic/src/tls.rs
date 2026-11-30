@@ -62,6 +62,11 @@ unsafe extern "system" fn on_thread_event(
 ) {
     if reason == crate::DLL_PROCESS_ATTACH {
         crate::remember_title_base(module);
+        if crate::mode_is(crate::GUARD_MARKER_MODE) {
+            // The pre-entry-refusal control: the delay stub's call is counted in the report, so an empty count proves
+            // the host ran no process-attach callback.
+            let _ = crate::call_delay_import();
+        }
     }
     if reason == crate::DLL_THREAD_ATTACH && crate::mode_is(crate::TRAP_ATTACH_MODE) {
         // SAFETY: the loader binds this import to a trap thunk before any callback can run, and the thunk ends the

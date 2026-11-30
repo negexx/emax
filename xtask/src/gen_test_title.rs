@@ -6,6 +6,11 @@
 //! The copied image is not the linker's output verbatim: [`patch_delay_import`] appends one read-write section
 //! carrying a delay-load import descriptor and patches the RVA the fixture's own delay-IAT call uses. That is how
 //! the generator proves the loader's delay-table binding without an SDK header, `.lib` file or delay-load helper.
+//!
+//! Two further artifacts derive from the baseline bytes: [`patch_guard_metadata`] appends a read-only section holding
+//! the accepted `GuardFlags == 0` load config, its slots and one opaque CF-table entry, with `DIR64` relocations for
+//! every VA field and nonzero slot content. `target/test-titles/guarded/basic.exe` is the accepted profile and
+//! `target/test-titles/guarded-active/basic.exe` sets `GuardFlags = 0x100` for the typed pre-entry refusal.
 
 use std::error::Error;
 use std::fs;
@@ -38,28 +43,156 @@ const DELAY_SECTION_LEN: u32 = 0x200;
 /// The delay descriptor's directory size: one descriptor and its all-zero terminator.
 const DELAY_DIRECTORY_LEN: u32 = 64;
 
-/// The two artifacts one generator run produces.
+/// The sentinel seed and step. Each expected RVA's initial value is derived, so neither the fixture nor this generator
+/// carries a table of key-like literals; both use this same derivation.
+const GUARD_SENTINEL_SEED: u64 = 0x8F1D_2C4A_6B3E_5A71;
+const GUARD_SENTINEL_STEP: u64 = 0x9E37_79B9_7F4A_7C15;
+
+const fn guard_sentinel(index: usize) -> u64 {
+    let mixed = GUARD_SENTINEL_SEED.wrapping_add(
+        (index as u64)
+            .wrapping_add(1)
+            .wrapping_mul(GUARD_SENTINEL_STEP),
+    );
+    let mixed = mixed ^ (mixed >> 30);
+    let mixed = mixed.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    mixed ^ (mixed >> 27)
+}
+
+/// The 12 RVAs the guard-probe fixture expects. The fixture carries the same values as its initial values; this
+/// generator finds the block once and replaces each sentinel with the artifact's real RVA, so the two cannot silently
+/// disagree. Order: load config, CF check slot, CF dispatch slot, CF table, CF check target, CF dispatch target, XFG
+/// check slot, XFG dispatch slot, XFG table-dispatch slot, XFG check target, XFG dispatch target, CastGuard slot.
+const GUARD_SENTINEL: [u64; 12] = [
+    guard_sentinel(0),
+    guard_sentinel(1),
+    guard_sentinel(2),
+    guard_sentinel(3),
+    guard_sentinel(4),
+    guard_sentinel(5),
+    guard_sentinel(6),
+    guard_sentinel(7),
+    guard_sentinel(8),
+    guard_sentinel(9),
+    guard_sentinel(10),
+    guard_sentinel(11),
+];
+/// The block's leading and trailing tag. The fixture's static wraps the sentinels in it, so the generator names that
+/// one object even when the compiler materialises a second copy of the bare constants for its comparisons.
+const GUARD_SENTINEL_TAG: u64 = 0x0E5A_F17E_D00D_5EED;
+/// The guard section's name, NUL-padded to the eight bytes a section header holds.
+const GUARD_SECTION_NAME: &[u8; 8] = b".emaxgd\0";
+/// Initialised data, readable only: the loader rebases it while the mapping is writable, then protects it read-only.
+const GUARD_SECTION_CHARACTERISTICS: u32 = 0x4000_0040;
+/// The guard section's file and virtual span: the load config, six slots, the table and the cookie slot.
+const GUARD_SECTION_LEN: u32 = 0x200;
+/// `IMAGE_LOAD_CONFIG_DIRECTORY64`'s proven size.
+const LOAD_CONFIG_LEN: u32 = 0x140;
+/// The load config's data-directory index.
+const LOAD_CONFIG_DIRECTORY: usize = 10;
+/// The security-cookie slot, which the existing rule requires to be backed.
+const SECURITY_COOKIE_OFFSET: u32 = 0x180;
+/// The CFG check and dispatch slots.
+const CF_CHECK_SLOT_OFFSET: u32 = 0x140;
+const CF_DISPATCH_SLOT_OFFSET: u32 = 0x148;
+/// The XFG check, dispatch and table-dispatch slots.
+const XFG_CHECK_SLOT_OFFSET: u32 = 0x150;
+const XFG_DISPATCH_SLOT_OFFSET: u32 = 0x158;
+const XFG_TABLE_DISPATCH_SLOT_OFFSET: u32 = 0x160;
+/// The CastGuard failure-mode slot.
+const CAST_GUARD_SLOT_OFFSET: u32 = 0x168;
+/// The one-entry CF table. Its entry is opaque: the profile never interprets it.
+const CF_TABLE_OFFSET: u32 = 0x170;
+/// The load-config fields the patch writes, in the order the relocations cover them.
+const SECURITY_COOKIE_AT: usize = 0x58;
+const CF_CHECK_AT: usize = 0x70;
+const CF_DISPATCH_AT: usize = 0x78;
+const CF_TABLE_AT: usize = 0x80;
+const CF_COUNT_AT: usize = 0x88;
+const GUARD_FLAGS_AT: usize = 0x90;
+const XFG_CHECK_AT: usize = 0x118;
+const XFG_DISPATCH_AT: usize = 0x120;
+const XFG_TABLE_DISPATCH_AT: usize = 0x128;
+const CAST_GUARD_AT: usize = 0x130;
+
+/// The `DIR64` relocation offsets: every load-config VA field and every nonzero slot content, in table order.
+const fn guard_relocation_offsets() -> [usize; 13] {
+    [
+        SECURITY_COOKIE_AT,
+        CF_CHECK_AT,
+        CF_DISPATCH_AT,
+        CF_TABLE_AT,
+        XFG_CHECK_AT,
+        XFG_DISPATCH_AT,
+        XFG_TABLE_DISPATCH_AT,
+        CAST_GUARD_AT,
+        CF_CHECK_SLOT_OFFSET as usize,
+        CF_DISPATCH_SLOT_OFFSET as usize,
+        XFG_CHECK_SLOT_OFFSET as usize,
+        XFG_DISPATCH_SLOT_OFFSET as usize,
+        XFG_TABLE_DISPATCH_SLOT_OFFSET as usize,
+    ]
+}
+/// `IMAGE_GUARD_CF_INSTRUMENTED` (`winnt.h`): the active control's flags, refused before entry.
+const ACTIVE_GUARD_FLAGS: u32 = 0x100;
+/// `IMAGE_DLLCHARACTERISTICS_GUARD_CF` (`winnt.h`): the observed shape sets it.
+const GUARD_CF_DLL_CHARACTERISTIC: u16 = 0x4000;
+/// `IMAGE_REL_BASED_DIR64` and `IMAGE_REL_BASED_ABSOLUTE` (`winnt.h`).
+const KIND_DIR64: u16 = 10;
+
+/// The four artifacts one generator run produces.
 pub struct Artifacts {
     /// `target/test-titles/basic/basic.exe`: the baseline title, with its current build options and import table.
     pub baseline: PathBuf,
     /// `target/test-titles/overlay/basic.exe`: the same title built with [`OVERLAY_FEATURE`].
     pub overlay: PathBuf,
+    /// `target/test-titles/guarded/basic.exe`: the baseline bytes with the accepted inactive guard metadata.
+    pub guarded: PathBuf,
+    /// `target/test-titles/guarded-active/basic.exe`: the same image with `GuardFlags = 0x100`.
+    pub guarded_active: PathBuf,
 }
 
 pub fn run(root: &Path) -> Result<Artifacts, Box<dyn Error>> {
     let root = without_parent_components(root);
-    let baseline = build(&root, None, BUILD_DIR, "basic")?;
-    let overlay = build(&root, Some(OVERLAY_FEATURE), OVERLAY_BUILD_DIR, "overlay")?;
-    Ok(Artifacts { baseline, overlay })
+    let (baseline, baseline_bytes) = build(&root, None, BUILD_DIR, "basic")?;
+    let (overlay, _) = build(&root, Some(OVERLAY_FEATURE), OVERLAY_BUILD_DIR, "overlay")?;
+
+    let mut guarded_bytes = baseline_bytes.clone();
+    patch_guard_metadata(&mut guarded_bytes, false)?;
+    let guarded = install_bytes(
+        &guarded_bytes,
+        &baseline,
+        &root.join("target").join("test-titles").join("guarded"),
+    )?;
+
+    let mut active_bytes = baseline_bytes;
+    patch_guard_metadata(&mut active_bytes, true)?;
+    let guarded_active = install_bytes(
+        &active_bytes,
+        &baseline,
+        &root
+            .join("target")
+            .join("test-titles")
+            .join("guarded-active"),
+    )?;
+
+    Ok(Artifacts {
+        baseline,
+        overlay,
+        guarded,
+        guarded_active,
+    })
 }
 
-/// Builds one variant, patches the delay section into it and installs it under `target/test-titles/<name>/`.
+/// Builds one variant, patches the delay section into it and installs it under `target/test-titles/<name>/`. The
+/// installed path and the patched bytes are returned together, so the guard artifacts derive from the exact baseline
+/// bytes without a second build.
 fn build(
     root: &Path,
     feature: Option<&str>,
     build_dir: &str,
     name: &str,
-) -> Result<PathBuf, Box<dyn Error>> {
+) -> Result<(PathBuf, Vec<u8>), Box<dyn Error>> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut command = Command::new(cargo);
     command
@@ -84,7 +217,8 @@ fn build(
     let mut bytes =
         fs::read(&built).map_err(|error| format!("cannot read {}: {error}", built.display()))?;
     patch_delay_import(&mut bytes)?;
-    install_bytes(&bytes, &built, &out_dir)
+    let installed = install_bytes(&bytes, &built, &out_dir)?;
+    Ok((installed, bytes))
 }
 
 /// Copies `built` to a staging name and renames it over `basic.exe`, so a reader
@@ -221,6 +355,237 @@ fn patch_delay_import(bytes: &mut Vec<u8>) -> Result<u32, Box<dyn Error>> {
     Ok(iat_rva)
 }
 
+/// Appends the guard section, its load config and the relocations that rebase it, then patches the fixture's expected
+/// RVAs. `active` writes `GuardFlags = 0x100` for the pre-entry refusal control; the accepted profile is `false`.
+///
+/// The section is ordinary read-only initialised data. Every VA field and every nonzero slot content carries a `DIR64`
+/// relocation, so the loader's ordinary relocation pass rebases them before the section is protected; no runtime guard
+/// initialisation is expected.
+fn patch_guard_metadata(bytes: &mut Vec<u8>, active: bool) -> Result<(), Box<dyn Error>> {
+    let nt = read_u32(bytes, 0x3c)? as usize;
+    if bytes.get(nt..nt + 4) != Some(b"PE\0\0") {
+        return Err("the generated image has no PE signature".into());
+    }
+    let coff = nt + 4;
+    let optional = coff + 20;
+    if read_u16(bytes, coff)? != 0x8664 {
+        return Err("the generated image is not an AMD64 image".into());
+    }
+    if read_u16(bytes, optional)? != 0x20b {
+        return Err("the generated image is not PE32+".into());
+    }
+    let optional_len = usize::from(read_u16(bytes, coff + 16)?);
+    let directory = |index: usize| optional + 112 + 8 * index;
+    if directory(LOAD_CONFIG_DIRECTORY) + 8 > optional + optional_len {
+        return Err("the generated image's optional header has no load config directory".into());
+    }
+    if read_u32(bytes, directory(LOAD_CONFIG_DIRECTORY))? != 0
+        || read_u32(bytes, directory(LOAD_CONFIG_DIRECTORY) + 4)? != 0
+    {
+        return Err("the generated image already carries a load config directory".into());
+    }
+    let section_alignment = read_u32(bytes, optional + 32)?;
+    let file_alignment = read_u32(bytes, optional + 36)?;
+    if !section_alignment.is_power_of_two()
+        || section_alignment < 0x1000
+        || !file_alignment.is_power_of_two()
+        || file_alignment == 0
+    {
+        return Err("the generated image's alignments are not usable".into());
+    }
+    let size_of_headers = read_u32(bytes, optional + 60)?;
+    let size_of_image = read_u32(bytes, optional + 56)?;
+    let preferred_base = read_u64(bytes, optional + 24)?;
+    let entry_rva = read_u32(bytes, optional + 16)?;
+    let sections = usize::from(read_u16(bytes, coff + 2)?);
+    let section_table = optional + optional_len;
+    let new_table_end = section_table
+        .checked_add(40 * (sections + 1))
+        .ok_or("the section table does not fit the image")?;
+    if new_table_end > size_of_headers as usize || new_table_end > bytes.len() {
+        return Err("the generated image's headers have no room for another section".into());
+    }
+
+    let mut reloc = None;
+    for index in 0..sections {
+        let at = section_table + 40 * index;
+        if bytes.get(at..at + 8) == Some(b".reloc\0\0") {
+            reloc = Some((
+                at,
+                read_u32(bytes, at + 8)?,
+                read_u32(bytes, at + 12)?,
+                read_u32(bytes, at + 16)?,
+                read_u32(bytes, at + 20)?,
+            ));
+        }
+    }
+    let (reloc_header, reloc_virtual_size, reloc_rva, reloc_raw_size, reloc_raw) =
+        reloc.ok_or("the generated image has no .reloc section")?;
+    let reloc_directory_rva = read_u32(bytes, directory(5))?;
+    let reloc_directory_size = read_u32(bytes, directory(5) + 4)?;
+    if reloc_directory_size < 8 || reloc_directory_rva < reloc_rva {
+        return Err("the generated image's relocation directory is unusable".into());
+    }
+    let reloc_directory_end = reloc_directory_rva
+        .checked_add(reloc_directory_size)
+        .ok_or("the relocation directory does not fit the image")?;
+    if reloc_directory_end > reloc_rva + reloc_raw_size {
+        return Err("the generated image's relocation directory is not inside .reloc".into());
+    }
+
+    let sentinel_at = find_guard_sentinel(bytes)?;
+
+    let guard_rva = align_up(size_of_image, section_alignment)?;
+    let new_raw = align_up(
+        u32::try_from(bytes.len()).map_err(|_| "the generated image is larger than 4 GiB")?,
+        file_alignment,
+    )?;
+    let new_image_len = guard_rva
+        .checked_add(align_up(GUARD_SECTION_LEN, section_alignment)?)
+        .ok_or("the patched image length does not fit a u32")?;
+
+    let va = |offset: u32| preferred_base.wrapping_add(u64::from(guard_rva + offset));
+    let target = preferred_base.wrapping_add(u64::from(entry_rva));
+    let mut section = vec![0u8; GUARD_SECTION_LEN as usize];
+    write_u32(&mut section, 0, LOAD_CONFIG_LEN)?;
+    write_u64(&mut section, SECURITY_COOKIE_AT, va(SECURITY_COOKIE_OFFSET))?;
+    write_u64(&mut section, CF_CHECK_AT, va(CF_CHECK_SLOT_OFFSET))?;
+    write_u64(&mut section, CF_DISPATCH_AT, va(CF_DISPATCH_SLOT_OFFSET))?;
+    write_u64(&mut section, CF_TABLE_AT, va(CF_TABLE_OFFSET))?;
+    write_u64(&mut section, CF_COUNT_AT, 1)?;
+    write_u32(
+        &mut section,
+        GUARD_FLAGS_AT,
+        if active { ACTIVE_GUARD_FLAGS } else { 0 },
+    )?;
+    write_u64(&mut section, XFG_CHECK_AT, va(XFG_CHECK_SLOT_OFFSET))?;
+    write_u64(&mut section, XFG_DISPATCH_AT, va(XFG_DISPATCH_SLOT_OFFSET))?;
+    write_u64(
+        &mut section,
+        XFG_TABLE_DISPATCH_AT,
+        va(XFG_TABLE_DISPATCH_SLOT_OFFSET),
+    )?;
+    write_u64(&mut section, CAST_GUARD_AT, va(CAST_GUARD_SLOT_OFFSET))?;
+    for offset in [
+        CF_CHECK_SLOT_OFFSET,
+        CF_DISPATCH_SLOT_OFFSET,
+        XFG_CHECK_SLOT_OFFSET,
+        XFG_DISPATCH_SLOT_OFFSET,
+        XFG_TABLE_DISPATCH_SLOT_OFFSET,
+    ] {
+        write_u64(&mut section, offset as usize, target)?;
+    }
+    write_u32(&mut section, CF_TABLE_OFFSET as usize, entry_rva)?;
+
+    let new_count = u16::try_from(sections + 1)
+        .map_err(|_| "the generated image has more sections than a PE header can number")?;
+    write_u16(bytes, coff + 2, new_count)?;
+    let header = section_table + 40 * sections;
+    bytes[header..header + 40].fill(0);
+    bytes[header..header + 8].copy_from_slice(GUARD_SECTION_NAME);
+    write_u32(bytes, header + 8, GUARD_SECTION_LEN)?;
+    write_u32(bytes, header + 12, guard_rva)?;
+    write_u32(bytes, header + 16, GUARD_SECTION_LEN)?;
+    write_u32(bytes, header + 20, new_raw)?;
+    write_u32(bytes, header + 36, GUARD_SECTION_CHARACTERISTICS)?;
+    write_u32(bytes, optional + 56, new_image_len)?;
+    write_u32(bytes, directory(LOAD_CONFIG_DIRECTORY), guard_rva)?;
+    write_u32(bytes, directory(LOAD_CONFIG_DIRECTORY) + 4, LOAD_CONFIG_LEN)?;
+    let dll_characteristics = read_u16(bytes, optional + 70)?;
+    write_u16(
+        bytes,
+        optional + 70,
+        dll_characteristics | GUARD_CF_DLL_CHARACTERISTIC,
+    )?;
+
+    let mut entries: Vec<u16> = guard_relocation_offsets()
+        .into_iter()
+        .map(|offset| (KIND_DIR64 << 12) | (offset as u16 & 0xFFF))
+        .collect();
+    // Pad to a 4-byte block length with ABSOLUTE entries, as link.exe does. Each entry is two bytes.
+    let unpadded = 8 + 2 * entries.len();
+    let padding = ((4 - unpadded % 4) % 4) / 2;
+    let len = entries.len();
+    entries.resize(len + padding, 0);
+    let block_len = u32::try_from(8 + 2 * entries.len())
+        .map_err(|_| "the relocation block does not fit a u32")?;
+    let new_directory_size = reloc_directory_size
+        .checked_add(block_len)
+        .ok_or("the relocation directory does not fit a u32")?;
+    let block_at = usize::try_from(reloc_raw)
+        .map_err(|_| "the relocation raw offset does not fit a usize")?
+        + usize::try_from(reloc_directory_rva - reloc_rva)
+            .map_err(|_| "the relocation directory offset does not fit a usize")?
+        + usize::try_from(reloc_directory_size)
+            .map_err(|_| "the relocation directory size does not fit a usize")?;
+    if reloc_rva + new_directory_size > reloc_rva + reloc_raw_size {
+        return Err("the generated image's .reloc has no room for another block".into());
+    }
+    write_u32(bytes, block_at, guard_rva)?;
+    write_u32(bytes, block_at + 4, block_len)?;
+    for (index, entry) in entries.iter().enumerate() {
+        write_u16(bytes, block_at + 8 + 2 * index, *entry)?;
+    }
+    write_u32(bytes, directory(5) + 4, new_directory_size)?;
+    if reloc_virtual_size != 0 && reloc_virtual_size < new_directory_size {
+        write_u32(bytes, reloc_header + 8, new_directory_size)?;
+    }
+
+    bytes.resize(new_raw as usize, 0);
+    bytes.extend_from_slice(&section);
+
+    let expected = [
+        u64::from(guard_rva),
+        u64::from(guard_rva + CF_CHECK_SLOT_OFFSET),
+        u64::from(guard_rva + CF_DISPATCH_SLOT_OFFSET),
+        u64::from(guard_rva + CF_TABLE_OFFSET),
+        u64::from(entry_rva),
+        u64::from(entry_rva),
+        u64::from(guard_rva + XFG_CHECK_SLOT_OFFSET),
+        u64::from(guard_rva + XFG_DISPATCH_SLOT_OFFSET),
+        u64::from(guard_rva + XFG_TABLE_DISPATCH_SLOT_OFFSET),
+        u64::from(entry_rva),
+        u64::from(entry_rva),
+        u64::from(guard_rva + CAST_GUARD_SLOT_OFFSET),
+    ];
+    for (index, value) in expected.iter().enumerate() {
+        let at = sentinel_at + 8 * index;
+        bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    Ok(())
+}
+
+/// The tagged block the fixture's expected-RVA static holds: the tag, the twelve sentinels, the tag again.
+fn guard_sentinel_block() -> Vec<u8> {
+    let mut marker = Vec::with_capacity(GUARD_SENTINEL.len() * 8 + 16);
+    marker.extend_from_slice(&GUARD_SENTINEL_TAG.to_le_bytes());
+    for value in GUARD_SENTINEL {
+        marker.extend_from_slice(&value.to_le_bytes());
+    }
+    marker.extend_from_slice(&GUARD_SENTINEL_TAG.to_le_bytes());
+    marker
+}
+
+/// The offset of the tagged sentinel block's first value. Zero or several occurrences mean the generator cannot know
+/// which static it must patch, so it refuses instead of guessing.
+fn find_guard_sentinel(bytes: &[u8]) -> Result<usize, Box<dyn Error>> {
+    let marker = guard_sentinel_block();
+    let positions: Vec<usize> = bytes
+        .windows(marker.len())
+        .enumerate()
+        .filter_map(|(at, window)| (window == marker).then_some(at))
+        .collect();
+    match positions.as_slice() {
+        [at] => Ok(at + 8),
+        [] => Err("the fixture's guard sentinel block is missing from the generated image".into()),
+        _ => Err(format!(
+            "the fixture's guard sentinel block occurs {} times, so the generator cannot name the static",
+            positions.len()
+        )
+        .into()),
+    }
+}
+
 /// The one occurrence of the fixture's unpatched marker. Zero or several occurrences mean the generator cannot know
 /// which static it must patch, so it refuses instead of guessing.
 fn find_sentinel(bytes: &[u8]) -> Result<usize, Box<dyn Error>> {
@@ -296,6 +661,15 @@ fn read_u32(bytes: &[u8], at: usize) -> Result<u32, Box<dyn Error>> {
     ))
 }
 
+fn read_u64(bytes: &[u8], at: usize) -> Result<u64, Box<dyn Error>> {
+    let raw = bytes
+        .get(at..at + 8)
+        .ok_or_else(|| format!("the generated image is truncated at {at:#x}"))?;
+    Ok(u64::from_le_bytes(
+        raw.try_into().map_err(|_| "eight bytes")?,
+    ))
+}
+
 fn write_u16(bytes: &mut [u8], at: usize, value: u16) -> Result<(), Box<dyn Error>> {
     let raw = bytes
         .get_mut(at..at + 2)
@@ -307,6 +681,14 @@ fn write_u16(bytes: &mut [u8], at: usize, value: u16) -> Result<(), Box<dyn Erro
 fn write_u32(bytes: &mut [u8], at: usize, value: u32) -> Result<(), Box<dyn Error>> {
     let raw = bytes
         .get_mut(at..at + 4)
+        .ok_or_else(|| format!("the generated image is truncated at {at:#x}"))?;
+    raw.copy_from_slice(&value.to_le_bytes());
+    Ok(())
+}
+
+fn write_u64(bytes: &mut [u8], at: usize, value: u64) -> Result<(), Box<dyn Error>> {
+    let raw = bytes
+        .get_mut(at..at + 8)
         .ok_or_else(|| format!("the generated image is truncated at {at:#x}"))?;
     raw.copy_from_slice(&value.to_le_bytes());
     Ok(())
@@ -623,6 +1005,274 @@ mod tests {
         assert!(message.contains("alignments"), "{message}");
     }
 
+    /// The `GuardMemcpyFunctionPointer` field, which the patch leaves zero.
+    const GUARD_MEMCPY_AT: usize = 0x138;
+
+    /// The tagged sentinel block, the shape the fixture's static holds before patching.
+    fn sentinel_block() -> Vec<u8> {
+        guard_sentinel_block()
+    }
+
+    /// [`minimal_image`] with a `.reloc` section, its directory and the guard sentinel block in `.data`.
+    fn guard_image() -> Vec<u8> {
+        let mut bytes = minimal_image();
+        bytes.resize(0x800, 0);
+        let nt = u32_at(&bytes, 0x3c) as usize;
+        let coff = nt + 4;
+        let optional = coff + 20;
+        write_u16(&mut bytes, coff + 2, 3).expect("section count");
+        let table = optional + 0xF0;
+        let reloc = table + 80;
+        bytes[reloc..reloc + 8].copy_from_slice(b".reloc\0\0");
+        write_u32(&mut bytes, reloc + 8, 0x100).expect("reloc virtual size");
+        write_u32(&mut bytes, reloc + 12, 0x3000).expect("reloc virtual address");
+        write_u32(&mut bytes, reloc + 16, 0x200).expect("reloc raw size");
+        write_u32(&mut bytes, reloc + 20, 0x600).expect("reloc raw offset");
+        write_u32(&mut bytes, reloc + 36, 0x4200_0040).expect("reloc characteristics");
+        write_u32(&mut bytes, optional + 56, 0x4000).expect("size of image");
+        write_u32(&mut bytes, optional + 112 + 8 * 5, 0x3000).expect("reloc directory rva");
+        write_u32(&mut bytes, optional + 112 + 8 * 5 + 4, 8).expect("reloc directory size");
+        // One empty relocation block header at the section's start.
+        write_u32(&mut bytes, 0x600, 0x2000).expect("block page");
+        write_u32(&mut bytes, 0x604, 8).expect("block size");
+        let block = sentinel_block();
+        bytes[0x280..0x280 + block.len()].copy_from_slice(&block);
+        bytes
+    }
+
+    #[test]
+    fn guard_patch_writes_the_inactive_profile_and_its_relocations() {
+        let mut bytes = guard_image();
+        patch_guard_metadata(&mut bytes, false).expect("the guard metadata patches");
+
+        let nt = u32_at(&bytes, 0x3c) as usize;
+        let coff = nt + 4;
+        let optional = coff + 20;
+        let preferred = u64_at(&bytes, optional + 24);
+        let entry = u32_at(&bytes, optional + 16);
+        assert_eq!(u16_at(&bytes, coff + 2), 4, "one section is added");
+        assert_eq!(
+            directory(&bytes, LOAD_CONFIG_DIRECTORY),
+            (0x4000, LOAD_CONFIG_LEN),
+            "the load config directory names the new section"
+        );
+        assert_eq!(
+            u16_at(&bytes, optional + 70) & GUARD_CF_DLL_CHARACTERISTIC,
+            GUARD_CF_DLL_CHARACTERISTIC,
+            "IMAGE_DLLCHARACTERISTICS_GUARD_CF is set"
+        );
+        assert_eq!(
+            u32_at(&bytes, optional + 56),
+            0x5000,
+            "the image grows by one section alignment"
+        );
+        let (name, va, vs, raw, rs, characteristics) = sections(&bytes)
+            .last()
+            .expect("the new section is last")
+            .clone();
+        assert_eq!(name, ".emaxgd");
+        assert_eq!(
+            (va, vs, raw, rs),
+            (0x4000, GUARD_SECTION_LEN, 0x800, GUARD_SECTION_LEN)
+        );
+        assert_eq!(characteristics, GUARD_SECTION_CHARACTERISTICS);
+
+        let config = rva_to_offset(&bytes, 0x4000, LOAD_CONFIG_LEN).expect("the config is backed");
+        let guard_rva = 0x4000u64;
+        assert_eq!(u32_at(&bytes, config), LOAD_CONFIG_LEN);
+        assert_eq!(
+            u32_at(&bytes, config + GUARD_FLAGS_AT),
+            0,
+            "inactive guard flags"
+        );
+        let field = |offset: usize| u64_at(&bytes, config + offset);
+        assert_eq!(
+            field(SECURITY_COOKIE_AT),
+            preferred + guard_rva + u64::from(SECURITY_COOKIE_OFFSET),
+            "security cookie"
+        );
+        assert_eq!(
+            field(CF_CHECK_AT),
+            preferred + guard_rva + u64::from(CF_CHECK_SLOT_OFFSET),
+            "CF check"
+        );
+        assert_eq!(
+            field(CF_DISPATCH_AT),
+            preferred + guard_rva + u64::from(CF_DISPATCH_SLOT_OFFSET),
+            "CF dispatch"
+        );
+        assert_eq!(
+            field(CF_TABLE_AT),
+            preferred + guard_rva + u64::from(CF_TABLE_OFFSET),
+            "CF table"
+        );
+        assert_eq!(field(CF_COUNT_AT), 1, "one opaque table entry");
+        assert_eq!(
+            field(XFG_CHECK_AT),
+            preferred + guard_rva + u64::from(XFG_CHECK_SLOT_OFFSET),
+            "XFG check"
+        );
+        assert_eq!(
+            field(XFG_DISPATCH_AT),
+            preferred + guard_rva + u64::from(XFG_DISPATCH_SLOT_OFFSET),
+            "XFG dispatch"
+        );
+        assert_eq!(
+            field(XFG_TABLE_DISPATCH_AT),
+            preferred + guard_rva + u64::from(XFG_TABLE_DISPATCH_SLOT_OFFSET),
+            "XFG table dispatch"
+        );
+        assert_eq!(
+            field(CAST_GUARD_AT),
+            preferred + guard_rva + u64::from(CAST_GUARD_SLOT_OFFSET),
+            "CastGuard failure mode"
+        );
+        assert_eq!(field(GUARD_MEMCPY_AT), 0, "no GuardMemcpy");
+
+        let slot = |rva: u32| {
+            u64_at(
+                &bytes,
+                rva_to_offset(&bytes, rva, 8).expect("the slot is backed"),
+            )
+        };
+        let target = preferred + u64::from(entry);
+        for (offset, what) in [
+            (CF_CHECK_SLOT_OFFSET, "CF check"),
+            (CF_DISPATCH_SLOT_OFFSET, "CF dispatch"),
+            (XFG_CHECK_SLOT_OFFSET, "XFG check"),
+            (XFG_DISPATCH_SLOT_OFFSET, "XFG dispatch"),
+            (XFG_TABLE_DISPATCH_SLOT_OFFSET, "XFG table dispatch"),
+        ] {
+            assert_eq!(slot(guard_rva as u32 + offset), target, "{what} slot");
+        }
+        assert_eq!(
+            slot(guard_rva as u32 + CAST_GUARD_SLOT_OFFSET),
+            0,
+            "the CastGuard slot is inert"
+        );
+        assert_eq!(
+            u32_at(
+                &bytes,
+                rva_to_offset(&bytes, guard_rva as u32 + CF_TABLE_OFFSET, 4)
+                    .expect("the table is backed")
+            ),
+            entry,
+            "the table entry is the opaque target RVA"
+        );
+
+        assert!(
+            !contains(&bytes, &sentinel_block()),
+            "the fixture's expected RVAs were patched"
+        );
+        let block = &bytes[0x288..0x288 + 12 * 8];
+        let expected: Vec<u64> = block
+            .chunks_exact(8)
+            .map(|chunk| u64::from_le_bytes(chunk.try_into().expect("eight bytes")))
+            .collect();
+        assert_eq!(
+            expected,
+            [
+                guard_rva,
+                guard_rva + u64::from(CF_CHECK_SLOT_OFFSET),
+                guard_rva + u64::from(CF_DISPATCH_SLOT_OFFSET),
+                guard_rva + u64::from(CF_TABLE_OFFSET),
+                u64::from(entry),
+                u64::from(entry),
+                guard_rva + u64::from(XFG_CHECK_SLOT_OFFSET),
+                guard_rva + u64::from(XFG_DISPATCH_SLOT_OFFSET),
+                guard_rva + u64::from(XFG_TABLE_DISPATCH_SLOT_OFFSET),
+                u64::from(entry),
+                u64::from(entry),
+                guard_rva + u64::from(CAST_GUARD_SLOT_OFFSET),
+            ]
+        );
+
+        let (reloc_rva, reloc_size) = directory(&bytes, 5);
+        assert_eq!(reloc_rva, 0x3000);
+        assert_eq!(
+            reloc_size, 0x2C,
+            "the new block is appended to the directory"
+        );
+        let block_at =
+            rva_to_offset(&bytes, reloc_rva + 8, reloc_size - 8).expect("the new block is backed");
+        assert_eq!(u32_at(&bytes, block_at), 0x4000, "the block's page");
+        assert_eq!(u32_at(&bytes, block_at + 4), 0x24, "the block's size");
+        let entries: Vec<u16> = (0..14)
+            .map(|index| u16_at(&bytes, block_at + 8 + 2 * index))
+            .collect();
+        let expected_entries: Vec<u16> = guard_relocation_offsets()
+            .into_iter()
+            .map(|offset| (KIND_DIR64 << 12) | (offset as u16 & 0xFFF))
+            .collect();
+        assert_eq!(
+            entries[..expected_entries.len()],
+            expected_entries[..],
+            "every VA field and every nonzero slot content has a DIR64 entry"
+        );
+        assert!(
+            entries[expected_entries.len()..]
+                .iter()
+                .all(|entry| *entry == 0),
+            "the block is padded with ABSOLUTE entries"
+        );
+    }
+
+    #[test]
+    fn guard_patch_sets_the_active_control_flags() {
+        let mut bytes = guard_image();
+        patch_guard_metadata(&mut bytes, true).expect("the active guard metadata patches");
+
+        let config = rva_to_offset(&bytes, 0x4000, LOAD_CONFIG_LEN).expect("the config is backed");
+        assert_eq!(u32_at(&bytes, config + 0x90), ACTIVE_GUARD_FLAGS);
+    }
+
+    #[test]
+    fn guard_patch_refuses_an_image_without_the_sentinel() {
+        let mut bytes = guard_image();
+        bytes[0x280] ^= 0xFF;
+
+        let message = patch_guard_metadata(&mut bytes, false)
+            .expect_err("an image the fixture cannot be found in is refused")
+            .to_string();
+
+        assert!(message.contains("sentinel"), "{message}");
+    }
+
+    #[test]
+    fn guard_patch_refuses_a_duplicate_sentinel() {
+        let mut bytes = guard_image();
+        let block = sentinel_block();
+        bytes[0x400..0x400 + block.len()].copy_from_slice(&block);
+
+        let message = patch_guard_metadata(&mut bytes, false)
+            .expect_err("two sentinel blocks name no single static")
+            .to_string();
+
+        assert!(message.contains("occurs 2 times"), "{message}");
+    }
+
+    #[test]
+    fn guard_patch_refuses_an_image_that_already_has_a_load_config() {
+        let mut bytes = guard_image();
+        let nt = u32_at(&bytes, 0x3c) as usize;
+        let optional = nt + 4 + 20;
+        write_u32(
+            &mut bytes,
+            optional + 112 + 8 * LOAD_CONFIG_DIRECTORY,
+            0x2000,
+        )
+        .expect("load config directory");
+
+        let message = patch_guard_metadata(&mut bytes, false)
+            .expect_err("a second load config is refused")
+            .to_string();
+
+        assert!(
+            message.contains("already carries a load config"),
+            "{message}"
+        );
+    }
+
     /// A PE32+ image with two sections and the sentinel in its second raw span: just enough of the headers
     /// `patch_delay_import` reads, with file room for one more section header.
     fn minimal_image() -> Vec<u8> {
@@ -794,5 +1444,139 @@ mod tests {
                 "the overlay artifact imports {name}"
             );
         }
+
+        // The plain control keeps no load config; the guard artifacts carry the proven profile and keep the import
+        // table byte-for-byte, so their binding expectations are the plain control's.
+        assert_eq!(
+            directory(&bytes, LOAD_CONFIG_DIRECTORY),
+            (0, 0),
+            "the plain control has no load config directory"
+        );
+        let guarded = fs::read(&artifacts.guarded).expect("read the guarded artifact");
+        let active = fs::read(&artifacts.guarded_active).expect("read the active artifact");
+        assert_guard_artifact(&guarded, &bytes, 0);
+        assert_guard_artifact(&active, &bytes, ACTIVE_GUARD_FLAGS);
+    }
+
+    /// The generated guard artifact's profile: a read-only `.emaxgd` section whose load config names the slots and whose
+    /// relocations rebase every VA field and every nonzero slot content.
+    fn assert_guard_artifact(bytes: &[u8], baseline: &[u8], flags: u32) {
+        let nt = u32_at(bytes, 0x3c) as usize;
+        let coff = nt + 4;
+        let optional = coff + 20;
+        let preferred = u64_at(bytes, optional + 24);
+        let entry = u32_at(bytes, optional + 16);
+        let guard_rva = 0xA000u64;
+        assert_eq!(
+            directory(bytes, LOAD_CONFIG_DIRECTORY),
+            (guard_rva as u32, LOAD_CONFIG_LEN),
+            "the load config directory names the guard section"
+        );
+        assert_eq!(
+            u16_at(bytes, optional + 70) & GUARD_CF_DLL_CHARACTERISTIC,
+            GUARD_CF_DLL_CHARACTERISTIC,
+            "IMAGE_DLLCHARACTERISTICS_GUARD_CF is set"
+        );
+        let section = sections(bytes)
+            .into_iter()
+            .find(|(name, ..)| name == ".emaxgd")
+            .expect("the guard section is present");
+        assert_eq!(
+            (section.1, section.2, section.5),
+            (
+                guard_rva as u32,
+                GUARD_SECTION_LEN,
+                GUARD_SECTION_CHARACTERISTICS
+            ),
+            "the guard section is read-only initialised data"
+        );
+        let config =
+            rva_to_offset(bytes, guard_rva as u32, LOAD_CONFIG_LEN).expect("the config is backed");
+        assert_eq!(u32_at(bytes, config), LOAD_CONFIG_LEN);
+        assert_eq!(u32_at(bytes, config + GUARD_FLAGS_AT), flags, "GuardFlags");
+        assert_eq!(
+            u64_at(bytes, config + CF_COUNT_AT),
+            1,
+            "one opaque table entry"
+        );
+        let field = |offset: usize| u64_at(bytes, config + offset);
+        for (offset, slot) in [
+            (SECURITY_COOKIE_AT, SECURITY_COOKIE_OFFSET),
+            (CF_CHECK_AT, CF_CHECK_SLOT_OFFSET),
+            (CF_DISPATCH_AT, CF_DISPATCH_SLOT_OFFSET),
+            (CF_TABLE_AT, CF_TABLE_OFFSET),
+            (XFG_CHECK_AT, XFG_CHECK_SLOT_OFFSET),
+            (XFG_DISPATCH_AT, XFG_DISPATCH_SLOT_OFFSET),
+            (XFG_TABLE_DISPATCH_AT, XFG_TABLE_DISPATCH_SLOT_OFFSET),
+            (CAST_GUARD_AT, CAST_GUARD_SLOT_OFFSET),
+        ] {
+            assert_eq!(
+                field(offset),
+                preferred + guard_rva + u64::from(slot),
+                "field {offset:#x} names its in-image slot"
+            );
+        }
+        assert_eq!(field(GUARD_MEMCPY_AT), 0, "no GuardMemcpy");
+        let target = preferred + u64::from(entry);
+        for slot in [
+            CF_CHECK_SLOT_OFFSET,
+            CF_DISPATCH_SLOT_OFFSET,
+            XFG_CHECK_SLOT_OFFSET,
+            XFG_DISPATCH_SLOT_OFFSET,
+            XFG_TABLE_DISPATCH_SLOT_OFFSET,
+        ] {
+            let at = rva_to_offset(bytes, guard_rva as u32 + slot, 8).expect("the slot is backed");
+            assert_eq!(
+                u64_at(bytes, at),
+                target,
+                "slot {slot:#x} holds the preferred-base entry address"
+            );
+        }
+        assert_eq!(
+            u64_at(
+                bytes,
+                rva_to_offset(bytes, guard_rva as u32 + CAST_GUARD_SLOT_OFFSET, 8)
+                    .expect("the CastGuard slot is backed")
+            ),
+            0,
+            "the CastGuard slot is inert"
+        );
+        let (reloc_rva, reloc_size) = directory(bytes, 5);
+        assert_eq!(reloc_rva, 0x8000);
+        assert_eq!(reloc_size, 0x48, "the new block extends the directory");
+        let block_at = rva_to_offset(bytes, reloc_rva + 0x24, 0x24).expect("the block is backed");
+        assert_eq!(
+            u32_at(bytes, block_at),
+            guard_rva as u32,
+            "the block's page"
+        );
+        assert_eq!(u32_at(bytes, block_at + 4), 0x24, "the block's size");
+        let entries: Vec<u16> = (0..14)
+            .map(|index| u16_at(bytes, block_at + 8 + 2 * index))
+            .collect();
+        let expected_entries: Vec<u16> = guard_relocation_offsets()
+            .into_iter()
+            .map(|offset| (KIND_DIR64 << 12) | (offset as u16 & 0xFFF))
+            .collect();
+        assert_eq!(
+            entries[..expected_entries.len()],
+            expected_entries[..],
+            "every VA field and every nonzero slot content has a DIR64 entry"
+        );
+        assert!(
+            entries[expected_entries.len()..]
+                .iter()
+                .all(|entry| *entry == 0),
+            "the block is padded with ABSOLUTE entries"
+        );
+        assert!(
+            !contains(bytes, &guard_sentinel_block()),
+            "the fixture's expected RVAs were patched"
+        );
+        assert_eq!(
+            directory(bytes, 1),
+            directory(baseline, 1),
+            "the guard section does not change the import table"
+        );
     }
 }

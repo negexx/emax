@@ -92,6 +92,8 @@ fn run_gen_test_title(root: &Path) -> u8 {
         Ok(artifacts) => {
             println!("{}", artifacts.baseline.display());
             println!("{}", artifacts.overlay.display());
+            println!("{}", artifacts.guarded.display());
+            println!("{}", artifacts.guarded_active.display());
             0
         }
         Err(error) => {
