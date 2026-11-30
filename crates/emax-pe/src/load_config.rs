@@ -3,6 +3,9 @@
 //! Structural problems (a truncated table, a size field that cannot be read) are [`PeError`]s. A structurally valid
 //! table that asks for a feature this loader does not support is a typed [`UnsupportedLoadConfig`] from
 //! [`LoadConfig::boot_support`], so the A5b report can keep the two apart.
+//!
+//! The supported baseline is metadata-only. A `GuardFlags == 0` table may carry coherent, backed CFG, XFG and
+//! CastGuard metadata; it is classified here, never initialized, and its CF table entries are never interpreted.
 
 use std::fmt;
 
@@ -153,24 +156,161 @@ fn read_va(config: &[u8], size: u32, at: usize) -> Option<TitleVa> {
 
 impl LoadConfig {
     /// The supported baseline: an absent config, or a size-valid metadata-only one whose security cookie, if any, has
-    /// backed storage. Every CFG/guard feature, dynamic relocation and hybrid-machine requirement is a typed blocker.
-    pub fn boot_support(&self) -> Result<(), UnsupportedLoadConfig> {
-        if let Some(flags) = self.guard_flags {
-            if flags != 0 {
+    /// backed storage.
+    ///
+    /// `Ok` is metadata-only eligibility: the loader performs no guard initialization. A `GuardFlags == 0` table may
+    /// name coherent, backed CFG, XFG and CastGuard metadata, but the CF table's entries are never interpreted and the
+    /// slots' contents are never read. Any active flags, unresolved guard shape, dynamic relocation or
+    /// hybrid-machine requirement is a typed blocker.
+    pub fn boot_support(&self, image: &PeImage<'_>) -> Result<(), UnsupportedLoadConfig> {
+        match self.guard_flags {
+            Some(flags) if flags != 0 => {
                 return Err(UnsupportedLoadConfig::GuardFlags { flags });
             }
+            None if self.guard_fields_present() => {
+                return Err(UnsupportedLoadConfig::GuardTable { what: "GuardFlags" });
+            }
+            Some(_) => self.check_inactive_guards(image)?,
+            None => {}
         }
+        self.check_other_features()
+    }
+
+    /// True when any guard-specific field is present, so an absent `GuardFlags` leaves the metadata uninterpretable.
+    fn guard_fields_present(&self) -> bool {
+        self.guard_cf_check_function_pointer.is_some()
+            || self.guard_cf_dispatch_function_pointer.is_some()
+            || self.guard_cf_function_table.is_some()
+            || self.guard_cf_function_count.is_some_and(|count| count != 0)
+            || self.guard_xfg_check_function_pointer.is_some()
+            || self.guard_xfg_dispatch_function_pointer.is_some()
+            || self.guard_xfg_table_dispatch_function_pointer.is_some()
+            || self.cast_guard_os_determined_failure_mode.is_some()
+            || self.guard_memcpy_function_pointer.is_some()
+    }
+
+    /// The proven `GuardFlags == 0` profile: every present guard pointer is backed and the CFG/XFG groups are coherent.
+    /// Nothing here is initialized at run time.
+    fn check_inactive_guards(&self, image: &PeImage<'_>) -> Result<(), UnsupportedLoadConfig> {
+        self.check_cfg_group(image)?;
+        self.check_xfg_group(image)?;
+        if let Some(pointer) = self.cast_guard_os_determined_failure_mode {
+            if !image.va_is_backed(pointer, 8) {
+                return Err(UnsupportedLoadConfig::GuardTable {
+                    what: "CastGuardOsDeterminedFailureMode",
+                });
+            }
+        }
+        if self.guard_memcpy_function_pointer.is_some() {
+            return Err(UnsupportedLoadConfig::GuardTable {
+                what: "GuardMemcpyFunctionPointer",
+            });
+        }
+        Ok(())
+    }
+
+    /// The CFG group is all absent/zero or all present. Check and dispatch name eight backed bytes; the table start is
+    /// backed, and the count is bounded by the table section's remaining virtual span. The entries are not read.
+    fn check_cfg_group(&self, image: &PeImage<'_>) -> Result<(), UnsupportedLoadConfig> {
+        let check = self.guard_cf_check_function_pointer;
+        let dispatch = self.guard_cf_dispatch_function_pointer;
+        let table = self.guard_cf_function_table;
+        let count = self.guard_cf_function_count.unwrap_or(0);
+        if check.is_none() && dispatch.is_none() && table.is_none() && count == 0 {
+            return Ok(());
+        }
+        match (table.is_some(), count != 0) {
+            (true, false) => {
+                return Err(UnsupportedLoadConfig::GuardTable {
+                    what: "GuardCFFunctionCount",
+                });
+            }
+            (false, true) => {
+                return Err(UnsupportedLoadConfig::GuardTable {
+                    what: "GuardCFFunctionTable",
+                });
+            }
+            _ => {}
+        }
+        let Some(check) = check else {
+            return Err(UnsupportedLoadConfig::GuardTable {
+                what: "GuardCFCheckFunctionPointer",
+            });
+        };
+        let Some(dispatch) = dispatch else {
+            return Err(UnsupportedLoadConfig::GuardTable {
+                what: "GuardCFDispatchFunctionPointer",
+            });
+        };
+        let Some(table) = table else {
+            return Err(UnsupportedLoadConfig::GuardTable {
+                what: "GuardCFFunctionTable",
+            });
+        };
+        if !image.va_is_backed(check, 8) {
+            return Err(UnsupportedLoadConfig::GuardTable {
+                what: "GuardCFCheckFunctionPointer",
+            });
+        }
+        if !image.va_is_backed(dispatch, 8) {
+            return Err(UnsupportedLoadConfig::GuardTable {
+                what: "GuardCFDispatchFunctionPointer",
+            });
+        }
+        let Some(remaining) = section_remaining(image, table) else {
+            return Err(UnsupportedLoadConfig::GuardTable {
+                what: "GuardCFFunctionTable",
+            });
+        };
+        if count > remaining {
+            return Err(UnsupportedLoadConfig::GuardTable {
+                what: "GuardCFFunctionCount",
+            });
+        }
+        Ok(())
+    }
+
+    /// The XFG group is all absent/zero or all present, with each pointer backed by eight bytes. Slot contents are not
+    /// read.
+    fn check_xfg_group(&self, image: &PeImage<'_>) -> Result<(), UnsupportedLoadConfig> {
+        let check = self.guard_xfg_check_function_pointer;
+        let dispatch = self.guard_xfg_dispatch_function_pointer;
+        let table_dispatch = self.guard_xfg_table_dispatch_function_pointer;
+        if check.is_none() && dispatch.is_none() && table_dispatch.is_none() {
+            return Ok(());
+        }
+        let Some(check) = check else {
+            return Err(UnsupportedLoadConfig::GuardTable {
+                what: "GuardXFGCheckFunctionPointer",
+            });
+        };
+        let Some(dispatch) = dispatch else {
+            return Err(UnsupportedLoadConfig::GuardTable {
+                what: "GuardXFGDispatchFunctionPointer",
+            });
+        };
+        let Some(table_dispatch) = table_dispatch else {
+            return Err(UnsupportedLoadConfig::GuardTable {
+                what: "GuardXFGTableDispatchFunctionPointer",
+            });
+        };
+        for (what, pointer) in [
+            ("GuardXFGCheckFunctionPointer", check),
+            ("GuardXFGDispatchFunctionPointer", dispatch),
+            ("GuardXFGTableDispatchFunctionPointer", table_dispatch),
+        ] {
+            if !image.va_is_backed(pointer, 8) {
+                return Err(UnsupportedLoadConfig::GuardTable { what });
+            }
+        }
+        Ok(())
+    }
+
+    /// Every non-guard-profile feature keeps its existing typed refusal: SEH handlers, address-taken IAT, long-jump
+    /// tables, RF pointers, EH continuation tables, dynamic value relocations, hybrid metadata and an unbacked cookie.
+    fn check_other_features(&self) -> Result<(), UnsupportedLoadConfig> {
         for (what, value) in [
             ("SEHandlerTable", self.se_handler_table),
-            (
-                "GuardCFCheckFunctionPointer",
-                self.guard_cf_check_function_pointer,
-            ),
-            (
-                "GuardCFDispatchFunctionPointer",
-                self.guard_cf_dispatch_function_pointer,
-            ),
-            ("GuardCFFunctionTable", self.guard_cf_function_table),
             (
                 "GuardAddressTakenIatEntryTable",
                 self.guard_address_taken_iat_entry_table,
@@ -189,26 +329,6 @@ impl LoadConfig {
                 self.guard_rf_verify_stack_pointer_function_pointer,
             ),
             ("GuardEHContinuationTable", self.guard_eh_continuation_table),
-            (
-                "GuardXFGCheckFunctionPointer",
-                self.guard_xfg_check_function_pointer,
-            ),
-            (
-                "GuardXFGDispatchFunctionPointer",
-                self.guard_xfg_dispatch_function_pointer,
-            ),
-            (
-                "GuardXFGTableDispatchFunctionPointer",
-                self.guard_xfg_table_dispatch_function_pointer,
-            ),
-            (
-                "CastGuardOsDeterminedFailureMode",
-                self.cast_guard_os_determined_failure_mode,
-            ),
-            (
-                "GuardMemcpyFunctionPointer",
-                self.guard_memcpy_function_pointer,
-            ),
         ] {
             if value.is_some() {
                 return Err(UnsupportedLoadConfig::GuardTable { what });
@@ -216,7 +336,6 @@ impl LoadConfig {
         }
         for (what, value) in [
             ("SEHandlerCount", self.se_handler_count),
-            ("GuardCFFunctionCount", self.guard_cf_function_count),
             (
                 "GuardAddressTakenIatEntryCount",
                 self.guard_address_taken_iat_entry_count,
@@ -251,6 +370,18 @@ impl LoadConfig {
         }
         Ok(())
     }
+}
+
+/// The bytes between `va` and the end of the section whose virtual span contains it, or `None` when no section
+/// contains it. The CF table's count is bounded by this span, not by the file length: its entries are not interpreted.
+fn section_remaining(image: &PeImage<'_>, va: TitleVa) -> Option<u64> {
+    let rva = u32::try_from(va.get().checked_sub(image.headers().preferred_base.get())?).ok()?;
+    let start = u64::from(rva);
+    image.sections().iter().find_map(|section| {
+        let section_start = u64::from(section.virtual_address.0);
+        let section_end = section_start.checked_add(u64::from(section.virtual_span()))?;
+        (start >= section_start && start < section_end).then(|| section_end - start)
+    })
 }
 
 impl PeImage<'_> {
@@ -370,6 +501,12 @@ mod tests {
 
     const CONFIG_RVA: u32 = 0x2040;
     const COOKIE_RVA: u32 = 0x2020;
+    /// The inactive-guard profile's slots, past the 0x140-byte table inside `.data` (RVA 0x2000..0x2200).
+    const CHECK_SLOT_RVA: u32 = 0x2180;
+    const DISPATCH_SLOT_RVA: u32 = 0x2188;
+    const CF_TABLE_RVA: u32 = 0x2190;
+    const CAST_GUARD_SLOT_RVA: u32 = 0x2198;
+    const DATA_END_RVA: u32 = 0x2200;
 
     fn image_with_config(config: &[u8], directory_size: u32) -> Vec<u8> {
         let mut data = vec![0u8; 0x200];
@@ -399,6 +536,45 @@ mod tests {
             .load_config()
     }
 
+    /// The image and its parsed load config, so a support check sees both.
+    fn parsed(bytes: &[u8]) -> (PeImage<'_>, LoadConfig) {
+        let image = PeImage::parse(bytes).expect("the fixture parses");
+        let config = image
+            .load_config()
+            .expect("the table parses")
+            .expect("the table is present");
+        (image, config)
+    }
+
+    fn support(bytes: &[u8]) -> Result<(), UnsupportedLoadConfig> {
+        let (image, config) = parsed(bytes);
+        config.boot_support(&image)
+    }
+
+    /// The approved profile: `GuardFlags == 0` with coherent CFG, XFG and CastGuard metadata backed by `.data`.
+    fn inactive_guard_config() -> Vec<u8> {
+        let mut config = config(0x140);
+        put_u64(&mut config, 0x58, IMAGE_BASE + u64::from(COOKIE_RVA));
+        put_u64(&mut config, 0x70, IMAGE_BASE + u64::from(CHECK_SLOT_RVA));
+        put_u64(&mut config, 0x78, IMAGE_BASE + u64::from(DISPATCH_SLOT_RVA));
+        put_u64(&mut config, 0x80, IMAGE_BASE + u64::from(CF_TABLE_RVA));
+        put_u64(&mut config, 0x88, 4);
+        put_u32(&mut config, 0x90, 0);
+        put_u64(&mut config, 0x118, IMAGE_BASE + u64::from(CHECK_SLOT_RVA));
+        put_u64(
+            &mut config,
+            0x120,
+            IMAGE_BASE + u64::from(DISPATCH_SLOT_RVA),
+        );
+        put_u64(&mut config, 0x128, IMAGE_BASE + u64::from(CF_TABLE_RVA));
+        put_u64(
+            &mut config,
+            0x130,
+            IMAGE_BASE + u64::from(CAST_GUARD_SLOT_RVA),
+        );
+        config
+    }
+
     #[test]
     fn size_versioned_load_config_has_typed_readiness() {
         // An absent directory is valid and needs no readiness check.
@@ -421,7 +597,7 @@ mod tests {
         );
         assert!(parsed.security_cookie_backed);
         assert_eq!(parsed.guard_flags, None);
-        assert_eq!(parsed.boot_support(), Ok(()));
+        assert_eq!(support(&bytes), Ok(()));
 
         // The smallest valid table carries only its own size; every later field is absent.
         let bytes = image_with_config(&config(4), 4);
@@ -430,7 +606,7 @@ mod tests {
             .expect("the table is present");
         assert_eq!(parsed.size, 4);
         assert_eq!(parsed.security_cookie, None);
-        assert_eq!(parsed.boot_support(), Ok(()));
+        assert_eq!(support(&bytes), Ok(()));
 
         // Short input: the directory cannot even hold the Size field.
         let bytes = image_with_config(&config(0x70), 2);
@@ -456,37 +632,27 @@ mod tests {
         let mut guarded = config(0x94);
         put_u32(&mut guarded, 0x90, 0x100);
         let bytes = image_with_config(&guarded, 0x94);
-        let parsed = load(&bytes)
-            .expect("the guarded table parses")
-            .expect("the table is present");
         assert_eq!(
-            parsed.boot_support(),
+            support(&bytes),
             Err(UnsupportedLoadConfig::GuardFlags { flags: 0x100 })
         );
 
-        // A guard table pointer without guard flags is still a guarded feature.
-        let mut table = config(0xA0);
+        // A guard field without guard flags is an unresolved shape: the flags field is what makes it interpretable.
+        let mut table = config(0x90);
         put_u64(&mut table, 0x80, 1);
-        let bytes = image_with_config(&table, 0xA0);
-        let parsed = load(&bytes)
-            .expect("the table parses")
-            .expect("the table is present");
+        put_u64(&mut table, 0x88, 4);
+        let bytes = image_with_config(&table, 0x90);
         assert_eq!(
-            parsed.boot_support(),
-            Err(UnsupportedLoadConfig::GuardTable {
-                what: "GuardCFFunctionTable"
-            })
+            support(&bytes),
+            Err(UnsupportedLoadConfig::GuardTable { what: "GuardFlags" })
         );
 
         // Dynamic relocations.
         let mut dynamic = config(0xC8);
         put_u64(&mut dynamic, 0xC0, 1);
         let bytes = image_with_config(&dynamic, 0xC8);
-        let parsed = load(&bytes)
-            .expect("the table parses")
-            .expect("the table is present");
         assert_eq!(
-            parsed.boot_support(),
+            support(&bytes),
             Err(UnsupportedLoadConfig::DynamicRelocations)
         );
 
@@ -494,26 +660,218 @@ mod tests {
         let mut hybrid = config(0xD0);
         put_u64(&mut hybrid, 0xC8, 1);
         let bytes = image_with_config(&hybrid, 0xD0);
-        let parsed = load(&bytes)
-            .expect("the table parses")
-            .expect("the table is present");
-        assert_eq!(
-            parsed.boot_support(),
-            Err(UnsupportedLoadConfig::HybridMachine)
-        );
+        assert_eq!(support(&bytes), Err(UnsupportedLoadConfig::HybridMachine));
 
         // A cookie slot that is not backed by any mapped section is unsupported.
         let mut unbacked = config(0x70);
         put_u64(&mut unbacked, 0x58, IMAGE_BASE + 0x9000);
         let bytes = image_with_config(&unbacked, 0x70);
-        let parsed = load(&bytes)
-            .expect("the table parses")
-            .expect("the table is present");
         assert_eq!(
-            parsed.boot_support(),
+            support(&bytes),
             Err(UnsupportedLoadConfig::SecurityCookieUnbacked {
                 va: IMAGE_BASE + 0x9000
             })
         );
+    }
+
+    #[test]
+    fn inactive_guard_metadata_with_zero_flags_is_supported() {
+        let bytes = image_with_config(&inactive_guard_config(), 0x140);
+        let (image, parsed) = parsed(&bytes);
+
+        assert_eq!(parsed.guard_flags, Some(0));
+        assert_eq!(
+            parsed.guard_cf_function_table,
+            Some(TitleVa::new(IMAGE_BASE + u64::from(CF_TABLE_RVA)))
+        );
+        assert_eq!(parsed.guard_cf_function_count, Some(4));
+        assert_eq!(
+            parsed.boot_support(&image),
+            Ok(()),
+            "the proven metadata-only profile needs no runtime guard setup"
+        );
+    }
+
+    #[test]
+    fn nonzero_guard_flags_are_refused() {
+        let mut config = inactive_guard_config();
+        put_u32(&mut config, 0x90, 0x100);
+        let bytes = image_with_config(&config, 0x140);
+
+        assert_eq!(
+            support(&bytes),
+            Err(UnsupportedLoadConfig::GuardFlags { flags: 0x100 })
+        );
+    }
+
+    #[test]
+    fn guard_fields_without_guard_flags_are_refused() {
+        // The declared size reaches the table and count but not `GuardFlags`.
+        let mut config = config(0x90);
+        put_u64(&mut config, 0x80, IMAGE_BASE + u64::from(CF_TABLE_RVA));
+        put_u64(&mut config, 0x88, 4);
+        let bytes = image_with_config(&config, 0x90);
+        let (_, parsed) = parsed(&bytes);
+        assert_eq!(parsed.guard_flags, None);
+
+        assert_eq!(
+            support(&bytes),
+            Err(UnsupportedLoadConfig::GuardTable { what: "GuardFlags" })
+        );
+    }
+
+    #[test]
+    fn out_of_image_guard_check_pointer_is_refused() {
+        let mut config = inactive_guard_config();
+        put_u64(&mut config, 0x70, IMAGE_BASE + 0x9000);
+        let bytes = image_with_config(&config, 0x140);
+
+        assert_eq!(
+            support(&bytes),
+            Err(UnsupportedLoadConfig::GuardTable {
+                what: "GuardCFCheckFunctionPointer"
+            })
+        );
+    }
+
+    #[test]
+    fn incomplete_cfg_groups_are_refused() {
+        // A table and count without the check and dispatch slots.
+        let mut table_and_count = config(0x140);
+        put_u64(
+            &mut table_and_count,
+            0x80,
+            IMAGE_BASE + u64::from(CF_TABLE_RVA),
+        );
+        put_u64(&mut table_and_count, 0x88, 4);
+        put_u32(&mut table_and_count, 0x90, 0);
+        let bytes = image_with_config(&table_and_count, 0x140);
+        assert_eq!(
+            support(&bytes),
+            Err(UnsupportedLoadConfig::GuardTable {
+                what: "GuardCFCheckFunctionPointer"
+            })
+        );
+
+        // The check and dispatch slots without a table and count.
+        let mut check_and_dispatch = config(0x140);
+        put_u64(
+            &mut check_and_dispatch,
+            0x70,
+            IMAGE_BASE + u64::from(CHECK_SLOT_RVA),
+        );
+        put_u64(
+            &mut check_and_dispatch,
+            0x78,
+            IMAGE_BASE + u64::from(DISPATCH_SLOT_RVA),
+        );
+        put_u32(&mut check_and_dispatch, 0x90, 0);
+        let bytes = image_with_config(&check_and_dispatch, 0x140);
+        assert_eq!(
+            support(&bytes),
+            Err(UnsupportedLoadConfig::GuardTable {
+                what: "GuardCFFunctionTable"
+            })
+        );
+    }
+
+    #[test]
+    fn cfg_table_count_must_fit_the_containing_section() {
+        // A table without a count.
+        let mut config = inactive_guard_config();
+        put_u64(&mut config, 0x88, 0);
+        let bytes = image_with_config(&config, 0x140);
+        assert_eq!(
+            support(&bytes),
+            Err(UnsupportedLoadConfig::GuardTable {
+                what: "GuardCFFunctionCount"
+            })
+        );
+
+        // The count is bounded by the table section's remaining virtual span, not the file length.
+        let remaining = u64::from(DATA_END_RVA - CF_TABLE_RVA);
+        let mut config = inactive_guard_config();
+        put_u64(&mut config, 0x88, remaining);
+        let bytes = image_with_config(&config, 0x140);
+        assert_eq!(
+            support(&bytes),
+            Ok(()),
+            "a count at the section bound is structurally possible; entries are not interpreted"
+        );
+
+        let mut config = inactive_guard_config();
+        put_u64(&mut config, 0x88, remaining + 1);
+        let bytes = image_with_config(&config, 0x140);
+        assert_eq!(
+            support(&bytes),
+            Err(UnsupportedLoadConfig::GuardTable {
+                what: "GuardCFFunctionCount"
+            })
+        );
+    }
+
+    #[test]
+    fn incomplete_xfg_group_is_refused() {
+        let mut xfg_check_only = config(0x140);
+        put_u64(
+            &mut xfg_check_only,
+            0x118,
+            IMAGE_BASE + u64::from(CHECK_SLOT_RVA),
+        );
+        put_u32(&mut xfg_check_only, 0x90, 0);
+        let bytes = image_with_config(&xfg_check_only, 0x140);
+
+        assert_eq!(
+            support(&bytes),
+            Err(UnsupportedLoadConfig::GuardTable {
+                what: "GuardXFGDispatchFunctionPointer"
+            })
+        );
+    }
+
+    #[test]
+    fn out_of_image_cast_guard_pointer_is_refused() {
+        let mut config = inactive_guard_config();
+        put_u64(&mut config, 0x130, IMAGE_BASE + 0x9000);
+        let bytes = image_with_config(&config, 0x140);
+
+        assert_eq!(
+            support(&bytes),
+            Err(UnsupportedLoadConfig::GuardTable {
+                what: "CastGuardOsDeterminedFailureMode"
+            })
+        );
+    }
+
+    #[test]
+    fn guard_memcpy_pointer_is_refused() {
+        let mut config = inactive_guard_config();
+        put_u64(
+            &mut config,
+            0x138,
+            IMAGE_BASE + u64::from(CAST_GUARD_SLOT_RVA),
+        );
+        let bytes = image_with_config(&config, 0x140);
+
+        assert_eq!(
+            support(&bytes),
+            Err(UnsupportedLoadConfig::GuardTable {
+                what: "GuardMemcpyFunctionPointer"
+            })
+        );
+    }
+
+    #[test]
+    fn malformed_load_config_size_stays_a_parse_error() {
+        // The declared size runs past the directory: malformed metadata, not an unsupported feature.
+        let bytes = image_with_config(&inactive_guard_config(), 0x100);
+
+        assert!(matches!(
+            load(&bytes),
+            Err(PeError::Malformed {
+                what: "load config size",
+                ..
+            })
+        ));
     }
 }
