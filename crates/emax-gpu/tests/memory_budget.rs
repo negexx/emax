@@ -79,7 +79,8 @@ fn built_example() -> PathBuf {
     }
     let Some(path) = artifact else {
         panic!(
-            "cargo reported success but no executable artifact for the memory_budget example:\n{}",
+            "cargo reported success ({}) but no executable artifact for the memory_budget example:\n{}",
+            build.status,
             diagnostics()
         );
     };
