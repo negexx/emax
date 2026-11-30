@@ -224,6 +224,18 @@ fn clear_resources_survive_a_timed_out_ticket() {
         QueueKind::Direct,
         "an offscreen clear runs on the direct queue"
     );
+
+    let later_gate = TitleFence::new(&dev).expect("the later gate fence must be created");
+    let mut later_release = ReleaseOnDrop::new(&spine, later_gate.clone());
+    let later = spine
+        .submit(QueueKind::Direct, vec![Item::Wait(later_gate.clone(), 1)])
+        .expect("the later direct submission must be accepted");
+    let later_id = later.id();
+    assert!(
+        later_id.value > clear_id.value,
+        "the later direct submission must follow the clear's value"
+    );
+
     match clear.wait(Duration::ZERO) {
         Err(GpuError::SubmissionTimedOut { id }) => assert_eq!(
             id, clear_id,
@@ -241,21 +253,32 @@ fn clear_resources_survive_a_timed_out_ticket() {
     );
 
     release.release().expect("the gate signal must be accepted");
-    let follow_up = spine
-        .submit(QueueKind::Direct, Vec::new())
-        .expect("the follow-up submission must be accepted");
-    follow_up
-        .wait(WAIT)
-        .expect("the direct queue must reach the clear's value");
-    wait_until("the clear's resource bundle to retire", || {
-        witness.drops() == 1
+    wait_until("the direct queue to reach the clear's value", || {
+        spine.completed()[QueueKind::Direct as usize] >= clear_id.value
     });
+    let completed = spine.completed();
+    assert!(
+        completed[QueueKind::Direct as usize] < later_id.value,
+        "the later direct submission must still be blocked, got {completed:?}"
+    );
+    wait_until(
+        "the clear's resource bundle to retire at its own fence",
+        || witness.drops() == 1,
+    );
     assert_eq!(
         witness.drops(),
         1,
         "the clear's bundle must retire exactly once"
     );
 
+    later_release
+        .release()
+        .expect("the later gate signal must be accepted");
+    later
+        .wait(WAIT)
+        .expect("the later direct submission must complete");
+
+    drop(later_release);
     drop(release);
     drop(spine);
     assert_eq!(dev.removed_reason(), S_OK, "the device must stay healthy");
@@ -284,10 +307,11 @@ impl<'a> ReleaseOnDrop<'a> {
         if self.released {
             return Ok(());
         }
-        self.released = true;
         self.spine
             .submit(QueueKind::Compute, vec![Item::Signal(self.gate.clone(), 1)])
-            .map(|_| ())
+            .map(|_| ())?;
+        self.released = true;
+        Ok(())
     }
 }
 

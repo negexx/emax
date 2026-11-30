@@ -243,9 +243,11 @@ struct UnmapOnDrop<'a>(&'a ID3D12Resource);
 #[cfg(test)]
 impl Drop for UnmapOnDrop<'_> {
     fn drop(&mut self) {
-        // SAFETY: the resource was mapped for subresource 0 and the CPU made no writes, which
-        // `None` declares; the mapping is no longer read past this point.
-        unsafe { self.0.Unmap(0, None) };
+        let no_writes = D3D12_RANGE { Begin: 0, End: 0 };
+        // SAFETY: the staging resource is a readback buffer that is read-only for the CPU, so no
+        // bytes were written through the mapping; the empty written range is exactly the D3D12
+        // contract for "no bytes written", and the mapping is no longer read past this point.
+        unsafe { self.0.Unmap(0, Some(&no_writes)) };
     }
 }
 
