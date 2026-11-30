@@ -50,3 +50,7 @@ serde_json = { workspace = true }
 [[example]]
 name = "g1_measure"
 required-features = ["test-memory"]
+
+[[example]]
+name = "memory_budget"
+required-features = ["test-memory"]
