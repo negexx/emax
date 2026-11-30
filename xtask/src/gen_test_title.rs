@@ -1,7 +1,8 @@
-//! Builds the synthetic test title under `test-titles/` twice: the baseline image to
-//! `target/test-titles/basic/basic.exe`, and the `overlay-fixture` variant to
-//! `target/test-titles/overlay/basic.exe` from its own build directory. The two builds are
-//! distinct so the baseline artifact never carries the overlay variant's `KERNELBASE` imports.
+//! Builds the synthetic test title under `test-titles/` three times: the baseline image to
+//! `target/test-titles/basic/basic.exe`, the `overlay-fixture` variant to
+//! `target/test-titles/overlay/basic.exe`, and the `graphics-fixture` variant to
+//! `target/test-titles/graphics/basic.exe`, each from its own build directory. The builds are
+//! distinct so the baseline artifact never carries a variant's imports.
 //!
 //! The copied image is not the linker's output verbatim: [`patch_delay_import`] appends one read-write section
 //! carrying a delay-load import descriptor and patches the RVA the fixture's own delay-IAT call uses. That is how
@@ -21,6 +22,11 @@ const BUILD_DIR: &str = "target/test-titles-build";
 const OVERLAY_BUILD_DIR: &str = "target/test-titles-build-overlay";
 /// The feature that adds the two overlay modes and the six real `KERNELBASE` imports.
 const OVERLAY_FEATURE: &str = "overlay-fixture";
+/// The graphics variant's own build directory: a distinct tree, so its feature's two `d3d12_xs` imports never leak
+/// into the baseline or overlay images.
+const GRAPHICS_BUILD_DIR: &str = "target/test-titles-build-graphics";
+/// The feature that adds the two graphics modes and the two `d3d12_xs` imports.
+const GRAPHICS_FEATURE: &str = "graphics-fixture";
 
 /// The 8-byte marker the fixture's `DELAY_IAT_RVA` static holds until this generator replaces it. The two constants
 /// are the same number on purpose: the fixture cannot share a constant with this crate, and a mismatch fails loudly
@@ -38,19 +44,31 @@ const DELAY_SECTION_LEN: u32 = 0x200;
 /// The delay descriptor's directory size: one descriptor and its all-zero terminator.
 const DELAY_DIRECTORY_LEN: u32 = 64;
 
-/// The two artifacts one generator run produces.
+/// The three artifacts one generator run produces.
 pub struct Artifacts {
     /// `target/test-titles/basic/basic.exe`: the baseline title, with its current build options and import table.
     pub baseline: PathBuf,
     /// `target/test-titles/overlay/basic.exe`: the same title built with [`OVERLAY_FEATURE`].
     pub overlay: PathBuf,
+    /// `target/test-titles/graphics/basic.exe`: the same title built with [`GRAPHICS_FEATURE`].
+    pub graphics: PathBuf,
 }
 
 pub fn run(root: &Path) -> Result<Artifacts, Box<dyn Error>> {
     let root = without_parent_components(root);
     let baseline = build(&root, None, BUILD_DIR, "basic")?;
     let overlay = build(&root, Some(OVERLAY_FEATURE), OVERLAY_BUILD_DIR, "overlay")?;
-    Ok(Artifacts { baseline, overlay })
+    let graphics = build(
+        &root,
+        Some(GRAPHICS_FEATURE),
+        GRAPHICS_BUILD_DIR,
+        "graphics",
+    )?;
+    Ok(Artifacts {
+        baseline,
+        overlay,
+        graphics,
+    })
 }
 
 /// Builds one variant, patches the delay section into it and installs it under `target/test-titles/<name>/`.
