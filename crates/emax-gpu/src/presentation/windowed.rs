@@ -224,10 +224,13 @@ trait WindowTarget {
     fn minimized(&mut self) -> bool;
     fn drain(&mut self) -> Result<(), FirstFrameCause>;
     fn validate(&mut self) -> Result<(), FirstFrameCause>;
+    /// The device's removal reason after the final drain; `S_OK` means the device is healthy.
+    fn removed_reason(&mut self) -> HRESULT;
     /// Log the device's removal reason and DRED breadcrumbs while every GPU owner is alive.
+    /// `reason` is the exact HRESULT [`WindowTarget::removed_reason`] returned, and
     /// `first_failure` is the run's first error, including a Present, render or drain failure
-    /// that keeps precedence over a removal later found by `validate`.
-    fn log_removal(&mut self, first_failure: Option<&FirstFrameFailure>);
+    /// that keeps precedence over the final removal.
+    fn log_removal(&mut self, reason: HRESULT, first_failure: &FirstFrameFailure);
     /// Release the window and its GPU owners, in that order, after a confirmed drain.
     fn release(self);
     /// Keep every owner alive through process exit because the drain was not confirmed.
@@ -342,8 +345,9 @@ fn run_loop(target: &mut impl WindowTarget) -> LoopOutcome {
     }
 }
 
-/// Runs the loop, drains the direct queue, validates the device, and releases or retains the
-/// target. A loop error keeps precedence over a later drain or validation error.
+/// Runs the loop, drains the direct queue, validates the device, checks the final removal reason,
+/// and releases or retains the target. A loop error keeps precedence over a later drain,
+/// validation, or final-removal error.
 fn drive(target: impl WindowTarget) -> Result<FirstFrameReport, FirstFrameFailure> {
     let mut target = target;
     let LoopOutcome {
@@ -372,7 +376,17 @@ fn drive(target: impl WindowTarget) -> Result<FirstFrameReport, FirstFrameFailur
             FirstFrameCause::BackBufferUnseen(seen),
         ));
     }
-    target.log_removal(failure.as_ref());
+    let reason = target.removed_reason();
+    if reason != S_OK {
+        let first_failure = failure.get_or_insert_with(|| {
+            FirstFrameFailure::new(
+                accepted,
+                FirstFrameOperation::Validate,
+                FirstFrameCause::DeviceRemoved(reason.0),
+            )
+        });
+        target.log_removal(reason, first_failure);
+    }
     let report = FirstFrameReport {
         adapter: target.adapter_name().to_owned(),
         accepted,
@@ -567,13 +581,13 @@ impl WindowTarget for WindowedTarget {
         }
     }
 
-    fn log_removal(&mut self, first_failure: Option<&FirstFrameFailure>) {
-        let reason = self.device.removed_reason();
-        if reason == S_OK {
-            return;
-        }
+    fn removed_reason(&mut self) -> HRESULT {
+        self.device.removed_reason()
+    }
+
+    fn log_removal(&mut self, reason: HRESULT, first_failure: &FirstFrameFailure) {
         let collected = dred::collect(&self.device.device);
-        dred::log_removal(reason, first_failure, collected);
+        dred::log_removal(reason, Some(first_failure), collected);
     }
 
     fn release(self) {

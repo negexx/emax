@@ -92,7 +92,12 @@ impl WindowTarget for ScriptedTarget {
         Ok(())
     }
 
-    fn log_removal(&mut self, _first_failure: Option<&FirstFrameFailure>) {}
+    fn log_removal(&mut self, _reason: windows::core::HRESULT, _first_failure: &FirstFrameFailure) {
+    }
+
+    fn removed_reason(&mut self) -> windows::core::HRESULT {
+        S_OK
+    }
 
     fn release(self) {}
 
@@ -220,10 +225,13 @@ enum Step {
     Retain,
 }
 
+/// One logged removal: the exact HRESULT the final check passed and the run's first failure.
+type LoggedRemoval = (windows::core::HRESULT, FirstFrameFailure);
+
 struct SequencedTarget {
     log: Arc<Mutex<Vec<Step>>>,
     drops: Arc<AtomicUsize>,
-    removals: Arc<Mutex<Vec<Option<FirstFrameFailure>>>>,
+    removals: Arc<Mutex<Vec<LoggedRemoval>>>,
     index: u32,
     present_limit: usize,
     presents: usize,
@@ -231,6 +239,7 @@ struct SequencedTarget {
     render_cause: Option<FirstFrameCause>,
     drain_error: Option<FirstFrameCause>,
     validation_error: Option<FirstFrameCause>,
+    removal_reason: windows::core::HRESULT,
     minimize_after_presents: Option<usize>,
     minimizing: bool,
 }
@@ -259,6 +268,7 @@ impl SequencedTarget {
             render_cause: None,
             drain_error,
             validation_error: None,
+            removal_reason: S_OK,
             minimize_after_presents: None,
             minimizing: false,
         }
@@ -334,12 +344,16 @@ impl WindowTarget for SequencedTarget {
         }
     }
 
-    fn log_removal(&mut self, first_failure: Option<&FirstFrameFailure>) {
+    fn log_removal(&mut self, reason: windows::core::HRESULT, first_failure: &FirstFrameFailure) {
         self.record(Step::LogRemoval);
         self.removals
             .lock()
             .expect("the test removal log must not be poisoned")
-            .push(first_failure.cloned());
+            .push((reason, first_failure.clone()));
+    }
+
+    fn removed_reason(&mut self) -> windows::core::HRESULT {
+        self.removal_reason
     }
 
     fn release(self) {
@@ -364,6 +378,78 @@ fn a_completed_run_still_needs_both_back_buffers() {
             FirstFrameCause::BackBufferUnseen([true, false])
         ),
         "only back buffer 0 was used, got {failure:?}"
+    );
+}
+
+#[test]
+fn final_device_removal_after_a_confirmed_drain_fails_the_run() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut target = SequencedTarget::new(&log, &drops, FRAMES as usize, None);
+    target.removal_reason = DXGI_ERROR_DEVICE_RESET;
+    let removals = Arc::clone(&target.removals);
+    let failure = drive(target).expect_err("a final removal must not be reported as success");
+
+    assert_eq!(
+        failure.accepted, FRAMES,
+        "every presented frame stays accepted"
+    );
+    assert_eq!(
+        failure.operation,
+        FirstFrameOperation::Validate,
+        "the final device check reports as validation"
+    );
+    assert!(
+        matches!(
+            failure.cause,
+            FirstFrameCause::DeviceRemoved(hr) if hr == DXGI_ERROR_DEVICE_RESET.0
+        ),
+        "the final removal must keep the reset HRESULT, got {failure:?}"
+    );
+
+    let steps = log
+        .lock()
+        .expect("the test log must not be poisoned")
+        .clone();
+    assert_eq!(
+        steps.iter().filter(|step| **step == Step::Render).count(),
+        FRAMES as usize,
+        "every accepted frame must render"
+    );
+    assert_eq!(
+        steps.iter().filter(|step| **step == Step::Present).count(),
+        FRAMES as usize,
+        "every accepted frame must present"
+    );
+    assert_eq!(
+        steps.iter().filter(|step| **step == Step::EndFrame).count(),
+        FRAMES as usize,
+        "every accepted frame must end its spine frame"
+    );
+    assert!(
+        position(&steps, Step::LogRemoval) < position(&steps, Step::Release),
+        "the final removal must be logged before the owners are released"
+    );
+    let logged = removals
+        .lock()
+        .expect("the test removal log must not be poisoned")
+        .clone();
+    assert_eq!(logged.len(), 1, "the final removal must be logged once");
+    assert_eq!(
+        logged[0].0, DXGI_ERROR_DEVICE_RESET,
+        "the logger must receive the exact HRESULT the final check observed"
+    );
+    assert_eq!(logged[0].1.operation, FirstFrameOperation::Validate);
+    assert_eq!(
+        logged[0].1.hresult(),
+        Some(DXGI_ERROR_DEVICE_RESET.0),
+        "the logged first failure must be the final removal"
+    );
+    assert_eq!(logged[0].1.accepted, FRAMES);
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        1,
+        "a confirmed drain releases the owner once"
     );
 }
 
@@ -775,16 +861,11 @@ fn a_removal_diagnostic_keeps_the_device_hresult_and_the_first_failure() {
 fn observe_removal(
     present_limit: usize,
     configure: impl FnOnce(&mut SequencedTarget),
-) -> (
-    FirstFrameFailure,
-    Vec<Step>,
-    Vec<Option<FirstFrameFailure>>,
-    usize,
-) {
+) -> (FirstFrameFailure, Vec<Step>, Vec<LoggedRemoval>, usize) {
     let log = Arc::new(Mutex::new(Vec::new()));
     let drops = Arc::new(AtomicUsize::new(0));
     let mut target = SequencedTarget::new(&log, &drops, present_limit, None);
-    target.validation_error = Some(FirstFrameCause::DeviceRemoved(DXGI_ERROR_DEVICE_RESET.0));
+    target.removal_reason = DXGI_ERROR_DEVICE_RESET;
     configure(&mut target);
     let removals = Arc::clone(&target.removals);
     let failure = drive(target).expect_err("the configured failure must stop the run");
@@ -799,11 +880,17 @@ fn observe_removal(
     (failure, steps, logged, drops.load(Ordering::SeqCst))
 }
 
-fn assert_logged_first_failure(logged: &[Option<FirstFrameFailure>], expected: &FirstFrameFailure) {
+fn assert_logged_first_failure(
+    logged: &[LoggedRemoval],
+    reason: windows::core::HRESULT,
+    expected: &FirstFrameFailure,
+) {
     assert_eq!(logged.len(), 1, "the removal must be logged once");
-    let logged = logged[0]
-        .as_ref()
-        .expect("the logger must receive the run's first failure");
+    let (logged_reason, logged) = &logged[0];
+    assert_eq!(
+        *logged_reason, reason,
+        "the logger must receive the exact removal HRESULT"
+    );
     assert_eq!(logged.operation, expected.operation);
     assert_eq!(logged.hresult(), expected.hresult());
     assert_eq!(logged.accepted, expected.accepted);
@@ -828,7 +915,7 @@ fn a_first_failure_survives_a_later_removal_and_is_logged_before_teardown() {
     assert_eq!(failure.operation, FirstFrameOperation::Present);
     assert_eq!(failure.hresult(), Some(E_FAIL.0));
     assert_eq!(failure.accepted, 0);
-    assert_logged_first_failure(&logged, &failure);
+    assert_logged_first_failure(&logged, DXGI_ERROR_DEVICE_RESET, &failure);
     assert!(
         position(&steps, Step::LogRemoval) < position(&steps, Step::Release),
         "the removal must be logged before the owners are released"
@@ -845,7 +932,7 @@ fn a_first_failure_survives_a_later_removal_and_is_logged_before_teardown() {
     });
     assert_eq!(failure.operation, FirstFrameOperation::Render);
     assert_eq!(failure.accepted, 0);
-    assert_logged_first_failure(&logged, &failure);
+    assert_logged_first_failure(&logged, DXGI_ERROR_DEVICE_RESET, &failure);
     assert!(
         position(&steps, Step::LogRemoval) < position(&steps, Step::Release),
         "a render failure must be logged before the owners are released"
@@ -863,7 +950,7 @@ fn a_first_failure_survives_a_later_removal_and_is_logged_before_teardown() {
     assert_eq!(failure.operation, FirstFrameOperation::Drain);
     assert_eq!(failure.accepted, FRAMES);
     assert_eq!(failure.hresult(), Some(E_FAIL.0));
-    assert_logged_first_failure(&logged, &failure);
+    assert_logged_first_failure(&logged, DXGI_ERROR_DEVICE_RESET, &failure);
     assert!(
         position(&steps, Step::LogRemoval) < position(&steps, Step::Retain),
         "a drain failure must be logged before the owners are retained"
@@ -873,4 +960,55 @@ fn a_first_failure_survives_a_later_removal_and_is_logged_before_teardown() {
         "a failed drain must not release the owners"
     );
     assert_eq!(drops, 0, "an unconfirmed drain retains the owner");
+}
+
+#[test]
+fn a_validation_failure_keeps_precedence_while_the_logger_reports_the_final_removal() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut target = SequencedTarget::new(&log, &drops, FRAMES as usize, None);
+    target.validation_error = Some(FirstFrameCause::DeviceRemoved(DXGI_ERROR_DEVICE_REMOVED.0));
+    target.removal_reason = DXGI_ERROR_DEVICE_RESET;
+    let removals = Arc::clone(&target.removals);
+    let failure = drive(target).expect_err("a validation removal is incomplete");
+
+    assert_eq!(failure.operation, FirstFrameOperation::Validate);
+    assert_eq!(failure.accepted, FRAMES);
+    assert!(
+        matches!(
+            failure.cause,
+            FirstFrameCause::DeviceRemoved(hr) if hr == DXGI_ERROR_DEVICE_REMOVED.0
+        ),
+        "the validation error must stay the first failure, got {failure:?}"
+    );
+
+    let logged = removals
+        .lock()
+        .expect("the test removal log must not be poisoned")
+        .clone();
+    assert_eq!(logged.len(), 1, "the final removal must be logged once");
+    assert_eq!(
+        logged[0].0, DXGI_ERROR_DEVICE_RESET,
+        "the logger must receive the exact final HRESULT, not the validation one"
+    );
+    assert_eq!(logged[0].1.operation, FirstFrameOperation::Validate);
+    assert_eq!(
+        logged[0].1.hresult(),
+        Some(DXGI_ERROR_DEVICE_REMOVED.0),
+        "the logged first failure must keep its own HRESULT"
+    );
+
+    let steps = log
+        .lock()
+        .expect("the test log must not be poisoned")
+        .clone();
+    assert!(
+        position(&steps, Step::LogRemoval) < position(&steps, Step::Release),
+        "the final removal must be logged before the owners are released"
+    );
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        1,
+        "a confirmed drain releases the owner once"
+    );
 }
