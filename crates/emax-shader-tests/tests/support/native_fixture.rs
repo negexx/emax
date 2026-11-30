@@ -1,3 +1,5 @@
+// Ported from VIctory (github.com/fxceless/victory-fork, GPL-3.0-or-later), crates/victory-shader/src/dxbc.rs and crates/victory-shader/src/native.rs @ 4c60466140f4. Changes: synthetic compute-only fixtures; the DXBC directory, XDAT table and FSSM/XBCH builders are adapted for these tests; the zlib stream is a hand-built final stored DEFLATE block plus Adler-32 so no compression crate is needed; every wire field is written here without importing the parser's constants, readers or offset helpers, so a shared mistake cannot make fixture and parser agree; `fssm_at` supports the record/code layouts the extent tests need.
+
 //! Synthetic console shader containers for the packed native compute parser tests.
 //!
 //! Test-only. Every wire field is written here from the format note in the C2b design,

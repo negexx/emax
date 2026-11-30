@@ -213,8 +213,34 @@ fn validates_dxbc_directory_and_declared_size() {
         code
     );
 
+    // Only the two directory values move: the part payloads stay in their normal
+    // `STAT`-then-`DXIL` layout, so the directory now descends in offset order.
+    let mut descending = dxbc(&[(*b"STAT", &b"stat"[..]), (*b"DXIL", &dxil)]);
+    let (stat_at, dxil_at) = (le32(&descending, 0x20), le32(&descending, 0x24));
+    assert!(stat_at < dxil_at, "the opaque part is physically first");
+    patch_u32(&mut descending, 0x20, dxil_at);
+    patch_u32(&mut descending, 0x24, stat_at);
+    assert_eq!(
+        parse_compute(&descending)
+            .expect("a descending directory parses")
+            .code,
+        code
+    );
+
     reject_dxbc(valid.clone(), |bytes| bytes[0] = b'X');
-    reject_dxbc(valid.clone(), |bytes| patch_u32(bytes, 0x1C, 2));
+
+    // A two-entry directory needs 0x28 bytes; this container declares 0x24.
+    let mut short_directory = vec![0u8; 0x24];
+    short_directory[..4].copy_from_slice(b"DXBC");
+    patch_u16(&mut short_directory, 0x14, 1);
+    patch_u16(&mut short_directory, 0x16, 0);
+    patch_u32(&mut short_directory, 0x18, 0x24);
+    patch_u32(&mut short_directory, 0x1C, 2);
+    assert_eq!(
+        expect_malformed(parse_compute(&short_directory), ContainerLayer::Dxbc),
+        "DXBC part directory is truncated",
+        "the directory-fit check must reject a table that does not fit the container"
+    );
     reject_dxbc(valid.clone(), |bytes| patch_u32(bytes, 0x20, 0x20));
     reject_dxbc(valid.clone(), |bytes| {
         let part = le32(bytes, 0x20) as usize;
