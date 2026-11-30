@@ -1,6 +1,6 @@
 # Phase 1 Track B synthetic title-side graphics entry
 
-**Status** Draft for owner approval. **Planning baseline** `origin/main` at `84f13e15c18e1200d98aaa2d0b08906878b8c5aa`, after the host-side first-frame merge.
+**Status** Draft for owner approval. **Planning baseline** `origin/main` at `84f13e15c18e` (full SHA in the execution ledger), after the host-side first-frame merge.
 
 ## Goal
 

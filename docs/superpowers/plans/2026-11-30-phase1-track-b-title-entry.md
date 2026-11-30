@@ -14,7 +14,7 @@
 
 ## Scope and file ownership
 
-Use a dedicated `codex/phase1-track-b-title-entry` worktree. Resolve `origin/main` when starting and pin its full SHA. The design was checked at `84f13e15c18e1200d98aaa2d0b08906878b8c5aa`. Reconcile any new changes to the files below before starting. Keep the active C2b and memory-budget worktrees independent. This slice needs only generated inputs, existing dependencies, and existing loader configuration.
+Use a dedicated `codex/phase1-track-b-title-entry` worktree. Resolve `origin/main` when starting and pin its full SHA. The design was checked at `84f13e15c18e` (full SHA in the execution ledger). Reconcile any new changes to the files below before starting. Keep the active C2b and memory-budget worktrees independent. This slice needs only generated inputs, existing dependencies, and existing loader configuration.
 
 | Task | Files | Responsibility |
 | --- | --- | --- |

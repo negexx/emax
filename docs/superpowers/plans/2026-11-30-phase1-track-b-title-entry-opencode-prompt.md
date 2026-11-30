@@ -14,7 +14,7 @@ The only allowed model and effort is `opencode-go/deepseek-v4.1-flash#max`. Use 
 Planning checkout `C:\Users\dagda\Downloads\nex\emax`
 Branch `codex/phase1-track-b-title-entry`
 Suggested worktree `C:\Users\dagda\Downloads\nex\emax-track-b-title-entry`
-Design baseline `84f13e15c18e1200d98aaa2d0b08906878b8c5aa`
+Design baseline `84f13e15c18e` (full SHA in the execution ledger)
 
 Read `.opencode/workflow.md`, `.claude/CLAUDE.md`, applicable loader/HLE, Rust and test rules, and these files from the planning checkout.
 
