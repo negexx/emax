@@ -347,15 +347,16 @@ fn census_title<W: Write>(
     }
     let census = census::census_image(&image).map_err(CliError::Census)?;
     let summary = census.summary().map_err(CliError::Census)?;
-    write_json_replacing(out, &summary)?;
+    let listing = CensusDetail {
+        schema_version: CENSUS_SCHEMA_VERSION,
+        local_only: true,
+        rows: census.rows(),
+    };
+    // The detail listing is written first: a failed detail write must leave no summary that looks like success.
     if let Some(detail) = detail {
-        let listing = CensusDetail {
-            schema_version: CENSUS_SCHEMA_VERSION,
-            local_only: true,
-            rows: census.rows(),
-        };
         write_json_replacing(detail, &listing)?;
     }
+    write_json_replacing(out, &summary)?;
     writeln!(stdout, "{}", census.line()).map_err(CliError::Stdout)?;
     Ok(())
 }
@@ -1395,6 +1396,39 @@ mod tests {
                 "the detail listing lost {marker}, so the markers were not in the input"
             );
         }
+    }
+
+    #[test]
+    fn census_command_writes_no_summary_when_the_detail_write_fails() {
+        let dir = ScratchDir::new("census-detail-fails");
+        let title = dir.path().join("title");
+        dir.write("title/probe.exe", &a5_prerequisite_image());
+        let out = dir.path().join("census.json");
+        let detail = dir.path().join("census-detail.json");
+        std::fs::create_dir(&detail).expect("a directory at the detail path fails its write");
+
+        let error = run_with(
+            &[
+                OsString::from("census"),
+                title.into_os_string(),
+                OsString::from("--exe"),
+                OsString::from("probe.exe"),
+                OsString::from("--out"),
+                out.clone().into_os_string(),
+                OsString::from("--detail"),
+                detail.clone().into_os_string(),
+            ],
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .expect_err("a detail listing that cannot be written must fail the command");
+
+        assert!(matches!(error, CliError::Write { .. }), "{error:?}");
+        assert_ne!(error.exit_code(), 0, "the command must exit non-zero");
+        assert!(
+            !out.exists(),
+            "a failed detail write must leave no summary that looks like success"
+        );
     }
 
     #[test]
