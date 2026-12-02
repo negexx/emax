@@ -10,16 +10,20 @@
 //! ids the final `Mapped` frame declares.
 //!
 //! A by-name import's slot receives the rule's address verbatim. An unknown import and a stub receive the address of a
-//! thunk ([`crate::thunks`]) that reports the call; a system DLL that is absent (or lacks the symbol) receives a stub
-//! thunk returning `E_FAIL` and is reported as `passthrough_unavailable`, never as an error — a runner without
-//! XAudio2.9 still boots the title.
+//! thunk ([`crate::thunks`]) that reports the call; an optional system DLL that is absent (or lacks the symbol) receives
+//! a stub thunk returning `E_FAIL` and is reported as `passthrough_unavailable`, never as an error — a runner without
+//! XAudio2.9 still boots the title. A required system export that is absent traps instead, because its caller cannot
+//! read an `E_FAIL` return.
+//!
+//! A module an installed address came from is owned by the returned [`BoundImports`] and released when it drops, so a
+//! slot keeps naming a loaded export for as long as the title can call it.
 
 use std::mem::size_of;
 
 use emax_hle::imports::{E_FAIL, ImportKey, Rule, RuleSource, lookup};
 use emax_pe::{ImportEntry, ImportModule, PeImage};
 
-use windows::Win32::Foundation::GetLastError;
+use windows::Win32::Foundation::{FreeLibrary, GetLastError, HMODULE};
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
@@ -52,8 +56,9 @@ pub(crate) fn bind_imports_with_telemetry(
     bind_imports_with(pe, image, sink, lookup, telemetry)
 }
 
-/// [`bind_imports_with_telemetry`] for a boot opted into the file overlay: the six supported `kernelbase` imports
-/// resolve to the hook wrappers first, and every other import keeps the shipped table's rule (or its trap).
+/// [`bind_imports_with_telemetry`] for a boot opted into the file overlay: the six `kernelbase` imports and four
+/// `api-ms-win-core-file-l1-1-0` file names resolve to the hook wrappers first, and every other import keeps the
+/// shipped table's rule (or its trap).
 ///
 /// The normal and delay-import tables still go through the one plan `bind_imports_with` builds, so an opted-in boot
 /// cannot end up with two different resolutions for the same import.
@@ -72,7 +77,38 @@ fn lookup_with_file_hooks(dll: &str, key: ImportKey<'_>) -> Option<RuleSource> {
     crate::file_hooks::lookup(dll, key).or_else(|| lookup(dll, key))
 }
 
-/// [`bind_imports`] with the rule lookup injected, so a test can bind a rule the shipped table does not hold.
+/// The manifest token the default binder records for `dll!entry`, without mapping an image, installing a file hook or
+/// calling the import.
+///
+/// This is a census of host export availability: the shipped lookup and [`decide`] are the same pair
+/// [`bind_imports_with_telemetry`] uses, so a census and a boot cannot disagree about an import. The only output is the
+/// token. A temporary module reference is released before this returns, so no load outlives the call and no address
+/// ever leaves it.
+pub fn classify_default_import(dll: &str, entry: &ImportEntry) -> Result<BindRule, BindError> {
+    classify_with(
+        lookup(dll, import_key(entry)).map(|source| source.rule),
+        load_system_export,
+    )
+}
+
+/// [`classify_default_import`] with the export probe injected, so a test can observe the census release a load.
+fn classify_with(
+    rule: Option<Rule>,
+    probe: impl Fn(&str, &str) -> Result<Option<(ModuleRef, u64)>, BindError>,
+) -> Result<BindRule, BindError> {
+    let (_, token) = decide(rule, |dll, symbol| match probe(dll, symbol)? {
+        // The census keeps no installed address: the reference is dropped here, releasing a load the process did not
+        // already have before the token is returned.
+        Some((module_ref, address)) => {
+            drop(module_ref);
+            Ok(Some(address))
+        }
+        None => Ok(None),
+    })?;
+    Ok(token)
+}
+
+/// [`bind_imports_with`] with the rule lookup injected, so a test can bind a rule the shipped table does not hold.
 fn bind_imports_with(
     pe: &PeImage<'_>,
     image: &MappedImage,
@@ -80,7 +116,24 @@ fn bind_imports_with(
     lookup: impl Fn(&str, ImportKey<'_>) -> Option<emax_hle::imports::RuleSource>,
     telemetry: Telemetry,
 ) -> Result<BoundImports, BindError> {
-    let (manifest, planned) = plan(pe, image, lookup)?;
+    bind_imports_with_probe(pe, image, sink, lookup, load_system_export, telemetry)
+}
+
+/// [`bind_imports_with`] with the System32 export probe injected, so a test can observe the module reference the
+/// binder keeps for an installed address.
+fn bind_imports_with_probe(
+    pe: &PeImage<'_>,
+    image: &MappedImage,
+    sink: &'static dyn EventSink,
+    lookup: impl Fn(&str, ImportKey<'_>) -> Option<emax_hle::imports::RuleSource>,
+    probe: impl Fn(&str, &str) -> Result<Option<(ModuleRef, u64)>, BindError>,
+    telemetry: Telemetry,
+) -> Result<BoundImports, BindError> {
+    let BindPlan {
+        manifest,
+        planned,
+        modules,
+    } = plan_with_probe(pe, image, lookup, probe, MAX_BIND_RETAINED_BYTES)?;
     let thunk_count = planned
         .iter()
         .filter(|planned| !matches!(planned.resolution, Resolution::Address(_)))
@@ -136,15 +189,22 @@ fn bind_imports_with(
             rule: entry.rule.as_str(),
         });
     }
-    Ok(BoundImports { page, manifest })
+    Ok(BoundImports {
+        page,
+        manifest,
+        modules,
+    })
 }
 
-/// The result of a successful bind: the executable thunk page and the frozen manifest the final `Mapped` frame must
-/// declare.
+/// The result of a successful bind: the executable thunk page, the frozen manifest the final `Mapped` frame must
+/// declare, and the module references the installed addresses came from.
 #[derive(Debug)]
 pub struct BoundImports {
     page: ThunkPage,
     manifest: FrozenManifest,
+    /// One reference per module an installed address came from, held until binding is dropped: a slot keeps naming the
+    /// export after the title starts, so the DLL must stay loaded for as long as anything can call it.
+    modules: Vec<ModuleRef>,
 }
 
 impl BoundImports {
@@ -156,6 +216,14 @@ impl BoundImports {
     /// The frozen rows, their stable ids and the count the `Mapped` frame declares.
     pub fn manifest(&self) -> &FrozenManifest {
         &self.manifest
+    }
+}
+
+impl Drop for BoundImports {
+    fn drop(&mut self) {
+        // Explicit so the release is tied to the bound imports rather than to a field nobody reads: each reference
+        // unloads its module when binding was the last holder.
+        self.modules.clear();
     }
 }
 
@@ -177,25 +245,60 @@ enum Resolution {
     Trap,
 }
 
+/// The binder's one rule decision: the address, stub or trap a rule resolves to, and the manifest token its row
+/// records. Both the production binder ([`plan_with_probe`]) and the read-only classifier
+/// ([`classify_default_import`]) call it, so a boot and a census can never disagree about an import.
+///
+/// `probe` loads the host export of a System-DLL rule. A missing export keeps the optional `E_FAIL` stub for
+/// [`Rule::SystemDll`] and traps for [`Rule::RequiredSystemDll`], whose caller cannot read an `E_FAIL` return; a probe
+/// error (System32 could not be named at all) propagates from either rule.
+fn decide(
+    rule: Option<Rule>,
+    mut probe: impl FnMut(&str, &str) -> Result<Option<u64>, BindError>,
+) -> Result<(Resolution, BindRule), BindError> {
+    let resolved = match rule {
+        None => (Resolution::Trap, BindRule::Trap),
+        Some(Rule::Hle(address)) => (Resolution::Address(address as usize as u64), BindRule::Hle),
+        Some(Rule::Stub { ret }) => (Resolution::Stub { ret }, BindRule::Stub),
+        Some(Rule::SystemDll { dll, symbol }) => match probe(dll, symbol)? {
+            Some(address) => (Resolution::Address(address), BindRule::SystemDll),
+            None => (
+                Resolution::Stub { ret: E_FAIL },
+                BindRule::PassthroughUnavailable,
+            ),
+        },
+        Some(Rule::RequiredSystemDll { dll, symbol }) => match probe(dll, symbol)? {
+            Some(address) => (Resolution::Address(address), BindRule::SystemDll),
+            None => (Resolution::Trap, BindRule::Trap),
+        },
+    };
+    Ok(resolved)
+}
+
+/// What planning produced: the frozen manifest, the per-slot plan, and the module references that keep the installed
+/// addresses callable.
+#[derive(Debug)]
+struct BindPlan {
+    manifest: FrozenManifest,
+    planned: Vec<Planned>,
+    modules: Vec<ModuleRef>,
+}
+
 /// Lists every import, resolves its rule, numbers it in the frozen manifest and checks its slot. Nothing is written.
 ///
 /// The returned manifest is already frozen: the normal table's rows first, then the delay table's, each in order, which
-/// is exactly the order the address-table writes and the legacy events follow.
-fn plan(
+/// is exactly the order the address-table writes and the legacy events follow. `probe` loads a System-DLL rule's export
+/// and returns the reference that keeps the installed address valid; the returned plan owns every reference the probe
+/// produced.
+///
+/// `budget` names the retained-metadata cap, so a test can put the boundary under a small plan.
+fn plan_with_probe(
     pe: &PeImage<'_>,
     image: &MappedImage,
     lookup: impl Fn(&str, ImportKey<'_>) -> Option<emax_hle::imports::RuleSource>,
-) -> Result<(FrozenManifest, Vec<Planned>), BindError> {
-    plan_with_budget(pe, image, lookup, MAX_BIND_RETAINED_BYTES)
-}
-
-/// [`plan`] with the retained-metadata budget named, so a test can put the boundary under a small plan.
-fn plan_with_budget(
-    pe: &PeImage<'_>,
-    image: &MappedImage,
-    lookup: impl Fn(&str, ImportKey<'_>) -> Option<emax_hle::imports::RuleSource>,
+    probe: impl Fn(&str, &str) -> Result<Option<(ModuleRef, u64)>, BindError>,
     budget: usize,
-) -> Result<(FrozenManifest, Vec<Planned>), BindError> {
+) -> Result<BindPlan, BindError> {
     let imports = pe.imports().map_err(BindError::ImportTable)?;
     let delays = pe.delay_imports().map_err(BindError::ImportTable)?;
     let normal = imports.iter().map(|module| module.entries.len()).sum();
@@ -214,6 +317,7 @@ fn plan_with_budget(
         .map_err(|_| BindError::Allocate {
             size: rows.saturating_mul(size_of::<Planned>()),
         })?;
+    let mut modules = Vec::new();
     let headers = u64::from(pe.headers().size_of_headers);
     let size = image.size() as u64;
 
@@ -221,22 +325,16 @@ fn plan_with_budget(
         check_slots(module, headers, size)?;
         for (index, entry) in module.entries.iter().enumerate() {
             let (import, key) = key_of(entry);
-            let (resolution, rule) = match lookup(&module.dll, key) {
-                None => (Resolution::Trap, BindRule::Trap),
-                Some(source) => match source.rule {
-                    Rule::Hle(address) => {
-                        (Resolution::Address(address as usize as u64), BindRule::Hle)
+            let (resolution, rule) = decide(
+                lookup(&module.dll, key).map(|source| source.rule),
+                |dll, symbol| match probe(dll, symbol)? {
+                    Some((module_ref, address)) => {
+                        modules.push(module_ref);
+                        Ok(Some(address))
                     }
-                    Rule::Stub { ret } => (Resolution::Stub { ret }, BindRule::Stub),
-                    Rule::SystemDll { dll, symbol } => match system_export(dll, symbol)? {
-                        Some(address) => (Resolution::Address(address), BindRule::SystemDll),
-                        None => (
-                            Resolution::Stub { ret: E_FAIL },
-                            BindRule::PassthroughUnavailable,
-                        ),
-                    },
+                    None => Ok(None),
                 },
-            };
+            )?;
             let id = builder.push(module.dll.clone(), import, rule).ok_or(
                 BindError::TooManyImports {
                     count: planned.len() + 1,
@@ -250,7 +348,11 @@ fn plan_with_budget(
             });
         }
     }
-    Ok((builder.freeze(), planned))
+    Ok(BindPlan {
+        manifest: builder.freeze(),
+        planned,
+        modules,
+    })
 }
 
 /// The normal and delay-import rows share one cap: either table alone may sit at the parser's per-call limit, but the
@@ -334,9 +436,19 @@ fn check_slots(module: &ImportModule, size_of_headers: u64, size: u64) -> Result
 
 /// The import's name as the events spell it (`"#<ordinal>"` for an ordinal) and the key the rule table matches.
 fn key_of(entry: &ImportEntry) -> (String, ImportKey<'_>) {
+    let import = match entry {
+        ImportEntry::ByName { name, .. } => name.clone(),
+        ImportEntry::ByOrdinal(ordinal) => format!("#{ordinal}"),
+    };
+    (import, import_key(entry))
+}
+
+/// The rule table's key for an entry, borrowed from it: a by-name import is matched as the table spells it, an ordinal
+/// by number. The classifier uses this without building the display name, so classification copies no string.
+fn import_key(entry: &ImportEntry) -> ImportKey<'_> {
     match entry {
-        ImportEntry::ByName { name, .. } => (name.clone(), ImportKey::Name(name)),
-        ImportEntry::ByOrdinal(ordinal) => (format!("#{ordinal}"), ImportKey::Ordinal(*ordinal)),
+        ImportEntry::ByName { name, .. } => ImportKey::Name(name),
+        ImportEntry::ByOrdinal(ordinal) => ImportKey::Ordinal(*ordinal),
     }
 }
 
@@ -352,9 +464,57 @@ unsafe fn write_slot(image: &MappedImage, rva: u64, address: u64) {
     unsafe { slot.write_unaligned(address) };
 }
 
-/// The address of `symbol` in `dll`, loaded by full path from System32, or `None` when the DLL or the symbol is
-/// missing — which the binder turns into a stub, not an error. `Err` is reserved for failing to name System32 at all.
-fn system_export(dll: &str, symbol: &str) -> Result<Option<u64>, BindError> {
+/// How one owned module reference is released; [`FreeLibrary`] for a System32 load.
+type Release = fn(HMODULE);
+
+/// One reference to a module whose export binding installed.
+///
+/// The reference is released when it drops. The production binder keeps one for each installed address for the life of
+/// [`BoundImports`]; the classifier keeps none past its call. A test can inject the release, so the lifetime can be
+/// counted without depending on a real DLL's reference count.
+#[derive(Debug)]
+struct ModuleRef {
+    module: HMODULE,
+    release: Release,
+}
+
+impl ModuleRef {
+    /// A reference to a real System32 load; `FreeLibrary` releases it.
+    fn system(module: HMODULE) -> Self {
+        Self {
+            module,
+            release: free_module,
+        }
+    }
+
+    /// A reference with a release a test can count instead of unloading a real module.
+    #[cfg(test)]
+    fn injected(module: HMODULE, release: Release) -> Self {
+        Self { module, release }
+    }
+}
+
+impl Drop for ModuleRef {
+    fn drop(&mut self) {
+        (self.release)(self.module);
+    }
+}
+
+/// Releases one reference to a module this process loaded.
+fn free_module(module: HMODULE) {
+    // SAFETY: `module` is a handle from a successful `LoadLibraryExW` whose reference this `ModuleRef` owns and no other
+    // reference frees, so it names a loaded module here; `FreeLibrary` only decrements the reference count.
+    // A failure would mean the handle was not one this process loaded, which `load_system_export` rules out. `Drop` has
+    // no caller to report to and nothing to recover, so the reference is gone either way.
+    let _ = unsafe { FreeLibrary(module) };
+}
+
+/// Loads `dll` from System32 and looks up `symbol`, returning the module reference that keeps the address valid.
+///
+/// `None` means the import is unavailable: a name that could leave System32, a DLL that fails to load, or a symbol the
+/// DLL does not export. A successful load whose symbol is missing is released before this returns, so an unavailable
+/// export never keeps a module loaded. `Err` is reserved for failing to name System32 at all.
+fn load_system_export(dll: &str, symbol: &str) -> Result<Option<(ModuleRef, u64)>, BindError> {
     if !is_bare_file_name(dll) {
         return Ok(None);
     }
@@ -362,17 +522,35 @@ fn system_export(dll: &str, symbol: &str) -> Result<Option<u64>, BindError> {
     let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
     // SAFETY: `wide` is a NUL-terminated wide string that outlives the call; the path is absolute, and the flag keeps
     // the search to System32. A null return is the "unavailable" case.
-    let module =
-        unsafe { LoadLibraryExW(PCWSTR(wide.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) };
-    let Ok(module) = module else {
+    let Ok(module) =
+        (unsafe { LoadLibraryExW(PCWSTR(wide.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) })
+    else {
         return Ok(None);
     };
+    let module = ModuleRef::system(module);
     let mut name = symbol.as_bytes().to_vec();
     name.push(0);
-    // SAFETY: `module` is a live module handle that is never freed, and `name` is a NUL-terminated byte string that
-    // outlives the call.
-    let address = unsafe { GetProcAddress(module, PCSTR(name.as_ptr())) };
-    Ok(address.map(|address| address as usize as u64))
+    // SAFETY: `module` is a live reference this call owns, and `name` is a NUL-terminated byte string that outlives the
+    // call.
+    let address = unsafe { GetProcAddress(module.module, PCSTR(name.as_ptr())) };
+    match address {
+        Some(address) => Ok(Some((module, address as usize as u64))),
+        // The load is balanced here: the symbol was not found, so no address is installed and no reference is kept.
+        None => Ok(None),
+    }
+}
+
+/// An export address that stays valid for the test process: the module reference is leaked, exactly as binding used to
+/// leave every passthrough module loaded. Test-only; the production paths retain the reference or release it.
+#[cfg(test)]
+fn system_export(dll: &str, symbol: &str) -> Result<Option<u64>, BindError> {
+    match load_system_export(dll, symbol)? {
+        Some((module_ref, address)) => {
+            std::mem::forget(module_ref);
+            Ok(Some(address))
+        }
+        None => Ok(None),
+    }
 }
 
 /// `C:\Windows\System32\<dll>`, from `GetSystemDirectoryW`.
@@ -647,6 +825,14 @@ mod tests {
     }
 
     fn bind_api_set_export(dll: &str, symbol: &str) -> u64 {
+        bind_api_set_export_from(dll, symbol, "kernel32.dll")
+    }
+
+    /// The same binding with the host DLL named, so a CRT contract can be checked against `ucrtbase.dll`.
+    ///
+    /// The returned address is kept callable by the leaked reference `system_export` takes below: the binder's own
+    /// reference is released when `bound` drops at the end of this function.
+    fn bind_api_set_export_from(dll: &str, symbol: &str, host_dll: &str) -> u64 {
         let sink = sink();
         let bytes = api_set_import_image(dll, symbol);
         let pe = PeImage::parse(&bytes).expect("the fixture parses");
@@ -665,11 +851,37 @@ mod tests {
         assert_eq!(bound.thunks().thunk_count(), 0);
         // SAFETY: the fixture's IAT slot is a backed eight-byte field in the live image.
         let address = unsafe { read_slot(&image, 0x2050) };
-        let expected = system_export("kernel32.dll", symbol)
-            .expect("Kernel32 loads")
+        let expected = system_export(host_dll, symbol)
+            .expect("the host DLL loads")
             .expect("the documented export exists");
         assert_eq!(address, expected);
+        assert_eq!(
+            classify_default_import(
+                dll,
+                &ImportEntry::ByName {
+                    hint: 0,
+                    name: symbol.to_owned(),
+                },
+            )
+            .expect("classification follows the same decision"),
+            BindRule::SystemDll,
+            "{dll}!{symbol} classifies as the passthrough the binder installed"
+        );
         address
+    }
+
+    /// Binds `symbol` from `dll` to `ucrtbase.dll` and reinterprets the checked address as the caller's documented C
+    /// signature.
+    fn crt_export<F: Copy>(dll: &str, symbol: &str) -> F {
+        let address = bind_api_set_export_from(dll, symbol, "ucrtbase.dll");
+        assert_eq!(
+            std::mem::size_of::<F>(),
+            std::mem::size_of::<u64>(),
+            "{symbol} must be a function pointer"
+        );
+        // SAFETY: `bind_api_set_export_from` verified the slot holds `ucrtbase.dll`'s export for `symbol`; every caller
+        // supplies that export's documented C signature, whose function pointer is eight bytes on x64 like the slot.
+        unsafe { std::mem::transmute_copy(&address) }
     }
 
     #[test]
@@ -906,6 +1118,81 @@ mod tests {
     }
 
     #[test]
+    fn core_contract_startup_queries_bind_kernel32() {
+        use std::ffi::c_void;
+
+        use windows::Win32::Foundation::{GetLastError, SetLastError};
+        use windows::Win32::System::Memory::MEMORY_BASIC_INFORMATION;
+        use windows::Win32::System::Threading::STARTUPINFOW;
+
+        const PROCESSTHREADS: &str = "api-ms-win-core-processthreads-l1-1-0.dll";
+        const ERRORHANDLING: &str = "api-ms-win-core-errorhandling-l1-1-0.dll";
+        const MEMORY: &str = "api-ms-win-core-memory-l1-1-0.dll";
+
+        // SAFETY: GetLastError only reads the calling thread's last-error slot.
+        let original = unsafe { GetLastError() };
+
+        let get_startup_info = bind_api_set_export(PROCESSTHREADS, "GetStartupInfoW");
+        let get_last_error = bind_api_set_export(ERRORHANDLING, "GetLastError");
+        let set_last_error = bind_api_set_export(ERRORHANDLING, "SetLastError");
+        let virtual_query = bind_api_set_export(MEMORY, "VirtualQuery");
+
+        // SAFETY: the binder installed the verified, live Kernel32 exports, whose documented x64 ABIs are the
+        // signatures transmuted here. `startup` and `information` are typed, aligned locals that outlive every call;
+        // `GetStartupInfoW` only fills the structure it is handed, `VirtualQuery` only reads address-space metadata for
+        // the queried address and writes the out structure, and the last-error pair only touches this thread's slot.
+        let (startup, information, written, last_error) = unsafe {
+            let get_startup_info: unsafe extern "system" fn(*mut STARTUPINFOW) =
+                std::mem::transmute(get_startup_info);
+            let get_last_error: unsafe extern "system" fn() -> u32 =
+                std::mem::transmute(get_last_error);
+            let set_last_error: unsafe extern "system" fn(u32) =
+                std::mem::transmute(set_last_error);
+            let virtual_query: unsafe extern "system" fn(
+                *const c_void,
+                *mut MEMORY_BASIC_INFORMATION,
+                usize,
+            ) -> usize = std::mem::transmute(virtual_query);
+
+            let mut startup = STARTUPINFOW {
+                cb: size_of::<STARTUPINFOW>() as u32,
+                ..Default::default()
+            };
+            get_startup_info(&mut startup);
+
+            let mut information = MEMORY_BASIC_INFORMATION::default();
+            let queried = (&raw const startup).cast::<c_void>();
+            let written = virtual_query(
+                queried,
+                &mut information,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            );
+
+            set_last_error(0x1234);
+            let last_error = get_last_error();
+            (startup, information, written, last_error)
+        };
+        // SAFETY: SetLastError only writes the calling thread's last-error slot, and `original` came from that slot.
+        unsafe { SetLastError(original) };
+
+        assert_eq!(
+            startup.cb,
+            size_of::<STARTUPINFOW>() as u32,
+            "GetStartupInfoW reports the STARTUPINFOW size it filled"
+        );
+        assert_eq!(
+            written,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+            "VirtualQuery reports the information size it wrote"
+        );
+        assert_ne!(information.RegionSize, 0, "the queried region has a size");
+        assert_eq!(
+            last_error, 0x1234,
+            "the bound last-error pair round-trips through the calling thread's slot"
+        );
+    }
+
+    #[test]
     fn sysinfo_api_set_delay_import_resolves_through_the_production_binder() {
         const API_SET: &str = "api-ms-win-core-sysinfo-l1-1-0.dll";
         const SYMBOL: &str = "GetTickCount64";
@@ -945,6 +1232,708 @@ mod tests {
             export()
         };
         assert!(ticks > 0, "the delay slot calls the real tick count");
+    }
+
+    /// The binder's decision is the one classifier both modes share: a required export traps when it is missing, an
+    /// optional one keeps the `E_FAIL` stub, a found export installs its address, and a probe error propagates from
+    /// either rule.
+    #[test]
+    fn crt_decision_distinguishes_required_from_optional_exports() {
+        let required = Some(Rule::RequiredSystemDll {
+            dll: "emax-probe.dll",
+            symbol: "Probe",
+        });
+        let optional = Some(Rule::SystemDll {
+            dll: "emax-probe.dll",
+            symbol: "Probe",
+        });
+
+        let missing = |_: &str, _: &str| Ok(None);
+        assert_eq!(
+            decide(required, missing).expect("a missing required export is a decision"),
+            (Resolution::Trap, BindRule::Trap),
+            "a caller that cannot read an E_FAIL return traps instead"
+        );
+        assert_eq!(
+            decide(optional, missing).expect("a missing optional export is a decision"),
+            (
+                Resolution::Stub { ret: E_FAIL },
+                BindRule::PassthroughUnavailable
+            ),
+            "an HRESULT-returning passthrough keeps its reported stub"
+        );
+
+        let found = |_: &str, _: &str| Ok(Some(0x2A));
+        assert_eq!(
+            decide(required, found).expect("a found required export is a decision"),
+            (Resolution::Address(0x2A), BindRule::SystemDll)
+        );
+        assert_eq!(
+            decide(optional, found).expect("a found optional export is a decision"),
+            (Resolution::Address(0x2A), BindRule::SystemDll)
+        );
+
+        let failing = |_: &str, _: &str| {
+            Err(BindError::SystemDll {
+                dll: "emax-probe.dll".to_owned(),
+                code: 5,
+            })
+        };
+        for rule in [required, optional] {
+            assert!(
+                matches!(
+                    decide(rule, failing),
+                    Err(BindError::SystemDll { code: 5, .. })
+                ),
+                "a System32 lookup error propagates instead of becoming a stub or a trap: {rule:?}"
+            );
+        }
+
+        assert_eq!(
+            decide(None, missing).expect("an unknown import is a decision"),
+            (Resolution::Trap, BindRule::Trap)
+        );
+        assert_eq!(
+            decide(Some(Rule::Hle(0x1234 as *const ())), missing)
+                .expect("an HLE rule is a decision"),
+            (Resolution::Address(0x1234), BindRule::Hle)
+        );
+        assert_eq!(
+            decide(Some(Rule::Stub { ret: 9 }), missing).expect("a stub rule is a decision"),
+            (Resolution::Stub { ret: 9 }, BindRule::Stub)
+        );
+    }
+
+    static OK_A_RUNS: AtomicUsize = AtomicUsize::new(0);
+    static NEVER_RUNS: AtomicUsize = AtomicUsize::new(0);
+    static VOID_RUNS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn ok_a() -> i32 {
+        OK_A_RUNS.fetch_add(1, Ordering::SeqCst);
+        0
+    }
+
+    unsafe extern "C" fn fail_7() -> i32 {
+        7
+    }
+
+    unsafe extern "C" fn never() -> i32 {
+        NEVER_RUNS.fetch_add(1, Ordering::SeqCst);
+        0
+    }
+
+    unsafe extern "C" fn count_void() {
+        VOID_RUNS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// A `_PIFV`: one initializer an `_initterm_e` table can carry.
+    type InittermEntry = Option<unsafe extern "C" fn() -> i32>;
+    /// A `_PVFV`: one initializer an `_initterm` table can carry.
+    type InittermVoidEntry = Option<unsafe extern "C" fn()>;
+
+    #[test]
+    fn crt_initterm_e_calls_entries_in_order_and_stops_at_the_first_failure() {
+        OK_A_RUNS.store(0, Ordering::SeqCst);
+        NEVER_RUNS.store(0, Ordering::SeqCst);
+        VOID_RUNS.store(0, Ordering::SeqCst);
+
+        let address = bind_api_set_export_from(
+            "api-ms-win-crt-runtime-l1-1-0.dll",
+            "_initterm_e",
+            "ucrtbase.dll",
+        );
+        // SAFETY: `_initterm_e` is documented as `int (_PIFV* first, _PIFV* last)`; binding installed ucrtbase's own
+        // export, and the table below outlives the call.
+        let initterm_e: unsafe extern "C" fn(*mut InittermEntry, *mut InittermEntry) -> i32 =
+            unsafe { std::mem::transmute(address) };
+        let mut table: [InittermEntry; 4] = [Some(ok_a), None, Some(fail_7), Some(never)];
+        let first = table.as_mut_ptr();
+        // SAFETY: `first..first + 4` is the live table above, exactly the range the CRT is documented to walk.
+        let result = unsafe { initterm_e(first, first.add(table.len())) };
+
+        assert_eq!(result, 7, "the first non-zero result is returned");
+        assert_eq!(
+            OK_A_RUNS.load(Ordering::SeqCst),
+            1,
+            "the first entry ran once"
+        );
+        assert_eq!(
+            NEVER_RUNS.load(Ordering::SeqCst),
+            0,
+            "the entry after the first failure did not run"
+        );
+
+        let address = bind_api_set_export_from(
+            "api-ms-win-crt-runtime-l1-1-0.dll",
+            "_initterm",
+            "ucrtbase.dll",
+        );
+        // SAFETY: `_initterm` is documented as `void (_PVFV* first, _PVFV* last)`; binding installed ucrtbase's own
+        // export, and the table below outlives the call.
+        let initterm: unsafe extern "C" fn(*mut InittermVoidEntry, *mut InittermVoidEntry) =
+            unsafe { std::mem::transmute(address) };
+        let mut table: [InittermVoidEntry; 3] = [Some(count_void), None, Some(count_void)];
+        let first = table.as_mut_ptr();
+        // SAFETY: as above: the range is the live table and every null entry is skipped by the CRT.
+        unsafe { initterm(first, first.add(table.len())) };
+
+        assert_eq!(
+            VOID_RUNS.load(Ordering::SeqCst),
+            2,
+            "both non-null entries ran and the null one was skipped"
+        );
+    }
+
+    #[test]
+    fn crt_initterm_e_calls_code_in_private_executable_memory() {
+        use windows::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+        use windows::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_PROTECTION_FLAGS,
+            PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+        };
+        use windows::Win32::System::Threading::GetCurrentProcess;
+
+        const PAGE_BYTES: usize = 0x1000;
+        /// `mov eax, 42; ret`: one initializer that returns a value, in code this process wrote.
+        const CODE: [u8; 6] = [0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3];
+
+        let address = bind_api_set_export_from(
+            "api-ms-win-crt-runtime-l1-1-0.dll",
+            "_initterm_e",
+            "ucrtbase.dll",
+        );
+        // SAFETY: `_initterm_e` is documented as `int (_PIFV* first, _PIFV* last)`; binding installed ucrtbase's own
+        // export.
+        let initterm_e: unsafe extern "C" fn(*mut InittermEntry, *mut InittermEntry) -> i32 =
+            unsafe { std::mem::transmute(address) };
+
+        // SAFETY: a null address lets Windows choose; one page is reserved and committed read-write, and a null
+        // return is the failure case.
+        let page =
+            unsafe { VirtualAlloc(None, PAGE_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!page.is_null(), "one page is allocated");
+        // SAFETY: `page` is a committed page of at least `CODE.len()` bytes and writable; `CODE` is a live array.
+        unsafe { std::ptr::copy_nonoverlapping(CODE.as_ptr(), page.cast::<u8>(), CODE.len()) };
+        let mut previous = PAGE_PROTECTION_FLAGS(0);
+        // SAFETY: `page` is the span just committed and owned by this test; `PAGE_EXECUTE_READ` is valid for it and
+        // `previous` is a valid out slot.
+        let protected =
+            unsafe { VirtualProtect(page, PAGE_BYTES, PAGE_EXECUTE_READ, &mut previous) };
+        assert!(protected.is_ok(), "the page becomes executable");
+        // SAFETY: the range is inside the page just written; the process pseudo-handle is always valid.
+        let flushed =
+            unsafe { FlushInstructionCache(GetCurrentProcess(), Some(page.cast()), CODE.len()) };
+        assert!(flushed.is_ok(), "the written code is flushed");
+
+        // SAFETY: `page` was just filled with `mov eax, 42; ret` and made read-execute, so it is a valid `_PIFV`.
+        let code_entry: unsafe extern "C" fn() -> i32 = unsafe { std::mem::transmute(page) };
+        let mut table = [Some(code_entry)];
+        let first = table.as_mut_ptr();
+        // SAFETY: the range is the one-entry table above and its entry is the executable code just written.
+        let result = unsafe { initterm_e(first, first.add(1)) };
+
+        // SAFETY: `page` is the base of a reservation this test owns, and `MEM_RELEASE` with size zero releases it.
+        let freed = unsafe { VirtualFree(page, 0, MEM_RELEASE) };
+        assert!(freed.is_ok(), "the page is released");
+        assert_eq!(
+            result, 42,
+            "the initializer ran from private executable memory"
+        );
+    }
+
+    /// Requires that `dll!symbol` binds and classifies as the trap, without calling the slot: calling a trap thunk
+    /// would end the test process.
+    fn assert_startup_import_traps(dll: &str, symbol: &str) {
+        let sink = sink();
+        let bytes = api_set_import_image(dll, symbol);
+        let pe = PeImage::parse(&bytes).expect("the fixture parses");
+        let image = map(&pe, true).expect("the fixture maps elsewhere");
+
+        let bound = bind_imports_with_telemetry(&pe, &image, sink, Telemetry::detached())
+            .expect("an unlisted startup import binds to a trap");
+        let entries = bound.manifest().entries();
+        assert_eq!(entries.len(), 1, "{dll}!{symbol}");
+        assert_eq!(entries[0].rule, BindRule::Trap, "{dll}!{symbol}");
+        assert_eq!(bound.thunks().thunk_count(), 1, "{dll}!{symbol}");
+
+        assert_eq!(
+            classify_default_import(
+                dll,
+                &ImportEntry::ByName {
+                    hint: 0,
+                    name: symbol.to_owned(),
+                },
+            )
+            .expect("classifying an unlisted import is not an error"),
+            BindRule::Trap,
+            "{dll}!{symbol}"
+        );
+    }
+
+    #[test]
+    fn crt_shared_environment_and_argv_setup_remain_unbound() {
+        const RUNTIME: &str = "api-ms-win-crt-runtime-l1-1-0.dll";
+        for symbol in [
+            // The environment initializer/getter pairs and the argv configurators would expose the host's inherited
+            // environment and expand wildcards through the host's filesystem path.
+            "_initialize_narrow_environment",
+            "_initialize_wide_environment",
+            "_get_initial_narrow_environment",
+            "_get_initial_wide_environment",
+            "_configure_narrow_argv",
+            "_configure_wide_argv",
+            // The argc/argv pointer getters hand out the same shared startup state.
+            "__p___argc",
+            "__p___argv",
+            "__p___wargv",
+        ] {
+            assert_startup_import_traps(RUNTIME, symbol);
+        }
+        // The math error handler would register a guest callback in shared CRT state.
+        assert_startup_import_traps("api-ms-win-crt-math-l1-1-0.dll", "__setusermatherr");
+    }
+
+    #[test]
+    fn crt_errno_getter_answers_for_the_current_thread() {
+        let address = bind_api_set_export_from(
+            "api-ms-win-crt-runtime-l1-1-0.dll",
+            "_errno",
+            "ucrtbase.dll",
+        );
+        // SAFETY: `_errno` is documented as `int* (void)`; binding installed ucrtbase's own export.
+        let errno: unsafe extern "C" fn() -> *mut i32 = unsafe { std::mem::transmute(address) };
+        // SAFETY: as above; both calls are on this test's thread, which the returned slot belongs to.
+        let (first, second) = unsafe { (errno(), errno()) };
+        assert!(!first.is_null(), "the getter answers with a slot");
+        assert_eq!(
+            first, second,
+            "the same thread gets the same errno slot across calls"
+        );
+
+        let mut addresses = Vec::new();
+        for symbol in [
+            "_get_narrow_winmain_command_line",
+            "_get_wide_winmain_command_line",
+        ] {
+            let bound = bind_api_set_export_from(
+                "api-ms-win-crt-runtime-l1-1-0.dll",
+                symbol,
+                "ucrtbase.dll",
+            );
+            let expected = system_export("ucrtbase.dll", symbol)
+                .expect("ucrtbase loads")
+                .expect("the documented export exists");
+            assert_eq!(bound, expected, "{symbol} binds to its own export");
+            addresses.push(bound);
+        }
+        assert_ne!(
+            addresses[0], addresses[1],
+            "the narrow and wide command-line getters are different exports"
+        );
+    }
+
+    #[test]
+    fn crt_heap_round_trips_through_ucrtbase() {
+        use std::ffi::c_void;
+
+        const HEAP: &str = "api-ms-win-crt-heap-l1-1-0.dll";
+        let malloc: unsafe extern "C" fn(usize) -> *mut c_void = crt_export(HEAP, "malloc");
+        let calloc: unsafe extern "C" fn(usize, usize) -> *mut c_void = crt_export(HEAP, "calloc");
+        let realloc: unsafe extern "C" fn(*mut c_void, usize) -> *mut c_void =
+            crt_export(HEAP, "realloc");
+        let free: unsafe extern "C" fn(*mut c_void) = crt_export(HEAP, "free");
+        let aligned_malloc: unsafe extern "C" fn(usize, usize) -> *mut c_void =
+            crt_export(HEAP, "_aligned_malloc");
+        let aligned_free: unsafe extern "C" fn(*mut c_void) = crt_export(HEAP, "_aligned_free");
+
+        // SAFETY: `malloc` is ucrtbase's allocator, which returns a writable block of at least 64 bytes or null; the
+        // block is checked before any access and freed by the matching export below.
+        let block = unsafe { malloc(64) };
+        assert!(!block.is_null(), "malloc answers");
+        // SAFETY: the block is non-null and holds at least the 64 bytes just requested.
+        unsafe { std::ptr::write_bytes(block.cast::<u8>(), 0xA5, 64) };
+
+        // SAFETY: `realloc` receives the live `malloc` block; it either moves it and preserves 64 bytes or fails and
+        // leaves the original allocated, which the null check and later `free` handle.
+        let grown = unsafe { realloc(block, 4096) };
+        assert!(!grown.is_null(), "realloc grows");
+        // SAFETY: `grown` points at 4096 writable bytes and the first 64 came from the original block.
+        unsafe {
+            for offset in 0..64 {
+                assert_eq!(*grown.cast::<u8>().add(offset), 0xA5);
+            }
+        }
+
+        // `usize::MAX` cannot be an allocation size on this platform, so the call fails without releasing `grown`.
+        // SAFETY: `realloc` receives the live `grown` block and leaves it untouched on failure.
+        let failed = unsafe { realloc(grown, usize::MAX) };
+        assert!(failed.is_null(), "an impossible growth fails");
+        // SAFETY: on failure `realloc` left `grown` allocated; this overwrites its first bytes and reads one back.
+        unsafe {
+            std::ptr::write_bytes(grown.cast::<u8>(), 0x5A, 64);
+            assert_eq!(
+                *grown.cast::<u8>(),
+                0x5A,
+                "the original block survives a failed realloc"
+            );
+        }
+        // SAFETY: `grown` is a live block from `malloc`/`realloc` and is not used after this call.
+        unsafe { free(grown) };
+
+        // SAFETY: `calloc` returns a writable zeroed block of 16 * 8 bytes or null, checked before any access.
+        let zeroed = unsafe { calloc(16, 8) };
+        assert!(!zeroed.is_null(), "calloc answers");
+        // SAFETY: `zeroed` is non-null and holds 128 bytes, all zero per `calloc`'s contract.
+        unsafe {
+            for offset in 0..128 {
+                assert_eq!(*zeroed.cast::<u8>().add(offset), 0, "calloc zeroes");
+            }
+        }
+        // SAFETY: `zeroed` is a live block from `calloc` and is not used after this call.
+        unsafe { free(zeroed) };
+
+        // SAFETY: `_aligned_malloc` returns a writable 128-byte block aligned to 64 bytes or null, checked below.
+        let aligned = unsafe { aligned_malloc(128, 64) };
+        assert!(!aligned.is_null(), "_aligned_malloc answers");
+        assert_eq!(
+            aligned as usize % 64,
+            0,
+            "_aligned_malloc honours the requested alignment"
+        );
+        // SAFETY: `aligned` is a live block of 128 bytes from `_aligned_malloc`.
+        unsafe { std::ptr::write_bytes(aligned.cast::<u8>(), 0xC3, 128) };
+        // SAFETY: `aligned` came from `_aligned_malloc` and is not used after this call.
+        unsafe { aligned_free(aligned) };
+    }
+
+    #[test]
+    fn crt_state_getters_answer() {
+        const HEAP: &str = "api-ms-win-crt-heap-l1-1-0.dll";
+        const STDIO: &str = "api-ms-win-crt-stdio-l1-1-0.dll";
+        const LOCALE: &str = "api-ms-win-crt-locale-l1-1-0.dll";
+
+        let commode: unsafe extern "C" fn() -> *mut i32 = crt_export(STDIO, "__p__commode");
+        // SAFETY: `__p__commode` is documented as `int* (void)` and returns the address of the CRT's commode mode.
+        let commode = unsafe { commode() };
+        assert!(!commode.is_null(), "__p__commode answers with an address");
+
+        let config_thread_locale: unsafe extern "C" fn(i32) -> i32 =
+            crt_export(LOCALE, "_configthreadlocale");
+        // SAFETY: `_configthreadlocale(0)` only queries the calling thread's per-thread locale flag; zero is the
+        // documented query value, so it mutates nothing.
+        let per_thread = unsafe { config_thread_locale(0) };
+        assert!(
+            per_thread == 1 || per_thread == 2,
+            "_configthreadlocale(0) reports the current per-thread setting, got {per_thread}"
+        );
+
+        let query_new_mode: unsafe extern "C" fn() -> i32 = crt_export(HEAP, "_query_new_mode");
+        // SAFETY: `_query_new_mode` takes no arguments and only reads the current new-handler mode.
+        let new_mode = unsafe { query_new_mode() };
+        assert!(
+            new_mode == 0 || new_mode == 1,
+            "_query_new_mode reports a documented mode, got {new_mode}"
+        );
+
+        // These setters mutate this process's shared CRT state, so bind them and check the address through the helper
+        // without calling them; `_callnewh` would run an installed handler.
+        let _: unsafe extern "C" fn(usize) -> i32 = crt_export(HEAP, "_callnewh");
+        let _: unsafe extern "C" fn(i32) -> i32 = crt_export(HEAP, "_set_new_mode");
+        let _: unsafe extern "C" fn(i32) -> i32 = crt_export(STDIO, "_set_fmode");
+    }
+
+    #[test]
+    fn crt_errno_delay_import_binds_through_the_production_binder() {
+        const API_SET: &str = "api-ms-win-crt-runtime-l1-1-0.dll";
+        const SYMBOL: &str = "_errno";
+
+        let sink = sink();
+        let mut bytes = delay_import_image(0x2050);
+        // Move the descriptor's DLL name to the API-set contract and plant the symbol in the delay name table.
+        put(&mut bytes, IDATA + 4, &0x20B0u32.to_le_bytes());
+        put(&mut bytes, IDATA + 0xB0, API_SET.as_bytes());
+        bytes[IDATA + 0xB0 + API_SET.len()] = 0;
+        put(&mut bytes, IDATA + 0x82, SYMBOL.as_bytes());
+        bytes[IDATA + 0x82 + SYMBOL.len()] = 0;
+        let pe = PeImage::parse(&bytes).expect("the fixture parses");
+        let image = map(&pe, true).expect("the fixture maps elsewhere");
+
+        let bound = bind_imports_with_telemetry(&pe, &image, sink, Telemetry::detached())
+            .expect("the production binder resolves the delay import");
+
+        assert_eq!(
+            sink.events(),
+            [Event::Bound {
+                dll: API_SET.to_owned(),
+                import: SYMBOL.to_owned(),
+                rule: "system_dll",
+            }]
+        );
+        assert_eq!(bound.thunks().thunk_count(), 0);
+        // SAFETY: the fixture's delay address table is a backed eight-byte field in the live image.
+        let address = unsafe { read_slot(&image, 0x2050) };
+        let expected = system_export("ucrtbase.dll", SYMBOL)
+            .expect("ucrtbase loads")
+            .expect("the documented export exists");
+        assert_eq!(address, expected);
+        // SAFETY: binding installed the verified, live ucrtbase export, whose documented ABI is `int* (void)`.
+        let errno: unsafe extern "C" fn() -> *mut i32 = unsafe { std::mem::transmute(address) };
+        // SAFETY: as above; the call is on this test's thread.
+        assert!(
+            !unsafe { errno() }.is_null(),
+            "the delay slot answers with a slot"
+        );
+    }
+
+    #[test]
+    fn crt_overlay_boot_binds_the_runtime_rows_identically() {
+        const DLL: &str = "api-ms-win-crt-runtime-l1-1-0.dll";
+        const SYMBOL: &str = "_initterm_e";
+
+        let bytes = api_set_import_image(DLL, SYMBOL);
+
+        let default_sink = sink();
+        let default_pe = PeImage::parse(&bytes).expect("the fixture parses");
+        let default_image = map(&default_pe, true).expect("the fixture maps elsewhere");
+        let default = bind_imports_with_telemetry(
+            &default_pe,
+            &default_image,
+            default_sink,
+            Telemetry::detached(),
+        )
+        .expect("the default binder resolves the row");
+
+        let overlay_sink = sink();
+        let overlay_pe = PeImage::parse(&bytes).expect("the fixture parses");
+        let overlay_image = map(&overlay_pe, true).expect("the fixture maps elsewhere");
+        let overlay = bind_imports_with_overlay(
+            &overlay_pe,
+            &overlay_image,
+            overlay_sink,
+            Telemetry::detached(),
+        )
+        .expect("the overlay binder resolves the row");
+
+        // SAFETY: both fixtures have a checked slot at 0x2050 that binding has just written.
+        let (default_slot, overlay_slot) = unsafe {
+            (
+                read_slot(&default_image, 0x2050),
+                read_slot(&overlay_image, 0x2050),
+            )
+        };
+        assert_eq!(
+            default_slot, overlay_slot,
+            "the file-hook bridge leaves the runtime row alone"
+        );
+        assert_eq!(default.manifest().entries()[0].rule, BindRule::SystemDll);
+        assert_eq!(overlay.manifest().entries()[0].rule, BindRule::SystemDll);
+        assert_eq!(default_sink.events(), overlay_sink.events());
+        assert_eq!(default.thunks().thunk_count(), 0);
+        assert_eq!(overlay.thunks().thunk_count(), 0);
+        let expected = system_export("ucrtbase.dll", SYMBOL)
+            .expect("ucrtbase loads")
+            .expect("the documented export exists");
+        assert_eq!(
+            default_slot, expected,
+            "the slot holds ucrtbase's own export, not a thunk"
+        );
+    }
+
+    #[test]
+    fn crt_exit_family_still_traps_through_the_production_binder() {
+        for symbol in [
+            "exit",
+            "_exit",
+            "abort",
+            "terminate",
+            "_seh_filter_exe",
+            "_invalid_parameter_noinfo",
+        ] {
+            let sink = sink();
+            let bytes = api_set_import_image("api-ms-win-crt-runtime-l1-1-0.dll", symbol);
+            let pe = PeImage::parse(&bytes).expect("the fixture parses");
+            let image = map(&pe, true).expect("the fixture maps elsewhere");
+
+            let bound = bind_imports_with_telemetry(&pe, &image, sink, Telemetry::detached())
+                .expect("an unlisted terminating function binds to a trap");
+
+            assert_eq!(
+                bound.manifest().entries()[0].rule,
+                BindRule::Trap,
+                "{symbol}"
+            );
+            assert_eq!(bound.thunks().thunk_count(), 1, "{symbol}");
+            // The slot is a trap thunk and is never called: calling it would end the test process.
+        }
+    }
+
+    /// A `_PVFV`/`_tls_callback_type` the startup registration stubs accept and must never call: while the terminating
+    /// paths trap, no registered handler can run.
+    static REGISTRATION_CALLBACK_RUNS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn registration_callback() {
+        REGISTRATION_CALLBACK_RUNS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn crt_startup_stubs_bind_counted_thunks() {
+        const RUNTIME: &str = "api-ms-win-crt-runtime-l1-1-0.dll";
+        const ERRORHANDLING: &str = "api-ms-win-core-errorhandling-l1-1-0.dll";
+        REGISTRATION_CALLBACK_RUNS.store(0, Ordering::SeqCst);
+
+        for (dll, symbol) in [
+            (RUNTIME, "_set_app_type"),
+            (RUNTIME, "_crt_atexit"),
+            (RUNTIME, "_crt_at_quick_exit"),
+            (RUNTIME, "_register_thread_local_exe_atexit_callback"),
+            (ERRORHANDLING, "SetUnhandledExceptionFilter"),
+        ] {
+            let sink = sink();
+            let counters = bank();
+            let bytes = api_set_import_image(dll, symbol);
+            let pe = PeImage::parse(&bytes).expect("the fixture parses");
+            let image = map(&pe, true).expect("the fixture maps elsewhere");
+            let bound = bind_imports_with_telemetry(&pe, &image, sink, Telemetry::attach(counters))
+                .expect("the production binder resolves the import");
+
+            let entries = bound.manifest().entries();
+            assert_eq!(entries.len(), 1, "{dll}!{symbol}");
+            assert_eq!(
+                entries[0].rule,
+                BindRule::Stub,
+                "{dll}!{symbol} must bind a counted stub, never a trap or a passthrough"
+            );
+            assert_eq!(
+                bound.thunks().thunk_count(),
+                1,
+                "{dll}!{symbol} is served by exactly one thunk"
+            );
+
+            // SAFETY: `0x2050` is the fixture's checked address-table slot, and binding has just written the stub
+            // thunk there. Each transmute below gives that thunk the documented x64 signature from the task's roster;
+            // the thunk ignores every argument.
+            let address = unsafe { read_slot(&image, 0x2050) };
+            match symbol {
+                "_set_app_type" => {
+                    // void (_crt_app_type): the GUI app type is the one that would make shared-CRT reports modal.
+                    let stub: extern "system" fn(i32) = unsafe { std::mem::transmute(address) };
+                    stub(1);
+                }
+                "_crt_atexit" => {
+                    // int (_PVFV)
+                    let stub: extern "system" fn(Option<unsafe extern "C" fn()>) -> i32 =
+                        unsafe { std::mem::transmute(address) };
+                    assert_eq!(stub(Some(registration_callback)), 0, "{dll}!{symbol}");
+                }
+                "_crt_at_quick_exit" => {
+                    // int (_PVFV)
+                    let stub: extern "system" fn(Option<unsafe extern "C" fn()>) -> i32 =
+                        unsafe { std::mem::transmute(address) };
+                    assert_eq!(stub(Some(registration_callback)), 0, "{dll}!{symbol}");
+                }
+                "_register_thread_local_exe_atexit_callback" => {
+                    // void (_tls_callback_type)
+                    let stub: extern "system" fn(Option<unsafe extern "C" fn()>) =
+                        unsafe { std::mem::transmute(address) };
+                    stub(Some(registration_callback));
+                }
+                "SetUnhandledExceptionFilter" => {
+                    use windows::Win32::System::Diagnostics::Debug::LPTOP_LEVEL_EXCEPTION_FILTER;
+
+                    // LPTOP_LEVEL_EXCEPTION_FILTER (LPTOP_LEVEL_EXCEPTION_FILTER): the process filter stays
+                    // host-owned, so a title install returns "no previous filter".
+                    let stub: extern "system" fn(
+                        LPTOP_LEVEL_EXCEPTION_FILTER,
+                    )
+                        -> LPTOP_LEVEL_EXCEPTION_FILTER = unsafe { std::mem::transmute(address) };
+                    assert!(stub(None).is_none(), "{dll}!{symbol}");
+                }
+                other => panic!("{dll}!{other} has no typed call"),
+            }
+            assert_eq!(
+                counters.count(ImportId::new(0)),
+                Some(1),
+                "{dll}!{symbol} counted its manifest row exactly once"
+            );
+            assert_eq!(
+                REGISTRATION_CALLBACK_RUNS.load(Ordering::SeqCst),
+                0,
+                "{dll}!{symbol} must not run a registered callback"
+            );
+        }
+    }
+
+    static RELEASES: AtomicUsize = AtomicUsize::new(0);
+
+    fn count_release(_module: HMODULE) {
+        RELEASES.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn crt_bound_module_references_live_until_the_bound_imports_drop() {
+        RELEASES.store(0, Ordering::SeqCst);
+
+        let sink = sink();
+        let bytes = api_set_import_image("api-ms-win-crt-runtime-l1-1-0.dll", "_initterm_e");
+        let pe = PeImage::parse(&bytes).expect("the fixture parses");
+        let image = map(&pe, true).expect("the fixture maps elsewhere");
+        let rule = |_: &str, _: ImportKey<'_>| {
+            Some(RuleSource {
+                kind: RuleKind::SystemDll,
+                rule: Rule::RequiredSystemDll {
+                    dll: "emax-probe.dll",
+                    symbol: "_initterm_e",
+                },
+            })
+        };
+        let probe = |_: &str, _: &str| {
+            Ok(Some((
+                ModuleRef::injected(HMODULE(std::ptr::null_mut()), count_release),
+                0x2_0000,
+            )))
+        };
+
+        let bound = bind_imports_with_probe(&pe, &image, sink, rule, probe, Telemetry::detached())
+            .expect("the injected probe binds");
+        assert_eq!(bound.manifest().entries()[0].rule, BindRule::SystemDll);
+        assert_eq!(
+            RELEASES.load(Ordering::SeqCst),
+            0,
+            "the binder owns the reference while the installed address can be called"
+        );
+
+        drop(bound);
+        assert_eq!(
+            RELEASES.load(Ordering::SeqCst),
+            1,
+            "dropping the bound imports releases the module the installed address lived in"
+        );
+    }
+
+    #[test]
+    fn crt_census_releases_the_module_it_probed() {
+        RELEASES.store(0, Ordering::SeqCst);
+
+        let token = classify_with(
+            Some(Rule::RequiredSystemDll {
+                dll: "emax-probe.dll",
+                symbol: "Probe",
+            }),
+            |_, _| {
+                Ok(Some((
+                    ModuleRef::injected(HMODULE(std::ptr::null_mut()), count_release),
+                    0x2A,
+                )))
+            },
+        )
+        .expect("the census classifies a required export");
+
+        assert_eq!(token, BindRule::SystemDll);
+        assert_eq!(
+            RELEASES.load(Ordering::SeqCst),
+            1,
+            "the census releases the load before it returns"
+        );
     }
 
     #[test]
@@ -1196,6 +2185,121 @@ mod tests {
         }
     }
 
+    /// The memory mutation entry points the invariant covers: the three the contract roster supports plus the
+    /// Ex/mapping spellings a title could import instead, none of which may reach a System32 passthrough.
+    const MEMORY_MUTATIONS: [&str; 10] = [
+        "VirtualAlloc",
+        "VirtualAllocEx",
+        "VirtualFree",
+        "VirtualFreeEx",
+        "VirtualProtect",
+        "VirtualProtectEx",
+        "MapViewOfFile",
+        "MapViewOfFileEx",
+        "UnmapViewOfFile",
+        "CreateFileMappingW",
+    ];
+
+    /// Binds one import through one production binder variant and returns its manifest rule and address-table slot,
+    /// without calling the slot: a trap thunk would end the test process.
+    fn contract_binding(overlay: bool, dll: &str, symbol: &str) -> (BindRule, u64) {
+        let sink = sink();
+        let bytes = api_set_import_image(dll, symbol);
+        let pe = PeImage::parse(&bytes).expect("the fixture parses");
+        let image = map(&pe, true).expect("the fixture maps elsewhere");
+        let bound = if overlay {
+            bind_imports_with_overlay(&pe, &image, sink, Telemetry::detached())
+        } else {
+            bind_imports_with_telemetry(&pe, &image, sink, Telemetry::detached())
+        }
+        .expect("the production binder resolves the import");
+        let entries = bound.manifest().entries();
+        assert_eq!(entries.len(), 1, "{dll}!{symbol}");
+        // SAFETY: `0x2050` is the fixture's checked address-table slot, and binding has just written it.
+        let slot = unsafe { read_slot(&image, 0x2050) };
+        (entries[0].rule, slot)
+    }
+
+    #[test]
+    fn core_contract_memory_contract_binders_never_pass_through_a_mutation() {
+        const CONTRACT: &str = "api-ms-win-core-memory-l1-1-0.dll";
+
+        // Both production binder variants, over every mutation name: the rule is never a System32 passthrough, so a
+        // title cannot mutate memory behind the registry's back. The slot is read, never called.
+        for symbol in MEMORY_MUTATIONS {
+            for (label, overlay) in [("default", false), ("overlay", true)] {
+                let (rule, _) = contract_binding(overlay, CONTRACT, symbol);
+                assert!(
+                    !matches!(rule, BindRule::SystemDll | BindRule::PassthroughUnavailable),
+                    "{label} binder reached a System32 passthrough for {CONTRACT}!{symbol}: {rule:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn core_contract_memory_import_binds_the_registry_forward() {
+        const CONTRACT: &str = "api-ms-win-core-memory-l1-1-0.dll";
+        let sink = sink();
+        // The production IAT target: each contract slot must hold the kernelx forward the rule names, not the
+        // host's own mutation export.
+        let forwards = [
+            (
+                "VirtualAlloc",
+                emax_hle::kernelx::VirtualAlloc as *const () as usize as u64,
+            ),
+            (
+                "VirtualFree",
+                emax_hle::kernelx::VirtualFree as *const () as usize as u64,
+            ),
+            (
+                "VirtualProtect",
+                emax_hle::kernelx::VirtualProtect as *const () as usize as u64,
+            ),
+        ];
+
+        for (name, expected) in forwards {
+            let bytes = api_set_import_image(CONTRACT, name);
+            let pe = PeImage::parse(&bytes).expect("the fixture parses");
+            let image = map(&pe, true).expect("the fixture maps elsewhere");
+            let bound = bind_imports_with_telemetry(&pe, &image, sink, Telemetry::detached())
+                .expect("the production binder resolves the contract import");
+
+            let entries = bound.manifest().entries();
+            assert_eq!(entries.len(), 1, "{CONTRACT}!{name}");
+            assert_eq!(
+                entries[0].rule,
+                BindRule::Hle,
+                "{CONTRACT}!{name} must bind the registry forward, not a passthrough or a trap"
+            );
+            assert_eq!(bound.thunks().thunk_count(), 0, "{CONTRACT}!{name}");
+            // SAFETY: `0x2050` is the fixture's checked address-table slot, and binding has just written it.
+            let slot = unsafe { read_slot(&image, 0x2050) };
+            assert_eq!(
+                slot, expected,
+                "{CONTRACT}!{name} must bind the production forward itself"
+            );
+            let passthrough = system_export("kernel32.dll", name)
+                .expect("Kernel32 loads")
+                .expect("the documented export exists");
+            assert_ne!(
+                slot, passthrough,
+                "{CONTRACT}!{name} must not bind the host's own mutation export"
+            );
+        }
+
+        let bound = sink.events();
+        for (name, _) in forwards {
+            assert!(
+                bound.iter().any(|event| matches!(
+                    event,
+                    Event::Bound { import, rule: "hle", .. } if import == name
+                )),
+                "{CONTRACT}!{name} must be reported as an HLE binding: {bound:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_failed_bind_leaves_every_slot_unchanged() {
         let sink = sink();
@@ -1260,16 +2364,20 @@ mod tests {
         );
 
         // The planning entry point refuses at the same boundary, before it builds a row or allocates a thunk input.
-        let error = plan_with_budget(&pe, &image, sample_rules, charge - 1)
+        let error = plan_with_probe(&pe, &image, sample_rules, load_system_export, charge - 1)
             .expect_err("a plan over its budget never reaches its rows");
         assert!(
             matches!(error, BindError::ManifestOverBudget { .. }),
             "{error:?}"
         );
-        let (manifest, planned) = plan_with_budget(&pe, &image, sample_rules, charge)
+        let plan = plan_with_probe(&pe, &image, sample_rules, load_system_export, charge)
             .expect("the plan fits its own charge");
-        assert_eq!(manifest.import_count() as usize, rows);
-        assert_eq!(planned.len(), rows);
+        assert_eq!(plan.manifest.import_count() as usize, rows);
+        assert_eq!(plan.planned.len(), rows);
+        assert!(
+            plan.modules.is_empty(),
+            "two HLE/stub rows install no system export"
+        );
     }
 
     #[test]
@@ -1975,6 +3083,42 @@ mod tests {
             unsafe { read_slot(&image, 0x2050) },
             hook_address("CreateFileW")
         );
+    }
+
+    #[test]
+    fn core_contract_file_import_binds_hooks_only_in_an_overlay_boot() {
+        const FILE: &str = "api-ms-win-core-file-l1-1-0.dll";
+        const HANDLE: &str = "api-ms-win-core-handle-l1-1-0.dll";
+
+        // Every slot is read, never called: the default binding is a trap thunk and calling it would end the process.
+        let (default_rule, default_slot) = contract_binding(false, FILE, "CreateFileW");
+        assert_eq!(
+            default_rule,
+            BindRule::Trap,
+            "a boot without the overlay keeps the contract's trap"
+        );
+        assert_ne!(default_slot, hook_address("CreateFileW"));
+
+        let (overlay_rule, overlay_slot) = contract_binding(true, FILE, "CreateFileW");
+        assert_eq!(
+            overlay_rule,
+            BindRule::Hle,
+            "an overlay boot routes the contract name to the file hook"
+        );
+        assert_eq!(
+            overlay_slot,
+            hook_address("CreateFileW"),
+            "the overlay IAT slot holds the file hook itself"
+        );
+
+        for overlay in [false, true] {
+            let (rule, _) = contract_binding(overlay, HANDLE, "CloseHandle");
+            assert_eq!(
+                rule,
+                BindRule::Trap,
+                "CloseHandle stays trapped under the handle contract (overlay: {overlay})"
+            );
+        }
     }
 
     // --- hand-built PE32+ fixtures -------------------------------------------------------------------------------

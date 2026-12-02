@@ -27,8 +27,15 @@ pub enum ImportKey<'a> {
 pub enum Rule {
     /// The address of an `extern "system"` function in this process (a forward in [`crate::kernelx`] for A1).
     Hle(*const ()),
-    /// Load `dll` from System32 and take `symbol` from it.
+    /// Load `dll` from System32 and take `symbol` from it, stubbing an unavailable export with `E_FAIL`.
     SystemDll {
+        dll: &'static str,
+        symbol: &'static str,
+    },
+    /// Load `dll` from System32 and take `symbol` from it, requiring the export: a missing DLL or symbol traps instead
+    /// of installing the optional `E_FAIL` stub, because the caller's ABI cannot read that value as a failure (the
+    /// startup runtime's functions return `void` or a pointer the caller would use).
+    RequiredSystemDll {
         dll: &'static str,
         symbol: &'static str,
     },
@@ -60,7 +67,9 @@ impl RuleSource {
     fn of(rule: Rule) -> Self {
         let kind = match rule {
             Rule::Hle(_) => RuleKind::Hle,
-            Rule::SystemDll { .. } => RuleKind::SystemDll,
+            // A required passthrough is the same resolver step as an optional one: only what a missing export does
+            // differs, which is the rule's business, not the kind's.
+            Rule::SystemDll { .. } | Rule::RequiredSystemDll { .. } => RuleKind::SystemDll,
             Rule::Stub { .. } => RuleKind::Stub,
         };
         Self { kind, rule }
@@ -281,6 +290,246 @@ static TABLE: RuleTable = RuleTable(&[
         key: Key::Name("DelayProbe"),
         rule: Rule::Stub { ret: 0x7B },
     },
+    // The MSVC startup runtime (`2026-12-02-phase1-boot-startup-imports-design.md`): `mainCRTStartup` →
+    // `pre_c_initialization` → `_initterm_e`/`_initterm` passes through to the process's own UCRT. Every row is
+    // required because these functions return `void` or a pointer the caller dereferences, so the optional `E_FAIL`
+    // stub would read as success. Terminating paths, the shared environment and argv setup, and the rest of the CRT
+    // stay out of the table (their tests are the negative controls).
+    ImportRule {
+        dll: "api-ms-win-crt-runtime-l1-1-0",
+        key: Key::Name("_initterm_e"),
+        rule: Rule::RequiredSystemDll {
+            dll: "ucrtbase.dll",
+            symbol: "_initterm_e",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-runtime-l1-1-0",
+        key: Key::Name("_initterm"),
+        rule: Rule::RequiredSystemDll {
+            dll: "ucrtbase.dll",
+            symbol: "_initterm",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-runtime-l1-1-0",
+        key: Key::Name("_get_narrow_winmain_command_line"),
+        rule: Rule::RequiredSystemDll {
+            dll: "ucrtbase.dll",
+            symbol: "_get_narrow_winmain_command_line",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-runtime-l1-1-0",
+        key: Key::Name("_get_wide_winmain_command_line"),
+        rule: Rule::RequiredSystemDll {
+            dll: "ucrtbase.dll",
+            symbol: "_get_wide_winmain_command_line",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-runtime-l1-1-0",
+        key: Key::Name("_errno"),
+        rule: Rule::RequiredSystemDll {
+            dll: "ucrtbase.dll",
+            symbol: "_errno",
+        },
+    },
+    // Counted stubs for host-shared startup state (`2026-12-02-phase1-boot-startup-imports-design.md`): the app type
+    // would make shared-CRT reports modal, the two atexit registrations would enter the host's exit table (which
+    // nothing runs while `exit`/`quick_exit` trap), a second thread-local callback registration calls `terminate`, and
+    // the process exception filter stays host-owned. Each returns zero.
+    ImportRule {
+        dll: "api-ms-win-crt-runtime-l1-1-0",
+        key: Key::Name("_set_app_type"),
+        rule: Rule::Stub { ret: 0 },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-runtime-l1-1-0",
+        key: Key::Name("_crt_atexit"),
+        rule: Rule::Stub { ret: 0 },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-runtime-l1-1-0",
+        key: Key::Name("_crt_at_quick_exit"),
+        rule: Rule::Stub { ret: 0 },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-runtime-l1-1-0",
+        key: Key::Name("_register_thread_local_exe_atexit_callback"),
+        rule: Rule::Stub { ret: 0 },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-errorhandling-l1-1-0",
+        key: Key::Name("SetUnhandledExceptionFilter"),
+        rule: Rule::Stub { ret: 0 },
+    },
+    // CRT heap and startup state setters (`2026-12-02-phase1-boot-startup-imports-design.md`): the process heap lives
+    // outside the title-memory registry by design, the host installs no new handler, and the stdio/locale rows only
+    // validate or read startup state. Each export is required because its result is a pointer or status the caller
+    // uses.
+    ImportRule {
+        dll: "api-ms-win-crt-heap-l1-1-0",
+        key: Key::Name("malloc"),
+        rule: Rule::RequiredSystemDll {
+            dll: "ucrtbase.dll",
+            symbol: "malloc",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-heap-l1-1-0",
+        key: Key::Name("calloc"),
+        rule: Rule::RequiredSystemDll {
+            dll: "ucrtbase.dll",
+            symbol: "calloc",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-heap-l1-1-0",
+        key: Key::Name("realloc"),
+        rule: Rule::RequiredSystemDll {
+            dll: "ucrtbase.dll",
+            symbol: "realloc",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-heap-l1-1-0",
+        key: Key::Name("free"),
+        rule: Rule::RequiredSystemDll {
+            dll: "ucrtbase.dll",
+            symbol: "free",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-heap-l1-1-0",
+        key: Key::Name("_aligned_malloc"),
+        rule: Rule::RequiredSystemDll {
+            dll: "ucrtbase.dll",
+            symbol: "_aligned_malloc",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-heap-l1-1-0",
+        key: Key::Name("_aligned_free"),
+        rule: Rule::RequiredSystemDll {
+            dll: "ucrtbase.dll",
+            symbol: "_aligned_free",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-heap-l1-1-0",
+        key: Key::Name("_callnewh"),
+        rule: Rule::RequiredSystemDll {
+            dll: "ucrtbase.dll",
+            symbol: "_callnewh",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-heap-l1-1-0",
+        key: Key::Name("_set_new_mode"),
+        rule: Rule::RequiredSystemDll {
+            dll: "ucrtbase.dll",
+            symbol: "_set_new_mode",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-heap-l1-1-0",
+        key: Key::Name("_query_new_mode"),
+        rule: Rule::RequiredSystemDll {
+            dll: "ucrtbase.dll",
+            symbol: "_query_new_mode",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-stdio-l1-1-0",
+        key: Key::Name("_set_fmode"),
+        rule: Rule::RequiredSystemDll {
+            dll: "ucrtbase.dll",
+            symbol: "_set_fmode",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-stdio-l1-1-0",
+        key: Key::Name("__p__commode"),
+        rule: Rule::RequiredSystemDll {
+            dll: "ucrtbase.dll",
+            symbol: "__p__commode",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-locale-l1-1-0",
+        key: Key::Name("_configthreadlocale"),
+        rule: Rule::RequiredSystemDll {
+            dll: "ucrtbase.dll",
+            symbol: "_configthreadlocale",
+        },
+    },
+    // Core startup queries (`2026-12-02-phase1-boot-startup-imports-design.md`): the process startup record, the calling
+    // thread's error slot (which the file hooks set through the same pair), and the memory query an allocator uses to
+    // describe a block. Each is required because the caller reads the structure or value it produces, so an absent
+    // export traps instead of installing the `E_FAIL` stub, and each target is the same-named Kernel32.dll export.
+    ImportRule {
+        dll: "api-ms-win-core-processthreads-l1-1-0",
+        key: Key::Name("GetStartupInfoW"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "GetStartupInfoW",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-errorhandling-l1-1-0",
+        key: Key::Name("GetLastError"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "GetLastError",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-errorhandling-l1-1-0",
+        key: Key::Name("SetLastError"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "SetLastError",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-memory-l1-1-0",
+        key: Key::Name("VirtualQuery"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "VirtualQuery",
+        },
+    },
+    // Core memory and thread contracts (`2026-12-02-phase1-boot-startup-imports-design.md`): the three memory
+    // mutations, thread creation and the wait bind the same kernelx forwards as their kernelx imports, so no title
+    // mutation or thread bypasses the title-memory registry or the loader's thread accounting. The contracts are
+    // exact: direct kernel32/kernelbase spellings and the memory-l1-1-1/-l1-1-2 variants keep the unknown-import
+    // trap.
+    ImportRule {
+        dll: "api-ms-win-core-memory-l1-1-0",
+        key: Key::Name("VirtualAlloc"),
+        rule: Rule::Hle(kernelx::VirtualAlloc as *const ()),
+    },
+    ImportRule {
+        dll: "api-ms-win-core-memory-l1-1-0",
+        key: Key::Name("VirtualFree"),
+        rule: Rule::Hle(kernelx::VirtualFree as *const ()),
+    },
+    ImportRule {
+        dll: "api-ms-win-core-memory-l1-1-0",
+        key: Key::Name("VirtualProtect"),
+        rule: Rule::Hle(kernelx::VirtualProtect as *const ()),
+    },
+    ImportRule {
+        dll: "api-ms-win-core-processthreads-l1-1-0",
+        key: Key::Name("CreateThread"),
+        rule: Rule::Hle(kernelx::CreateThread as *const ()),
+    },
+    ImportRule {
+        dll: "api-ms-win-core-synch-l1-1-0",
+        key: Key::Name("WaitForSingleObject"),
+        rule: Rule::Hle(kernelx::WaitForSingleObject as *const ()),
+    },
 ]);
 
 /// Resolves an import: DLL names are compared case-insensitively and with or without the `.dll` suffix; names are
@@ -480,16 +729,158 @@ mod tests {
         }
     }
 
+    /// The reviewed core startup query roster (`2026-12-02-phase1-boot-startup-imports-design.md`): API-set contract,
+    /// exact symbol, and the same-named `kernel32.dll` export the caller requires.
+    const CORE_STARTUP_QUERIES: [(&str, &str); 4] = [
+        ("api-ms-win-core-processthreads-l1-1-0", "GetStartupInfoW"),
+        ("api-ms-win-core-errorhandling-l1-1-0", "GetLastError"),
+        ("api-ms-win-core-errorhandling-l1-1-0", "SetLastError"),
+        ("api-ms-win-core-memory-l1-1-0", "VirtualQuery"),
+    ];
+
+    #[test]
+    fn core_contract_startup_queries_are_exact_required_kernel32_rows() {
+        for (contract, symbol) in CORE_STARTUP_QUERIES {
+            // The row must spell the contract exactly, without the `.dll` suffix, so the table reads as the API-set
+            // contract the title imports rather than a wildcard or alias.
+            let row = TABLE
+                .0
+                .iter()
+                .find(|row| row.dll == contract && key_matches(&row.key, ImportKey::Name(symbol)))
+                .unwrap_or_else(|| {
+                    panic!("{contract}!{symbol} has a row with the exact contract spelling")
+                });
+            let expected = Rule::RequiredSystemDll {
+                dll: "kernel32.dll",
+                symbol,
+            };
+            assert_eq!(row.rule, expected, "{contract}!{symbol}");
+
+            for variant in [
+                contract.to_owned(),
+                format!("{contract}.dll"),
+                contract.to_ascii_uppercase(),
+                format!("{}.DLL", contract.to_ascii_uppercase()),
+            ] {
+                let source = lookup(&variant, ImportKey::Name(symbol))
+                    .unwrap_or_else(|| panic!("{variant}!{symbol} resolves"));
+                assert_eq!(source.kind, RuleKind::SystemDll, "{variant}!{symbol}");
+                assert_eq!(source.rule, expected, "{variant}!{symbol}");
+            }
+        }
+    }
+
+    /// The reviewed core memory and thread contracts (`2026-12-02-phase1-boot-startup-imports-design.md`): API-set
+    /// contract, exact symbol, and the same-named `kernelx` forward it must bind.
+    const CORE_MEMORY_AND_THREAD: [(&str, &str); 5] = [
+        ("api-ms-win-core-memory-l1-1-0", "VirtualAlloc"),
+        ("api-ms-win-core-memory-l1-1-0", "VirtualFree"),
+        ("api-ms-win-core-memory-l1-1-0", "VirtualProtect"),
+        ("api-ms-win-core-processthreads-l1-1-0", "CreateThread"),
+        ("api-ms-win-core-synch-l1-1-0", "WaitForSingleObject"),
+    ];
+
+    #[test]
+    fn core_contract_memory_and_thread_imports_bind_the_kernelx_forwards() {
+        for (contract, symbol) in CORE_MEMORY_AND_THREAD {
+            let expected = match symbol {
+                "VirtualAlloc" => kernelx::VirtualAlloc as *const (),
+                "VirtualFree" => kernelx::VirtualFree as *const (),
+                "VirtualProtect" => kernelx::VirtualProtect as *const (),
+                "CreateThread" => kernelx::CreateThread as *const (),
+                "WaitForSingleObject" => kernelx::WaitForSingleObject as *const (),
+                other => panic!("{other} has no kernelx forward"),
+            };
+            // The row must answer the exact contract spelling, and the suffix/case variants the loader accepts for
+            // every row, so the title's import table spelling cannot select a different rule.
+            for variant in [
+                contract.to_owned(),
+                format!("{contract}.dll"),
+                contract.to_ascii_uppercase(),
+                format!("{}.DLL", contract.to_ascii_uppercase()),
+            ] {
+                let source = lookup(&variant, ImportKey::Name(symbol))
+                    .unwrap_or_else(|| panic!("{variant}!{symbol} resolves"));
+                assert_eq!(source.kind, RuleKind::Hle, "{variant}!{symbol}");
+                assert_eq!(source.rule, Rule::Hle(expected), "{variant}!{symbol}");
+            }
+        }
+    }
+
+    /// The memory mutation entry points the invariant covers: the three the contract roster supports plus the
+    /// Ex/mapping spellings a title could import instead, none of which may reach a System32 passthrough.
+    const MEMORY_MUTATIONS: [&str; 10] = [
+        "VirtualAlloc",
+        "VirtualAllocEx",
+        "VirtualFree",
+        "VirtualFreeEx",
+        "VirtualProtect",
+        "VirtualProtectEx",
+        "MapViewOfFile",
+        "MapViewOfFileEx",
+        "UnmapViewOfFile",
+        "CreateFileMappingW",
+    ];
+
+    #[test]
+    fn core_contract_no_system_dll_row_reaches_a_memory_mutation() {
+        // Table-wide: under every contract in the table, no row naming a memory mutation may forward it through
+        // either System32 passthrough variant. Only the kernelx forwards may answer these names.
+        for row in TABLE.0 {
+            let Key::Name(symbol) = &row.key else {
+                continue;
+            };
+            if !MEMORY_MUTATIONS.contains(symbol) {
+                continue;
+            }
+            assert!(
+                !matches!(
+                    row.rule,
+                    Rule::SystemDll { .. } | Rule::RequiredSystemDll { .. }
+                ),
+                "{}!{symbol} must not pass a memory mutation through to System32: {:?}",
+                row.dll,
+                row.rule
+            );
+        }
+
+        // Direct kernel32/kernelbase aliases stay outside the roster: no row, so the unknown-import trap.
+        for dll in ["kernel32", "kernelbase"] {
+            for symbol in MEMORY_MUTATIONS {
+                assert_eq!(
+                    lookup(dll, ImportKey::Name(symbol)),
+                    None,
+                    "{dll}!{symbol} must keep the unknown-import trap"
+                );
+            }
+        }
+        // The forwarders do not re-export VirtualAlloc under the other memory contracts.
+        for dll in [
+            "api-ms-win-core-memory-l1-1-1",
+            "api-ms-win-core-memory-l1-1-2",
+        ] {
+            assert_eq!(
+                lookup(dll, ImportKey::Name("VirtualAlloc")),
+                None,
+                "{dll}!VirtualAlloc must keep the unknown-import trap"
+            );
+        }
+    }
+
     #[test]
     fn unlisted_startup_names_and_memory_mutations_have_no_rule() {
         for (dll, symbol) in [
-            // Unlisted names under a contract that is otherwise in the table.
+            // Unlisted names under a contract that is otherwise in the table. The last-error pair is the only
+            // errorhandling row the startup block binds; the exception, error-mode and thread-ending entry points keep
+            // the trap.
             ("api-ms-win-core-processthreads-l1-1-0", "OpenThread"),
+            ("api-ms-win-core-processthreads-l1-1-0", "ExitProcess"),
             ("api-ms-win-core-processthreads-l1-1-0", "TerminateProcess"),
+            ("api-ms-win-core-errorhandling-l1-1-0", "RaiseException"),
+            ("api-ms-win-core-errorhandling-l1-1-0", "SetErrorMode"),
             // The l1-1-1 contract exports this thread mutation, but no startup row binds it, so the new boundary
             // keeps its unknown-import trap.
             ("api-ms-win-core-processthreads-l1-1-1", "SetThreadContext"),
-            ("api-ms-win-core-memory-l1-1-0", "VirtualAlloc"),
             // The memory mutations exist only through the kernelx forwards, never as system-DLL aliases.
             ("kernel32", "VirtualAlloc"),
             ("kernelbase", "VirtualFree"),
@@ -543,6 +934,248 @@ mod tests {
                 symbol: "XAudio2Create",
             }
         );
+    }
+
+    /// The reviewed CRT startup roster: runtime, heap, stdio and locale contracts, exact symbols, and the same-named
+    /// `ucrtbase.dll` export.
+    const CRT_PASSTHROUGH: [(&str, &str); 17] = [
+        ("api-ms-win-crt-runtime-l1-1-0", "_initterm_e"),
+        ("api-ms-win-crt-runtime-l1-1-0", "_initterm"),
+        (
+            "api-ms-win-crt-runtime-l1-1-0",
+            "_get_narrow_winmain_command_line",
+        ),
+        (
+            "api-ms-win-crt-runtime-l1-1-0",
+            "_get_wide_winmain_command_line",
+        ),
+        ("api-ms-win-crt-runtime-l1-1-0", "_errno"),
+        // The process heap, outside the title-memory registry by design.
+        ("api-ms-win-crt-heap-l1-1-0", "malloc"),
+        ("api-ms-win-crt-heap-l1-1-0", "calloc"),
+        ("api-ms-win-crt-heap-l1-1-0", "realloc"),
+        ("api-ms-win-crt-heap-l1-1-0", "free"),
+        ("api-ms-win-crt-heap-l1-1-0", "_aligned_malloc"),
+        ("api-ms-win-crt-heap-l1-1-0", "_aligned_free"),
+        // New-handler state; the host installs none.
+        ("api-ms-win-crt-heap-l1-1-0", "_callnewh"),
+        ("api-ms-win-crt-heap-l1-1-0", "_set_new_mode"),
+        ("api-ms-win-crt-heap-l1-1-0", "_query_new_mode"),
+        // The default file mode and commode state; neither opens a file.
+        ("api-ms-win-crt-stdio-l1-1-0", "_set_fmode"),
+        ("api-ms-win-crt-stdio-l1-1-0", "__p__commode"),
+        // The calling thread's locale flag; startup queries it with 0.
+        ("api-ms-win-crt-locale-l1-1-0", "_configthreadlocale"),
+    ];
+
+    /// The reviewed CRT startup stubs: registrations into host-shared startup state that must never reach the process's
+    /// UCRT. Each returns zero.
+    const CRT_STUBS: [(&str, &str); 4] = [
+        ("api-ms-win-crt-runtime-l1-1-0", "_set_app_type"),
+        ("api-ms-win-crt-runtime-l1-1-0", "_crt_atexit"),
+        ("api-ms-win-crt-runtime-l1-1-0", "_crt_at_quick_exit"),
+        (
+            "api-ms-win-crt-runtime-l1-1-0",
+            "_register_thread_local_exe_atexit_callback",
+        ),
+    ];
+
+    #[test]
+    fn crt_passthrough_rows_resolve_to_the_same_ucrtbase_export() {
+        for (contract, symbol) in CRT_PASSTHROUGH {
+            let expected = Rule::RequiredSystemDll {
+                dll: "ucrtbase.dll",
+                symbol,
+            };
+            for variant in [
+                contract.to_owned(),
+                format!("{contract}.dll"),
+                contract.to_ascii_uppercase(),
+                format!("{}.DLL", contract.to_ascii_uppercase()),
+            ] {
+                let source = lookup(&variant, ImportKey::Name(symbol))
+                    .unwrap_or_else(|| panic!("{variant}!{symbol} resolves"));
+                assert_eq!(source.kind, RuleKind::SystemDll, "{variant}!{symbol}");
+                assert_eq!(source.rule, expected, "{variant}!{symbol}");
+            }
+        }
+    }
+
+    #[test]
+    fn crt_contract_rows_are_exactly_the_reviewed_roster() {
+        // Every contract that carries a reviewed row, in the order the rows appear in `TABLE`.
+        const CONTRACTS: [&str; 4] = [
+            "api-ms-win-crt-runtime-l1-1-0",
+            "api-ms-win-crt-heap-l1-1-0",
+            "api-ms-win-crt-stdio-l1-1-0",
+            "api-ms-win-crt-locale-l1-1-0",
+        ];
+
+        let mut expected: Vec<(&str, &str, RuleKind)> = Vec::new();
+        for contract in CONTRACTS {
+            for (row_contract, symbol) in CRT_PASSTHROUGH {
+                if row_contract == contract {
+                    expected.push((row_contract, symbol, RuleKind::SystemDll));
+                }
+            }
+            for (row_contract, symbol) in CRT_STUBS {
+                if row_contract == contract {
+                    expected.push((row_contract, symbol, RuleKind::Stub));
+                }
+            }
+        }
+
+        let rows: Vec<(&str, &str, RuleKind)> = TABLE
+            .0
+            .iter()
+            .filter_map(|row| match &row.key {
+                Key::Name(symbol) if CONTRACTS.contains(&row.dll) => {
+                    Some((row.dll, *symbol, RuleSource::of(row.rule).kind))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rows, expected,
+            "the CRT contracts hold exactly the reviewed startup rows, in order"
+        );
+
+        for (contract, symbol) in CRT_PASSTHROUGH {
+            let row = TABLE
+                .0
+                .iter()
+                .find(|row| row.dll == contract && key_matches(&row.key, ImportKey::Name(symbol)))
+                .unwrap_or_else(|| panic!("{contract}!{symbol} has a row"));
+            assert_eq!(
+                row.rule,
+                Rule::RequiredSystemDll {
+                    dll: "ucrtbase.dll",
+                    symbol,
+                },
+                "{contract}!{symbol} forwards to the same-named ucrtbase export"
+            );
+        }
+        for (contract, symbol) in CRT_STUBS {
+            let row = TABLE
+                .0
+                .iter()
+                .find(|row| row.dll == contract && key_matches(&row.key, ImportKey::Name(symbol)))
+                .unwrap_or_else(|| panic!("{contract}!{symbol} has a row"));
+            assert_eq!(
+                row.rule,
+                Rule::Stub { ret: 0 },
+                "{contract}!{symbol} is a counted stub returning zero"
+            );
+        }
+    }
+
+    #[test]
+    fn crt_startup_registrations_are_counted_stubs_returning_zero() {
+        const RUNTIME: &str = "api-ms-win-crt-runtime-l1-1-0";
+        const ERRORHANDLING: &str = "api-ms-win-core-errorhandling-l1-1-0";
+
+        for (contract, symbol) in [
+            (RUNTIME, "_set_app_type"),
+            (RUNTIME, "_crt_atexit"),
+            (RUNTIME, "_crt_at_quick_exit"),
+            (RUNTIME, "_register_thread_local_exe_atexit_callback"),
+            (ERRORHANDLING, "SetUnhandledExceptionFilter"),
+        ] {
+            // The row must spell the contract exactly, without the `.dll` suffix, so a wildcard or alias cannot answer
+            // a registration that would change the shared host state.
+            let row = TABLE
+                .0
+                .iter()
+                .find(|row| row.dll == contract && key_matches(&row.key, ImportKey::Name(symbol)))
+                .unwrap_or_else(|| panic!("{contract}!{symbol} has a row"));
+            assert_eq!(row.rule, Rule::Stub { ret: 0 }, "{contract}!{symbol}");
+
+            for variant in [
+                contract.to_owned(),
+                format!("{contract}.dll"),
+                contract.to_ascii_uppercase(),
+                format!("{}.DLL", contract.to_ascii_uppercase()),
+            ] {
+                let source = lookup(&variant, ImportKey::Name(symbol))
+                    .unwrap_or_else(|| panic!("{variant}!{symbol} resolves"));
+                assert_eq!(source.kind, RuleKind::Stub, "{variant}!{symbol}");
+                assert_eq!(source.rule, Rule::Stub { ret: 0 }, "{variant}!{symbol}");
+            }
+        }
+    }
+
+    #[test]
+    fn crt_terminating_and_bypassing_functions_have_no_rule() {
+        const RUNTIME: &str = "api-ms-win-crt-runtime-l1-1-0";
+        for symbol in [
+            // The process-ending paths: a trap already yields a terminal frame naming the import.
+            "exit",
+            "_exit",
+            "_Exit",
+            "quick_exit",
+            "_cexit",
+            "_c_exit",
+            "abort",
+            "terminate",
+            "_seh_filter_exe",
+            "_invalid_parameter_noinfo",
+            "_invalid_parameter_noinfo_noreturn",
+            "_set_abort_behavior",
+            "signal",
+            "raise",
+            "system",
+            "_wsystem",
+            "_beginthread",
+            "_beginthreadex",
+            "_register_onexit_function",
+            "_initialize_onexit_table",
+            "_execute_onexit_table",
+        ] {
+            assert_eq!(
+                lookup(RUNTIME, ImportKey::Name(symbol)),
+                None,
+                "{RUNTIME}!{symbol} must keep the unknown-import trap"
+            );
+        }
+        for (contract, symbol) in [
+            ("api-ms-win-crt-stdio-l1-1-0", "fopen"),
+            ("api-ms-win-crt-stdio-l1-1-0", "_wfopen"),
+            ("api-ms-win-crt-stdio-l1-1-0", "fwrite"),
+            ("api-ms-win-crt-stdio-l1-1-0", "fclose"),
+            ("api-ms-win-crt-stdio-l1-1-0", "__acrt_iob_func"),
+            ("api-ms-win-crt-stdio-l1-1-0", "__stdio_common_vfprintf"),
+            ("api-ms-win-crt-stdio-l1-1-0", "_wsopen_s"),
+            ("api-ms-win-crt-stdio-l1-1-0", "_open"),
+            ("api-ms-win-crt-stdio-l1-1-0", "_read"),
+            ("api-ms-win-crt-filesystem-l1-1-0", "remove"),
+            ("api-ms-win-crt-filesystem-l1-1-0", "_wremove"),
+            ("api-ms-win-crt-filesystem-l1-1-0", "_wmkdir"),
+            ("api-ms-win-crt-filesystem-l1-1-0", "_access"),
+            ("api-ms-win-crt-filesystem-l1-1-0", "_wfindfirst64i32"),
+            ("api-ms-win-crt-environment-l1-1-0", "getenv"),
+            ("api-ms-win-crt-environment-l1-1-0", "_wgetenv"),
+        ] {
+            assert_eq!(
+                lookup(contract, ImportKey::Name(symbol)),
+                None,
+                "{contract}!{symbol} must keep the unknown-import trap"
+            );
+        }
+        for (dll, key) in [
+            ("ucrtbase", ImportKey::Name("_initterm_e")),
+            ("api-ms-win-crt-heap-l1-1-0", ImportKey::Name("_initterm_e")),
+            (
+                "api-ms-win-crt-runtime-l1-1-1",
+                ImportKey::Name("_initterm_e"),
+            ),
+            (
+                "api-ms-win-crt-runtime-l1-1-0",
+                ImportKey::Name("_INITTERM_E"),
+            ),
+            ("api-ms-win-crt-runtime-l1-1-0", ImportKey::Ordinal(1)),
+        ] {
+            assert_eq!(lookup(dll, key), None, "{dll}!{key:?}");
+        }
     }
 
     #[test]

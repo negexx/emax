@@ -362,11 +362,28 @@ mod tests {
     }
 
     #[test]
-    fn unwind_registration_recovers_the_synthetic_caller_at_both_bases() {
+    fn unwind_registration_recovers_the_caller_with_equal_offsets_at_both_bases() {
         let spare = spare_range(0x3000);
         let preferred = spare as usize as u64;
         // Relocate a harmless `.rdata` slot (0x2020) so the image can be forced elsewhere without touching metadata.
-        let bytes = unwind_image(preferred, 0x4000_0040, Some(0x2020));
+        let mut bytes = unwind_image(preferred, 0x4000_0040, Some(0x2020));
+        // push rbx; nop (eight times); pop rbx; ret
+        put(
+            &mut bytes,
+            TEXT_RAW,
+            &[
+                0x53, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x5B, 0xC3,
+            ],
+        );
+        // Describe the push as a save to [rsp] followed by unwinding an 8-byte allocation.
+        // Both operations become active at prolog offset 1, immediately after the push.
+        put(
+            &mut bytes,
+            RDATA_RAW,
+            &[
+                0x01, 0x01, 0x03, 0x00, 0x01, 0x34, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00,
+            ],
+        );
         let pe = PeImage::parse(&bytes).expect("the fixture parses");
         assert!(
             pe.exception_table().expect("the metadata parses").is_some(),
@@ -401,18 +418,19 @@ mod tests {
             assert_eq!(unsafe { (*entry).BeginAddress }, 0x1000);
 
             let mut stack = [0u64; 8];
-            stack[4] = 0xDEAD_BEEF;
-            let frame_base = stack.as_ptr() as u64 + 4 * 8;
+            stack[4] = 0xCAFE_BABE;
+            stack[5] = 0xDEAD_BEEF;
+            let frame_base = stack.as_ptr() as u64 + 5 * 8;
             let mut context = CONTEXT {
                 ContextFlags: CONTEXT_CONTROL_AMD64,
                 Rip: control,
-                Rsp: frame_base - 32,
+                Rsp: frame_base - 8,
                 ..Default::default()
             };
             let mut handler_data: *mut c_void = std::ptr::null_mut();
             let mut establisher = 0u64;
             // SAFETY: `entry` was returned for `control`, the context's RIP/RSP describe a frame inside the
-            // synthetic function, and the stack word at `frame_base` holds the expected return PC.
+            // synthetic function, and the stack holds saved RBX and the return PC at the encoded offsets.
             let routine = unsafe {
                 RtlVirtualUnwind(
                     UNW_FLAG_NHANDLER,
@@ -428,6 +446,7 @@ mod tests {
             assert!(routine.is_none(), "the fixture has no language handler");
             assert_eq!(context.Rip, 0xDEAD_BEEF, "the return PC is restored");
             assert_eq!(context.Rsp, frame_base + 8, "the stack pointer is restored");
+            assert_eq!(context.Rbx, 0xCAFE_BABE, "the saved register is restored");
 
             drop(registration);
 
