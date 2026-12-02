@@ -1034,17 +1034,15 @@ mod tests {
             "the branch reads the compare's SCC"
         );
 
-        // An extra edge into the body: `preds` no longer names the header alone.
+        // An extra edge into the body: `preds` no longer names the header alone. The uniform
+        // proof's predecessor rule reports before the counted shape checks it.
         let mut mutated = function(&assemble(&counted_items()), &iface);
         mutated.blocks[2].preds.push(0);
         assert_eq!(
             refusal(&mutated, &iface),
-            ShaderError::Unsupported {
-                pc: item_pc(
-                    &counted_items(),
-                    branch_index(&counted_items(), Opcode::SBranch, 0)
-                ),
-                mnemonic: "s_branch",
+            ShaderError::Malformed {
+                pc: mutated.blocks[2].pc,
+                what: "predecessors that do not match the branches",
             },
             "the body has exactly the header as predecessor"
         );

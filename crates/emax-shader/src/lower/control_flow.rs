@@ -38,6 +38,7 @@
 //! is emitted.
 
 mod counted;
+mod uniform;
 
 use std::collections::{HashMap, HashSet};
 
@@ -85,6 +86,16 @@ pub(super) fn try_build(
             }
         }
     }
+    // The generic uniform proof runs before either hand shape recognizes the program, so a
+    // program it refuses never falls through to a shape-specific proof. The EXEC form keeps its
+    // own proof until stage two.
+    let exec = function.blocks[0]
+        .insts
+        .last()
+        .is_some_and(|inst| inst.name() == "s_cbranch_execz");
+    if !exec {
+        uniform::prove(function, iface)?;
+    }
     // The counted loop is recognized first: its entry is an unconditional jump into the header,
     // which neither of the acyclic forms accepts.
     if loop_candidate(function) {
@@ -92,10 +103,6 @@ pub(super) fn try_build(
             .and_then(Lowerer::finish)
             .map(Some);
     }
-    let exec = function.blocks[0]
-        .insts
-        .last()
-        .is_some_and(|inst| inst.name() == "s_cbranch_execz");
     if exec {
         let diamond = recognize_exec(function, iface)?;
         return build_exec(function, iface, &diamond)
