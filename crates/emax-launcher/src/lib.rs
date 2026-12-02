@@ -3,6 +3,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod boot;
+pub mod census;
 pub mod cli;
 pub mod inspect;
 pub mod protocol;
