@@ -636,12 +636,19 @@ mod tests {
         assert_eq!(export(), std::process::id());
     }
 
-    fn bind_api_set_export(dll: &str, symbol: &str) -> u64 {
-        let sink = sink();
+    /// `import_image` with the API-set contract moved past the shorter placeholder name.
+    fn api_set_import_image(dll: &str, symbol: &str) -> Vec<u8> {
         let mut bytes = import_image("placeholder.dll", symbol, 0x2050);
         // Give the longer API-set name its own space after the hint/name entry.
         put(&mut bytes, IDATA + 12, &0x20B0u32.to_le_bytes());
         put(&mut bytes, IDATA + 0xB0, dll.as_bytes());
+        bytes[IDATA + 0xB0 + dll.len()] = 0;
+        bytes
+    }
+
+    fn bind_api_set_export(dll: &str, symbol: &str) -> u64 {
+        let sink = sink();
+        let bytes = api_set_import_image(dll, symbol);
         let pe = PeImage::parse(&bytes).expect("the fixture parses");
         let image = map(&pe, true).expect("the fixture maps elsewhere");
         let bound = bind_imports_with_telemetry(&pe, &image, sink, Telemetry::detached())
@@ -701,6 +708,315 @@ mod tests {
             let export: unsafe extern "system" fn() -> u32 = std::mem::transmute(address);
             assert_eq!(export(), GetCurrentThreadId());
         }
+    }
+
+    #[test]
+    fn processthreads_api_set_binds_the_calling_process_id() {
+        let address = bind_api_set_export(
+            "api-ms-win-core-processthreads-l1-1-0.dll",
+            "GetCurrentProcessId",
+        );
+        // SAFETY: the binder stored the verified, live Kernel32 export, whose system ABI takes no arguments and
+        // returns the calling process id; the module stays loaded.
+        let id = unsafe {
+            let export: unsafe extern "system" fn() -> u32 = std::mem::transmute(address);
+            export()
+        };
+        assert_eq!(id, std::process::id());
+    }
+
+    #[test]
+    fn processthreads_api_set_binds_the_process_pseudo_handle_and_its_id() {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Threading::GetCurrentProcess;
+
+        let process_address = bind_api_set_export(
+            "api-ms-win-core-processthreads-l1-1-0.dll",
+            "GetCurrentProcess",
+        );
+        let id_address =
+            bind_api_set_export("api-ms-win-core-processthreads-l1-1-0.dll", "GetProcessId");
+        // SAFETY: the binder stored the verified, live Kernel32 exports with their Win32 ABIs: `GetCurrentProcess`
+        // takes no arguments and returns a pseudo-handle, and `GetProcessId` takes a process handle and returns its
+        // id. The modules stay loaded for the calls.
+        let (handle, id, wrapper) = unsafe {
+            let get_process: unsafe extern "system" fn() -> HANDLE =
+                std::mem::transmute(process_address);
+            let get_process_id: unsafe extern "system" fn(HANDLE) -> u32 =
+                std::mem::transmute(id_address);
+            let handle = get_process();
+            (handle, get_process_id(handle), GetCurrentProcess())
+        };
+        assert_eq!(
+            handle, wrapper,
+            "the bound call returns the process pseudo-handle"
+        );
+        assert_eq!(
+            id,
+            std::process::id(),
+            "the pseudo-handle names this process"
+        );
+    }
+
+    #[test]
+    fn sysinfo_api_set_binds_current_system_and_local_time() {
+        use windows::Win32::Foundation::SYSTEMTIME;
+        use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+
+        let system_address =
+            bind_api_set_export("api-ms-win-core-sysinfo-l1-1-0.dll", "GetSystemTime");
+        let local_address =
+            bind_api_set_export("api-ms-win-core-sysinfo-l1-1-0.dll", "GetLocalTime");
+        // SAFETY: the binder stored the verified, live Kernel32 exports, whose system ABI takes one writable
+        // SYSTEMTIME. `GetSystemTimeAsFileTime` is the compared wrapper and takes no arguments.
+        let (system, local, now) = unsafe {
+            let get_system: unsafe extern "system" fn(*mut SYSTEMTIME) =
+                std::mem::transmute(system_address);
+            let get_local: unsafe extern "system" fn(*mut SYSTEMTIME) =
+                std::mem::transmute(local_address);
+            let mut system = SYSTEMTIME::default();
+            let mut local = SYSTEMTIME::default();
+            get_system(&mut system);
+            get_local(&mut local);
+            (system, local, GetSystemTimeAsFileTime())
+        };
+        assert_plausible_systemtime(&system, "GetSystemTime");
+        assert_plausible_systemtime(&local, "GetLocalTime");
+
+        let converted = systemtime_to_filetime_ticks(&system);
+        let now_ticks = filetime_ticks(&now);
+        assert!(
+            converted.abs_diff(now_ticks) < 5 * 10_000_000,
+            "GetSystemTime wrote the current UTC time: {converted} vs {now_ticks}"
+        );
+    }
+
+    #[test]
+    fn sysinfo_api_set_binds_the_tick_count() {
+        let address = bind_api_set_export("api-ms-win-core-sysinfo-l1-1-0.dll", "GetTickCount64");
+        // SAFETY: the binder stored the verified, live Kernel32 export, whose system ABI takes no arguments and
+        // returns the milliseconds since boot; the module stays loaded.
+        let ticks = unsafe {
+            let export: unsafe extern "system" fn() -> u64 = std::mem::transmute(address);
+            export()
+        };
+        assert!(
+            ticks > 0,
+            "the system has been up for at least a millisecond"
+        );
+    }
+
+    #[test]
+    fn sysinfo_l1_2_api_set_binds_precise_file_time() {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
+
+        let address = bind_api_set_export(
+            "api-ms-win-core-sysinfo-l1-2-0.dll",
+            "GetSystemTimePreciseAsFileTime",
+        );
+        // SAFETY: the binder stored the verified, live Kernel32 export, whose system ABI takes one writable
+        // FILETIME. The wrapper call has the same documented ABI.
+        let (bound, wrapper) = unsafe {
+            let export: unsafe extern "system" fn(*mut FILETIME) = std::mem::transmute(address);
+            let mut time = FILETIME::default();
+            export(&mut time);
+            (time, GetSystemTimePreciseAsFileTime())
+        };
+        const UNIX_EPOCH_FILETIME: u64 = 116_444_736_000_000_000;
+        let ticks = filetime_ticks(&bound);
+        assert!(
+            ticks > UNIX_EPOCH_FILETIME,
+            "the precise time is after the Unix epoch: {ticks}"
+        );
+        assert!(
+            ticks.abs_diff(filetime_ticks(&wrapper)) < 5 * 10_000_000,
+            "the bound call agrees with the wrapper"
+        );
+    }
+
+    #[test]
+    fn profile_api_set_binds_the_performance_counter() {
+        let frequency_address = bind_api_set_export(
+            "api-ms-win-core-profile-l1-1-0.dll",
+            "QueryPerformanceFrequency",
+        );
+        let counter_address = bind_api_set_export(
+            "api-ms-win-core-profile-l1-1-0.dll",
+            "QueryPerformanceCounter",
+        );
+        // SAFETY: the binder stored the verified, live Kernel32 exports, whose system ABI takes one writable i64 and
+        // returns a BOOL; both locals outlive the calls and the module stays loaded.
+        let (frequency, first, second) = unsafe {
+            let query_frequency: unsafe extern "system" fn(*mut i64) -> i32 =
+                std::mem::transmute(frequency_address);
+            let query_counter: unsafe extern "system" fn(*mut i64) -> i32 =
+                std::mem::transmute(counter_address);
+            let mut frequency = 0i64;
+            let mut first = 0i64;
+            let mut second = 0i64;
+            assert_ne!(
+                query_frequency(&mut frequency),
+                0,
+                "the frequency query succeeds"
+            );
+            assert_ne!(
+                query_counter(&mut first),
+                0,
+                "the first counter query succeeds"
+            );
+            assert_ne!(
+                query_counter(&mut second),
+                0,
+                "the second counter query succeeds"
+            );
+            (frequency, first, second)
+        };
+        assert!(
+            frequency > 0,
+            "the counter ticks at a positive frequency: {frequency}"
+        );
+        assert!(
+            second >= first,
+            "the counter is nondecreasing: {first} then {second}"
+        );
+    }
+
+    #[test]
+    fn processthreads_l1_1_1_api_set_binds_processor_features() {
+        use windows::Win32::System::Threading::{
+            IsProcessorFeaturePresent, PF_SSE3_INSTRUCTIONS_AVAILABLE,
+        };
+
+        let address = bind_api_set_export(
+            "api-ms-win-core-processthreads-l1-1-1.dll",
+            "IsProcessorFeaturePresent",
+        );
+        // SAFETY: the binder stored the verified, live Kernel32 export, whose system ABI takes one
+        // PROCESSOR_FEATURE_ID (a u32 newtype) and returns a BOOL. The wrapper has the same documented ABI.
+        let (bound, wrapper) = unsafe {
+            let export: unsafe extern "system" fn(u32) -> i32 = std::mem::transmute(address);
+            (
+                export(PF_SSE3_INSTRUCTIONS_AVAILABLE.0),
+                IsProcessorFeaturePresent(PF_SSE3_INSTRUCTIONS_AVAILABLE),
+            )
+        };
+        assert_ne!(bound, 0, "the SSE3 instruction feature is present");
+        assert_eq!(bound, wrapper.0, "the bound call agrees with the wrapper");
+    }
+
+    #[test]
+    fn sysinfo_api_set_delay_import_resolves_through_the_production_binder() {
+        const API_SET: &str = "api-ms-win-core-sysinfo-l1-1-0.dll";
+        const SYMBOL: &str = "GetTickCount64";
+
+        let sink = sink();
+        let mut bytes = delay_import_image(0x2050);
+        // Move the descriptor's DLL name to the API-set contract and plant the symbol in the delay name table.
+        put(&mut bytes, IDATA + 4, &0x20B0u32.to_le_bytes());
+        put(&mut bytes, IDATA + 0xB0, API_SET.as_bytes());
+        bytes[IDATA + 0xB0 + API_SET.len()] = 0;
+        put(&mut bytes, IDATA + 0x82, SYMBOL.as_bytes());
+        bytes[IDATA + 0x82 + SYMBOL.len()] = 0;
+        let pe = PeImage::parse(&bytes).expect("the fixture parses");
+        let image = map(&pe, true).expect("the fixture maps elsewhere");
+
+        let bound = bind_imports_with_telemetry(&pe, &image, sink, Telemetry::detached())
+            .expect("the production binder resolves the delay import");
+
+        assert_eq!(
+            sink.events(),
+            [Event::Bound {
+                dll: API_SET.to_owned(),
+                import: SYMBOL.to_owned(),
+                rule: "system_dll",
+            }]
+        );
+        assert_eq!(bound.thunks().thunk_count(), 0);
+        // SAFETY: the fixture's delay address table is a backed eight-byte field in the live image.
+        let address = unsafe { read_slot(&image, 0x2050) };
+        let expected = system_export("kernel32.dll", SYMBOL)
+            .expect("Kernel32 loads")
+            .expect("the documented export exists");
+        assert_eq!(address, expected);
+        // SAFETY: binding installed the verified, live Kernel32 export, whose system ABI takes no arguments.
+        let ticks = unsafe {
+            let export: unsafe extern "system" fn() -> u64 = std::mem::transmute(address);
+            export()
+        };
+        assert!(ticks > 0, "the delay slot calls the real tick count");
+    }
+
+    #[test]
+    fn an_unlisted_processthreads_symbol_still_traps() {
+        let sink = sink();
+        let bytes = api_set_import_image("api-ms-win-core-processthreads-l1-1-0.dll", "OpenThread");
+        let pe = PeImage::parse(&bytes).expect("the fixture parses");
+        let image = map(&pe, true).expect("the fixture maps elsewhere");
+
+        let bound = bind_imports_with_telemetry(&pe, &image, sink, Telemetry::detached())
+            .expect("an unknown import binds to a trap");
+
+        assert_eq!(
+            sink.events(),
+            [Event::Bound {
+                dll: "api-ms-win-core-processthreads-l1-1-0.dll".to_owned(),
+                import: "OpenThread".to_owned(),
+                rule: "trap",
+            }]
+        );
+        assert_eq!(bound.manifest().entries()[0].rule, BindRule::Trap);
+        assert_eq!(
+            bound.thunks().thunk_count(),
+            1,
+            "the unlisted symbol still needs a trap thunk"
+        );
+    }
+
+    fn filetime_ticks(time: &windows::Win32::Foundation::FILETIME) -> u64 {
+        (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
+    }
+
+    /// Converts a UTC SYSTEMTIME through Kernel32's own `SystemTimeToFileTime`, so the comparison uses the same
+    /// conversion the system does rather than a reimplementation in the test.
+    fn systemtime_to_filetime_ticks(time: &windows::Win32::Foundation::SYSTEMTIME) -> u64 {
+        use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+
+        let convert = system_export("kernel32.dll", "SystemTimeToFileTime")
+            .expect("Kernel32 loads")
+            .expect("the documented export exists");
+        let mut converted = FILETIME::default();
+        // SAFETY: `convert` is Kernel32's own documented export with this exact Win32 ABI; both pointers are live
+        // locals that outlive the call.
+        let ok = unsafe {
+            let convert: unsafe extern "system" fn(*const SYSTEMTIME, *mut FILETIME) -> i32 =
+                std::mem::transmute(convert);
+            convert(time, &mut converted)
+        };
+        assert_ne!(ok, 0, "SystemTimeToFileTime accepts GetSystemTime's output");
+        filetime_ticks(&converted)
+    }
+
+    fn assert_plausible_systemtime(time: &windows::Win32::Foundation::SYSTEMTIME, what: &str) {
+        assert!(
+            (2020..=2100).contains(&time.wYear),
+            "{what} wrote a plausible year, not {}",
+            time.wYear
+        );
+        assert!(
+            (1..=12).contains(&time.wMonth),
+            "{what} month {}",
+            time.wMonth
+        );
+        assert!((1..=31).contains(&time.wDay), "{what} day {}", time.wDay);
+        assert!(time.wHour < 24, "{what} hour {}", time.wHour);
+        assert!(time.wMinute < 60, "{what} minute {}", time.wMinute);
+        assert!(time.wSecond < 60, "{what} second {}", time.wSecond);
+        assert!(
+            time.wMilliseconds < 1000,
+            "{what} milliseconds {}",
+            time.wMilliseconds
+        );
     }
 
     #[test]

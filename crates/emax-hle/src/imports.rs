@@ -134,6 +134,90 @@ static TABLE: RuleTable = RuleTable(&[
             symbol: "GetCurrentThreadId",
         },
     },
+    // Identity, time and capability queries from the selected title's startup imports. Each row keeps the exact
+    // API-set contract Microsoft's requirements table lists — api-ms-win-core-processthreads-l1-1-0 and -l1-1-1,
+    // api-ms-win-core-sysinfo-l1-1-0 and -l1-2-0, and api-ms-win-core-profile-l1-1-0 — and resolves it to the
+    // Kernel32.dll export that contract documents.
+    ImportRule {
+        dll: "api-ms-win-core-processthreads-l1-1-0",
+        key: Key::Name("GetCurrentProcessId"),
+        rule: Rule::SystemDll {
+            dll: "kernel32.dll",
+            symbol: "GetCurrentProcessId",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-processthreads-l1-1-0",
+        key: Key::Name("GetCurrentProcess"),
+        rule: Rule::SystemDll {
+            dll: "kernel32.dll",
+            symbol: "GetCurrentProcess",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-processthreads-l1-1-0",
+        key: Key::Name("GetProcessId"),
+        rule: Rule::SystemDll {
+            dll: "kernel32.dll",
+            symbol: "GetProcessId",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-sysinfo-l1-1-0",
+        key: Key::Name("GetSystemTime"),
+        rule: Rule::SystemDll {
+            dll: "kernel32.dll",
+            symbol: "GetSystemTime",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-sysinfo-l1-1-0",
+        key: Key::Name("GetLocalTime"),
+        rule: Rule::SystemDll {
+            dll: "kernel32.dll",
+            symbol: "GetLocalTime",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-sysinfo-l1-1-0",
+        key: Key::Name("GetTickCount64"),
+        rule: Rule::SystemDll {
+            dll: "kernel32.dll",
+            symbol: "GetTickCount64",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-sysinfo-l1-2-0",
+        key: Key::Name("GetSystemTimePreciseAsFileTime"),
+        rule: Rule::SystemDll {
+            dll: "kernel32.dll",
+            symbol: "GetSystemTimePreciseAsFileTime",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-profile-l1-1-0",
+        key: Key::Name("QueryPerformanceCounter"),
+        rule: Rule::SystemDll {
+            dll: "kernel32.dll",
+            symbol: "QueryPerformanceCounter",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-profile-l1-1-0",
+        key: Key::Name("QueryPerformanceFrequency"),
+        rule: Rule::SystemDll {
+            dll: "kernel32.dll",
+            symbol: "QueryPerformanceFrequency",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-processthreads-l1-1-1",
+        key: Key::Name("IsProcessorFeaturePresent"),
+        rule: Rule::SystemDll {
+            dll: "kernel32.dll",
+            symbol: "IsProcessorFeaturePresent",
+        },
+    },
     // The PC's own XAudio2.9, loaded from System32 by the loader.
     ImportRule {
         dll: "xaudio2_9",
@@ -311,6 +395,101 @@ mod tests {
             .expect("the delay import is in the table");
         assert_eq!(source.kind, RuleKind::Stub);
         assert_eq!(source.rule, Rule::Stub { ret: 0x7B });
+    }
+
+    /// The reviewed first-boot roster: API-set contract, exact symbol, and the Kernel32 export it resolves to.
+    const STARTUP_ROSTER: [(&str, &str); 12] = [
+        ("api-ms-win-core-sysinfo-l1-1-0", "GetSystemTimeAsFileTime"),
+        (
+            "api-ms-win-core-processthreads-l1-1-0",
+            "GetCurrentThreadId",
+        ),
+        (
+            "api-ms-win-core-processthreads-l1-1-0",
+            "GetCurrentProcessId",
+        ),
+        ("api-ms-win-core-processthreads-l1-1-0", "GetCurrentProcess"),
+        ("api-ms-win-core-processthreads-l1-1-0", "GetProcessId"),
+        ("api-ms-win-core-sysinfo-l1-1-0", "GetSystemTime"),
+        ("api-ms-win-core-sysinfo-l1-1-0", "GetLocalTime"),
+        ("api-ms-win-core-sysinfo-l1-1-0", "GetTickCount64"),
+        (
+            "api-ms-win-core-sysinfo-l1-2-0",
+            "GetSystemTimePreciseAsFileTime",
+        ),
+        ("api-ms-win-core-profile-l1-1-0", "QueryPerformanceCounter"),
+        (
+            "api-ms-win-core-profile-l1-1-0",
+            "QueryPerformanceFrequency",
+        ),
+        (
+            "api-ms-win-core-processthreads-l1-1-1",
+            "IsProcessorFeaturePresent",
+        ),
+    ];
+
+    #[test]
+    fn the_startup_roster_is_an_exact_api_set_contract_to_kernel32_export_table() {
+        for (contract, symbol) in STARTUP_ROSTER {
+            // The row must spell the contract exactly, without the `.dll` suffix, so the table reads as the API-set
+            // contract the title imports rather than a wildcard or alias.
+            let row = TABLE
+                .0
+                .iter()
+                .find(|row| row.dll == contract && key_matches(&row.key, ImportKey::Name(symbol)))
+                .unwrap_or_else(|| {
+                    panic!("{contract}!{symbol} has a row with the exact contract spelling")
+                });
+            let expected = Rule::SystemDll {
+                dll: "kernel32.dll",
+                symbol,
+            };
+            assert_eq!(row.rule, expected, "{contract}!{symbol}");
+
+            for variant in [
+                contract.to_owned(),
+                format!("{contract}.dll"),
+                contract.to_ascii_uppercase(),
+                format!("{}.DLL", contract.to_ascii_uppercase()),
+            ] {
+                let source = lookup(&variant, ImportKey::Name(symbol))
+                    .unwrap_or_else(|| panic!("{variant}!{symbol} resolves"));
+                assert_eq!(source.kind, RuleKind::SystemDll, "{variant}!{symbol}");
+                assert_eq!(source.rule, expected, "{variant}!{symbol}");
+            }
+        }
+    }
+
+    #[test]
+    fn startup_roster_symbols_match_exactly() {
+        for (contract, symbol) in STARTUP_ROSTER {
+            for wrong in [symbol.to_ascii_lowercase(), format!("{symbol}X")] {
+                assert_eq!(
+                    lookup(contract, ImportKey::Name(&wrong)),
+                    None,
+                    "{contract}!{wrong} is not a roster row"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unlisted_startup_names_and_memory_mutations_have_no_rule() {
+        for (dll, symbol) in [
+            // Unlisted names under a contract that is otherwise in the table.
+            ("api-ms-win-core-processthreads-l1-1-0", "OpenThread"),
+            ("api-ms-win-core-processthreads-l1-1-0", "TerminateProcess"),
+            ("api-ms-win-core-memory-l1-1-0", "VirtualAlloc"),
+            // The memory mutations exist only through the kernelx forwards, never as system-DLL aliases.
+            ("kernel32", "VirtualAlloc"),
+            ("kernelbase", "VirtualFree"),
+        ] {
+            assert_eq!(
+                lookup(dll, ImportKey::Name(symbol)),
+                None,
+                "{dll}!{symbol} must keep the unknown-import trap"
+            );
+        }
     }
 
     #[test]
