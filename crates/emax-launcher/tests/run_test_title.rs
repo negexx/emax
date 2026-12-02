@@ -1056,6 +1056,11 @@ fn run_test_title_startup_imports_cross_the_mapped_iat() {
             "{report:#?}"
         );
         assert_eq!(
+            report.imports.len(),
+            IMPORT_COUNT + 2,
+            "the startup manifest is the baseline plus exactly the two contract rows: {report:#?}"
+        );
+        assert_eq!(
             report
                 .imports
                 .iter()
@@ -1063,6 +1068,16 @@ fn run_test_title_startup_imports_cross_the_mapped_iat() {
                 .count(),
             2,
             "the startup module carries exactly the two contract rows: {report:#?}"
+        );
+        assert_eq!(
+            rule_of(&report, "emax_synthetic_delay.dll", "DelayProbe"),
+            "stub",
+            "the baseline delay-load row survives: {report:#?}"
+        );
+        assert_eq!(
+            calls_of(&report, "emax_synthetic_delay.dll", "DelayProbe"),
+            0,
+            "the startup mode never calls the delay probe: {report:#?}"
         );
     }
 }
