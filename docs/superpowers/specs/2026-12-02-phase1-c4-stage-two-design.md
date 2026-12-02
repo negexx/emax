@@ -132,8 +132,8 @@ Task order measures the hand path's optimized instruction count for the existing
 
 | Fixture | Hand path | Generic |
 |---|---|---|
-| EXEC `if/else`, wave32 | *(measured in task 2)* | *(pinned in task 9)* |
-| EXEC `if/else`, wave64 | *(measured in task 2)* | *(pinned in task 9)* |
+| EXEC `if/else`, wave32 | 22 | *(pinned in task 9)* |
+| EXEC `if/else`, wave64 | 22 | *(pinned in task 9)* |
 
 ## Tests
 

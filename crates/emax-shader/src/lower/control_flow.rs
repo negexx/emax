@@ -2790,4 +2790,34 @@ mod tests {
             "the modifier-free VOP3 FMA reaches DXIL"
         );
     }
+
+    /// The shader-compiler rule tracks one count per program so a lowering or optimiser
+    /// regression shows up in review. These are the hand EXEC path's optimized counts, measured
+    /// before stage two's routing replaces it; `stage_two_instruction_counts_are_pinned` pins
+    /// the generic path against them.
+    #[test]
+    fn exec_hand_instruction_counts_are_pinned() {
+        let iface = exec_iface();
+        let wave32_function = function(&assemble(&exec_items(false, false)), &iface);
+        let wave32 = super::recognize_exec(&wave32_function, &iface)
+            .and_then(|diamond| super::build_exec(&wave32_function, &iface, &diamond))
+            .and_then(Lowerer::finish)
+            .expect("the wave32 EXEC diamond lowers")
+            .instruction_count;
+
+        let mut iface = exec_iface();
+        iface.wave64 = true;
+        let wave64_function = function(&assemble(&exec_items(true, false)), &iface);
+        let wave64 = super::recognize_exec(&wave64_function, &iface)
+            .and_then(|diamond| super::build_exec(&wave64_function, &iface, &diamond))
+            .and_then(Lowerer::finish)
+            .expect("the wave64 EXEC diamond lowers")
+            .instruction_count;
+
+        assert_eq!(
+            [wave32, wave64],
+            [22, 22],
+            "the hand EXEC path's emitted instruction counts (wave32, wave64)"
+        );
+    }
 }
