@@ -5,7 +5,7 @@
 
 ## Context
 
-C4 turns RDNA2 control flow into DXIL. RDNA2 takes a branch under a whole-wave mask (`EXEC`, with `VCC` as the second dword in wave64), while DXIL has no EXEC: every branch is per invocation. A structurizer therefore has to turn wave-wide mask state into a reducible CFG with per-lane conditions, preserving values at joins.
+C4 turns RDNA2 control flow into DXIL. RDNA2 takes a branch under a whole-wave mask (`EXEC`, which in wave64 is the `S126:S127` pair, with `VCC` the separate `S106:S107` pair), while DXIL has no EXEC: every branch is per invocation. A structurizer therefore has to turn wave-wide mask state into a reducible CFG with per-lane conditions, preserving values at joins.
 
 C4 has so far lowered three exact shapes, each with its own recognizer and hand-written proof: the uniform SCC diamond, the canonical EXEC `if/else`, and one counted uniform loop. Every new shape needs another proof. The review of the counted loop found that a bespoke proof drifts from its tests: a rule can stop being reachable, or be tested by a fixture that no longer exercises it.
 
