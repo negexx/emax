@@ -1,7 +1,7 @@
 # ADR 0007 — C4 structuring written fresh, in stages
 
-**Status:** Proposed
-**Date:** 2026-12-02
+**Status:** Accepted
+**Date:** 2026-12-02 (accepted 2026-12-02)
 
 ## Context
 
@@ -31,7 +31,7 @@ Write the C4 structurizer independently, from the AMD RDNA2 ISA, DXIL's constrai
 
 **Why uniform control flow comes before wave64 and VCC.** Wave64 mask pairs and VCC branches need stage two's per-lane mask representation, and they are owned by C6's whole-wave pass, which alone classifies width and sets `[WaveSize(64)]` (ADR 0004). Starting there would couple every rule to wave width and to a memory-ordering contract that C5 has not fixed, and WARP cannot run `[WaveSize(64)]`, so the differential harness could not check it (ADR 0004). The same order lets a title shader that needs wave64 be refused loudly until its stage lands rather than approximated.
 
-**Owner acceptance.** Does the owner accept this staged approach, with stage one landing now and stages two to four as separate slices, before this branch merges?
+**Owner acceptance.** Accepted by the owner on 2026-12-02: stage one lands now, and stages two to four follow as separate slices.
 
 ## Alternatives considered
 
