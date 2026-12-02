@@ -15,7 +15,7 @@ The registry test still has to account for every `EMAX_*` name, or an unregister
 
 Define a **protocol variable** as an `EMAX_*` name that is:
 
-1. set only by the launcher, never by an operator or a test harness;
+1. set only by the launcher in production; a test may set it only to stand in for the launcher or exercise the host's scrub;
 2. scrubbed from the environment before any title code runs;
 3. never read as user configuration;
 4. listed in `PROTOCOL_VARIABLES` with an owner and a purpose.
