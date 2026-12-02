@@ -1,7 +1,6 @@
 // Ported from VIctory (github.com/fxceless/victory-fork, GPL-3.0-or-later), crates/victory-shader/src/emit/shader.rs @ 4c60466140f4. Changes: the container scaffold reduced to the C3 straight-line compute subset, user data as root constants at b0 space 0, buffers through the resource descriptor heap, and the SFI0 flags written from emax's `usage` scan.
 
-//! The compute lowering: C3's straight-line programs, and C4's uniform SCC diamond, canonical
-//! EXEC `if/else` and counted uniform loop, to DXIL.
+//! The compute lowering: C3's straight-line programs and C4's multi-block control flow, to DXIL.
 //!
 //! A program is decoded, put in SSA ([`crate::ir`]) and lowered one instruction at a time. The
 //! subset is exact: the scalar and vector ALU instructions of a straight-line compute shader,
@@ -9,14 +8,14 @@
 //! scheduling hint) and `s_endpgm` (the end of the module). Anything else is refused with
 //! [`ShaderError::Unsupported`] at the instruction that needs it; nothing is emitted.
 //!
-//! Three multi-block shapes are accepted, all proved by the `control_flow` pass: the uniform SCC
-//! diamond (a `s_cmp_eq_u32` of uniform values, `s_cbranch_scc0`/`s_cbranch_scc1`, two forward
-//! arms and one join ending in `s_endpgm`), the canonical EXEC `if/else` (a saved mask, a
-//! per-lane `v_cmpx_eq_u32`, `s_cbranch_execz`, a complementary mask at the transition and a
-//! restore at the join), and the counted uniform loop (a `raw_count & 63` bound, an induction
-//! from zero to it and an accumulator add per iteration, emitted as a real DXIL loop with two
-//! `i32` header phis). Every other multi-block program is refused at the instruction that leaves
-//! the shape.
+//! Multi-block programs are lowered by the `control_flow` pass. Any reducible CFG whose
+//! conditional exits are `s_cbranch_scc0`/`s_cbranch_scc1` on an `s_cmp_eq_u32` in the same
+//! block, with no mask or system register access, goes through the generic uniform path: its
+//! P1–P11 proof is in `control_flow/uniform.rs` and the rule table is
+//! `docs/superpowers/specs/2026-12-02-phase1-c4-structurizer-design.md`. The canonical EXEC
+//! `if/else` (a saved mask, a per-lane `v_cmpx_eq_u32`, `s_cbranch_execz`, a complementary mask
+//! at the transition and a restore at the join) keeps its own proof. Every other multi-block
+//! program is refused at the instruction that breaks the applicable form.
 //!
 //! Binding (spec decision 3): user SGPRs `s0..s{n-1}` arrive as root constants, a CBV at `b0`
 //! in space 0. A 64-bit global address splits into window = high 32 bits and offset = low
@@ -72,10 +71,12 @@ pub struct Translated {
 /// lowering is [`ShaderError::Unsupported`]. The IR removes data-free scheduling hints before
 /// the lowering (`s_waitcnt`, `s_nop`, `s_clause`, `s_inst_prefetch`, `s_sleep`,
 /// `s_ttracedata`, `v_nop`, ...), so a program containing them is accepted and they produce no
-/// DXIL. A single block must end in `s_endpgm`; the three accepted multi-block shapes are the
-/// uniform SCC diamond, the canonical EXEC `if/else` and the counted uniform loop the
-/// `control_flow` pass proves, and any other terminator or extra block is refused at the
-/// instruction that leaves the shape.
+/// DXIL. A single block must end in `s_endpgm`. Every other multi-block program is lowered by
+/// the `control_flow` pass: the generic uniform path accepts any reducible CFG whose conditional
+/// exits are `s_cbranch_scc0`/`s_cbranch_scc1` on an `s_cmp_eq_u32` in the same block (proof
+/// rules P1–P11 in `docs/superpowers/specs/2026-12-02-phase1-c4-structurizer-design.md`), and
+/// the canonical EXEC `if/else` keeps its own proof; anything outside them is refused at the
+/// instruction that leaves the form.
 pub fn translate_compute(
     code: &[u32],
     iface: &ComputeInterface,
@@ -1169,22 +1170,17 @@ mod tests {
     }
 
     #[test]
-    fn a_branch_refuses_the_program() {
-        // `s_branch 1` splits the program into blocks; C3 is straight-line only.
+    fn a_branch_lowers_through_the_uniform_path() {
+        // `s_branch 1` splits the program into two blocks; the generic uniform path lowers the
+        // unconditional CFG.
         let instrs = vec![
             with(Opcode::SBranch, &[("SIMM16", 1)]),
             mov_v(0, 128),
             Instr::canonical(Opcode::SEndpgm),
         ];
-        let error = translate_compute(&program(&instrs), &iface())
-            .expect_err("a branch is not straight-line");
-        assert_eq!(
-            error,
-            ShaderError::Unsupported {
-                pc: 0,
-                mnemonic: "s_branch"
-            }
-        );
+        let out = translate_compute(&program(&instrs), &iface())
+            .expect("a branch through the uniform path lowers");
+        assert_eq!(&out.dxil[..4], b"DXBC", "a container");
     }
 
     #[test]

@@ -1,11 +1,13 @@
-//! Control-flow lowering: the uniform SCC diamond, the canonical EXEC `if/else` and the counted
-//! uniform loop.
+//! Control-flow lowering: the generic uniform path and the canonical EXEC `if/else`.
 //!
-//! C3 lowers one straight-line block. The uniform diamond is a branch every invocation takes
-//! together: `s_cmp_eq_u32` on literals or proven-uniform scalar values, `s_cbranch_scc0`/
-//! `s_cbranch_scc1`, two arms that both reach the same forward join, and an `s_endpgm`. Inside
-//! an arm the instructions are still the plain forms of C3's vector ALU; what the diamond adds
-//! is the block structure, the dominating entry values and the dword merge at the join.
+//! C3 lowers one straight-line block. Every other multi-block program is one of two forms. The
+//! uniform path in [`uniform`] accepts any reducible CFG whose conditional exits are
+//! `s_cbranch_scc0`/`s_cbranch_scc1` on an `s_cmp_eq_u32` defined in the same block, with no
+//! mask or system register read or written. Its proof checks P1–P11 in order before anything is
+//! emitted; the rule table is
+//! `docs/superpowers/specs/2026-12-02-phase1-c4-structurizer-design.md`. The emitter then writes
+//! one DXIL block per IR block in reverse postorder, one `i32` phi per live IR phi and one shared
+//! return. Forward diamonds, nesting and runtime-bounded loops are all just CFGs on this path.
 //!
 //! The EXEC diamond is a per-lane `if/else`: the entry saves EXEC, computes one predicate with
 //! `v_cmpx_eq_u32` and skips the then arm with `s_cbranch_execz`; the transition complements the
@@ -15,34 +17,23 @@
 //! plain per-invocation `br i1`, both arms from the same entry state, and `i32` phis for the
 //! registers the suffix reads from differing arms. The mask bookkeeping is not emitted.
 //!
-//! The counted loop is the canonical runtime-bounded uniform form: the preheader computes
-//! `raw_count & 63`, zero and the seed; the header compares the induction against that bound and
-//! leaves for the exit on a true equality; the body adds the step to the accumulator and one to
-//! the induction before jumping back. [`counted`] proves the exact four-block shape, the decoded
-//! operands and the loop-carried SSA edges, and emits a real DXIL loop with two `i32` header
-//! phis. It is recognized before the other two forms whenever the entry jumps to a later block
-//! and some later block jumps back to that target.
-//!
 //! Entry inputs (the root CBV handle and its dwords, and `v0` as the group-local invocation X
-//! for the EXEC form) are materialized in the entry block before either arm is lowered: a lazy
+//! for the EXEC form) are materialized in the entry block before any branch is lowered: a lazy
 //! `cbufferLoadLegacy` or `dx.op.threadIdInGroup` first requested inside an arm would not
 //! dominate its sibling.
 //!
-//! Everything outside the shapes is refused with a typed error at a relevant dword PC: loops
-//! outside the counted form, nesting, extra edges, other SCC producers, `s_cbranch_execz` in the
-//! uniform form, per-lane compare operands and a group that is not one 1-D group of 1..=1024
-//! invocations are [`ShaderError::Unsupported`]; a branch target the IR cannot mean (past the
-//! function, or both ways to one block) and a block the shape requires but the IR cannot produce
-//! are [`ShaderError::Malformed`]. The EXEC form additionally proves the saved-mask dataflow,
-//! the arm contents and every memory address with a lane-private static range before anything
-//! is emitted.
+//! A group that is not one 1-D group of 1..=1024 invocations is refused at the entry. The
+//! uniform proof and the EXEC proof then refuse everything outside their forms with a typed
+//! error at a relevant dword PC: [`ShaderError::Unsupported`] at the instruction that breaks a
+//! rule, [`ShaderError::Malformed`] for an IR state the form cannot produce. The EXEC form
+//! additionally proves the saved-mask dataflow, the arm contents and every memory address with a
+//! lane-private static range before anything is emitted.
 
-mod counted;
 mod uniform;
 
 use std::collections::{HashMap, HashSet};
 
-use crate::dxil::bitcode::{Bin, Term, V, pred};
+use crate::dxil::bitcode::{Term, V, pred};
 use crate::error::ShaderError;
 use crate::generated::Encoding;
 use crate::ir::{self, Exit, Reg};
@@ -50,21 +41,9 @@ use crate::isa::Operand;
 
 use super::{Built, ComputeInterface, Kind, Lowerer, Typed, unsupported};
 
-/// The recognized diamond, by IR block index.
-struct Diamond {
-    /// The block the branch instruction reaches when SCC selects it.
-    taken: usize,
-    /// The block it falls through to.
-    falls: usize,
-    /// The one block both arms reach, ending the program.
-    join: usize,
-    /// `true` for `s_cbranch_scc0`: the branch takes `taken` when the compare is false.
-    when_zero: bool,
-}
-
-/// Lowers the uniform diamond or the canonical EXEC `if/else`, or returns `None` for the C3
-/// single-block `End` program that [`super::build`] handles itself. Every other multi-block
-/// program is refused here.
+/// Lowers a multi-block program: the canonical EXEC `if/else` with its own proof, or any
+/// uniform CFG through the generic path. Returns `None` for the C3 single-block `End` program
+/// that [`super::build`] handles itself.
 pub(super) fn try_build(
     function: &ir::Function,
     iface: &ComputeInterface,
@@ -86,303 +65,22 @@ pub(super) fn try_build(
             }
         }
     }
-    // The generic uniform proof runs before either hand shape recognizes the program, so a
-    // program it refuses never falls through to a shape-specific proof. The EXEC form keeps its
-    // own proof until stage two.
+    // The canonical region saves EXEC and predicates with `v_cmpx_eq_u32`; every other
+    // multi-block program is uniform and goes through the generic lowering, whose `build` runs
+    // the P1–P11 proof itself.
     let exec = function.blocks[0]
         .insts
         .last()
         .is_some_and(|inst| inst.name() == "s_cbranch_execz");
-    if !exec {
-        uniform::prove(function, iface)?;
-    }
-    // The counted loop is recognized first: its entry is an unconditional jump into the header,
-    // which neither of the acyclic forms accepts.
-    if loop_candidate(function) {
-        return counted::build(function, iface)
-            .and_then(Lowerer::finish)
-            .map(Some);
-    }
     if exec {
         let diamond = recognize_exec(function, iface)?;
         return build_exec(function, iface, &diamond)
             .and_then(Lowerer::finish)
             .map(Some);
     }
-    let diamond = recognize(function)?;
-    build(function, iface, &diamond)
+    uniform::build(function, iface)
         .and_then(Lowerer::finish)
         .map(Some)
-}
-
-/// Whether the entry jumps to a later block and some later block jumps back to that target.
-fn loop_candidate(function: &ir::Function) -> bool {
-    let Some(entry) = function.blocks.first() else {
-        return false;
-    };
-    let Exit::Jump(header) = entry.exit else {
-        return false;
-    };
-    if header == 0 || header >= function.blocks.len() {
-        return false;
-    }
-    function.blocks.iter().enumerate().any(|(block, body)| {
-        block > header && matches!(body.exit, Exit::Jump(target) if target == header)
-    })
-}
-
-/// Proves the exact CFG, opcode and operand shape before anything is emitted.
-fn recognize(function: &ir::Function) -> Result<Diamond, ShaderError> {
-    let entry = &function.blocks[0];
-    if !entry.phis.is_empty() {
-        return Err(ShaderError::Malformed {
-            pc: entry.pc,
-            what: "a phi in the entry block of a uniform diamond",
-        });
-    }
-    let Some(branch) = entry.insts.last() else {
-        return Err(ShaderError::Malformed {
-            pc: entry.pc,
-            what: "an entry block without instructions",
-        });
-    };
-    let Exit::Branch { taken, not_taken } = entry.exit else {
-        return Err(unsupported(branch));
-    };
-    let when_zero = match branch.name() {
-        "s_cbranch_scc0" => true,
-        "s_cbranch_scc1" => false,
-        _ => return Err(unsupported(branch)),
-    };
-    if taken == not_taken {
-        return Err(ShaderError::Malformed {
-            pc: branch.pc,
-            what: "a conditional branch whose two ways are one block",
-        });
-    }
-    if taken >= function.blocks.len() || not_taken >= function.blocks.len() {
-        return Err(ShaderError::Malformed {
-            pc: branch.pc,
-            what: "a conditional branch target past the function",
-        });
-    }
-    if taken == 0 || not_taken == 0 {
-        return Err(unsupported(branch)); // a branch back to the entry is a loop
-    }
-
-    // The SCC the branch reads must come from `s_cmp_eq_u32` immediately before it.
-    let Some(scc) = branch.read(Reg::Scc) else {
-        return Err(unsupported(branch));
-    };
-    let Some((index, compare)) = entry
-        .insts
-        .iter()
-        .enumerate()
-        .find(|(_, inst)| inst.write(Reg::Scc) == Some(scc))
-    else {
-        return Err(unsupported(branch));
-    };
-    if compare.name() != "s_cmp_eq_u32" || index + 2 != entry.insts.len() {
-        return Err(unsupported(compare));
-    }
-    // Both compare operands are literals or values proven uniform over the wave.
-    let uniform = ir::uniformity(function);
-    for name in ["SSRC0", "SSRC1"] {
-        let code = crate::lower::field(compare, name)?;
-        if code == 0xff {
-            if compare.instr.fields.literal().is_none() {
-                return Err(unsupported(compare));
-            }
-            continue;
-        }
-        let operand = crate::isa::scalar_operand(code).ok_or_else(|| unsupported(compare))?;
-        if let Some(reg) = scalar_reg(operand) {
-            let value = compare.read(reg).ok_or_else(|| unsupported(compare))?;
-            if !uniform.is_uniform(value) {
-                return Err(unsupported(compare));
-            }
-        }
-    }
-
-    // Two forward arms reaching one common join. Nested branches win over other exits so a
-    // loop inside an arm reports the branch that closes it.
-    let mut join = None;
-    let mut nested = None;
-    let mut other = None;
-    for arm in [taken, not_taken] {
-        let block = &function.blocks[arm];
-        match block.exit {
-            Exit::Jump(target) if target >= function.blocks.len() => {
-                return Err(ShaderError::Malformed {
-                    pc: block.insts.last().map_or(block.pc, |inst| inst.pc),
-                    what: "a branch target past the function",
-                });
-            }
-            Exit::Jump(target) if target > arm => match join {
-                None => join = Some(target),
-                Some(current) if current == target => {}
-                Some(_) => other = other.or_else(|| Some(unsupported_at(block))),
-            },
-            Exit::Branch { .. } => nested = nested.or_else(|| Some(unsupported_at(block))),
-            _ => other = other.or_else(|| Some(unsupported_at(block))),
-        }
-    }
-    if let Some(error) = nested {
-        return Err(error);
-    }
-    if let Some(error) = other {
-        return Err(error);
-    }
-    let Some(join) = join else {
-        return Err(unsupported(branch));
-    };
-    if join <= taken || join <= not_taken {
-        return Err(unsupported(branch)); // one arm reaches the other: not a forward diamond
-    }
-    for arm in [taken, not_taken] {
-        let block = &function.blocks[arm];
-        if !block.phis.is_empty() {
-            return Err(ShaderError::Malformed {
-                pc: block.pc,
-                what: "a phi in an arm of a uniform diamond",
-            });
-        }
-    }
-
-    let join_block = &function.blocks[join];
-    if join_block.preds.len() != 2
-        || !join_block.preds.contains(&taken)
-        || !join_block.preds.contains(&not_taken)
-    {
-        return Err(unsupported(branch)); // an extra edge into the join
-    }
-    if !matches!(join_block.exit, Exit::End) {
-        return Err(unsupported_at(join_block));
-    }
-    let Some(end) = join_block.insts.last() else {
-        return Err(ShaderError::Malformed {
-            pc: join_block.pc,
-            what: "a join block without instructions",
-        });
-    };
-    if end.name() != "s_endpgm" {
-        return Err(unsupported(end));
-    }
-
-    // Four blocks exactly: the entry, the two arms and the join. A fifth block is another
-    // edge or a nested region the shape does not allow.
-    let expected = [taken, not_taken, join];
-    if function.blocks.len() != 4 {
-        let extra = (1..function.blocks.len()).find(|block| !expected.contains(block));
-        return match extra {
-            Some(extra) => Err(unsupported_at(&function.blocks[extra])),
-            None => Err(unsupported(branch)),
-        };
-    }
-
-    Ok(Diamond {
-        taken,
-        falls: not_taken,
-        join,
-        when_zero,
-    })
-}
-
-/// Lowers a recognized diamond: entry, both arms, the join and its phis.
-fn build(
-    function: &ir::Function,
-    iface: &ComputeInterface,
-    diamond: &Diamond,
-) -> Result<Lowerer, ShaderError> {
-    let mut lowerer = Lowerer::new(iface);
-    lowerer.inputs = function
-        .inputs
-        .iter()
-        .map(|&(reg, value)| (value, reg))
-        .collect();
-    let entry = lowerer.block;
-    dominate_inputs(&mut lowerer, function, false)?;
-
-    // `recognize` proved the compare and the branch are the entry's last two instructions.
-    let entry_insts = &function.blocks[0].insts;
-    let compare_index = entry_insts.len() - 2;
-    for inst in &entry_insts[..compare_index] {
-        lower_checked(&mut lowerer, inst)?;
-    }
-    let condition = lower_compare(&mut lowerer, &entry_insts[compare_index])?;
-    let condition = if diamond.when_zero {
-        let block = lowerer.block;
-        let one = lowerer.m.bool(true);
-        lowerer.m.bin(block, Bin::Xor, condition, one)?
-    } else {
-        condition
-    };
-
-    let taken_dx = lowerer.m.new_block();
-    let falls_dx = lowerer.m.new_block();
-    let join_dx = lowerer.m.new_block();
-    lowerer
-        .m
-        .terminate(entry, Term::CondBr(condition, taken_dx, falls_dx))?;
-
-    // Only the join values C3 actually reads become DXIL phis. The EXEC/VCC dwords the IR
-    // tracks for every vector instruction are not read by any lowered operand, so they stay
-    // unmaterialized and their incoming values are never requested.
-    let join_block = &function.blocks[diamond.join];
-    let used: Vec<&ir::Phi> = join_block
-        .phis
-        .iter()
-        .filter(|phi| {
-            join_block
-                .insts
-                .iter()
-                .any(|inst| inst.reads.iter().any(|&(_, value)| value == phi.value))
-        })
-        .collect();
-    let mut phis: Vec<(V, Vec<(V, usize)>)> = Vec::with_capacity(used.len());
-    for phi in &used {
-        let value = lowerer.m.phi(join_dx, lowerer.types.i32)?;
-        lowerer.values.insert(
-            phi.value,
-            Typed {
-                v: value,
-                kind: Kind::I32,
-            },
-        );
-        phis.push((value, Vec::new()));
-    }
-
-    // Lower each arm in its own DXIL block, then resolve the phi values on the edge the
-    // emitter actually makes, before terminating the block that defines them.
-    for (arm, dx) in [(diamond.falls, falls_dx), (diamond.taken, taken_dx)] {
-        lower_arm(&mut lowerer, function, arm, diamond.join, dx)?;
-        let block = &function.blocks[arm];
-        let context = arm_inst(block, join_block)?;
-        let position = join_block
-            .preds
-            .iter()
-            .position(|&pred| pred == arm)
-            .ok_or_else(|| ShaderError::internal("a diamond arm is not a join predecessor"))?;
-        for (index, phi) in used.iter().enumerate() {
-            let arg = *phi.args.get(position).ok_or(ShaderError::Malformed {
-                pc: block.pc,
-                what: "a phi with fewer incoming values than predecessors",
-            })?;
-            let typed = lowerer.value(context, arg)?;
-            let value = lowerer.as_kind(typed, Kind::I32)?;
-            phis[index].1.push((value, dx));
-        }
-        lowerer.m.terminate(dx, Term::Br(join_dx))?;
-    }
-    for (phi, incoming) in phis {
-        lowerer.m.set_phi(phi, incoming)?;
-    }
-
-    lowerer.block = join_dx;
-    for inst in &join_block.insts {
-        lower_checked(&mut lowerer, inst)?;
-    }
-    Ok(lowerer)
 }
 
 /// Materializes every entry SGPR the function reads in the entry block, so the root CBV handle
@@ -439,50 +137,6 @@ fn lower_compare(lowerer: &mut Lowerer, compare: &ir::Inst) -> Result<V, ShaderE
     let b = lowerer.operand(compare, source(compare, "SSRC1")?, Kind::I32)?;
     let block = lowerer.block;
     lowerer.m.cmp(block, pred::EQ, a, b)
-}
-
-/// The C3 instructions of one arm in its DXIL block, without the `s_branch` that is the DXIL
-/// terminator.
-fn lower_arm(
-    lowerer: &mut Lowerer,
-    function: &ir::Function,
-    arm: usize,
-    join: usize,
-    block: usize,
-) -> Result<(), ShaderError> {
-    let arm_block = &function.blocks[arm];
-    if arm_block.exit != Exit::Jump(join) {
-        return Err(unsupported_at(arm_block));
-    }
-    lowerer.block = block;
-    match arm_block.insts.last() {
-        Some(last) if last.name() == "s_branch" => {
-            for inst in &arm_block.insts[..arm_block.insts.len() - 1] {
-                lower_checked(lowerer, inst)?;
-            }
-        }
-        Some(_) => {
-            for inst in &arm_block.insts {
-                lower_checked(lowerer, inst)?;
-            }
-        }
-        // Every machine instruction was a scheduling hint the IR dropped: the arm still exists
-        // in the CFG and falls through to the join with the entry's values.
-        None => {}
-    }
-    Ok(())
-}
-
-/// The instruction to report an arm's outgoing-value error at: the arm's last instruction, or
-/// the join's first when the IR dropped every instruction of the arm.
-fn arm_inst<'a>(arm: &'a ir::Block, join: &'a ir::Block) -> Result<&'a ir::Inst, ShaderError> {
-    arm.insts
-        .last()
-        .or_else(|| join.insts.first())
-        .ok_or(ShaderError::Malformed {
-            pc: join.pc,
-            what: "a join without instructions",
-        })
 }
 
 /// The canonical EXEC `if/else`, by IR block index and entry instruction index.
@@ -1529,26 +1183,6 @@ fn source(inst: &ir::Inst, name: &str) -> Result<Operand, ShaderError> {
     crate::isa::scalar_operand(code).ok_or_else(|| unsupported(inst))
 }
 
-/// The register a scalar operand reads, or `None` for a literal or inline constant.
-fn scalar_reg(operand: Operand) -> Option<Reg> {
-    Some(match operand {
-        Operand::Sgpr(code) => Reg::S(code),
-        Operand::Ttmp(code) => Reg::S(108 + code),
-        Operand::Vcc | Operand::VccZ => Reg::S(106),
-        Operand::VccHi => Reg::S(107),
-        Operand::Exec | Operand::ExecZ => Reg::S(126),
-        Operand::ExecHi => Reg::S(127),
-        Operand::M0 => Reg::S(124),
-        Operand::Scc => Reg::Scc,
-        Operand::Null | Operand::Inline(_) | Operand::InlineF32(_) | Operand::Literal(_) => {
-            return None;
-        }
-        // A SOPC source field is 8 bits, so it cannot name a VGPR; a mutated IR would not
-        // lower as the shape proves.
-        Operand::Vgpr(_) => return None,
-    })
-}
-
 /// The refusal for a block whose exit is outside the shape.
 fn unsupported_at(block: &ir::Block) -> ShaderError {
     match block.insts.last() {
@@ -1563,7 +1197,7 @@ fn unsupported_at(block: &ir::Block) -> ShaderError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dxil::bitcode::{Cast, Module, Op, TypeDef};
+    use crate::dxil::bitcode::{Bin, Cast, Module, Op, TypeDef};
     use crate::generated::Opcode;
     use crate::isa::Instr;
     use crate::lower::test_support::*;

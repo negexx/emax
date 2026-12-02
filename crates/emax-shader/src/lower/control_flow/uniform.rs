@@ -239,7 +239,6 @@ pub(super) fn prove(
 ///
 /// The proof is the security boundary; every rule it checks is assumed here. The caller applies
 /// [`Lowerer::finish`].
-#[cfg_attr(not(test), expect(dead_code, reason = "routed in task 5"))]
 pub(super) fn build(
     function: &ir::Function,
     iface: &ComputeInterface,
@@ -471,7 +470,7 @@ mod tests {
     use std::collections::HashMap;
 
     use crate::dxil::bitcode::{Bin, Cast, Module, Op, Term, TypeDef, V, for_each_operand, pred};
-    use crate::error::ShaderError;
+    use crate::error::{DecodeError, ShaderError};
     use crate::generated::Opcode;
     use crate::ir::{self, Exit, Reg};
     use crate::isa::Instr;
@@ -1097,9 +1096,9 @@ mod tests {
         }
     }
 
-    /// The counted fixture of `counted.rs`: the preheader computes the six-bit bound and the two
-    /// initial values, the header compares the induction against the bound, the body updates both
-    /// loop-carried values and jumps back, and the exit stores them.
+    /// The counted fixture: the preheader computes the six-bit bound and the two initial values,
+    /// the header compares the induction against the bound, the body updates both loop-carried
+    /// values and jumps back, and the exit stores them.
     fn counted_items() -> Vec<Item> {
         vec![
             Item::Inst(sop2(Opcode::SAndB32, BOUND, RAW, 128 + 63)),
@@ -1423,6 +1422,39 @@ mod tests {
             "the exit stores both loop-carried values"
         );
         assert_ne!(stored[0], stored[1], "acc and i are distinct");
+    }
+
+    /// A branch the decoder cannot place keeps its decode error: the range check runs before any
+    /// control-flow proof.
+    #[test]
+    fn a_branch_out_of_range_keeps_the_decode_error() {
+        let mut items = counted_items();
+        let at = branch_index(&items, Opcode::SBranch, 0);
+        items[at] = Item::Inst(with(Opcode::SBranch, &[("SIMM16", 0x7fff)]));
+        let error = crate::lower::translate_compute(&program(&assemble(&items)), &counted_iface())
+            .expect_err("a branch out of range does not decode");
+        assert!(
+            matches!(
+                error,
+                ShaderError::Decode(DecodeError::BranchOutOfRange { pc, .. }) if pc == item_pc(&items, at)
+            ),
+            "the decoder's target error survives: {error:?}"
+        );
+    }
+
+    /// A scheduling hint the IR drops leaves the counted loop's shape and behaviour intact.
+    #[test]
+    fn a_dropped_waitcnt_hint_does_not_change_the_counted_loop() {
+        let mut items = counted_items();
+        let at = label_index(&items, "body") + 1;
+        items.insert(at, Item::Inst(with(Opcode::SWaitcnt, &[("SIMM16", 0)])));
+        let function = function(&assemble(&items), &counted_iface());
+        assert!(
+            super::super::try_build(&function, &counted_iface())
+                .expect("the hint does not change the shape")
+                .is_some(),
+            "the counted loop still lowers"
+        );
     }
 
     #[test]
@@ -1803,38 +1835,28 @@ mod tests {
         assert_ne!(returns[0], 0, "the entry is a branch, not the closed block");
     }
 
+    /// The shader-compiler rule tracks one count per program so a lowering or optimiser
+    /// regression shows up in review. The hand-written diamond emitted 15 instructions and the
+    /// hand-written counted loop 16; the generic path must stay equal to both.
     #[test]
-    fn generic_lowering_is_no_larger_than_the_hand_shapes() {
+    fn uniform_instruction_counts_are_pinned() {
         let iface = iface();
         let diamond = function(&hand_diamond(), &iface);
         let generic = build(&diamond, &iface)
             .and_then(Lowerer::finish)
-            .expect("the diamond lowers generically")
+            .expect("the diamond lowers")
             .instruction_count;
-        let hand = super::super::try_build(&diamond, &iface)
-            .expect("the hand diamond lowers")
-            .expect("the diamond is not the C3 path")
-            .instruction_count;
-        println!("uniform diamond: generic {generic}, hand {hand}");
-        assert!(
-            generic <= hand,
-            "the diamond: generic {generic} > hand {hand}"
+        assert_eq!(
+            generic, 15,
+            "the uniform diamond's emitted instruction count"
         );
 
         let iface = counted_iface();
         let counted = function(&assemble(&counted_items()), &iface);
         let generic = build(&counted, &iface)
             .and_then(Lowerer::finish)
-            .expect("the counted loop lowers generically")
+            .expect("the counted loop lowers")
             .instruction_count;
-        let hand = super::super::try_build(&counted, &iface)
-            .expect("the hand counted loop lowers")
-            .expect("the counted loop is not the C3 path")
-            .instruction_count;
-        println!("counted loop: generic {generic}, hand {hand}");
-        assert!(
-            generic <= hand,
-            "the counted loop: generic {generic} > hand {hand}"
-        );
+        assert_eq!(generic, 16, "the counted loop's emitted instruction count");
     }
 }

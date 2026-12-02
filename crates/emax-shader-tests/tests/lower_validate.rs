@@ -373,9 +373,9 @@ fn an_scc_producer_other_than_the_compare_is_refused() {
 }
 
 #[test]
-fn a_branch_back_inside_an_arm_is_refused() {
-    // The fall-through arm loops back to its own first instruction instead of reaching the
-    // join: a loop, not the forward diamond.
+fn a_uniform_loop_inside_an_arm_validates() {
+    // The fall-through arm loops back to its own first instruction: a uniform loop inside an
+    // arm of the diamond, which the generic uniform path lowers.
     let instrs = vec![
         s_cmp_eq_u32(0, 1),
         cbranch(Opcode::SCbranchScc1, 3),
@@ -389,16 +389,7 @@ fn a_branch_back_inside_an_arm_is_refused() {
         global(Opcode::GlobalStoreDword, 4, 2),
         end(),
     ];
-    let code: Vec<u32> = instrs.iter().flat_map(encode).collect();
-    let error = translate_compute(&code, &iface(8))
-        .expect_err("a back edge inside an arm is not the forward diamond");
-    assert_eq!(
-        error,
-        ShaderError::Unsupported {
-            pc: 4,
-            mnemonic: "s_cbranch_scc1",
-        }
-    );
+    translates_and_validates(&instrs, 8, "a uniform loop inside an arm");
 }
 
 /// A compute interface for the EXEC fixture: one group of eight invocations, as the design's
