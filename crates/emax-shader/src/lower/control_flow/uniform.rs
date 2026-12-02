@@ -349,11 +349,18 @@ pub(super) fn build(
                 let Some(edge) = incoming.get_mut(&phi.value) else {
                     continue;
                 };
-                let context = edge_context(block, target)?;
                 let arg = *phi.args.get(position).ok_or_else(|| {
                     ShaderError::internal("a phi shorter than its block's predecessors")
                 })?;
-                let typed = lowerer.value(context, arg)?;
+                // The context only names the missing-value refusal, so a value already
+                // materialized lowers even when both blocks hold only dropped hints.
+                let typed = match lowerer.values.get(&arg).copied() {
+                    Some(typed) => typed,
+                    None => {
+                        let context = edge_context(block, target)?;
+                        lowerer.value(context, arg)?
+                    }
+                };
                 edge.push((lowerer.as_kind(typed, Kind::I32)?, dx));
             }
         }
@@ -1608,6 +1615,63 @@ mod tests {
             .find(|&&(_, block)| block == 0)
             .expect("the entry edge");
         assert_eq!(m.int_value(value), Some(0), "the entry edge carries i = 0");
+    }
+
+    #[test]
+    fn a_phi_edge_between_hint_only_blocks_lowers() {
+        // The entry lets `v1 = 5` reach `B` both directly and through the hint-only arm `A`; `L`
+        // writes `v1 = 7` and branches back, so `B` merges three incoming values. Both `A` and the
+        // join `B` hold only a dropped `s_waitcnt`, and `B` falls through to `J`.
+        let items = vec![
+            Item::Inst(mov_v(1, 133)), // v1 = 5
+            Item::Inst(cmp_eq(0, 1)),
+            Item::Branch(Opcode::SCbranchScc1, "B"),
+            Item::Label("A"),
+            Item::Inst(Instr::canonical(Opcode::SWaitcnt)), // dropped: A is empty
+            Item::Label("B"),
+            Item::Inst(Instr::canonical(Opcode::SWaitcnt)), // dropped: B is empty
+            Item::Label("J"),
+            Item::Inst(mov_v(2, 257)), // v2 = v1
+            Item::Inst(cmp_eq(2, 3)),
+            // The IR only cuts a block where a branch names one, so `J`'s conditional names
+            // itself; the fall-through is `L`.
+            Item::Branch(Opcode::SCbranchScc1, "J"),
+            Item::Label("L"),
+            Item::Inst(mov_v(1, 135)), // v1 = 7
+            Item::Inst(cmp_eq(2, 3)),
+            Item::Branch(Opcode::SCbranchScc1, "B"),
+            Item::Label("E"),
+            Item::Inst(mov_v(4, 128)), // window 1, byte 0
+            Item::Inst(mov_v(5, 129)),
+            Item::Inst(global(Opcode::GlobalStoreDword, 4, 2)),
+            Item::Inst(Instr::canonical(Opcode::SEndpgm)),
+        ];
+        let iface = single();
+        let function = function(&assemble(&items), &iface);
+        let a = labelled(&function, &items, "A");
+        let b = labelled(&function, &items, "B");
+        assert!(
+            function.blocks[a].insts.is_empty(),
+            "the s_waitcnt is dropped"
+        );
+        assert!(
+            function.blocks[b].insts.is_empty(),
+            "the s_waitcnt is dropped"
+        );
+        assert_eq!(
+            function.blocks[b].preds.len(),
+            3,
+            "entry, A and L reach the join"
+        );
+        let phi = function.blocks[b]
+            .phis
+            .iter()
+            .find(|phi| phi.reg == Reg::V(1))
+            .expect("the join merges v1");
+        assert_eq!(phi.args.len(), 3, "one argument per predecessor");
+        build(&function, &iface)
+            .and_then(Lowerer::finish)
+            .expect("the hint-only edge lowers");
     }
 
     #[test]
