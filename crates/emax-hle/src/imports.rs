@@ -135,9 +135,9 @@ static TABLE: RuleTable = RuleTable(&[
         },
     },
     // Identity, time and capability queries from the selected title's startup imports. Each row keeps the exact
-    // API-set contract Microsoft's requirements table lists — api-ms-win-core-processthreads-l1-1-0 and -l1-1-1,
-    // api-ms-win-core-sysinfo-l1-1-0 and -l1-2-0, and api-ms-win-core-profile-l1-1-0 — and resolves it to the
-    // Kernel32.dll export that contract documents.
+    // API-set contract the selected title imports — api-ms-win-core-processthreads-l1-1-0 and -l1-1-1,
+    // api-ms-win-core-sysinfo-l1-1-0 and -l1-2-0, and api-ms-win-core-profile-l1-1-0. The contracts were confirmed
+    // against the local Windows downlevel API-set stubs, and each target is the same-symbol Kernel32.dll export.
     ImportRule {
         dll: "api-ms-win-core-processthreads-l1-1-0",
         key: Key::Name("GetCurrentProcessId"),
@@ -479,6 +479,9 @@ mod tests {
             // Unlisted names under a contract that is otherwise in the table.
             ("api-ms-win-core-processthreads-l1-1-0", "OpenThread"),
             ("api-ms-win-core-processthreads-l1-1-0", "TerminateProcess"),
+            // The l1-1-1 contract exports this thread mutation, but no startup row binds it, so the new boundary
+            // keeps its unknown-import trap.
+            ("api-ms-win-core-processthreads-l1-1-1", "SetThreadContext"),
             ("api-ms-win-core-memory-l1-1-0", "VirtualAlloc"),
             // The memory mutations exist only through the kernelx forwards, never as system-DLL aliases.
             ("kernel32", "VirtualAlloc"),
