@@ -247,13 +247,13 @@ pub fn run_main(runtime: RuntimeKind) -> ExitCode {
         eprintln!("refusing to run {}: {reason}", args.probe.as_str());
         return ExitCode::from(2);
     }
-    if let Some(loss) = args.probe.estimated_commit_loss_mib() {
-        if !orchestrated {
-            eprintln!(
-                "WARNING: {} is destructive: it loses ~{loss} MiB of commit until reboot",
-                args.probe.as_str()
-            );
-        }
+    if let Some(loss) = args.probe.estimated_commit_loss_mib()
+        && !orchestrated
+    {
+        eprintln!(
+            "WARNING: {} is destructive: it loses ~{loss} MiB of commit until reboot",
+            args.probe.as_str()
+        );
     }
     let ctx = ProbeContext {
         stress: args.stress,

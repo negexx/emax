@@ -199,12 +199,12 @@ impl LoadConfig {
     fn check_inactive_guards(&self, image: &PeImage<'_>) -> Result<(), UnsupportedLoadConfig> {
         self.check_cfg_group(image)?;
         self.check_xfg_group(image)?;
-        if let Some(pointer) = self.cast_guard_os_determined_failure_mode {
-            if !image.va_is_backed(pointer, 8) {
-                return Err(UnsupportedLoadConfig::GuardTable {
-                    what: "CastGuardOsDeterminedFailureMode",
-                });
-            }
+        if let Some(pointer) = self.cast_guard_os_determined_failure_mode
+            && !image.va_is_backed(pointer, 8)
+        {
+            return Err(UnsupportedLoadConfig::GuardTable {
+                what: "CastGuardOsDeterminedFailureMode",
+            });
         }
         if self.guard_memcpy_function_pointer.is_some() {
             return Err(UnsupportedLoadConfig::GuardTable {
@@ -369,10 +369,10 @@ impl LoadConfig {
         if self.chpe_metadata_pointer.is_some() {
             return Err(UnsupportedLoadConfig::HybridMachine);
         }
-        if let Some(cookie) = self.security_cookie {
-            if !self.security_cookie_backed {
-                return Err(UnsupportedLoadConfig::SecurityCookieUnbacked { va: cookie.get() });
-            }
+        if let Some(cookie) = self.security_cookie
+            && !self.security_cookie_backed
+        {
+            return Err(UnsupportedLoadConfig::SecurityCookieUnbacked { va: cookie.get() });
         }
         Ok(())
     }

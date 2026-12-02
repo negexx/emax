@@ -117,13 +117,14 @@ impl Layout {
         let slice_bytes = (m.height as usize - 1)
             .checked_mul(rows.row_pitch)
             .and_then(|offset| offset.checked_add(row_bytes));
-        if let Some(slice_bytes) = slice_bytes {
-            if m.depth > 1 && rows.depth_pitch < slice_bytes {
-                return Err(TextureError::DepthPitchTooSmall {
-                    need: slice_bytes,
-                    got: rows.depth_pitch,
-                });
-            }
+        if let Some(slice_bytes) = slice_bytes
+            && m.depth > 1
+            && rows.depth_pitch < slice_bytes
+        {
+            return Err(TextureError::DepthPitchTooSmall {
+                need: slice_bytes,
+                got: rows.depth_pitch,
+            });
         }
         let slice_bytes = slice_bytes.ok_or(TextureError::PitchOverflow)?;
         let linear_need = (m.depth as usize - 1)
@@ -240,9 +241,9 @@ impl Layout {
                     // so the row term adds to every run's tiled offset.
                     let tiled_row = (base + row_base + u64::from(row_term)) as usize;
                     let aligned = match chunk {
-                        Some(8) if tiled_row % 8 == 0 => Some(8),
-                        Some(16) if tiled_row % 16 == 0 => Some(16),
-                        Some(32) if tiled_row % 32 == 0 => Some(32),
+                        Some(8) if tiled_row.is_multiple_of(8) => Some(8),
+                        Some(16) if tiled_row.is_multiple_of(16) => Some(16),
+                        Some(32) if tiled_row.is_multiple_of(32) => Some(32),
                         _ => None,
                     };
                     match aligned {

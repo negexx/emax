@@ -1211,6 +1211,18 @@ fn reverse_postorder(blocks: &[Block]) -> Vec<usize> {
     post
 }
 
+/// The blocks in reverse postorder from block 0, the layout the uniform lowering emits; empty
+/// for a function without blocks.
+///
+/// Every exit target must already be inside the function: the caller checks P1 of the uniform
+/// proof first.
+pub(crate) fn block_order(f: &Function) -> Vec<usize> {
+    if f.blocks.is_empty() {
+        return Vec::new();
+    }
+    reverse_postorder(&f.blocks)
+}
+
 /// Recomputes every block's predecessors from the exits.
 fn link(blocks: &mut [Block]) {
     for block in blocks.iter_mut() {
@@ -1248,6 +1260,20 @@ fn irreducible_edge(blocks: &[Block], order: &[usize], index: &[usize]) -> Optio
         }
     }
     None
+}
+
+/// An edge to an earlier block in reverse postorder whose target does not dominate its source,
+/// if any: the control flow is irreducible there.
+///
+/// Every exit target must already be inside the function: the caller checks P1 of the uniform
+/// proof first.
+pub(crate) fn irreducible_edge_in(f: &Function) -> Option<(usize, usize)> {
+    let order = block_order(f);
+    let mut index = vec![usize::MAX; f.blocks.len()];
+    for (i, &b) in order.iter().enumerate() {
+        index[b] = i;
+    }
+    irreducible_edge(&f.blocks, &order, &index)
 }
 
 /// Each block's immediate dominator (the entry's is itself, unreachable blocks' `usize::MAX`);

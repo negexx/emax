@@ -2,6 +2,7 @@
 
 **Date** 2026-11-29  
 **Status** Proposed for execution in OpenCode. First C4 slice.  
+**Update 2026-12-02** Loops and nesting under uniform control flow move to `2026-12-02-phase1-c4-structurizer-design.md`; the refusal of loops below applies to the EXEC form only.
 **Baseline inspected** `origin/main` at `4b78cec`.
 
 ## Goal

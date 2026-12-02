@@ -1815,10 +1815,10 @@ mod tests {
 
         fn file(&self, relative: &str, bytes: &[u8]) -> PathBuf {
             let path = self.join(relative);
-            if let Some(parent) = path.parent() {
-                if let Err(error) = fs::create_dir_all(parent) {
-                    panic!("creating {} failed: {error}", parent.display());
-                }
+            if let Some(parent) = path.parent()
+                && let Err(error) = fs::create_dir_all(parent)
+            {
+                panic!("creating {} failed: {error}", parent.display());
             }
             if let Err(error) = fs::write(&path, bytes) {
                 panic!("writing {} failed: {error}", path.display());

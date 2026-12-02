@@ -322,7 +322,7 @@ impl MappedImage {
 /// non-zero, and entirely below the kernel half.
 fn preferred_is_usable(base: u64, size: u32) -> bool {
     base != 0
-        && base % ALLOCATION_GRANULARITY == 0
+        && base.is_multiple_of(ALLOCATION_GRANULARITY)
         && u128::from(base) + u128::from(size) <= USER_SPACE_END
 }
 

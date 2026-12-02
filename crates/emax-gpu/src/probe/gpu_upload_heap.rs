@@ -198,7 +198,7 @@ fn fill_pattern(dev: &GpuDevice, buffer: &ID3D12Resource, bytes: u64) -> Result<
     // until the Unmap below; nothing else references them. The memory is only written, never
     // read, because upload memory is write-combined.
     let staging = unsafe { std::slice::from_raw_parts_mut(mapped.cast::<u8>(), bytes as usize) };
-    for (index, chunk) in staging.chunks_exact_mut(4).enumerate() {
+    for (index, chunk) in staging.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         chunk.copy_from_slice(&expected_word(index).to_le_bytes());
     }
     // SAFETY: the resource is mapped (above) and `staging` is not used past this point.
@@ -216,9 +216,11 @@ fn readback_matches(dev: &GpuDevice, readback: &ID3D12Resource, bytes: u64) -> R
     // the Unmap below; the GPU copy has completed (the fence was waited on).
     let data = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), bytes as usize) };
     let ok = data
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .enumerate()
-        .all(|(index, chunk)| chunk == expected_word(index).to_le_bytes());
+        .all(|(index, chunk)| *chunk == expected_word(index).to_le_bytes());
     // SAFETY: the resource is mapped (above) and `data` is not used past this point.
     unsafe { readback.Unmap(0, None) };
     Ok(ok)

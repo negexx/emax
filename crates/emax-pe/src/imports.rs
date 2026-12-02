@@ -72,7 +72,7 @@ impl PeImage<'_> {
         let (base, table) = self.table_at(directory.rva)?;
         let mut totals = Totals::new();
         let mut modules = Vec::new();
-        for descriptor in table.chunks_exact(IMPORT_DESCRIPTOR_LEN) {
+        for descriptor in table.as_chunks::<IMPORT_DESCRIPTOR_LEN>().0 {
             let lookup = u32_at(descriptor, 0, "import lookup table RVA")?;
             let name = u32_at(descriptor, 12, "import DLL name RVA")?;
             let address = u32_at(descriptor, 16, "import address table RVA")?;
@@ -107,7 +107,12 @@ impl PeImage<'_> {
         let (base, table) = self.table_at(directory.rva)?;
         let mut totals = Totals::new();
         let mut modules = Vec::new();
-        for (index, descriptor) in table.chunks_exact(DELAY_DESCRIPTOR_LEN).enumerate() {
+        for (index, descriptor) in table
+            .as_chunks::<DELAY_DESCRIPTOR_LEN>()
+            .0
+            .iter()
+            .enumerate()
+        {
             let attributes = u32_at(descriptor, 0, "delay import attributes")?;
             let name = u32_at(descriptor, 4, "delay import DLL name RVA")?;
             let iat = u32_at(descriptor, 12, "delay import address table RVA")?;
@@ -156,7 +161,7 @@ fn read_thunks(
 ) -> Result<Vec<ImportEntry>, PeError> {
     let (base, table) = image.table_at(rva)?;
     let mut entries = Vec::new();
-    for (index, chunk) in table.chunks_exact(THUNK_LEN).enumerate() {
+    for (index, chunk) in table.as_chunks::<THUNK_LEN>().0.iter().enumerate() {
         let at = base + index * THUNK_LEN;
         let thunk = u64_at(chunk, 0, "import thunk")?;
         if thunk == 0 {

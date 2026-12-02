@@ -49,10 +49,11 @@ fn built_example() -> PathBuf {
                 let is_example = target["kind"]
                     .as_array()
                     .is_some_and(|kinds| kinds.iter().any(|kind| kind.as_str() == Some("example")));
-                if target["name"].as_str() == Some("memory_budget") && is_example {
-                    if let Some(executable) = message["executable"].as_str() {
-                        artifact = Some(PathBuf::from(executable));
-                    }
+                if target["name"].as_str() == Some("memory_budget")
+                    && is_example
+                    && let Some(executable) = message["executable"].as_str()
+                {
+                    artifact = Some(PathBuf::from(executable));
                 }
             }
             Some("compiler-message") => {

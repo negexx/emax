@@ -340,10 +340,10 @@ unsafe impl TitleMemory for TitleMemoryRegistry {
         }
         let end = base.checked_add(len)?;
         let mut state = self.lock_state();
-        if let Some(mutation) = state.mutation {
-            if mutation.overlaps_range(base, end) {
-                return None;
-            }
+        if let Some(mutation) = state.mutation
+            && mutation.overlaps_range(base, end)
+        {
+            return None;
         }
         let entry = state
             .entries

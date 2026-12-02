@@ -731,7 +731,7 @@ fn copy_and_verify(
     // SAFETY: Map succeeded, so `mapped` points at `bytes` writable bytes that stay mapped
     // until the Unmap below; nothing else references them.
     let staging = unsafe { std::slice::from_raw_parts_mut(mapped.cast::<u8>(), bytes as usize) };
-    for (index, chunk) in staging.chunks_exact_mut(4).enumerate() {
+    for (index, chunk) in staging.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         chunk.copy_from_slice(&expected_word(index).to_le_bytes());
     }
     // SAFETY: the resource is mapped (above) and `staging` is not used past this point.
@@ -841,9 +841,11 @@ fn copy_and_verify(
     alive(dev)?;
 
     let verified = view[..bytes as usize]
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .enumerate()
-        .all(|(index, chunk)| chunk == expected_word(index).to_le_bytes());
+        .all(|(index, chunk)| *chunk == expected_word(index).to_le_bytes());
     Ok(CopyReport { copy_ms, verified })
 }
 

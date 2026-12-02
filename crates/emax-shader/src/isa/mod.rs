@@ -149,10 +149,10 @@ impl Fields {
             return true;
         }
         for selector in condition.selectors {
-            if !selector.exclude {
-                if let Some(&first) = selector.values.first() {
-                    self.set(selector.field, first);
-                }
+            if !selector.exclude
+                && let Some(&first) = selector.values.first()
+            {
+                self.set(selector.field, first);
             }
         }
         true

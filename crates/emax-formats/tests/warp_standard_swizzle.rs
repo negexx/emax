@@ -921,7 +921,7 @@ fn marker(mip: u32, slice: u32, x: u32, y: u32) -> [u8; 16] {
     let mut state =
         u64::from(mip) | (u64::from(slice) << 8) | (u64::from(x) << 16) | (u64::from(y) << 32);
     let mut marker = [0u8; 16];
-    for chunk in marker.chunks_exact_mut(8) {
+    for chunk in marker.as_chunks_mut::<8>().0 {
         state = splitmix64(state);
         chunk.copy_from_slice(&state.to_le_bytes());
     }

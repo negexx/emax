@@ -522,7 +522,7 @@ impl PeImage<'_> {
                 limit: MAX_CHAIN_LINKS,
             });
         }
-        if rva.0 % 4 != 0 {
+        if !rva.0.is_multiple_of(4) {
             return Err(PeError::Malformed {
                 what: "unwind info alignment",
                 offset: rva.0 as usize,
@@ -607,14 +607,14 @@ impl PeImage<'_> {
                     offset: header_offset + cursor,
                 });
             }
-            if let Some(previous) = previous_offset {
-                // Multiple operations can describe effects that take place at the same offset.
-                if code_offset > previous {
-                    return Err(PeError::Malformed {
-                        what: "unwind code order",
-                        offset: header_offset + cursor,
-                    });
-                }
+            // Multiple operations can describe effects that take place at the same offset.
+            if let Some(previous) = previous_offset
+                && code_offset > previous
+            {
+                return Err(PeError::Malformed {
+                    what: "unwind code order",
+                    offset: header_offset + cursor,
+                });
             }
             previous_offset = Some(code_offset);
             let extra_slots = match operation {
