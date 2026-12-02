@@ -445,6 +445,11 @@ impl<'a> Evaluator<'a> {
             return Ok(cached);
         }
         if !self.active.insert(value) {
+            // An `Optional` probe that re-enters a value is chasing a loop-carried phi and has
+            // not found a mask there. A mask demand still errors on the same cycle.
+            if demand == Demand::Optional {
+                return Ok(Resolved::NotMask);
+            }
             return Err(self.cycle_error(value));
         }
         let result = match self.defs.get(&value).copied() {
@@ -582,16 +587,20 @@ impl<'a> Evaluator<'a> {
             }
         }
         if !dest_is_mask && !any_source_mask {
+            // An ordinary scalar op is not a mask just because its sources are constants: the
+            // `0`/all-ones row holds only for a constant used as a mask. At `Optional` the value
+            // stays not-a-mask, so a later data read is not a whole-wave observation; a later
+            // mask demand resolves it again, because `NotMask` is not cached.
+            if demand != Demand::Mask {
+                return Ok(());
+            }
             let constant_mask = all_sources_constant_mask(&operands);
             // A single `_b32` constant is not a wave64 mask: two dwords make the pair, so the
             // eager classification only covers whole-width constants. A later mask context
             // still demands it and refuses the half-width form.
             let evaluable = constant_mask && (!self.function.wave64 || wide);
             if !evaluable {
-                if demand == Demand::Mask {
-                    return Err(unsupported(inst));
-                }
-                return Ok(());
+                return Err(unsupported(inst));
             }
         }
         if self.function.wave64 && !wide {
@@ -795,6 +804,11 @@ impl<'a> Evaluator<'a> {
             let Some(value) = inst.read(Reg::S(code + offset)) else {
                 continue;
             };
+            // A value still being resolved is a loop-carried phi on an `Optional` probe: it is
+            // a mask only if something actually demands one, and that demand resolves it again.
+            if self.active.contains(&value) {
+                continue;
+            }
             if matches!(
                 self.resolve(value, Demand::Optional)?,
                 Resolved::Mask(_) | Resolved::Split
@@ -1127,7 +1141,7 @@ mod tests {
     use crate::ir::{self, Reg, Value};
     use crate::isa::Instr;
     use crate::lower::ComputeInterface;
-    use crate::lower::test_support::{function, iface, with};
+    use crate::lower::test_support::{function, iface, mov_s, sop2, with};
 
     fn function_of(instrs: &[Instr], wave64: bool) -> ir::Function {
         let iface = ComputeInterface { wave64, ..iface() };
@@ -1535,5 +1549,188 @@ mod tests {
                 mnemonic: "s_and_b32"
             }
         );
+    }
+
+    #[test]
+    fn an_ordinary_constant_scalar_is_not_a_mask() {
+        let instrs = vec![
+            mov_s(5, 128),                  // s5 = 0
+            sop2(Opcode::SAddU32, 6, 5, 1), // s6 = s5 + s1, a data read
+            end(),
+        ];
+        let function = function_of(&instrs, false);
+        let mut masks = Masks::new(MASK_NODE_CAP);
+        let map = evaluate(&function, &mut masks)
+            .expect("a constant that is only read as data is not a mask");
+        assert_eq!(
+            bit(&map, write(&function, 0, 0, 5)),
+            None,
+            "s5 = 0 is an ordinary scalar until something reads it as a mask"
+        );
+
+        let instrs = vec![
+            mov_s(5, 128),                                               // s5 = 0
+            with(Opcode::SAndSaveexecB32, &[("SDST", 8), ("SSRC0", 5)]), // exec &= s5
+            end(),
+        ];
+        let function = function_of(&instrs, false);
+        let mut masks = Masks::new(MASK_NODE_CAP);
+        let map = evaluate(&function, &mut masks).expect("zero demanded as a mask is a mask");
+        assert_eq!(
+            bit(&map, write(&function, 0, 0, 5)),
+            Some(masks.fals().unwrap()),
+            "a later mask demand still resolves s5 = 0"
+        );
+        assert_eq!(
+            bit(&map, write(&function, 0, 1, 126)),
+            Some(masks.fals().unwrap()),
+            "exec & 0 is false"
+        );
+    }
+
+    /// One instruction, a branch to a label, or a label. Branch offsets are patched from the
+    /// assembled dword positions, as the uniform path's fixtures do.
+    enum Item {
+        Inst(Instr),
+        Branch(Opcode, &'static str),
+        Label(&'static str),
+    }
+
+    fn assemble(items: &[Item]) -> Vec<Instr> {
+        let mut pcs = Vec::with_capacity(items.len());
+        let mut labels: Vec<(&str, usize)> = Vec::new();
+        let mut pc = 0usize;
+        for item in items {
+            pcs.push(pc);
+            match item {
+                Item::Inst(inst) => pc += usize::from(inst.len),
+                Item::Branch(..) => pc += 1,
+                Item::Label(name) => labels.push((*name, pc)),
+            }
+        }
+        let mut instrs = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            match item {
+                Item::Inst(inst) => instrs.push(inst.clone()),
+                Item::Branch(opcode, label) => {
+                    let target = labels
+                        .iter()
+                        .find_map(|&(name, pc)| (name == *label).then_some(pc))
+                        .unwrap_or_else(|| panic!("the `{label}` label"));
+                    let delta = target as i64 - (pcs[index] as i64 + 1);
+                    let mut inst = Instr::canonical(*opcode);
+                    assert!(inst.fields.set("SIMM16", u32::from(delta as i16 as u16)));
+                    instrs.push(inst);
+                }
+                Item::Label(_) => {}
+            }
+        }
+        instrs
+    }
+
+    /// A uniform counted loop whose loop-carried accumulator is updated by `s_and_b32`, with no
+    /// EXEC, VCC, compare-as-mask or saveexec anywhere.
+    fn mask_free_loop() -> Vec<Item> {
+        vec![
+            Item::Inst(mov_s(4, 0)), // i = s0
+            Item::Inst(mov_s(5, 1)), // acc = s1
+            Item::Label("header"),
+            Item::Inst(with(Opcode::SCmpLtU32, &[("SSRC0", 4), ("SSRC1", 2)])), // i < bound
+            Item::Branch(Opcode::SCbranchScc0, "exit"),
+            Item::Inst(sop2(Opcode::SAndB32, 5, 5, 3)), // acc &= s3
+            Item::Inst(sop2(Opcode::SAddU32, 4, 4, 128 + 1)), // i += 1
+            Item::Branch(Opcode::SBranch, "header"),
+            Item::Label("exit"),
+            Item::Inst(end()),
+        ]
+    }
+
+    #[test]
+    fn a_mask_free_loop_is_not_a_cyclic_mask() {
+        let function = function_of(&assemble(&mask_free_loop()), false);
+        let mut masks = Masks::new(MASK_NODE_CAP);
+        let map = evaluate(&function, &mut masks)
+            .expect("a loop that only updates ordinary scalars is not a cyclic mask");
+        let carried = function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.phis)
+            .find(|phi| phi.reg == Reg::S(5))
+            .expect("the loop carries s5 in its header phi");
+        assert_eq!(
+            bit(&map, carried.value),
+            None,
+            "the loop-carried s5 is an ordinary scalar, not a mask"
+        );
+    }
+
+    fn phi_of(function: &ir::Function, code: u8) -> Value {
+        function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.phis)
+            .find(|phi| phi.reg == Reg::S(code))
+            .unwrap_or_else(|| panic!("the join has an s{code} phi"))
+            .value
+    }
+
+    /// A wave64 diamond whose join carries the EXEC pair. Both arms narrow EXEC to `e & c`
+    /// when `restore` is true; otherwise only the fall arm does, leaving the other edge at the
+    /// entry value.
+    fn wave64_exec_join(restore: bool) -> Vec<Item> {
+        let narrow = || {
+            Item::Inst(with(
+                Opcode::SAndSaveexecB64,
+                &[("SDST", 8), ("SSRC0", 106)],
+            ))
+        };
+        let mut items = vec![
+            Item::Inst(vopc_compare(Opcode::VCmpEqU32, 128, 1)), // vcc = e & c
+            Item::Inst(with(Opcode::SCmpEqU32, &[("SSRC0", 0), ("SSRC1", 1)])),
+            Item::Branch(Opcode::SCbranchScc1, "T"),
+            narrow(),
+            Item::Branch(Opcode::SBranch, "J"),
+            Item::Label("T"),
+        ];
+        items.push(if restore {
+            narrow()
+        } else {
+            Item::Inst(mov_s(8, 0))
+        });
+        items.extend([
+            Item::Branch(Opcode::SBranch, "J"),
+            Item::Label("J"),
+            // A data read of both EXEC dwords keeps the pair live at the join; the evaluator
+            // does not judge the read (that is Q5's job), it only maps the phis.
+            Item::Inst(sop2(Opcode::SAddU32, 10, 126, 127)),
+            Item::Inst(end()),
+        ]);
+        items
+    }
+
+    #[test]
+    fn wave64_join_halves_must_agree_on_every_edge() {
+        let function = function_of(&assemble(&wave64_exec_join(true)), true);
+        let mut masks = Masks::new(MASK_NODE_CAP);
+        let map = evaluate(&function, &mut masks).expect("matching EXEC edges are accepted");
+        let exec = masks.leaf(input(&function, 126)).unwrap();
+        let compare = masks.leaf(write(&function, 0, 0, 106)).unwrap();
+        let expected = masks.and(exec, compare).unwrap();
+        assert_eq!(
+            bit(&map, phi_of(&function, 126)),
+            Some(expected),
+            "both edges narrow EXEC to e & c"
+        );
+        assert_eq!(bit(&map, phi_of(&function, 127)), Some(expected));
+
+        let function = function_of(&assemble(&wave64_exec_join(false)), true);
+        let mut masks = Masks::new(MASK_NODE_CAP);
+        let map = evaluate(&function, &mut masks).expect("a split pair is reported, not refused");
+        assert_eq!(
+            bit(&map, phi_of(&function, 126)),
+            None,
+            "one edge brings e & c and the other e"
+        );
+        assert_eq!(bit(&map, phi_of(&function, 127)), None);
     }
 }
