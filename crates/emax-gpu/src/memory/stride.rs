@@ -198,7 +198,7 @@ enum AllocError {
 fn validate_window(base: u64, window_bytes: u64) -> Result<(), AllocError> {
     let reason = if window_bytes == 0 {
         "a stride window is empty"
-    } else if window_bytes % WINDOW_ALIGNMENT != 0 {
+    } else if !window_bytes.is_multiple_of(WINDOW_ALIGNMENT) {
         "a stride window is not 64 KiB aligned"
     } else if window_bytes > STRIDE - TAIL_BYTES {
         "a stride window leaves no room for the stride's 64 KiB tail"

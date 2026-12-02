@@ -1108,7 +1108,7 @@ fn validate(va: TitleVa, len: u64) -> Result<(), GpuError> {
             reason: "the range overflows the address space",
         });
     }
-    if va.get() % GRANULARITY != 0 || len % GRANULARITY != 0 {
+    if !va.get().is_multiple_of(GRANULARITY) || !len.is_multiple_of(GRANULARITY) {
         return Err(GpuError::BadRange {
             va: va.get(),
             len,
@@ -1146,7 +1146,7 @@ mod tests {
     #[test]
     fn the_maximum_window_is_64_kib_aligned_and_inside_one_stride() {
         const {
-            assert!(MAX_WINDOW_BYTES % GRANULARITY == 0);
+            assert!(MAX_WINDOW_BYTES.is_multiple_of(GRANULARITY));
             assert!(MAX_WINDOW_BYTES < 1 << 32);
             assert!(MAX_WINDOWS == 16);
         }

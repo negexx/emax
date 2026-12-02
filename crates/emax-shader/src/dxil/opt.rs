@@ -1258,10 +1258,10 @@ impl Module {
         let mut used: Vec<bool> = self.funcs.iter().map(|f| f.body).collect();
         for blk in &self.blocks {
             for &i in blk.phis.iter().chain(&blk.body) {
-                if let Some(Op::Call(f, _)) = self.insts.get(i as usize).map(|inst| &inst.op) {
-                    if let Some(slot) = used.get_mut(*f as usize) {
-                        *slot = true;
-                    }
+                if let Some(Op::Call(f, _)) = self.insts.get(i as usize).map(|inst| &inst.op)
+                    && let Some(slot) = used.get_mut(*f as usize)
+                {
+                    *slot = true;
                 }
             }
         }

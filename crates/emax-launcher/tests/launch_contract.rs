@@ -669,10 +669,10 @@ fn terminate_holder(pid_file: &Path) {
 fn read_pid(pid_file: &Path) -> u32 {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if let Ok(text) = std::fs::read_to_string(pid_file) {
-            if let Ok(pid) = text.trim().parse::<u32>() {
-                return pid;
-            }
+        if let Ok(text) = std::fs::read_to_string(pid_file)
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            return pid;
         }
         assert!(
             Instant::now() < deadline,
@@ -686,10 +686,10 @@ fn read_pid(pid_file: &Path) -> u32 {
 fn read_text(path: &Path) -> String {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if let Ok(text) = std::fs::read_to_string(path) {
-            if !text.is_empty() {
-                return text;
-            }
+        if let Ok(text) = std::fs::read_to_string(path)
+            && !text.is_empty()
+        {
+            return text;
         }
         assert!(
             Instant::now() < deadline,

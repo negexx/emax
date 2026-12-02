@@ -56,7 +56,9 @@ impl RelocationBlock<'_> {
     /// `Malformed` in both views.
     fn checked_entries(&self) -> impl Iterator<Item = Result<Relocation, PeError>> + '_ {
         self.entries
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .enumerate()
             .map(|(index, entry)| {
                 let value = u16_at(entry, 0, "relocation entry")?;
@@ -106,7 +108,7 @@ impl<'a> RelocationBlocks<'a> {
                 limit: MAX_BLOCKS,
             });
         }
-        if size < BLOCK_HEADER_LEN || size > remaining.len() || size % 2 != 0 {
+        if size < BLOCK_HEADER_LEN || size > remaining.len() || !size.is_multiple_of(2) {
             return Err(PeError::Malformed {
                 what: "relocation block size",
                 offset: self.base + self.position,

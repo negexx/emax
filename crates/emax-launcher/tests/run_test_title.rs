@@ -1727,11 +1727,11 @@ mod sha256 {
             message.push(0);
         }
         message.extend_from_slice(&bit_length.to_be_bytes());
-        for block in message.chunks_exact(BLOCK) {
+        for block in message.as_chunks::<BLOCK>().0 {
             compress(&mut state, &rounds, block);
         }
         let mut out = [0u8; 32];
-        for (chunk, word) in out.chunks_exact_mut(4).zip(state) {
+        for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
             chunk.copy_from_slice(&word.to_be_bytes());
         }
         out
@@ -1739,7 +1739,7 @@ mod sha256 {
 
     fn compress(state: &mut [u32; 8], rounds: &[u32; 64], block: &[u8]) {
         let mut schedule = [0u32; 64];
-        for (word, chunk) in schedule.iter_mut().zip(block.chunks_exact(4)) {
+        for (word, chunk) in schedule.iter_mut().zip(block.as_chunks::<4>().0) {
             *word = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
         for index in 16..64 {

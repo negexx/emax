@@ -692,7 +692,9 @@ fn compute_program(fssm: &[u8]) -> Result<NativeCompute, NativeShaderError> {
     }
 
     let code = payload[code_start..code_end]
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
         .collect();
     Ok(NativeCompute {

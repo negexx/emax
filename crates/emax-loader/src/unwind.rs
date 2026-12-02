@@ -53,7 +53,7 @@ pub(crate) fn register(
     verify_mapped(image, &table)?;
     protect_metadata(image, &table)?;
     let address = image.base().get() + u64::from(table.rva.0);
-    if address % 4 != 0 {
+    if !address.is_multiple_of(4) {
         return Err(LoaderError::Parse(PeError::Malformed {
             what: "exception table alignment",
             offset: table.rva.0 as usize,

@@ -597,26 +597,26 @@ fn check_schema(value: &Value) -> Result<(), SummaryError> {
             limit: MAX_IMPORT_ROWS,
         }));
     }
-    if let Some(declared) = value.get("import_count").and_then(Value::as_u64) {
-        if declared > MAX_IMPORT_ROWS as u64 {
-            return Err(SummaryError::Schema(SchemaFault::RowLimit {
-                rows: usize::try_from(declared).unwrap_or(usize::MAX),
-                limit: MAX_IMPORT_ROWS,
-            }));
-        }
+    if let Some(declared) = value.get("import_count").and_then(Value::as_u64)
+        && declared > MAX_IMPORT_ROWS as u64
+    {
+        return Err(SummaryError::Schema(SchemaFault::RowLimit {
+            rows: usize::try_from(declared).unwrap_or(usize::MAX),
+            limit: MAX_IMPORT_ROWS,
+        }));
     }
     Ok(())
 }
 
 fn build(report: RunReportWire) -> Result<A5Summary, SummaryError> {
     let rows = u64::try_from(report.imports.len()).map_err(|_| SummaryError::Overflow)?;
-    if let Some(declared) = report.import_count {
-        if u64::from(declared) != rows {
-            return Err(SummaryError::Schema(SchemaFault::ImportCountMismatch {
-                declared,
-                rows,
-            }));
-        }
+    if let Some(declared) = report.import_count
+        && u64::from(declared) != rows
+    {
+        return Err(SummaryError::Schema(SchemaFault::ImportCountMismatch {
+            declared,
+            rows,
+        }));
     }
 
     let outcome = SummaryOutcome::from_report(&report.outcome);

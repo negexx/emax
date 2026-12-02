@@ -1683,7 +1683,7 @@ mod tests {
                 Ok(0) => break,
                 Ok(count) => {
                     read_bytes += count;
-                    if read_bytes % 4096 == 0 && std::time::Instant::now() >= deadline {
+                    if read_bytes.is_multiple_of(4096) && std::time::Instant::now() >= deadline {
                         cancelled = true;
                         break;
                     }

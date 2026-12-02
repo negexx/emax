@@ -174,10 +174,10 @@ pub(crate) fn flow_of(
         return Ok(Flow::Stop);
     }
     if info.is_indirect_branch() {
-        if instr.opcode == Opcode::SSetpcB64 {
-            if let Some(target) = far_jump(instrs, pc, instr, len)? {
-                return Ok(Flow::Jump(target));
-            }
+        if instr.opcode == Opcode::SSetpcB64
+            && let Some(target) = far_jump(instrs, pc, instr, len)?
+        {
+            return Ok(Flow::Jump(target));
         }
         return Ok(match instr.opcode {
             // These end the program or halt it; they need no target.
