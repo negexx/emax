@@ -21,13 +21,16 @@ const HEX_GROUPS_MIN_DIGITS: usize = 32;
 const GUID_GROUPS: [usize; 5] = [8, 4, 4, 4, 12];
 const BASE64_RUN_MIN: usize = 64;
 const MAX_READ_BYTES: u64 = 2 * 1024 * 1024;
-/// Inspect and run reports, summaries and the A5a boot descriptor carry private title details.
-/// The names are the launcher's defaults, matched case-insensitively by file name at any depth.
+/// Inspect and run reports, summaries, the A5a boot descriptor and the boot census outputs carry
+/// private title details. The names are the launcher's defaults, matched case-insensitively by
+/// file name at any depth.
 const A5_ARTIFACT_NAMES: &[&str] = &[
     "report.json",
     "run-report.json",
     "a5-summary.json",
     "emax-boot.json",
+    "census.json",
+    "census-detail.json",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1526,6 +1529,8 @@ mod tests {
             "run-report.json",
             "a5-summary.json",
             "emax-boot.json",
+            "census.json",
+            "census-detail.json",
         ];
         for name in artifacts {
             assert_eq!(
@@ -1552,6 +1557,9 @@ mod tests {
             "a5-summary.jsonl",
             "emax-boot.json.txt",
             "notes/report.json.md",
+            "census.json.md",
+            "my-census.json",
+            "census-detail.jsonl",
         ] {
             assert!(
                 kinds(benign, b"{}").is_empty(),
