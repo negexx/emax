@@ -636,6 +636,73 @@ mod tests {
         assert_eq!(export(), std::process::id());
     }
 
+    fn bind_api_set_export(dll: &str, symbol: &str) -> u64 {
+        let sink = sink();
+        let mut bytes = import_image("placeholder.dll", symbol, 0x2050);
+        // Give the longer API-set name its own space after the hint/name entry.
+        put(&mut bytes, IDATA + 12, &0x20B0u32.to_le_bytes());
+        put(&mut bytes, IDATA + 0xB0, dll.as_bytes());
+        let pe = PeImage::parse(&bytes).expect("the fixture parses");
+        let image = map(&pe, true).expect("the fixture maps elsewhere");
+        let bound = bind_imports_with_telemetry(&pe, &image, sink, Telemetry::detached())
+            .expect("the production binder resolves the import");
+
+        assert_eq!(
+            sink.events(),
+            [Event::Bound {
+                dll: dll.to_owned(),
+                import: symbol.to_owned(),
+                rule: "system_dll",
+            }]
+        );
+        assert_eq!(bound.thunks().thunk_count(), 0);
+        // SAFETY: the fixture's IAT slot is a backed eight-byte field in the live image.
+        let address = unsafe { read_slot(&image, 0x2050) };
+        let expected = system_export("kernel32.dll", symbol)
+            .expect("Kernel32 loads")
+            .expect("the documented export exists");
+        assert_eq!(address, expected);
+        address
+    }
+
+    #[test]
+    fn sysinfo_api_set_binds_windows_file_time() {
+        use windows::Win32::Foundation::FILETIME;
+
+        let address = bind_api_set_export(
+            "api-ms-win-core-sysinfo-l1-1-0.dll",
+            "GetSystemTimeAsFileTime",
+        );
+        let mut time = FILETIME::default();
+        // SAFETY: binding installed the system export for this name. Its Win32 ABI takes one
+        // writable FILETIME, which `time` provides, and the module stays loaded for the call.
+        unsafe {
+            let export: unsafe extern "system" fn(*mut FILETIME) = std::mem::transmute(address);
+            export(&mut time);
+        }
+        let ticks = (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+        const UNIX_EPOCH_FILETIME: u64 = 116_444_736_000_000_000;
+        assert!(
+            ticks > UNIX_EPOCH_FILETIME,
+            "Windows wrote a current FILETIME"
+        );
+    }
+
+    #[test]
+    fn processthreads_api_set_binds_windows_thread_id() {
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+
+        let address = bind_api_set_export(
+            "api-ms-win-core-processthreads-l1-1-0.dll",
+            "GetCurrentThreadId",
+        );
+        // SAFETY: the binder stored the verified, live Kernel32 export, whose system ABI takes no arguments.
+        unsafe {
+            let export: unsafe extern "system" fn() -> u32 = std::mem::transmute(address);
+            assert_eq!(export(), GetCurrentThreadId());
+        }
+    }
+
     #[test]
     fn an_unavailable_passthrough_stub_returns_e_fail() {
         // The stub's return value is not just "whatever the rule said": the ledger asks for the constant's value.

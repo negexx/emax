@@ -117,6 +117,23 @@ static TABLE: RuleTable = RuleTable(&[
         key: Key::Name("WaitForSingleObject"),
         rule: Rule::Hle(kernelx::WaitForSingleObject as *const ()),
     },
+    // Bind these API-set imports to their documented Windows exports through the System32 allowlist.
+    ImportRule {
+        dll: "api-ms-win-core-sysinfo-l1-1-0",
+        key: Key::Name("GetSystemTimeAsFileTime"),
+        rule: Rule::SystemDll {
+            dll: "kernel32.dll",
+            symbol: "GetSystemTimeAsFileTime",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-processthreads-l1-1-0",
+        key: Key::Name("GetCurrentThreadId"),
+        rule: Rule::SystemDll {
+            dll: "kernel32.dll",
+            symbol: "GetCurrentThreadId",
+        },
+    },
     // The PC's own XAudio2.9, loaded from System32 by the loader.
     ImportRule {
         dll: "xaudio2_9",
