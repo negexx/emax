@@ -23,3 +23,6 @@ lto = false
 # The overlay-enabled variant: real KERNELBASE file imports and the two `overlay-*` modes. `cargo xtask
 # gen-test-title` builds it into a separate artifact directory, so the baseline image never gains those imports.
 overlay-fixture = []
+# The graphics-entry variant: the two `d3d12_xs` imports and the two `graphics-*` modes. A third artifact
+# directory keeps the baseline and overlay images free of the graphics imports.
+graphics-fixture = []

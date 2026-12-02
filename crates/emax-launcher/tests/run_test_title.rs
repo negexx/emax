@@ -19,6 +19,11 @@ fn title_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-titles/basic")
 }
 
+/// The generated graphics fixture's folder.
+fn graphics_title_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-titles/graphics")
+}
+
 /// A scratch directory under `target/`, removed when dropped. Never shared: a run writes a fixed carrier file name
 /// into the scratch directory, so two runs must not use one.
 struct Scratch(PathBuf);
@@ -63,6 +68,10 @@ const IMPORT_COUNT: usize = 14;
 /// count is the end-to-end proof of whether the loader ran process detach.
 const DETACH_PROBE_ROW: &str = "emax_synthetic_delay.dll!DelayProbe";
 
+/// The graphics fixture's two manifest rows: the Series entry this task binds, and the test-only name that has no rule.
+const GRAPHICS_KNOWN_ROW: &str = "d3d12_xs.dll!D3D12XboxCreateDevice";
+const GRAPHICS_UNKNOWN_ROW: &str = "d3d12_xs.dll!EmaxSyntheticUnknownGraphicsImport";
+
 /// The title's own arguments for a full happy-path run: the fixture checks its working directory against the
 /// canonical scratch path the launcher sets and passes as `--emax-cwd=`.
 fn happy_arguments(scratch: &Scratch) -> Vec<OsString> {
@@ -74,15 +83,16 @@ fn happy_arguments(scratch: &Scratch) -> Vec<OsString> {
     ]
 }
 
-/// Runs the generated title with the launcher's own defaults, the given base policy and title arguments.
-fn run_with(
+/// Runs one generated title with the launcher's own defaults, the given base policy and title arguments.
+fn run_from(
+    title: &Path,
     scratch: &Scratch,
     base_policy: emax_loader::BasePolicy,
     timeout: Duration,
     title_args: &[OsString],
 ) -> RunReport {
     run_title(
-        &title_dir(),
+        title,
         None,
         Path::new(HOST),
         scratch.path(),
@@ -93,6 +103,16 @@ fn run_with(
         },
     )
     .expect("the generated title runs")
+}
+
+/// Runs the baseline generated title with the launcher's own defaults, the given base policy and title arguments.
+fn run_with(
+    scratch: &Scratch,
+    base_policy: emax_loader::BasePolicy,
+    timeout: Duration,
+    title_args: &[OsString],
+) -> RunReport {
+    run_from(&title_dir(), scratch, base_policy, timeout, title_args)
 }
 
 /// The rule the report recorded for one import.
@@ -321,6 +341,178 @@ fn run_test_title_delay_import_is_called() {
         report.stub_calls.get("emax_synthetic_delay.dll!DelayProbe"),
         Some(&1),
         "the fixed counter mapping saw the delay stub call: {report:#?}"
+    );
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn run_test_title_graphics_entry_returns_a_counted_refusal() {
+    // The fixture calls the named Series import once, requires the stub's `E_NOTIMPL` and an untouched output slot, and
+    // returns 0x55. The same image must hold at both the preferred base and a forced relocation.
+    for (tag, base_policy, relocated) in [
+        (
+            "graphics-entry",
+            emax_loader::BasePolicy::AllowRelocate,
+            false,
+        ),
+        (
+            "graphics-entry-relocated",
+            emax_loader::BasePolicy::ForceRelocate,
+            true,
+        ),
+    ] {
+        let scratch = Scratch::new(tag);
+        let title_args = [OsString::from("--emax-mode=graphics-entry")];
+        let report = run_from(
+            &graphics_title_dir(),
+            &scratch,
+            base_policy,
+            Duration::from_secs(30),
+            &title_args,
+        );
+
+        assert!(report.mapped, "{report:#?}");
+        assert!(report.protocol_complete, "{report:#?}");
+        assert!(report.incomplete.is_none(), "{report:#?}");
+        assert_eq!(report.outcome, "returned", "{report:#?}");
+        assert_eq!(report.exit_code, 0x55, "{report:#?}");
+        assert_eq!(report.child_exit_code, Some(0x55), "{report:#?}");
+        assert_eq!(report.relocated, relocated, "{report:#?}");
+        assert!(report.traps.is_empty(), "{:?}", report.traps);
+        assert!(report.first_trap.is_none(), "{report:#?}");
+        assert_graphics_bindings(&report, 1, 0);
+        assert_eq!(
+            report.stub_calls.get(GRAPHICS_KNOWN_ROW),
+            Some(&1),
+            "{report:#?}"
+        );
+        assert!(
+            !report.stub_calls.contains_key(GRAPHICS_UNKNOWN_ROW),
+            "{report:#?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn run_test_title_graphics_unknown_import_traps() {
+    // The unknown mode calls only the test-only name, which has no production rule, so the loader's unresolved-import
+    // trap ends the child. The known entry stays bound but uncalled: a row in the manifest is not an executed call.
+    let scratch = Scratch::new("graphics-unknown");
+    let title_args = [OsString::from("--emax-mode=graphics-unknown")];
+    let report = run_from(
+        &graphics_title_dir(),
+        &scratch,
+        emax_loader::BasePolicy::AllowRelocate,
+        Duration::from_secs(30),
+        &title_args,
+    );
+
+    assert!(report.mapped, "{report:#?}");
+    assert!(report.protocol_complete, "{report:#?}");
+    assert!(report.incomplete.is_none(), "{report:#?}");
+    assert_eq!(report.outcome, "trapped", "{report:#?}");
+    assert_eq!(
+        report.exit_code,
+        emax_loader::ExitCode::UnresolvedImport as u32,
+        "{report:#?}"
+    );
+    assert_eq!(
+        report.child_exit_code,
+        Some(emax_loader::ExitCode::UnresolvedImport as u32),
+        "{report:#?}"
+    );
+    let trap = report
+        .first_trap
+        .as_ref()
+        .expect("a confirmed trap names it");
+    assert_eq!(trap.kind, "unresolved_import", "{report:#?}");
+    let row = report
+        .imports
+        .get(trap.import as usize)
+        .expect("the trap id names a manifest row");
+    assert_eq!(row.dll, "d3d12_xs.dll", "{report:#?}");
+    assert_eq!(
+        row.import, "EmaxSyntheticUnknownGraphicsImport",
+        "{report:#?}"
+    );
+    assert_eq!(row.rule, "trap", "{report:#?}");
+    assert_eq!(trap.dll, row.dll, "{report:#?}");
+    assert_eq!(trap.name, row.import, "{report:#?}");
+    assert_eq!(
+        report.traps,
+        [format!("{GRAPHICS_UNKNOWN_ROW} (unresolved_import)")],
+        "{report:#?}"
+    );
+    // The trap is what proves execution; only acquired stub calls increment a row's count, so both stay zero.
+    assert_graphics_bindings(&report, 0, 0);
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn run_test_title_graphics_mode_requires_an_exact_argument() {
+    // An extended mode spelling and the mode marker embedded in another argument both take the fixture's ordinary
+    // entry path: a mode parser that matched prefixes or scanned inside arguments would call a graphics import and
+    // fail here with a nonzero graphics call count.
+    for (index, argument) in [
+        "--emax-mode=graphics-entry-extra",
+        "--note=--emax-mode=graphics-unknown",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let scratch = Scratch::new(&format!("graphics-mode-{index}"));
+        let title_args = [OsString::from(argument)];
+        let report = run_from(
+            &graphics_title_dir(),
+            &scratch,
+            emax_loader::BasePolicy::AllowRelocate,
+            Duration::from_secs(30),
+            &title_args,
+        );
+
+        assert!(report.mapped, "{argument}: {report:#?}");
+        assert!(report.protocol_complete, "{argument}: {report:#?}");
+        assert!(report.incomplete.is_none(), "{argument}: {report:#?}");
+        assert_eq!(report.outcome, "returned", "{argument}: {report:#?}");
+        assert_eq!(report.exit_code, 0x45, "{argument}: {report:#?}");
+        assert!(report.traps.is_empty(), "{argument}: {:?}", report.traps);
+        assert!(report.first_trap.is_none(), "{argument}: {report:#?}");
+        assert_graphics_bindings(&report, 0, 0);
+    }
+}
+
+/// The two graphics manifest rows: exactly one known `stub`, one unknown `trap`, and the calls each acquired.
+fn assert_graphics_bindings(report: &RunReport, known_calls: u64, unknown_calls: u64) {
+    let rows: Vec<_> = report
+        .imports
+        .iter()
+        .filter(|row| row.dll.eq_ignore_ascii_case("d3d12_xs.dll"))
+        .collect();
+    assert_eq!(
+        rows.len(),
+        2,
+        "the graphics module carries exactly two rows: {report:#?}"
+    );
+    assert_eq!(
+        rule_of(report, "d3d12_xs.dll", "D3D12XboxCreateDevice"),
+        "stub",
+        "{report:#?}"
+    );
+    assert_eq!(
+        calls_of(report, "d3d12_xs.dll", "D3D12XboxCreateDevice"),
+        known_calls,
+        "{report:#?}"
+    );
+    assert_eq!(
+        rule_of(report, "d3d12_xs.dll", "EmaxSyntheticUnknownGraphicsImport"),
+        "trap",
+        "{report:#?}"
+    );
+    assert_eq!(
+        calls_of(report, "d3d12_xs.dll", "EmaxSyntheticUnknownGraphicsImport"),
+        unknown_calls,
+        "{report:#?}"
     );
 }
 
