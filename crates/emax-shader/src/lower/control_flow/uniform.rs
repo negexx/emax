@@ -16,14 +16,16 @@
 //! gives every live phi one `i32` DXIL phi, and terminates each block on the edge the IR's exit
 //! names. The caller applies [`Lowerer::finish`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::dxil::bitcode::{Bin, Term, V};
 use crate::error::ShaderError;
 use crate::ir::{self, Exit, Reg};
 use crate::lower::{ComputeInterface, Kind, Lowerer, Typed};
 
-use super::{dominate_inputs, lower_checked, lower_compare, unsupported, unsupported_at};
+use super::{
+    dominate_inputs, live_phis, lower_checked, lower_compare, unsupported, unsupported_at,
+};
 
 /// What the proof hands the emitter: the reverse-postorder layout, the block of every
 /// conditional's `s_cmp_eq_u32` within its instruction list, and the blocks that end the program.
@@ -266,13 +268,16 @@ pub(super) fn build(
     iface: &ComputeInterface,
 ) -> Result<Lowerer, ShaderError> {
     let proof = prove(function, iface)?;
+    // The one notion of phi liveness: the DXIL phis emitted below and the live-ins
+    // `dominate_inputs` materializes must be the same set.
+    let live = live_phis(function);
     let mut lowerer = Lowerer::new(iface);
     lowerer.inputs = function
         .inputs
         .iter()
         .map(|&(reg, value)| (value, reg))
         .collect();
-    dominate_inputs(&mut lowerer, function, false)?;
+    dominate_inputs(&mut lowerer, function, false, Some(&live))?;
     if proof.order.is_empty() {
         return Ok(lowerer);
     }
@@ -286,28 +291,6 @@ pub(super) fn build(
             lowerer.m.new_block()
         };
         blocks.insert(ir_block, dx);
-    }
-
-    // A phi is live when an instruction reads it or a live phi takes it as an argument. The rest
-    // are the masked-lane background, whose values no operand ever requests.
-    let mut live: HashSet<ir::Value> = function
-        .blocks
-        .iter()
-        .flat_map(|block| &block.insts)
-        .flat_map(|inst| inst.reads.iter().map(|&(_, value)| value))
-        .collect();
-    loop {
-        let mut changed = false;
-        for phi in function.blocks.iter().flat_map(|block| &block.phis) {
-            if live.contains(&phi.value) {
-                for &arg in &phi.args {
-                    changed |= live.insert(arg);
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
     }
 
     // Every live phi exists before its block is lowered; its incoming values arrive on the edges.
@@ -1753,6 +1736,55 @@ mod tests {
             m.blocks[join_dx].phis.len(),
             1,
             "only the stored v1 phi is emitted"
+        );
+    }
+
+    /// A dead phi's arguments are not live-ins: the join's `s4` phi is read by nobody, so the
+    /// root constant it would take must not materialize a `cbufferLoadLegacy` in the entry.
+    #[test]
+    fn a_dead_phi_does_not_materialize_its_root_argument() {
+        let iface = ComputeInterface {
+            user_sgprs: 8,
+            ..single()
+        };
+        let items = diamond_items();
+        let mut function = function(&assemble(&items), &iface);
+        let join = labelled(&function, &items, "J");
+        let root = ir::Value(u32::MAX - 1);
+        let dead = ir::Value(u32::MAX - 2);
+        let preds = function.blocks[join].preds.len();
+        assert_eq!(preds, 2, "the join has two predecessors");
+        function.inputs.push((Reg::S(4), root));
+        function.blocks[join].phis.push(ir::Phi {
+            reg: Reg::S(4),
+            value: dead,
+            args: vec![root; preds],
+        });
+        assert!(
+            !function.blocks[join]
+                .insts
+                .iter()
+                .any(|inst| inst.reads.iter().any(|&(_, value)| value == dead)),
+            "no instruction reads the join's s4 phi"
+        );
+
+        let lowerer = build(&function, &iface).expect("the diamond with a dead phi lowers");
+        let m = &lowerer.m;
+        let entry_rows: Vec<u32> = call_sites(m, "dx.op.cbufferLoadLegacy.i32")
+            .into_iter()
+            .filter(|&(block, _)| block == 0)
+            .map(|(_, index)| match &m.insts[index as usize].op {
+                Op::Call(_, args) => m.int_value(args[2]).expect("an i32 row") as u32,
+                _ => panic!("the legacy cbuffer load"),
+            })
+            .collect();
+        assert!(
+            !entry_rows.contains(&1),
+            "the dead phi's s4 argument never materializes row 1: {entry_rows:?}"
+        );
+        assert!(
+            entry_rows.contains(&0),
+            "the compare's s0 and s1 still read row 0: {entry_rows:?}"
         );
     }
 

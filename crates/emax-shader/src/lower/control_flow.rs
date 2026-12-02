@@ -83,17 +83,49 @@ pub(super) fn try_build(
         .map(Some)
 }
 
+/// The values a program reads through phis: every instruction's operands, plus the arguments of
+/// the phis those values reach. A phi is live when an instruction reads it or a live phi takes it
+/// as an argument; the rest are the masked-lane background, whose values no operand requests.
+pub(super) fn live_phis(function: &ir::Function) -> HashSet<ir::Value> {
+    let mut live: HashSet<ir::Value> = function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.insts)
+        .flat_map(|inst| inst.reads.iter().map(|&(_, value)| value))
+        .collect();
+    loop {
+        let mut changed = false;
+        for phi in function.blocks.iter().flat_map(|block| &block.phis) {
+            if live.contains(&phi.value) {
+                for &arg in &phi.args {
+                    changed |= live.insert(arg);
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    live
+}
+
 /// Materializes every entry SGPR the function reads in the entry block, so the root CBV handle
 /// and its dwords dominate both arms and the join. On the EXEC path the group-local invocation
-/// X (`v0`) becomes `dx.op.threadIdInGroup`, also in the entry block.
+/// X (`v0`) becomes `dx.op.threadIdInGroup`, also in the entry block. With `live`, the arguments
+/// of a phi outside the set are skipped: the uniform path never emits those phis, so their
+/// arguments are not live-ins. Without it every phi's arguments count, as the EXEC path needs.
 fn dominate_inputs(
     lowerer: &mut Lowerer,
     function: &ir::Function,
     local: bool,
+    live: Option<&HashSet<ir::Value>>,
 ) -> Result<(), ShaderError> {
     let mut used: HashSet<ir::Value> = HashSet::new();
     for block in &function.blocks {
         for phi in &block.phis {
+            if live.is_some_and(|live| !live.contains(&phi.value)) {
+                continue;
+            }
             used.extend(phi.args.iter().copied());
         }
         for inst in &block.insts {
@@ -1000,7 +1032,7 @@ fn build_exec(
         .iter()
         .map(|&(reg, value)| (value, reg))
         .collect();
-    dominate_inputs(&mut lowerer, function, true)?;
+    dominate_inputs(&mut lowerer, function, true, None)?;
     let entry = lowerer.block;
     let entry_block = &function.blocks[0];
     for (index, inst) in entry_block.insts[..diamond.compare].iter().enumerate() {
