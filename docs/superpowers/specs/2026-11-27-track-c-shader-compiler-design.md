@@ -33,6 +33,8 @@ Generated decoder from AMD's machine-readable ISA XML → SSA (one value per mac
 | 10 | **DXIL writer** | LLVM 3.7-style bitcode for DXIL + the container (DXIL part, signatures, PSV0, root signature where needed) + validation/signing. *Open: whether signing uses the `dxil.dll` validator at run time (it is not the compiler, but it ships with DXC) or a hash-bypass path; part 2 checks what VIctory does.* | DXIL container bytes |
 | 11 | **Oracle + differential harness** (tests only) | Emits dispatcher-style HLSL for the same program, compiles it with the pinned DXC (`probe-shaders`-style feature gate), runs both on WARP (and AMD with `EMAX_TEST_ADAPTER=hw`), compares final registers and memory. | test verdicts |
 
+C4 structuring uses an independent implementation. See proposed ADR 0007.
+
 ### Slices (each ends in tests on hosted CI unless marked)
 
 - **C1 — decoder:** components 1–2. Validated by round-trip (`encode(decode(x)) == x`) and against LLVM's public AMDGPU MC test encodings for gfx10.3 (fetched pinned like the XML, not committed); decode coverage of a local corpus is a local-only report once the dump is available.
