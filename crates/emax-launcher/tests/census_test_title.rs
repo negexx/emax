@@ -65,6 +65,19 @@ fn census_test_title_agrees_with_the_binder() {
 
     assert!(report.protocol_complete, "{report:#?}");
 
+    assert!(
+        !census.rows().is_empty(),
+        "the census must find import rows in the generated title"
+    );
+    assert!(
+        census.rows().iter().any(|row| !row.delay),
+        "the generated title must carry at least one normal import row for the parity check"
+    );
+    assert!(
+        census.rows().iter().any(|row| row.delay),
+        "the generated title must carry at least one delay import row for the parity check"
+    );
+
     let census_rows: Vec<(u32, &str, &str, &str)> = census
         .rows()
         .iter()
