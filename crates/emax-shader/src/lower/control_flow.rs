@@ -29,6 +29,7 @@
 //! additionally proves the saved-mask dataflow, the arm contents and every memory address with a
 //! lane-private static range before anything is emitted.
 
+mod lanes;
 mod uniform;
 
 use std::collections::{HashMap, HashSet};
