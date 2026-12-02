@@ -4,14 +4,14 @@
 
 **Status** Implementation documentation for one local A5b observation, using the tracked observation tool and the static import census. The real-title attempt is a separate operator action; this page does not authorize it.
 
-**Verification** active: the full gate and the filtered `test_title` suite pass at code HEAD `9180fbe`, and the inspect v2 snapshot accepted in `b3085c9` is unchanged. The later runbook and comment-only commits add no behavior. See [Verification](#verification).
+**Verification** active: the full gate and the filtered `test_title` suite pass at code HEAD `db3867c`, and the inspect v2 snapshot accepted in `b3085c9` is unchanged. The subsequent runbook-only commit adds no behavior. See [Verification](#verification).
 
 ## Prerequisites
 
 - One supplied x64 title EXE, already on disk and readable. This runbook does not acquire, extract, decrypt or copy a title; it consumes a file the operator already has. The EXE must sit directly under the title root: the tool's `-TitleExe` takes a bare file name at the title root, and a nested EXE is not selectable.
 - A launch account with read-only access to the title directory, including create, write and delete denial, and the same for any copy used. The release binaries are built first in the operator account; the launch account only reads the workspace and `target\release`, and must not run `cargo` or write `target\`. Run the entire launch PowerShell session as that account, without elevation. The account needs write access only to the evidence and scratch directories.
 - One writable private evidence root under `%LOCALAPPDATA%`, outside the repository and the title directory. The tool defaults to `%LOCALAPPDATA%\emax` and creates a timestamped `evidence\` and `scratch\` pair under it; `-EvidenceRoot` overrides the root. `%LOCALAPPDATA%` is per-user; if its ACLs allow other accounts, restrict the root to the launch account before use. Do not use a share, a mapped drive, a repository subdirectory or a title subdirectory.
-- Windows 11 x64, Rust stable with the MSVC x64 toolchain, PowerShell 7+, `cargo-nextest` and `cargo-insta`, and a tree at `9180fbe` or later with the tracked observation tool, the census command and the accepted inspect v2 snapshot (`b3085c9`). Do not start the real attempt on a gate with a pending snapshot.
+- Windows 11 x64, Rust stable with the MSVC x64 toolchain, PowerShell 7+, `cargo-nextest` and `cargo-insta`, and a tree at `db3867c` or later with the tracked observation tool, the census command and the accepted inspect v2 snapshot (`b3085c9`). Do not start the real attempt on a gate with a pending snapshot.
 - Evidence, logs and scratch stay local. No game data, raw report, path or import list enters the repository, an issue, a chat or a CI artifact.
 
 The launch account may read the granted title, evidence and scratch folders without being able to browse their parents. In that session PowerShell's `Set-Location` and `Resolve-Path` fail with access denied, and so does any command that lists a parent. Work from full paths with the .NET APIs (`[IO.Directory]`, `[IO.File]`, `[IO.Path]::GetFullPath`); the tracked tool already does this and never resolves or enters a granted folder. If a manual command fails with an access-denied error on a parent, it is the browsing rule, not a missing folder.
@@ -191,7 +191,7 @@ cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)' --no-te
 
 A loader refusal is not a generated-title mode in this filtered suite. The inspect readiness stop rule above covers the static refusal path; the ordinary suite's bad-image tests cover the unconfirmed path.
 
-The filtered suite is 41/41 at `9180fbe`, with the inspect v2 snapshot accepted in `b3085c9`. See [Verification](#verification). A pending snapshot would leave the gate not green; leave `.snap.new` files for the owner's `cargo insta review` and never accept one. Run the gate on Windows with the default WARP adapter; the A5 loader path does not need the hardware adapter.
+The filtered suite is 41/41 at `db3867c`, with the inspect v2 snapshot accepted in `b3085c9`. See [Verification](#verification). A pending snapshot would leave the gate not green; leave `.snap.new` files for the owner's `cargo insta review` and never accept one. Run the gate on Windows with the default WARP adapter; the A5 loader path does not need the hardware adapter.
 
 An optional rehearsal exercises the tool itself on the generated fixture:
 
@@ -229,18 +229,18 @@ The summary and the census summary are constructed from fixed labels and numeric
 
 ## Verification
 
-Active result: measured on 2026-12-02 at code HEAD `9180fbe`. The later runbook and comment-only commits add no behavior. The owner-accepted inspect v2 snapshot is committed in `b3085c9`.
+Active result: measured on 2026-12-03 at code HEAD `db3867c`. The subsequent runbook-only commit adds no behavior. The owner-accepted inspect v2 snapshot is committed in `b3085c9`.
 
 | Gate | Result |
 |---|---|
 | `cargo check --workspace --all-targets` | pass |
-| `cargo nextest run --workspace` | 1225/1225 passed, 49 skipped |
+| `cargo nextest run --workspace` | 1261/1261 passed, 49 skipped |
 | `cargo test --doc --workspace` | pass |
 | `cargo clippy --workspace --all-targets -- -D warnings` | pass |
 | `cargo fmt --all -- --check` | pass |
 | `cargo xtask policy` | `0 finding(s)` |
 | `cargo xtask gen-test-title` | pass; wrote `target\test-titles\basic\basic.exe` |
-| filtered `test_title` | 41/41 passed, 1233 skipped |
+| filtered `test_title` | 41/41 passed, 1269 skipped |
 
 Dated history: the earlier measurement on 2026-11-29 at code HEAD `bf39f82` was 961/961 workspace tests with 30 skipped, 22/22 filtered with 969 skipped, and `0 finding(s)` from policy; the owner-accepted inspect v2 snapshot is in `b3085c9`, and that branch head also contained the user's concurrent A3 commits, which are out of scope for the A5 slice. The earlier measurement on 2026-11-28 at code HEAD `4031acc` was 898/898 workspace tests and 21/22 filtered, with the one failure being the then-pending inspect v2 snapshot; that snapshot was later accepted in `b3085c9`, and the `bf39f82` result superseded it.
 
@@ -264,4 +264,4 @@ The difference between the two workloads is exactly 99,999 calls. The manifest r
 
 All synthetic results, including the manual rehearsals, use the test/dev-profile binaries; no release binary was run in this verification. The release binaries are built separately for the real attempt. Only the trap-mode fixtures satisfy D6; every negative fixture leaves D6 open.
 
-The inspect v2 snapshot was reviewed and accepted by the owner in `b3085c9`; no `.snap.new` is outstanding for the active `9180fbe` result.
+The inspect v2 snapshot was reviewed and accepted by the owner in `b3085c9`; no `.snap.new` is outstanding for the active `db3867c` result.
