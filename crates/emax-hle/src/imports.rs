@@ -542,20 +542,6 @@ pub fn lookup(dll: &str, key: ImportKey<'_>) -> Option<RuleSource> {
         .map(|rule| RuleSource::of(rule.rule))
 }
 
-/// Every row in the table, in table order: the DLL name as spelled, the import it answers to, and its rule.
-///
-/// [`lookup`] answers one import at a time; this census lets a caller assert table-wide invariants that no single
-/// lookup can express (the loader's memory-mutation invariant is one).
-pub fn rows() -> impl Iterator<Item = (&'static str, ImportKey<'static>, Rule)> {
-    TABLE.0.iter().map(|row| {
-        let key = match &row.key {
-            Key::Name(name) => ImportKey::Name(name),
-            Key::Ordinal(ordinal) => ImportKey::Ordinal(*ordinal),
-        };
-        (row.dll, key, row.rule)
-    })
-}
-
 /// True when `queried` names `table`, ignoring ASCII case and a `.dll` suffix on either side.
 fn dll_matches(table: &str, queried: &str) -> bool {
     strip_dll_suffix(table).eq_ignore_ascii_case(strip_dll_suffix(queried))
@@ -818,6 +804,66 @@ mod tests {
                 assert_eq!(source.kind, RuleKind::Hle, "{variant}!{symbol}");
                 assert_eq!(source.rule, Rule::Hle(expected), "{variant}!{symbol}");
             }
+        }
+    }
+
+    /// The memory mutation entry points the invariant covers: the three the contract roster supports plus the
+    /// Ex/mapping spellings a title could import instead, none of which may reach a System32 passthrough.
+    const MEMORY_MUTATIONS: [&str; 10] = [
+        "VirtualAlloc",
+        "VirtualAllocEx",
+        "VirtualFree",
+        "VirtualFreeEx",
+        "VirtualProtect",
+        "VirtualProtectEx",
+        "MapViewOfFile",
+        "MapViewOfFileEx",
+        "UnmapViewOfFile",
+        "CreateFileMappingW",
+    ];
+
+    #[test]
+    fn core_contract_no_system_dll_row_reaches_a_memory_mutation() {
+        // Table-wide: under every contract in the table, no row naming a memory mutation may forward it through
+        // either System32 passthrough variant. Only the kernelx forwards may answer these names.
+        for row in TABLE.0 {
+            let Key::Name(symbol) = &row.key else {
+                continue;
+            };
+            if !MEMORY_MUTATIONS.contains(symbol) {
+                continue;
+            }
+            assert!(
+                !matches!(
+                    row.rule,
+                    Rule::SystemDll { .. } | Rule::RequiredSystemDll { .. }
+                ),
+                "{}!{symbol} must not pass a memory mutation through to System32: {:?}",
+                row.dll,
+                row.rule
+            );
+        }
+
+        // Direct kernel32/kernelbase aliases stay outside the roster: no row, so the unknown-import trap.
+        for dll in ["kernel32", "kernelbase"] {
+            for symbol in MEMORY_MUTATIONS {
+                assert_eq!(
+                    lookup(dll, ImportKey::Name(symbol)),
+                    None,
+                    "{dll}!{symbol} must keep the unknown-import trap"
+                );
+            }
+        }
+        // The forwarders do not re-export VirtualAlloc under the other memory contracts.
+        for dll in [
+            "api-ms-win-core-memory-l1-1-1",
+            "api-ms-win-core-memory-l1-1-2",
+        ] {
+            assert_eq!(
+                lookup(dll, ImportKey::Name("VirtualAlloc")),
+                None,
+                "{dll}!VirtualAlloc must keep the unknown-import trap"
+            );
         }
     }
 

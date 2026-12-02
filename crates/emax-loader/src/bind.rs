@@ -2220,28 +2220,10 @@ mod tests {
     }
 
     #[test]
-    fn core_contract_no_system_dll_row_reaches_a_memory_mutation() {
+    fn core_contract_memory_contract_binders_never_pass_through_a_mutation() {
         const CONTRACT: &str = "api-ms-win-core-memory-l1-1-0.dll";
 
-        // Table-wide: under every contract in the table, no row naming a memory mutation may forward it through
-        // either System32 passthrough variant. Only the kernelx forwards may answer these names.
-        for (dll, key, rule) in emax_hle::imports::rows() {
-            let ImportKey::Name(symbol) = key else {
-                continue;
-            };
-            if !MEMORY_MUTATIONS.contains(&symbol) {
-                continue;
-            }
-            assert!(
-                !matches!(
-                    rule,
-                    Rule::SystemDll { .. } | Rule::RequiredSystemDll { .. }
-                ),
-                "{dll}!{symbol} must not pass a memory mutation through to System32: {rule:?}"
-            );
-        }
-
-        // Both production binder variants, over every spelling: the rule is never a System32 passthrough, so a
+        // Both production binder variants, over every mutation name: the rule is never a System32 passthrough, so a
         // title cannot mutate memory behind the registry's back. The slot is read, never called.
         for symbol in MEMORY_MUTATIONS {
             for (label, overlay) in [("default", false), ("overlay", true)] {
@@ -2251,28 +2233,6 @@ mod tests {
                     "{label} binder reached a System32 passthrough for {CONTRACT}!{symbol}: {rule:?}"
                 );
             }
-        }
-
-        // Direct kernel32/kernelbase aliases stay outside the roster: no row, so the unknown-import trap.
-        for dll in ["kernel32", "kernelbase"] {
-            for symbol in MEMORY_MUTATIONS {
-                assert_eq!(
-                    lookup(dll, ImportKey::Name(symbol)),
-                    None,
-                    "{dll}!{symbol} must keep the unknown-import trap"
-                );
-            }
-        }
-        // The forwarders do not re-export VirtualAlloc under the other memory contracts.
-        for dll in [
-            "api-ms-win-core-memory-l1-1-1",
-            "api-ms-win-core-memory-l1-1-2",
-        ] {
-            assert_eq!(
-                lookup(dll, ImportKey::Name("VirtualAlloc")),
-                None,
-                "{dll}!VirtualAlloc must keep the unknown-import trap"
-            );
         }
     }
 
