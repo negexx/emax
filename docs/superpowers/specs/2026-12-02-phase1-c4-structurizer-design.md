@@ -93,3 +93,5 @@ Inputs are synthetic and built with the encoder. The oracle shares no code with 
 ## Open risk recorded for the owner
 
 C3, the uniform diamond and now this path all assume that one wave's memory operations keep their order across DXIL invocations. A load of an address that another invocation stores to, or two differing stores to one address, can give a different result than on RDNA. P11 keeps loops from adding to this. The hazard itself predates this slice and belongs to C5.
+
+- The generic uniform path accepts loops bounded only by a root constant, up to about 2^32 iterations. The deleted hand path bounded the same source loop with `& 63`. Running the source program's own bound is not a miscompile, but a very long dispatch is a TDR and a removed device. No code bound is added here; stage two or the owner decides between a release-build iteration guard and accepting source semantics.
