@@ -26,7 +26,7 @@ const MAX_READ_BYTES: u64 = 2 * 1024 * 1024;
 /// `a5-summary.json` hold only fixed labels and numbers and are shareable at the operator's discretion,
 /// but every name here is still rejected so evidence stays out of the tree. The names are the
 /// launcher's defaults, matched case-insensitively by file name at any depth.
-const A5_ARTIFACT_NAMES: &[&str] = &[
+const PRIVATE_ARTIFACT_NAMES: &[&str] = &[
     "report.json",
     "run-report.json",
     "a5-summary.json",
@@ -255,7 +255,7 @@ fn check_name(path: &Path) -> Vec<Finding> {
 
 fn a5_artifact_name(path: &Path) -> Option<&'static str> {
     let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
-    A5_ARTIFACT_NAMES
+    PRIVATE_ARTIFACT_NAMES
         .iter()
         .copied()
         .find(|artifact| *artifact == name)
