@@ -23,6 +23,9 @@ presentation-smoke = [
     "windows/Win32_Graphics_Gdi",
     "windows/Win32_UI_WindowsAndMessaging",
 ]
+# The headless synthetic replay: clears one fixture's offscreen target through G1 and reads
+# its exact pixels back. Off by default, so the CLI surface is opt-in.
+synthetic-replay = []
 
 [dependencies]
 emax-core = { workspace = true }
@@ -65,3 +68,7 @@ required-features = ["test-memory"]
 [[example]]
 name = "first_frame"
 required-features = ["presentation-smoke"]
+
+[[example]]
+name = "synthetic_replay"
+required-features = ["synthetic-replay"]

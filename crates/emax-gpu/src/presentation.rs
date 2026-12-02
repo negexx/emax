@@ -11,7 +11,7 @@ mod tests;
 #[cfg(feature = "presentation-smoke")]
 pub(crate) mod windowed;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "synthetic-replay"))]
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 #[cfg(test)]
@@ -19,7 +19,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-#[cfg(test)]
+#[cfg(any(test, feature = "synthetic-replay"))]
 use windows::Win32::Foundation::E_POINTER;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
@@ -31,15 +31,19 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
     ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12Resource,
 };
-#[cfg(test)]
+#[cfg(any(test, feature = "synthetic-replay"))]
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_RANGE,
-    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST,
-    D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
+    D3D12_RANGE, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    D3D12_TEXTURE_LAYOUT_UNKNOWN,
 };
-#[cfg(test)]
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
-#[cfg(test)]
+#[cfg(any(test, feature = "synthetic-replay"))]
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+};
+#[cfg(any(test, feature = "synthetic-replay"))]
 use windows::core::Error;
 
 use crate::device::GpuDevice;
@@ -81,10 +85,58 @@ impl ClearTarget {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "synthetic-replay"))]
     pub(crate) fn desc(&self) -> D3D12_RESOURCE_DESC {
         // SAFETY: the resource is live; the call only writes its description.
         unsafe { self.resource.GetDesc() }
+    }
+
+    /// Creates a default-heap, single-mip, single-sample RGBA8 render target resting in
+    /// `COMMON`, with no optimized clear value.
+    #[cfg(any(test, feature = "synthetic-replay"))]
+    pub(crate) fn offscreen_rgba8(
+        device: &GpuDevice,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, GpuError> {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            CreationNodeMask: 1,
+            VisibleNodeMask: 1,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(width),
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let mut resource: Option<ID3D12Resource> = None;
+        // SAFETY: the heap properties, the description and the out slot outlive the call, the
+        // device is live, and a render target passes no optimized clear value.
+        unsafe {
+            device.device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut resource,
+            )
+        }
+        .map_err(GpuError::CreateDevice)?;
+        let resource =
+            resource.ok_or_else(|| GpuError::CreateDevice(Error::from_hresult(E_POINTER)))?;
+        Self::new(device, resource)
     }
 
     #[cfg(test)]
@@ -94,18 +146,23 @@ impl ClearTarget {
 }
 
 /// A readback staging buffer and the device-provided copy layout of the texture it receives.
+///
+/// The type is nameable in every presentation build because `submit_clear` names it, but only
+/// the test and synthetic-replay builds can allocate or map one.
 pub(crate) struct Readback {
+    #[cfg(any(test, feature = "synthetic-replay"))]
     staging: ID3D12Resource,
+    #[cfg(any(test, feature = "synthetic-replay"))]
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "synthetic-replay"))]
     row_count: u32,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "synthetic-replay"))]
     row_size: u64,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "synthetic-replay"))]
     total_bytes: u64,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "synthetic-replay"))]
 impl Readback {
     /// Creates a staging buffer for subresource 0 of `desc`, with the footprint the device
     /// reports for it.
@@ -176,14 +233,17 @@ impl Readback {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn footprint(&self) -> D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
         self.footprint
     }
 
+    #[cfg(test)]
     pub(crate) fn row_count(&self) -> u32 {
         self.row_count
     }
 
+    #[cfg(test)]
     pub(crate) fn total_bytes(&self) -> u64 {
         self.total_bytes
     }
@@ -237,10 +297,10 @@ impl Readback {
 }
 
 /// Unmaps a staging resource when the read ends, including on an early return.
-#[cfg(test)]
+#[cfg(any(test, feature = "synthetic-replay"))]
 struct UnmapOnDrop<'a>(&'a ID3D12Resource);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "synthetic-replay"))]
 impl Drop for UnmapOnDrop<'_> {
     fn drop(&mut self) {
         let no_writes = D3D12_RANGE { Begin: 0, End: 0 };
@@ -298,6 +358,21 @@ struct ClearRecording {
     readback: Option<ReadbackHold>,
 }
 
+#[cfg(any(test, feature = "synthetic-replay"))]
+fn readback_hold(readback: Option<&Readback>) -> Option<ReadbackHold> {
+    readback.map(|readback| ReadbackHold {
+        staging: readback.staging.clone(),
+        footprint: readback.footprint,
+    })
+}
+
+/// A build without readback mapping cannot construct a [`Readback`], so no accepted clear
+/// carries a staging hold.
+#[cfg(not(any(test, feature = "synthetic-replay")))]
+fn readback_hold(_readback: Option<&Readback>) -> Option<ReadbackHold> {
+    None
+}
+
 /// Records one clear into `target` on the direct queue and returns its submission ticket.
 ///
 /// The clear transitions from `resting` to the render-target state, clears `color`, and returns
@@ -314,10 +389,7 @@ pub(crate) fn submit_clear(
     let resources = ClearResources {
         target: target.resource.clone(),
         rtv_heap: target.rtv_heap.clone(),
-        readback: readback.map(|readback| ReadbackHold {
-            staging: readback.staging.clone(),
-            footprint: readback.footprint,
-        }),
+        readback: readback_hold(readback),
         #[cfg(test)]
         witness: target.witness.clone(),
     };
@@ -325,10 +397,7 @@ pub(crate) fn submit_clear(
         target: target.resource.clone(),
         rtv: target.rtv,
         rtv_heap: target.rtv_heap.clone(),
-        readback: readback.map(|readback| ReadbackHold {
-            staging: readback.staging.clone(),
-            footprint: readback.footprint,
-        }),
+        readback: readback_hold(readback),
     };
     let recorded = spine.recorder().record(
         QueueKind::Direct,
