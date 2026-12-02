@@ -60,8 +60,8 @@ Run the tracked tool as the launch account. Every path is a parameter; the place
 
 The tool runs these steps in order and stops on the first failed pre-condition:
 
-1. Refuses an elevated session, a missing title folder, and a `-TitleExe` that is a path or does not have the EXE extension.
-2. In a real observation, refuses a title folder inside the workspace, a non-empty `-TitleArgs`, and a mismatched `-ExpectedAccount`. It reads `icacls`, requires a visible deny ACE for the launch identity that covers delete (`D`, `DE` or `DC`) as well as add-file/write (`WD`, `W`, `M` or `F`), then creates a uniquely named probe in the title folder and stops unless the write is denied. A non-permission probe failure throws with its reason; a probe removal failure warns before stopping. A rehearsal skips this check and prints that write protection was not checked.
+1. Refuses an elevated session, a missing title folder, a `-TitleExe` that is a path or does not have the EXE extension, and a mismatched `-ExpectedAccount`.
+2. In a real observation, refuses a title folder inside the workspace and a non-empty `-TitleArgs`. It reads `icacls`, requires a visible deny ACE for the launch identity that covers delete (`D`, `DE` or `DC`) as well as add-file/write (`WD`, `W`, `M` or `F`), then creates a uniquely named probe in the title folder and stops unless the write is denied. A non-permission probe failure throws with its reason; a probe removal failure warns before stopping. A rehearsal skips this check and prints that write protection was not checked.
 3. Creates `evidence\<timestamp>` and `scratch\<timestamp>` under the evidence root after checking both are outside the workspace and the title folder, and points `TEMP` and `TMP` at the scratch folder.
 4. Requires `emax-launcher.exe` and `emax-host.exe` in the launcher folder.
 5. Runs `inspect`, then applies the inspect stop rule below. A non-zero exit or any failed check stops before census and run.
@@ -132,7 +132,7 @@ The no-report branch throws with the launcher exit code; record that as a protoc
 
 ## Static census
 
-`emax-launcher census` reads one root image, lists its normal and delay-import tables, and resolves every row through the shipped default rule table. It runs no title code, maps nothing and enters no Windows loader. The observation tool runs it automatically before the run; to run it alone:
+`emax-launcher census` reads one root image, lists its normal and delay-import tables, and resolves every row through the shipped default rule table. It runs no title code and maps nothing; it loads only fixed host DLLs from the shared rule table to probe their exports, never the title image. The observation tool runs it automatically before the run; to run it alone:
 
 ```powershell
 emax-launcher census '<title folder>' --exe '<bare EXE name>' --out '<evidence folder>\census.json'
@@ -199,10 +199,12 @@ An optional rehearsal exercises the tool itself on the generated fixture:
 <workspace>\tools\a5-observe.ps1 -Rehearsal `
     -TitleDir '<workspace>\target\test-titles\basic' `
     -TitleExe basic.exe `
+    -LauncherDir '<workspace>\target\debug' `
+    -EvidenceRoot '<temp folder>' `
     -TitleArgs '--emax-mode=trap-entry'
 ```
 
-`-Rehearsal` accepts only the freshly generated `target\test-titles\basic` folder and `basic.exe`, skips the read-only checks, and prints that write protection was not checked. The mode is passed after the host's ` -- `; `--emax-mode=trap-entry` satisfies the D6 predicate on synthetic input, while a bare rehearsal takes the fixture's happy path, returns `0x45` and records `D6 open, return observed`. A rehearsal verdict is synthetic evidence from the fixture: it proves the tool's command shape and checks, not the historical observed verdict, and it establishes nothing about D6 on the real title. The historical observed verdict comes from the authorized real-title observation and the owner's confirmation, not from a rehearsal. Use the filtered selection for the authoritative trap, timeout and TLS coverage.
+The explicit `-LauncherDir` selects the dev-profile binaries the gate built, and `-EvidenceRoot` keeps the rehearsal evidence out of the real observation root. `-Rehearsal` accepts only the freshly generated `target\test-titles\basic` folder and `basic.exe`, skips the read-only checks, and prints that write protection was not checked. The mode is passed after the host's ` -- `; `--emax-mode=trap-entry` satisfies the D6 predicate on synthetic input, while a bare rehearsal takes the fixture's happy path, returns `0x45` and records `D6 open, return observed`. A rehearsal verdict is synthetic evidence from the fixture: it proves the tool's command shape and checks, not the historical observed verdict, and it establishes nothing about D6 on the real title. The historical observed verdict comes from the authorized real-title observation and the owner's confirmation, not from a rehearsal. Use the filtered selection for the authoritative trap, timeout and TLS coverage.
 
 ## Evidence handling
 
@@ -227,7 +229,7 @@ The summary and the census summary are constructed from fixed labels and numeric
 
 ## Verification
 
-Active result: measured on 2026-12-02 at code HEAD `e4e86a8`. The subsequent runbook commit is docs only and adds no code. The owner-accepted inspect v2 snapshot is committed in `b3085c9`; the branch head also contains the user's concurrent A3 commits, which are out of scope for the A5 slice.
+Active result: measured on 2026-12-02 at code HEAD `e4e86a8`. The subsequent runbook commit is docs only and adds no code. The owner-accepted inspect v2 snapshot is committed in `b3085c9`.
 
 | Gate | Result |
 |---|---|
@@ -240,7 +242,7 @@ Active result: measured on 2026-12-02 at code HEAD `e4e86a8`. The subsequent run
 | `cargo xtask gen-test-title` | pass; wrote `target\test-titles\basic\basic.exe` |
 | filtered `test_title` | 41/41 passed, 1233 skipped |
 
-Dated history: the earlier measurement on 2026-11-29 at code HEAD `bf39f82` was 961/961 workspace tests with 30 skipped, 22/22 filtered with 969 skipped, and `0 finding(s)` from policy; the owner-accepted inspect v2 snapshot is in `b3085c9`. The earlier measurement on 2026-11-28 at code HEAD `4031acc` was 898/898 workspace tests and 21/22 filtered, with the one failure being the then-pending inspect v2 snapshot; that snapshot was later accepted in `b3085c9`, and the `bf39f82` result superseded it.
+Dated history: the earlier measurement on 2026-11-29 at code HEAD `bf39f82` was 961/961 workspace tests with 30 skipped, 22/22 filtered with 969 skipped, and `0 finding(s)` from policy; the owner-accepted inspect v2 snapshot is in `b3085c9`, and that branch head also contained the user's concurrent A3 commits, which are out of scope for the A5 slice. The earlier measurement on 2026-11-28 at code HEAD `4031acc` was 898/898 workspace tests and 21/22 filtered, with the one failure being the then-pending inspect v2 snapshot; that snapshot was later accepted in `b3085c9`, and the `bf39f82` result superseded it.
 
 The synthetic commands were:
 
