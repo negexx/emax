@@ -4,5 +4,7 @@
 //! [`SCHEMA_VERSION`].
 
 mod record;
+mod writer;
 
 pub use record::{CpuTotals, FrameError, FrameRecord, QueueSet, QueueTotals, SCHEMA_VERSION};
+pub use writer::{DEFAULT_CAPACITY, FrameLog, FrameLogSink};
