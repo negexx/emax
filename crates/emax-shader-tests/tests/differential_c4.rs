@@ -557,3 +557,129 @@ fn c4_counted_loop_matches_hlsl_and_wraps() {
         );
     }
 }
+
+/// The nested uniform loops: `bound = raw_count & 63`, `outer = outer_raw & 7`, `acc` starts
+/// at the seed and takes one `step` add per inner iteration, `j` counts the outer iterations,
+/// and `i` is reset at the start of every outer body. The window-1 address pair is `v[2:3]`;
+/// the exit stores `acc`, `i` and `j` into words 0, 1 and 2.
+fn nested_program() -> Vec<u32> {
+    let mut asm = Asm::default();
+    let mut labels = HashMap::new();
+
+    asm.push(instr(
+        Opcode::SAndB32,
+        &[("SDST", 6), ("SSRC0", 0), ("SSRC1", 128 + 63)],
+    ));
+    asm.push(instr(
+        Opcode::SAndB32,
+        &[("SDST", 8), ("SSRC0", 3), ("SSRC1", 128 + 7)],
+    ));
+    asm.push(instr(Opcode::SMovB32, &[("SDST", 9), ("SSRC0", 128)]));
+    asm.push(instr(Opcode::SMovB32, &[("SDST", 4), ("SSRC0", 128)]));
+    asm.push(instr(Opcode::SMovB32, &[("SDST", 7), ("SSRC0", 1)]));
+
+    labels.insert("outer", asm.instrs.len());
+    asm.push(instr(Opcode::SCmpEqU32, &[("SSRC0", 9), ("SSRC1", 8)]));
+    asm.branch(Opcode::SCbranchScc1, "exit");
+    asm.push(instr(Opcode::SMovB32, &[("SDST", 4), ("SSRC0", 128)]));
+
+    labels.insert("inner", asm.instrs.len());
+    asm.push(instr(Opcode::SCmpEqU32, &[("SSRC0", 4), ("SSRC1", 6)]));
+    asm.branch(Opcode::SCbranchScc1, "latch");
+    asm.push(instr(
+        Opcode::SAddU32,
+        &[("SDST", 7), ("SSRC0", 7), ("SSRC1", 2)],
+    ));
+    asm.push(instr(
+        Opcode::SAddU32,
+        &[("SDST", 4), ("SSRC0", 4), ("SSRC1", 129)],
+    ));
+    asm.branch(Opcode::SBranch, "inner");
+
+    labels.insert("latch", asm.instrs.len());
+    asm.push(instr(
+        Opcode::SAddU32,
+        &[("SDST", 9), ("SSRC0", 9), ("SSRC1", 129)],
+    ));
+    asm.branch(Opcode::SBranch, "outer");
+
+    labels.insert("exit", asm.instrs.len());
+    asm.push(mov_v(2, 128)); // low dword zero
+    asm.push(mov_v(3, 129)); // window 1
+    asm.push(mov_v(0, 7)); // acc
+    asm.push(global_store(2, 0, 0));
+    asm.push(mov_v(0, 4)); // i
+    asm.push(global_store(2, 0, 4));
+    asm.push(mov_v(0, 9)); // j
+    asm.push(global_store(2, 0, 8));
+    asm.push(end());
+    asm.finish(&labels)
+}
+
+/// The nested loops' oracle for one `numthreads` width: only the launch width changes between
+/// the two runs, not the uniform computation.
+fn nested_hlsl(threads: u32) -> String {
+    format!(
+        r#"
+cbuffer Root : register(b0) {{ uint4 root[1]; }}
+[numthreads({threads}, 1, 1)]
+void main()
+{{
+    uint bound = root[0][0] & 63u;
+    uint outer = root[0][3] & 7u;
+    uint acc = root[0][1];
+    uint i = 0u;
+    uint j = 0u;
+    for (; j != outer; ++j) {{
+        for (i = 0u; i != bound; ++i) {{
+            acc += root[0][2];
+        }}
+    }}
+    RWByteAddressBuffer output = ResourceDescriptorHeap[NonUniformResourceIndex(1)];
+    output.Store(0, acc);
+    output.Store(4, i);
+    output.Store(8, j);
+}}
+"#
+    )
+}
+
+#[test]
+fn c4_nested_uniform_loops_match_hlsl() {
+    let harness = Harness::new().expect("the WARP differential harness starts");
+    let code = nested_program();
+
+    for threads in [[1u32, 1, 1], [8, 1, 1]] {
+        let iface = ComputeInterface {
+            wave64: false,
+            vgprs: 4,
+            user_sgprs: 4,
+            threads,
+        };
+        let hlsl = nested_hlsl(threads[0]);
+
+        for (raw_count, seed, step, outer_raw, acc, i, j) in [
+            (5u32, 7u32, 3u32, 2u32, 37u32, 5u32, 2u32),
+            (64, 1, 9, 3, 1, 0, 3),
+            (u32::MAX, 0xFFFF_FFF0, 1, 8, 0xFFFF_FFF0, 0, 0),
+            (63, 0xFFFF_FFFF, 2, 7, 881, 63, 7),
+        ] {
+            let roots = [raw_count, seed, step, outer_raw];
+            let mut expected = vec![0u32; WINDOW_WORDS];
+            expected[0] = acc;
+            expected[1] = i;
+            expected[2] = j;
+            let (lowered, oracle) = harness
+                .run_with_hlsl(&code, &iface, &[], &roots, &hlsl)
+                .unwrap_or_else(|error| panic!("threads {threads:?}, roots {roots:x?}: {error}"));
+            assert_eq!(
+                lowered, oracle,
+                "threads {threads:?}, roots {roots:x?}: the lowering and the oracle disagree on the whole output window"
+            );
+            assert_eq!(
+                lowered, expected,
+                "threads {threads:?}, roots {roots:x?}: the masked counts and the wrapped accumulator"
+            );
+        }
+    }
+}

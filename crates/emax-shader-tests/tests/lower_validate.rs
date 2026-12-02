@@ -665,3 +665,49 @@ fn exec_else_address_reads_projected_entry_values() {
         );
     }
 }
+
+/// The nested uniform loops from the differential case: the outer loop runs `outer_raw & 7`
+/// times, the inner loop `raw & 63` times with one accumulator add per iteration, and the exit
+/// stores `acc`, `i` and `j` into window 1. The stores sit outside both cycles, so P11 admits
+/// the 64-invocation interface even though every invocation computes the same values.
+#[test]
+fn nested_uniform_loops_validate() {
+    let mut asm = Asm::default();
+    let mut labels = HashMap::new();
+
+    asm.push(sop2(Opcode::SAndB32, 6, 0, 128 + 63)); // bound
+    asm.push(sop2(Opcode::SAndB32, 8, 3, 128 + 7)); // outer count
+    asm.push(mov_s(9, 128)); // j
+    asm.push(mov_s(4, 128)); // i
+    asm.push(mov_s(7, 1)); // acc = seed
+
+    labels.insert("outer", asm.instrs.len());
+    asm.push(s_cmp_eq_u32(9, 8));
+    asm.branch(Opcode::SCbranchScc1, "exit");
+    asm.push(mov_s(4, 128));
+
+    labels.insert("inner", asm.instrs.len());
+    asm.push(s_cmp_eq_u32(4, 6));
+    asm.branch(Opcode::SCbranchScc1, "latch");
+    asm.push(sop2(Opcode::SAddU32, 7, 7, 2));
+    asm.push(sop2(Opcode::SAddU32, 4, 4, 129));
+    asm.branch(Opcode::SBranch, "inner");
+
+    labels.insert("latch", asm.instrs.len());
+    asm.push(sop2(Opcode::SAddU32, 9, 9, 129));
+    asm.branch(Opcode::SBranch, "outer");
+
+    labels.insert("exit", asm.instrs.len());
+    asm.push(mov_v(2, 128)); // low dword zero
+    asm.push(mov_v(3, 129)); // window 1
+    asm.push(mov_v(0, 7)); // acc
+    asm.push(global_offset(Opcode::GlobalStoreDword, 2, 0, 0));
+    asm.push(mov_v(0, 4)); // i
+    asm.push(global_offset(Opcode::GlobalStoreDword, 2, 0, 4));
+    asm.push(mov_v(0, 9)); // j
+    asm.push(global_offset(Opcode::GlobalStoreDword, 2, 0, 8));
+    asm.push(end());
+
+    let instrs = asm.finish(&labels);
+    translates_and_validates(&instrs, 4, "nested uniform loops");
+}
