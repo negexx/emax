@@ -636,10 +636,10 @@ impl Drop for Spine {
         let detached = self.lock_detached_jobs().take();
         #[cfg(feature = "test-memory")]
         drop(detached);
-        if let Some(thread) = self.submit_thread.take() {
-            if thread.join().is_err() {
-                error!(thread = SUBMIT_THREAD, "the submit thread panicked");
-            }
+        if let Some(thread) = self.submit_thread.take()
+            && thread.join().is_err()
+        {
+            error!(thread = SUBMIT_THREAD, "the submit thread panicked");
         }
 
         // Drain every queue to its last submitted value, with a cap per queue. A queue that did
@@ -664,10 +664,10 @@ impl Drop for Spine {
         }
 
         self.shared.stop();
-        if let Some(thread) = self.complete_thread.take() {
-            if thread.join().is_err() {
-                error!(thread = COMPLETE_THREAD, "the completion thread panicked");
-            }
+        if let Some(thread) = self.complete_thread.take()
+            && thread.join().is_err()
+        {
+            error!(thread = COMPLETE_THREAD, "the completion thread panicked");
         }
 
         // The drain's wake is not proof of completion: device removal wakes drain events too, and

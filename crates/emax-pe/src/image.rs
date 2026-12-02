@@ -148,7 +148,7 @@ fn layout_of(
             limit: MAX_IMAGE_BYTES,
         });
     }
-    if image_len % alignment != 0 {
+    if !image_len.is_multiple_of(alignment) {
         return Err(PeError::Malformed {
             what: "size of image alignment",
             offset: optional_at + SIZE_OF_IMAGE_FROM_OPTIONAL,

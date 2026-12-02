@@ -120,10 +120,10 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        if let Some(acl) = self.acl.as_mut() {
-            if let Err(message) = acl.restore() {
-                let _ = writeln!(io::stderr(), "{message}");
-            }
+        if let Some(acl) = self.acl.as_mut()
+            && let Err(message) = acl.restore()
+        {
+            let _ = writeln!(io::stderr(), "{message}");
         }
         let _ = fs::remove_dir_all(&self.root);
     }

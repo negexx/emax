@@ -253,7 +253,9 @@ impl Readback {
     ///
     /// The copy must have completed and the texture must use a four-byte RGBA format.
     pub(crate) fn pixels(&self) -> Result<Vec<[u8; 4]>, GpuError> {
-        if self.row_size % 4 != 0 || self.row_size > u64::from(self.footprint.Footprint.RowPitch) {
+        if !self.row_size.is_multiple_of(4)
+            || self.row_size > u64::from(self.footprint.Footprint.RowPitch)
+        {
             return Err(GpuError::Unsupported("a four-byte RGBA readback row"));
         }
         let row_bytes = usize::try_from(self.row_size)

@@ -383,10 +383,10 @@ fn probe_handles(
     report.push_str(&format!("extra={crossed} of {}\n", extras.len()));
     for value in extras {
         let handle = parse_handle(value);
-        if let Some(flags) = handle_flags(handle) {
-            if flags & HANDLE_FLAG_INHERIT.0 != 0 {
-                report.push_str(&format!("crossed={handle} flags={flags}\n"));
-            }
+        if let Some(flags) = handle_flags(handle)
+            && flags & HANDLE_FLAG_INHERIT.0 != 0
+        {
+            report.push_str(&format!("crossed={handle} flags={flags}\n"));
         }
     }
     // The launcher's own variables must not have crossed, and the bootstrap variable must already be gone: the scrub

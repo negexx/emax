@@ -855,13 +855,12 @@ pub(crate) mod test_support {
         let mut found = Vec::new();
         for block in &m.blocks {
             for &i in block.phis.iter().chain(&block.body) {
-                if let Some(Op::Call(f, args)) = m.insts.get(i as usize).map(|inst| &inst.op) {
-                    if m.funcs
+                if let Some(Op::Call(f, args)) = m.insts.get(i as usize).map(|inst| &inst.op)
+                    && m.funcs
                         .get(*f as usize)
                         .is_some_and(|func| func.name == name)
-                    {
-                        found.push(args.clone());
-                    }
+                {
+                    found.push(args.clone());
                 }
             }
         }

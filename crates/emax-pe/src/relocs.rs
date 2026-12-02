@@ -106,7 +106,7 @@ impl<'a> RelocationBlocks<'a> {
                 limit: MAX_BLOCKS,
             });
         }
-        if size < BLOCK_HEADER_LEN || size > remaining.len() || size % 2 != 0 {
+        if size < BLOCK_HEADER_LEN || size > remaining.len() || !size.is_multiple_of(2) {
             return Err(PeError::Malformed {
                 what: "relocation block size",
                 offset: self.base + self.position,
