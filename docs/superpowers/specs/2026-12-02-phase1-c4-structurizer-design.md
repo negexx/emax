@@ -52,6 +52,7 @@ Per-lane branches and EXEC regions (stage two), divergent loops (stage three), V
 | P9 | Every implicit `exec_mask` value is the function's entry EXEC input. | `Unsupported` at the instruction |
 | P10 | A conditional exit is `s_cbranch_scc0/1`. Its SCC read is defined in the same block, by an `s_cmp_eq_u32`. | `Unsupported` at the branch (other opcode, or SCC defined elsewhere) / at the producer (another opcode) |
 | P11 | With more than one invocation (`threads != [1, 1, 1]`), no `global_load_dword`/`global_store_dword` sits in a block on a cycle. | `Unsupported` at the memory instruction |
+| P12 | Every block reaches an `Exit::End` block. Controls: `p12_a_loop_with_no_end_is_refused` (no end at all) and `p12_a_spin_beside_an_end_is_refused` (a cycle beside an end). | `Unsupported` at the block's last instruction, or `Malformed` at its pc when it is empty |
 
 The 1-D group guard in `try_build` stays unchanged and is checked first.
 
@@ -85,7 +86,7 @@ Inputs are synthetic and built with the encoder. The oracle shares no code with 
 
 - The full done gate is green, plus the `shader-oracle` nextest and clippy runs.
 - `differential_c4` keeps its four existing tests unchanged and green, and adds `c4_nested_uniform_loops_match_hlsl` (1 and 8 invocations).
-- Each of P1–P11 has a named negative control. The task report records, per rule, that disabling the rule makes its control fail.
+- Each of P1–P12 has a named negative control. The task report records, per rule, that disabling the rule makes its control fail.
 - The generic path's optimized instruction counts for the uniform diamond and counted loop fixtures are no larger than the hand paths' counts, and are pinned in a test.
 - `counted.rs` and the uniform-diamond recognizer are deleted. The C4 spec carries a pointer to this design. ADR 0007 is Proposed.
 

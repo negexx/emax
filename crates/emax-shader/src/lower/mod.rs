@@ -11,7 +11,7 @@
 //! Multi-block programs are lowered by the `control_flow` pass. Any reducible CFG whose
 //! conditional exits are `s_cbranch_scc0`/`s_cbranch_scc1` on an `s_cmp_eq_u32` in the same
 //! block, with no mask or system register access, goes through the generic uniform path: its
-//! P1–P11 proof is in `control_flow/uniform.rs` and the rule table is
+//! P1–P12 proof is in `control_flow/uniform.rs` and the rule table is
 //! `docs/superpowers/specs/2026-12-02-phase1-c4-structurizer-design.md`. The canonical EXEC
 //! `if/else` (a saved mask, a per-lane `v_cmpx_eq_u32`, `s_cbranch_execz`, a complementary mask
 //! at the transition and a restore at the join) keeps its own proof. Every other multi-block
@@ -74,7 +74,7 @@ pub struct Translated {
 /// DXIL. A single block must end in `s_endpgm`. Every other multi-block program is lowered by
 /// the `control_flow` pass: the generic uniform path accepts any reducible CFG whose conditional
 /// exits are `s_cbranch_scc0`/`s_cbranch_scc1` on an `s_cmp_eq_u32` in the same block (proof
-/// rules P1–P11 in `docs/superpowers/specs/2026-12-02-phase1-c4-structurizer-design.md`), and
+/// rules P1–P12 in `docs/superpowers/specs/2026-12-02-phase1-c4-structurizer-design.md`), and
 /// the canonical EXEC `if/else` keeps its own proof; anything outside them is refused at the
 /// instruction that leaves the form.
 pub fn translate_compute(

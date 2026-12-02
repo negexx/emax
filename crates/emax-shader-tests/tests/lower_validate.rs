@@ -711,3 +711,93 @@ fn nested_uniform_loops_validate() {
     let instrs = asm.finish(&labels);
     translates_and_validates(&instrs, 4, "nested uniform loops");
 }
+
+/// A conditional branch to two separate `s_endpgm` blocks: both arms end the program and the
+/// generic uniform path joins them onto one return.
+#[test]
+fn two_uniform_ends_join_and_validate() {
+    let mut asm = Asm::default();
+    let mut labels = HashMap::new();
+
+    asm.push(s_cmp_eq_u32(0, 1));
+    asm.branch(Opcode::SCbranchScc1, "T");
+
+    asm.push(mov_v(4, 128)); // low dword zero
+    asm.push(mov_v(5, 129)); // window 1
+    asm.push(mov_v(6, 130)); // 2
+    asm.push(global_offset(Opcode::GlobalStoreDword, 4, 6, 0));
+    asm.push(end());
+
+    labels.insert("T", asm.instrs.len());
+    asm.push(mov_v(4, 128));
+    asm.push(mov_v(5, 129));
+    asm.push(mov_v(6, 131)); // 3
+    asm.push(global_offset(Opcode::GlobalStoreDword, 4, 6, 32));
+    asm.push(end());
+
+    let instrs = asm.finish(&labels);
+    translates_and_validates(&instrs, 8, "two ends");
+}
+
+/// A cycle with no end at all: every block is on the loop, so the entry is the first block in
+/// `ir::block_order` that cannot reach an end. The refusal is P12's, at the entry's jump.
+#[test]
+fn a_loop_with_no_end_is_refused() {
+    let mut asm = Asm::default();
+    let mut labels = HashMap::new();
+
+    asm.branch(Opcode::SBranch, "H");
+    labels.insert("H", asm.instrs.len());
+    asm.push(s_cmp_eq_u32(0, 1));
+    asm.branch(Opcode::SCbranchScc1, "H");
+    asm.branch(Opcode::SBranch, "H");
+
+    let instrs = asm.finish(&labels);
+    let code: Vec<u32> = instrs.iter().flat_map(encode).collect();
+    let error = translate_compute(&code, &iface(8)).expect_err("a loop with no end is not lowered");
+    assert_eq!(
+        error,
+        ShaderError::Unsupported {
+            pc: 0,
+            mnemonic: "s_branch",
+        }
+    );
+}
+
+/// One arm ends the program; the other enters a spin that never leaves. An end exists, but the
+/// first block in `ir::block_order` that cannot reach one is the spin, whose back branch is the
+/// refusal's site.
+#[test]
+fn a_spin_beside_an_end_is_refused() {
+    let mut asm = Asm::default();
+    let mut labels = HashMap::new();
+
+    asm.push(s_cmp_eq_u32(0, 1));
+    asm.branch(Opcode::SCbranchScc1, "SPIN");
+
+    asm.push(mov_v(4, 128));
+    asm.push(mov_v(5, 129));
+    asm.push(mov_v(6, 130));
+    asm.push(global_offset(Opcode::GlobalStoreDword, 4, 6, 0));
+    asm.push(end());
+
+    labels.insert("SPIN", asm.instrs.len());
+    asm.push(sop2(Opcode::SAddU32, 2, 2, 129));
+    asm.branch(Opcode::SBranch, "SPIN");
+
+    let instrs = asm.finish(&labels);
+    let branch_pc: usize = instrs[..instrs.len() - 1]
+        .iter()
+        .map(|inst| usize::from(inst.len))
+        .sum();
+    let code: Vec<u32> = instrs.iter().flat_map(encode).collect();
+    let error =
+        translate_compute(&code, &iface(8)).expect_err("a spin beside an end is not lowered");
+    assert_eq!(
+        error,
+        ShaderError::Unsupported {
+            pc: branch_pc,
+            mnemonic: "s_branch",
+        }
+    );
+}

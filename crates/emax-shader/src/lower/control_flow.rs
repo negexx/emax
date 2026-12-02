@@ -3,7 +3,7 @@
 //! C3 lowers one straight-line block. Every other multi-block program is one of two forms. The
 //! uniform path in [`uniform`] accepts any reducible CFG whose conditional exits are
 //! `s_cbranch_scc0`/`s_cbranch_scc1` on an `s_cmp_eq_u32` defined in the same block, with no
-//! mask or system register read or written. Its proof checks P1–P11 in order before anything is
+//! mask or system register read or written. Its proof checks P1–P12 in order before anything is
 //! emitted; the rule table is
 //! `docs/superpowers/specs/2026-12-02-phase1-c4-structurizer-design.md`. The emitter then writes
 //! one DXIL block per IR block in reverse postorder, one `i32` phi per live IR phi and one shared
@@ -67,7 +67,7 @@ pub(super) fn try_build(
     }
     // The canonical region saves EXEC and predicates with `v_cmpx_eq_u32`; every other
     // multi-block program is uniform and goes through the generic lowering, whose `build` runs
-    // the P1–P11 proof itself.
+    // the P1–P12 proof itself.
     let exec = function.blocks[0]
         .insts
         .last()

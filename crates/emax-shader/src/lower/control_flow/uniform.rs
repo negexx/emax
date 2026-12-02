@@ -8,9 +8,9 @@
 //! that every block is reachable (P5), that the CFG is reducible (P6), that every phi has one
 //! argument per predecessor (P7), that no instruction reads or writes `S106`-`S127` (P8), that
 //! every implicit EXEC value is the entry mask (P9), that every conditional exit is an
-//! `s_cbranch_scc0/1` reading an `s_cmp_eq_u32` from its own block (P10), and that a
-//! multi-invocation program keeps memory out of cycles (P11). The design's rule table is
-//! normative; each rule reports its exact error.
+//! `s_cbranch_scc0/1` reading an `s_cmp_eq_u32` from its own block (P10), that a
+//! multi-invocation program keeps memory out of cycles (P11), and that every block reaches an
+//! end (P12). The design's rule table is normative; each rule reports its exact error.
 //!
 //! [`build`] lays the blocks out in reverse postorder, materializes the root inputs in the entry,
 //! gives every live phi one `i32` DXIL phi, and terminates each block on the edge the IR's exit
@@ -34,7 +34,7 @@ pub(super) struct Proof {
     pub(super) ends: Vec<usize>,
 }
 
-/// Proves P1–P11 of the design, in order, before anything is emitted.
+/// Proves P1–P12 of the design, in order, before anything is emitted.
 pub(super) fn prove(
     function: &ir::Function,
     iface: &ComputeInterface,
@@ -220,15 +220,37 @@ pub(super) fn prove(
         }
     }
 
-    let ends = function
+    let ends: Vec<usize> = function
         .blocks
         .iter()
         .enumerate()
         .filter(|(_, block)| matches!(block.exit, Exit::End))
         .map(|(b, _)| b)
         .collect();
+
+    // P12: every block reaches an end. A block that does not sits on a cycle with no way out;
+    // the emitter would leave the module without a `br` to that loop's exit, which the pinned
+    // validator rejects ("Loop must have break").
+    let mut reaches_end = vec![false; n];
+    for &b in &ends {
+        reaches_end[b] = true;
+    }
+    let mut stack = ends.clone();
+    while let Some(b) = stack.pop() {
+        for &pred in &function.blocks[b].preds {
+            if !reaches_end[pred] {
+                reaches_end[pred] = true;
+                stack.push(pred);
+            }
+        }
+    }
+    let order = ir::block_order(function);
+    if let Some(b) = order.iter().copied().find(|&b| !reaches_end[b]) {
+        return Err(unsupported_at(&function.blocks[b]));
+    }
+
     Ok(Proof {
-        order: ir::block_order(function),
+        order,
         compares,
         ends,
     })
@@ -389,9 +411,8 @@ pub(super) fn build(
     }
 
     match proof.ends[..] {
-        // A uniform infinite loop has no end block: one shared block with no predecessors is
-        // left for `finish` to close.
-        [] => lowerer.block = lowerer.m.new_block(),
+        // P12 proves every block reaches an end, so a proved program has at least one.
+        [] => return Err(ShaderError::internal("a proved program without an end")),
         [end] => lowerer.block = dx_of(&blocks, end)?,
         _ => {
             let ret = lowerer.m.new_block();
@@ -1051,6 +1072,87 @@ mod tests {
         assert!(
             prove(&one, &single()).is_ok(),
             "one invocation may store inside the loop"
+        );
+    }
+
+    /// A cycle with no `Exit::End` block: every block is on the loop, so none can reach an end.
+    /// The first block of `ir::block_order` is the entry, and its jump is the refusal's site.
+    #[test]
+    fn p12_a_loop_with_no_end_is_refused() {
+        let items = vec![
+            Item::Branch(Opcode::SBranch, "H"),
+            Item::Label("H"),
+            Item::Inst(cmp_eq(0, 1)),
+            Item::Branch(Opcode::SCbranchScc1, "H"),
+            Item::Branch(Opcode::SBranch, "H"),
+        ];
+        let function = function(&assemble(&items), &single());
+        assert!(
+            function
+                .blocks
+                .iter()
+                .all(|block| !matches!(block.exit, Exit::End)),
+            "the fixture has no end block"
+        );
+        let entry = ir::block_order(&function)[0];
+        let branch = function.blocks[entry]
+            .insts
+            .last()
+            .expect("the entry has its branch");
+        assert_eq!(branch.name(), "s_branch", "the entry's jump");
+        assert_eq!(
+            prove(&function, &single()).expect_err("a loop with no end is refused"),
+            ShaderError::Unsupported {
+                pc: branch.pc,
+                mnemonic: "s_branch",
+            }
+        );
+    }
+
+    /// The entry branches either to a store and an end or into a spin that never leaves. The
+    /// first block in `ir::block_order` that cannot reach an end is the spin, whose last
+    /// instruction is the back branch.
+    #[test]
+    fn p12_a_spin_beside_an_end_is_refused() {
+        let items = vec![
+            Item::Inst(cmp_eq(0, 1)),
+            Item::Branch(Opcode::SCbranchScc1, "SPIN"),
+            Item::Inst(mov_v(4, 128)),
+            Item::Inst(mov_v(5, 129)),
+            Item::Inst(mov_v(6, 130)),
+            Item::Inst(global(Opcode::GlobalStoreDword, 4, 6)),
+            Item::Inst(Instr::canonical(Opcode::SEndpgm)),
+            Item::Label("SPIN"),
+            Item::Inst(sop2(Opcode::SAddU32, 2, 2, 128 + 1)),
+            Item::Branch(Opcode::SBranch, "SPIN"),
+        ];
+        let function = function(&assemble(&items), &single());
+        assert_eq!(
+            function
+                .blocks
+                .iter()
+                .filter(|block| matches!(block.exit, Exit::End))
+                .count(),
+            1,
+            "one arm ends the program"
+        );
+        let spin = labelled(&function, &items, "SPIN");
+        assert_eq!(
+            function.blocks[spin].exit.successors(),
+            vec![spin],
+            "the spin block loops to itself"
+        );
+        let branch = function.blocks[spin]
+            .insts
+            .last()
+            .expect("the spin block has its back branch");
+        assert_eq!(branch.name(), "s_branch");
+        assert_eq!(
+            prove(&function, &single()).expect_err("a spin beside an end is refused"),
+            ShaderError::Unsupported {
+                pc: branch.pc,
+                mnemonic: "s_branch",
+            }
         );
     }
 
@@ -1794,45 +1896,6 @@ mod tests {
             matches!(m.types.get(ty.0 as usize), Some(TypeDef::Float)),
             "the arm's value is f32"
         );
-    }
-
-    /// A uniform infinite loop has no end block: `build` leaves one shared, unreachable block
-    /// for `finish` to close with the module's single return.
-    #[test]
-    fn a_uniform_infinite_loop_gets_one_unreachable_return() {
-        let items = vec![
-            Item::Branch(Opcode::SBranch, "H"),
-            Item::Label("H"),
-            Item::Inst(cmp_eq(0, 1)),
-            Item::Branch(Opcode::SCbranchScc1, "H"),
-            Item::Branch(Opcode::SBranch, "H"),
-        ];
-        let iface = single();
-        let function = function(&assemble(&items), &iface);
-        assert!(
-            function
-                .blocks
-                .iter()
-                .all(|block| !matches!(block.exit, Exit::End)),
-            "the fixture has no end block"
-        );
-        let built = build(&function, &iface)
-            .and_then(Lowerer::finish)
-            .expect("the infinite loop lowers");
-        let m = &built.module;
-        let returns: Vec<usize> = m
-            .blocks
-            .iter()
-            .enumerate()
-            .filter(|&(_, block)| matches!(block.term, Some(Term::Ret)))
-            .map(|(index, _)| index)
-            .collect();
-        assert_eq!(returns.len(), 1, "one return closes the module");
-        assert!(
-            dx_predecessors(m, returns[0]).is_empty(),
-            "the return block is unreachable"
-        );
-        assert_ne!(returns[0], 0, "the entry is a branch, not the closed block");
     }
 
     /// The shader-compiler rule tracks one count per program so a lowering or optimiser
