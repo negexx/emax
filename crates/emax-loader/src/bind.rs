@@ -56,8 +56,9 @@ pub(crate) fn bind_imports_with_telemetry(
     bind_imports_with(pe, image, sink, lookup, telemetry)
 }
 
-/// [`bind_imports_with_telemetry`] for a boot opted into the file overlay: the six supported `kernelbase` imports
-/// resolve to the hook wrappers first, and every other import keeps the shipped table's rule (or its trap).
+/// [`bind_imports_with_telemetry`] for a boot opted into the file overlay: the six `kernelbase` imports and four
+/// `api-ms-win-core-file-l1-1-0` file names resolve to the hook wrappers first, and every other import keeps the
+/// shipped table's rule (or its trap).
 ///
 /// The normal and delay-import tables still go through the one plan `bind_imports_with` builds, so an opted-in boot
 /// cannot end up with two different resolutions for the same import.
@@ -2201,7 +2202,7 @@ mod tests {
 
     /// Binds one import through one production binder variant and returns its manifest rule and address-table slot,
     /// without calling the slot: a trap thunk would end the test process.
-    fn memory_contract_binding(overlay: bool, dll: &str, symbol: &str) -> (BindRule, u64) {
+    fn contract_binding(overlay: bool, dll: &str, symbol: &str) -> (BindRule, u64) {
         let sink = sink();
         let bytes = api_set_import_image(dll, symbol);
         let pe = PeImage::parse(&bytes).expect("the fixture parses");
@@ -2227,7 +2228,7 @@ mod tests {
         // title cannot mutate memory behind the registry's back. The slot is read, never called.
         for symbol in MEMORY_MUTATIONS {
             for (label, overlay) in [("default", false), ("overlay", true)] {
-                let (rule, _) = memory_contract_binding(overlay, CONTRACT, symbol);
+                let (rule, _) = contract_binding(overlay, CONTRACT, symbol);
                 assert!(
                     !matches!(rule, BindRule::SystemDll | BindRule::PassthroughUnavailable),
                     "{label} binder reached a System32 passthrough for {CONTRACT}!{symbol}: {rule:?}"
@@ -3082,6 +3083,42 @@ mod tests {
             unsafe { read_slot(&image, 0x2050) },
             hook_address("CreateFileW")
         );
+    }
+
+    #[test]
+    fn core_contract_file_import_binds_hooks_only_in_an_overlay_boot() {
+        const FILE: &str = "api-ms-win-core-file-l1-1-0.dll";
+        const HANDLE: &str = "api-ms-win-core-handle-l1-1-0.dll";
+
+        // Every slot is read, never called: the default binding is a trap thunk and calling it would end the process.
+        let (default_rule, default_slot) = contract_binding(false, FILE, "CreateFileW");
+        assert_eq!(
+            default_rule,
+            BindRule::Trap,
+            "a boot without the overlay keeps the contract's trap"
+        );
+        assert_ne!(default_slot, hook_address("CreateFileW"));
+
+        let (overlay_rule, overlay_slot) = contract_binding(true, FILE, "CreateFileW");
+        assert_eq!(
+            overlay_rule,
+            BindRule::Hle,
+            "an overlay boot routes the contract name to the file hook"
+        );
+        assert_eq!(
+            overlay_slot,
+            hook_address("CreateFileW"),
+            "the overlay IAT slot holds the file hook itself"
+        );
+
+        for overlay in [false, true] {
+            let (rule, _) = contract_binding(overlay, HANDLE, "CloseHandle");
+            assert_eq!(
+                rule,
+                BindRule::Trap,
+                "CloseHandle stays trapped under the handle contract (overlay: {overlay})"
+            );
+        }
     }
 
     // --- hand-built PE32+ fixtures -------------------------------------------------------------------------------

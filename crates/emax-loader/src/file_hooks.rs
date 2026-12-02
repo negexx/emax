@@ -1,7 +1,8 @@
 //! Synchronous KERNELBASE file hooks over the copy-on-write overlay.
 //!
-//! The six supported title imports (`CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, `DeleteFileW` and
-//! `GetLastError`) are bound to the wrappers here instead of the PC's kernel32 when a boot is opted into an overlay.
+//! The six `kernelbase` imports (`CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, `DeleteFileW` and
+//! `GetLastError`) and four `api-ms-win-core-file-l1-1-0` file-contract names (`CreateFileW`, `ReadFile`, `WriteFile`
+//! and `DeleteFileW`) are bound to the wrappers here instead of the PC's kernel32 when a boot is opted into an overlay.
 //! A successful open keeps the core's [`OverlayFile`] in a process-local registry keyed by the real synchronous Win32
 //! handle value, so the title's own handle is both the registry key and the handle the native I/O calls use. Reads and
 //! writes go through the native synchronous ABI on that handle; a close waits for admitted I/O, then releases the
@@ -353,22 +354,25 @@ pub(crate) fn install(hooks: FileHooks) -> bool {
     INSTALLED.set(hooks).is_ok()
 }
 
-/// Resolves the six supported `kernelbase` imports to their hook addresses.
+/// Resolves the six `kernelbase` imports and four file-contract names to their hook addresses.
 ///
-/// DLL names follow the binder's ASCII case-insensitive, optional-`.dll` convention; names are compared exactly and
-/// ordinals never match. Every other DLL, spelling or symbol is `None`, so the caller keeps its existing lookup and
-/// unresolved-import behaviour.
+/// DLL names follow the binder's ASCII case-insensitive, optional-`.dll` convention; the file contract is
+/// `api-ms-win-core-file-l1-1-0`, whose four names are `CreateFileW`, `ReadFile`, `WriteFile` and `DeleteFileW`.
+/// `CloseHandle` and `GetLastError` stay `kernelbase`-only. Names are compared exactly and ordinals never match.
+/// Every other DLL, spelling or symbol is `None`, so the caller keeps its existing lookup and unresolved-import
+/// behaviour.
 pub(crate) fn lookup(dll: &str, key: ImportKey<'_>) -> Option<RuleSource> {
-    if !is_kernelbase(dll) {
+    let kernelbase = is_kernelbase(dll);
+    if !kernelbase && !names_dll(dll, "api-ms-win-core-file-l1-1-0") {
         return None;
     }
     let address = match key {
         ImportKey::Name("CreateFileW") => create_file_w as *const (),
         ImportKey::Name("ReadFile") => read_file_w as *const (),
         ImportKey::Name("WriteFile") => write_file_w as *const (),
-        ImportKey::Name("CloseHandle") => close_handle_w as *const (),
+        ImportKey::Name("CloseHandle") if kernelbase => close_handle_w as *const (),
         ImportKey::Name("DeleteFileW") => delete_file_w as *const (),
-        ImportKey::Name("GetLastError") => get_last_error_w as *const (),
+        ImportKey::Name("GetLastError") if kernelbase => get_last_error_w as *const (),
         ImportKey::Name(_) | ImportKey::Ordinal(_) => return None,
     };
     Some(RuleSource {
@@ -379,15 +383,20 @@ pub(crate) fn lookup(dll: &str, key: ImportKey<'_>) -> Option<RuleSource> {
 
 /// Whether `dll` names `kernelbase` under the binder's ASCII case and optional-`.dll` convention.
 fn is_kernelbase(dll: &str) -> bool {
+    names_dll(dll, "kernelbase")
+}
+
+/// Whether `dll` names `stem` under the binder's ASCII case and optional-`.dll` convention.
+fn names_dll(dll: &str, stem: &str) -> bool {
     let keep = dll.len().saturating_sub(".dll".len());
-    let stem = match dll.get(keep..) {
+    let named = match dll.get(keep..) {
         Some(tail) if tail.eq_ignore_ascii_case(".dll") => match dll.get(..keep) {
-            Some(stem) => stem,
+            Some(named) => named,
             None => return false,
         },
         _ => dll,
     };
-    stem.eq_ignore_ascii_case("kernelbase")
+    named.eq_ignore_ascii_case(stem)
 }
 
 /// Reads a NUL-terminated UTF-16 title path bounded by the core's path limit plus its terminator.
@@ -1675,6 +1684,59 @@ mod tests {
         };
         assert_eq!(ok, 0, "the exported WriteFile rejects a foreign handle");
         assert_eq!(unsafe { get_last_error() }, ERROR_INVALID_HANDLE.0);
+    }
+
+    #[test]
+    fn core_contract_file_names_resolve_to_the_same_hooks() {
+        const CONTRACT: &str = "api-ms-win-core-file-l1-1-0";
+
+        for name in ["CreateFileW", "ReadFile", "WriteFile", "DeleteFileW"] {
+            let kernelbase = lookup("kernelbase", ImportKey::Name(name));
+            assert!(
+                matches!(
+                    kernelbase,
+                    Some(RuleSource {
+                        kind: RuleKind::Hle,
+                        ..
+                    })
+                ),
+                "kernelbase!{name} must resolve to one hle rule, got {kernelbase:?}"
+            );
+            for spelling in [
+                CONTRACT,
+                "API-MS-WIN-CORE-FILE-L1-1-0",
+                "api-ms-win-core-file-l1-1-0.dll",
+                "API-MS-WIN-CORE-FILE-L1-1-0.DLL",
+            ] {
+                assert_eq!(
+                    lookup(spelling, ImportKey::Name(name)),
+                    kernelbase,
+                    "{spelling}!{name} must resolve to the same hook as under kernelbase"
+                );
+            }
+        }
+
+        for (dll, key) in [
+            (CONTRACT, ImportKey::Name("CloseHandle")),
+            (CONTRACT, ImportKey::Name("GetLastError")),
+            (CONTRACT, ImportKey::Name("CreateFileA")),
+            (CONTRACT, ImportKey::Name("FindFirstFileW")),
+            (
+                "api-ms-win-core-file-l1-2-0",
+                ImportKey::Name("CreateFile2"),
+            ),
+            (CONTRACT, ImportKey::Ordinal(1)),
+            (
+                "api-ms-win-core-handle-l1-1-0",
+                ImportKey::Name("CloseHandle"),
+            ),
+        ] {
+            assert_eq!(
+                lookup(dll, key),
+                None,
+                "{dll}!{key:?} is outside the file contract"
+            );
+        }
     }
 
     fn exported_address(dll: &str, name: &str) -> *const () {
