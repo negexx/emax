@@ -26,3 +26,6 @@ overlay-fixture = []
 # The graphics-entry variant: the two `d3d12_xs` imports and the two `graphics-*` modes. A third artifact
 # directory keeps the baseline and overlay images free of the graphics imports.
 graphics-fixture = []
+# The startup-entry variant: the two `api-ms-win-crt-runtime-l1-1-0` imports and the `startup-entry` mode. A fourth
+# artifact directory keeps the baseline, overlay and graphics images free of the runtime imports.
+startup-fixture = []

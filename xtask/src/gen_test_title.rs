@@ -1,7 +1,8 @@
-//! Builds the synthetic test title under `test-titles/` three times: the baseline image to
+//! Builds the synthetic test title under `test-titles/` four times: the baseline image to
 //! `target/test-titles/basic/basic.exe`, the `overlay-fixture` variant to
-//! `target/test-titles/overlay/basic.exe`, and the `graphics-fixture` variant to
-//! `target/test-titles/graphics/basic.exe`, each from its own build directory. The builds are
+//! `target/test-titles/overlay/basic.exe`, the `graphics-fixture` variant to
+//! `target/test-titles/graphics/basic.exe`, and the `startup-fixture` variant to
+//! `target/test-titles/startup/basic.exe`, each from its own build directory. The builds are
 //! distinct so the baseline artifact never carries a variant's imports.
 //!
 //! The copied image is not the linker's output verbatim: [`patch_delay_import`] appends one read-write section
@@ -34,6 +35,11 @@ const OVERLAY_FEATURE: &str = "overlay-fixture";
 const GRAPHICS_BUILD_DIR: &str = "target/test-titles-build-graphics";
 /// The feature that adds the two graphics modes and the two `d3d12_xs` imports.
 const GRAPHICS_FEATURE: &str = "graphics-fixture";
+/// The startup variant's own build directory: a distinct tree, so its feature's two runtime-contract imports never
+/// leak into the baseline, overlay or graphics images.
+const STARTUP_BUILD_DIR: &str = "target/test-titles-build-startup";
+/// The feature that adds the startup-entry mode and the two `api-ms-win-crt-runtime-l1-1-0` imports.
+const STARTUP_FEATURE: &str = "startup-fixture";
 
 /// The 8-byte marker the fixture's `DELAY_IAT_RVA` static holds until this generator replaces it. The two constants
 /// are the same number on purpose: the fixture cannot share a constant with this crate, and a mismatch fails loudly
@@ -181,7 +187,7 @@ const GUARD_CF_DLL_CHARACTERISTIC: u16 = 0x4000;
 /// `IMAGE_REL_BASED_DIR64` and `IMAGE_REL_BASED_ABSOLUTE` (`winnt.h`).
 const KIND_DIR64: u16 = 10;
 
-/// The six artifacts one generator run produces.
+/// The seven artifacts one generator run produces.
 pub struct Artifacts {
     /// `target/test-titles/basic/basic.exe`: the baseline title, with its current build options and import table.
     pub baseline: PathBuf,
@@ -189,6 +195,13 @@ pub struct Artifacts {
     pub overlay: PathBuf,
     /// `target/test-titles/graphics/basic.exe`: the same title built with [`GRAPHICS_FEATURE`].
     pub graphics: PathBuf,
+    /// `target/test-titles/startup/basic.exe`: the same title built with [`STARTUP_FEATURE`]. The launcher's
+    /// `run_test_title_startup_imports_cross_the_mapped_iat` test reads the installed file directly.
+    #[expect(
+        dead_code,
+        reason = "the launcher test consumes the installed artifact, not this return field"
+    )]
+    pub startup: PathBuf,
     /// `target/test-titles/guarded/basic.exe`: the baseline bytes with the accepted inactive guard table profile.
     pub guarded: PathBuf,
     /// `target/test-titles/guarded-active/basic.exe`: the same image with `GuardFlags = 0x100`.
@@ -208,6 +221,8 @@ pub fn run(root: &Path) -> Result<Artifacts, Box<dyn Error>> {
         GRAPHICS_BUILD_DIR,
         "graphics",
     )?;
+    let (startup_built, startup_bytes) =
+        build(&root, Some(STARTUP_FEATURE), STARTUP_BUILD_DIR, "startup")?;
 
     // Patch all three guard variants before installing anything: a failed patch leaves the last complete artifact set
     // in place instead of a fresh baseline/overlay beside stale guard artifacts.
@@ -222,6 +237,7 @@ pub fn run(root: &Path) -> Result<Artifacts, Box<dyn Error>> {
     let baseline = install_bytes(&baseline_bytes, &baseline_built, &out_dir("basic"))?;
     let overlay = install_bytes(&overlay_bytes, &overlay_built, &out_dir("overlay"))?;
     let graphics = install_bytes(&graphics_bytes, &graphics_built, &out_dir("graphics"))?;
+    let startup = install_bytes(&startup_bytes, &startup_built, &out_dir("startup"))?;
     let guarded = install_bytes(&guarded_bytes, &baseline_built, &out_dir("guarded"))?;
     let guarded_active = install_bytes(
         &guarded_active_bytes,
@@ -238,6 +254,7 @@ pub fn run(root: &Path) -> Result<Artifacts, Box<dyn Error>> {
         baseline,
         overlay,
         graphics,
+        startup,
         guarded,
         guarded_active,
         guarded_zero_table,
