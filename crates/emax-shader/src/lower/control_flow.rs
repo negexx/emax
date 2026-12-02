@@ -1,4 +1,5 @@
-//! Control-flow lowering: the uniform SCC diamond and the canonical EXEC `if/else`.
+//! Control-flow lowering: the uniform SCC diamond, the canonical EXEC `if/else` and the counted
+//! uniform loop.
 //!
 //! C3 lowers one straight-line block. The uniform diamond is a branch every invocation takes
 //! together: `s_cmp_eq_u32` on literals or proven-uniform scalar values, `s_cbranch_scc0`/
@@ -14,19 +15,29 @@
 //! plain per-invocation `br i1`, both arms from the same entry state, and `i32` phis for the
 //! registers the suffix reads from differing arms. The mask bookkeeping is not emitted.
 //!
+//! The counted loop is the canonical runtime-bounded uniform form: the preheader computes
+//! `raw_count & 63`, zero and the seed; the header compares the induction against that bound and
+//! leaves for the exit on a true equality; the body adds the step to the accumulator and one to
+//! the induction before jumping back. [`counted`] proves the exact four-block shape, the decoded
+//! operands and the loop-carried SSA edges, and emits a real DXIL loop with two `i32` header
+//! phis. It is recognized before the other two forms whenever the entry jumps to a later block
+//! and some later block jumps back to that target.
+//!
 //! Entry inputs (the root CBV handle and its dwords, and `v0` as the group-local invocation X
 //! for the EXEC form) are materialized in the entry block before either arm is lowered: a lazy
 //! `cbufferLoadLegacy` or `dx.op.threadIdInGroup` first requested inside an arm would not
 //! dominate its sibling.
 //!
-//! Everything outside the shapes is refused with a typed error at a relevant dword PC: loops,
-//! nesting, extra edges, other SCC producers, `s_cbranch_execz` in the uniform form, per-lane
-//! compare operands and a group that is not one 1-D group of 1..=1024 invocations are
-//! [`ShaderError::Unsupported`]; a branch target the IR cannot mean (past the function, or both
-//! ways to one block) and a block the shape requires but the IR cannot produce are
-//! [`ShaderError::Malformed`]. The EXEC form additionally proves the saved-mask dataflow, the
-//! arm contents and every memory address with a lane-private static range before anything is
-//! emitted.
+//! Everything outside the shapes is refused with a typed error at a relevant dword PC: loops
+//! outside the counted form, nesting, extra edges, other SCC producers, `s_cbranch_execz` in the
+//! uniform form, per-lane compare operands and a group that is not one 1-D group of 1..=1024
+//! invocations are [`ShaderError::Unsupported`]; a branch target the IR cannot mean (past the
+//! function, or both ways to one block) and a block the shape requires but the IR cannot produce
+//! are [`ShaderError::Malformed`]. The EXEC form additionally proves the saved-mask dataflow,
+//! the arm contents and every memory address with a lane-private static range before anything
+//! is emitted.
+
+mod counted;
 
 use std::collections::{HashMap, HashSet};
 
@@ -74,6 +85,13 @@ pub(super) fn try_build(
             }
         }
     }
+    // The counted loop is recognized first: its entry is an unconditional jump into the header,
+    // which neither of the acyclic forms accepts.
+    if loop_candidate(function) {
+        return counted::build(function, iface)
+            .and_then(Lowerer::finish)
+            .map(Some);
+    }
     let exec = function.blocks[0]
         .insts
         .last()
@@ -88,6 +106,22 @@ pub(super) fn try_build(
     build(function, iface, &diamond)
         .and_then(Lowerer::finish)
         .map(Some)
+}
+
+/// Whether the entry jumps to a later block and some later block jumps back to that target.
+fn loop_candidate(function: &ir::Function) -> bool {
+    let Some(entry) = function.blocks.first() else {
+        return false;
+    };
+    let Exit::Jump(header) = entry.exit else {
+        return false;
+    };
+    if header == 0 || header >= function.blocks.len() {
+        return false;
+    }
+    function.blocks.iter().enumerate().any(|(block, body)| {
+        block > header && matches!(body.exit, Exit::Jump(target) if target == header)
+    })
 }
 
 /// Proves the exact CFG, opcode and operand shape before anything is emitted.

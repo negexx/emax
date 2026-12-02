@@ -462,3 +462,98 @@ fn c4_exec_diamond_matches_hlsl_and_preserves_inactive_values() {
         }
     }
 }
+
+/// The runtime-bounded uniform loop: `bound = raw_count & 63`, `i` from zero, `acc` from the
+/// seed, and one accumulator add per iteration. The window-1 address pair is `v[2:3]`; the
+/// stores write `acc` to word 0 and `i` to word 1.
+fn counted_program() -> Vec<u32> {
+    let mut asm = Asm::default();
+    let mut labels = HashMap::new();
+
+    asm.push(instr(
+        Opcode::SAndB32,
+        &[("SDST", 3), ("SSRC0", 0), ("SSRC1", 128 + 63)],
+    ));
+    asm.push(instr(Opcode::SMovB32, &[("SDST", 4), ("SSRC0", 128)]));
+    asm.push(instr(Opcode::SMovB32, &[("SDST", 5), ("SSRC0", 1)]));
+
+    labels.insert("header", asm.instrs.len());
+    asm.push(instr(Opcode::SCmpEqU32, &[("SSRC0", 4), ("SSRC1", 3)]));
+    asm.branch(Opcode::SCbranchScc1, "exit");
+
+    labels.insert("body", asm.instrs.len());
+    asm.push(instr(
+        Opcode::SAddU32,
+        &[("SDST", 5), ("SSRC0", 5), ("SSRC1", 2)],
+    ));
+    asm.push(instr(
+        Opcode::SAddU32,
+        &[("SDST", 4), ("SSRC0", 4), ("SSRC1", 129)],
+    ));
+    asm.branch(Opcode::SBranch, "header");
+
+    labels.insert("exit", asm.instrs.len());
+    asm.push(mov_v(2, 128)); // low dword zero
+    asm.push(mov_v(3, 129)); // window 1
+    asm.push(mov_v(0, 5)); // acc
+    asm.push(global_store(2, 0, 0));
+    asm.push(mov_v(0, 4)); // i
+    asm.push(global_store(2, 0, 4));
+    asm.push(end());
+    asm.finish(&labels)
+}
+
+const COUNTED_HLSL: &str = r#"
+cbuffer Root : register(b0) { uint4 root[1]; }
+[numthreads(1, 1, 1)]
+void main()
+{
+    uint raw_count = root[0][0];
+    uint seed = root[0][1];
+    uint step = root[0][2];
+    uint bound = raw_count & 63u;
+    uint i = 0u;
+    uint acc = seed;
+    for (; i != bound; ++i) {
+        acc += step;
+    }
+    RWByteAddressBuffer output = ResourceDescriptorHeap[NonUniformResourceIndex(1)];
+    output.Store(0, acc);
+    output.Store(4, i);
+}
+"#;
+
+#[test]
+fn c4_counted_loop_matches_hlsl_and_wraps() {
+    let harness = Harness::new().expect("the WARP differential harness starts");
+    let code = counted_program();
+    let iface = ComputeInterface {
+        wave64: false,
+        vgprs: 4,
+        user_sgprs: 3,
+        threads: [1, 1, 1],
+    };
+
+    for (raw_count, seed, step, acc, i) in [
+        (64u32, 0x1357_9BDFu32, 9u32, 0x1357_9BDFu32, 0u32),
+        (65, 0xFFFF_FFFE, 5, 3, 1),
+        (5, 7, 3, 22, 5),
+        (u32::MAX, 7, 3, 196, 63),
+    ] {
+        let roots = [raw_count, seed, step, 0];
+        let mut expected = vec![0u32; WINDOW_WORDS];
+        expected[0] = acc;
+        expected[1] = i;
+        let (lowered, oracle) = harness
+            .run_with_hlsl(&code, &iface, &[], &roots, COUNTED_HLSL)
+            .unwrap_or_else(|error| panic!("raw_count {raw_count:#x}: {error}"));
+        assert_eq!(
+            lowered, oracle,
+            "raw_count {raw_count:#x}: the lowering and the oracle disagree on the whole output window"
+        );
+        assert_eq!(
+            lowered, expected,
+            "raw_count {raw_count:#x}: the count is masked to six bits and the accumulator wraps"
+        );
+    }
+}
