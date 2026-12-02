@@ -35,10 +35,20 @@
 //!   delete `retire.dat`, and prove an unsupported open tuple and a traversal name are refused.
 //! - `--emax-mode=overlay-reopen`: check the updated `XYCD`, the untouched `READ`, the created `NEW` and the retired
 //!   name's `ERROR_FILE_NOT_FOUND`. Both modes return `0x45` only after every stage passed.
+//!
+//! Built with the `graphics-fixture` feature — `cargo xtask gen-test-title` writes that variant to
+//! `target/test-titles/graphics` — the title declares the two `d3d12_xs` graphics imports and adds:
+//!
+//! - `--emax-mode=graphics-entry`: call `D3D12XboxCreateDevice` once through the loader's returning stub and return
+//!   `0x55` only when the refusal HRESULT and the output-slot canary match.
+//! - `--emax-mode=graphics-unknown`: call the intentionally unbound `EmaxSyntheticUnknownGraphicsImport`, so the
+//!   loader's trap ends the process instead of this mode returning `0x58`.
 #![no_std]
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[cfg(feature = "graphics-fixture")]
+mod graphics;
 mod guard;
 mod imports;
 #[cfg(feature = "overlay-fixture")]
@@ -239,7 +249,7 @@ pub(crate) fn title_base() -> usize {
 }
 
 /// The process's command line as UTF-16, without its NUL.
-fn command_line() -> &'static [u16] {
+pub(crate) fn command_line() -> &'static [u16] {
     // SAFETY: `GetCommandLineW` returns the process's own NUL-terminated command line, valid for the process lifetime
     // and never written; walking to its NUL and borrowing the preceding units stays inside that string.
     unsafe {
@@ -256,7 +266,7 @@ fn command_line() -> &'static [u16] {
 }
 
 /// True when `needle` starts exactly at `at` in `haystack`.
-fn matches_at(haystack: &[u16], at: usize, needle: &[u8]) -> bool {
+pub(crate) fn matches_at(haystack: &[u16], at: usize, needle: &[u8]) -> bool {
     if at + needle.len() > haystack.len() {
         return false;
     }
@@ -330,7 +340,7 @@ fn push_unit(out: &mut [u16], len: &mut usize, unit: u16) -> bool {
 /// quoting, a run of `2n` backslashes before a quote becomes `n` backslashes and toggles the quote, and `2n+1` becomes
 /// `n` backslashes followed by a literal quote. Returns the argument's length, or `None` at the end of the line or
 /// when the argument does not fit `out`.
-fn next_argument(line: &[u16], at: &mut usize, out: &mut [u16]) -> Option<usize> {
+pub(crate) fn next_argument(line: &[u16], at: &mut usize, out: &mut [u16]) -> Option<usize> {
     let space = u16::from(b' ');
     let tab = u16::from(b'\t');
     let quote = u16::from(b'"');
@@ -549,6 +559,10 @@ pub extern "system" fn start() -> u32 {
     }
     #[cfg(feature = "overlay-fixture")]
     if let Some(code) = overlay::selected_mode() {
+        return code;
+    }
+    #[cfg(feature = "graphics-fixture")]
+    if let Some(code) = graphics::selected_mode() {
         return code;
     }
     if mode_is(HANG_MODE) {

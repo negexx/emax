@@ -137,6 +137,13 @@ static TABLE: RuleTable = RuleTable(&[
         key: Key::Name("XTaskQueueCreate"),
         rule: Rule::Stub { ret: E_NOTIMPL },
     },
+    // The exact Series device-create entry: a counted diagnostic refusal that returns `E_NOTIMPL` without reading or
+    // writing any title argument. Other DLL spellings, export spellings and ordinals keep the unknown-import trap.
+    ImportRule {
+        dll: "d3d12_xs",
+        key: Key::Name("D3D12XboxCreateDevice"),
+        rule: Rule::Stub { ret: E_NOTIMPL },
+    },
     // Ordinals that mean nothing outside the test title's synthetic DLL.
     ImportRule {
         dll: "emax_synthetic_ordinals",
@@ -294,6 +301,34 @@ mod tests {
             .expect("the delay import is in the table");
         assert_eq!(source.kind, RuleKind::Stub);
         assert_eq!(source.rule, Rule::Stub { ret: 0x7B });
+    }
+
+    #[test]
+    fn graphics_probe_matches_only_the_series_named_entry() {
+        for dll in ["D3D12_XS.DLL", "d3d12_xs"] {
+            let source = lookup(dll, ImportKey::Name("D3D12XboxCreateDevice"))
+                .unwrap_or_else(|| panic!("{dll}!D3D12XboxCreateDevice is in the table"));
+            assert_eq!(source.kind, RuleKind::Stub, "{dll}");
+            assert_eq!(source.rule, Rule::Stub { ret: E_NOTIMPL }, "{dll}");
+        }
+        for (dll, key) in [
+            ("d3d12_x", ImportKey::Name("D3D12XboxCreateDevice")),
+            ("d3d12", ImportKey::Name("D3D12XboxCreateDevice")),
+            (
+                "d3d12_xs.dll.extra",
+                ImportKey::Name("D3D12XboxCreateDevice"),
+            ),
+            ("d3d12_xs", ImportKey::Name("D3D12CreateDevice")),
+            ("d3d12_xs", ImportKey::Name("d3d12xboxcreatedevice")),
+            ("d3d12_xs", ImportKey::Name("D3D12ConsCreateDevice")),
+            (
+                "d3d12_xs",
+                ImportKey::Name("EmaxSyntheticUnknownGraphicsImport"),
+            ),
+            ("d3d12_xs", ImportKey::Ordinal(1)),
+        ] {
+            assert_eq!(lookup(dll, key), None, "{dll}!{key:?}");
+        }
     }
 
     #[test]

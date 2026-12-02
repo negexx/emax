@@ -1,7 +1,8 @@
-//! Builds the synthetic test title under `test-titles/` twice: the baseline image to
-//! `target/test-titles/basic/basic.exe`, and the `overlay-fixture` variant to
-//! `target/test-titles/overlay/basic.exe` from its own build directory. The two builds are
-//! distinct so the baseline artifact never carries the overlay variant's `KERNELBASE` imports.
+//! Builds the synthetic test title under `test-titles/` three times: the baseline image to
+//! `target/test-titles/basic/basic.exe`, the `overlay-fixture` variant to
+//! `target/test-titles/overlay/basic.exe`, and the `graphics-fixture` variant to
+//! `target/test-titles/graphics/basic.exe`, each from its own build directory. The builds are
+//! distinct so the baseline artifact never carries a variant's imports.
 //!
 //! The copied image is not the linker's output verbatim: [`patch_delay_import`] appends one read-write section
 //! carrying a delay-load import descriptor and patches the RVA the fixture's own delay-IAT call uses. That is how
@@ -28,6 +29,11 @@ const BUILD_DIR: &str = "target/test-titles-build";
 const OVERLAY_BUILD_DIR: &str = "target/test-titles-build-overlay";
 /// The feature that adds the two overlay modes and the six real `KERNELBASE` imports.
 const OVERLAY_FEATURE: &str = "overlay-fixture";
+/// The graphics variant's own build directory: a distinct tree, so its feature's two `d3d12_xs` imports never leak
+/// into the baseline or overlay images.
+const GRAPHICS_BUILD_DIR: &str = "target/test-titles-build-graphics";
+/// The feature that adds the two graphics modes and the two `d3d12_xs` imports.
+const GRAPHICS_FEATURE: &str = "graphics-fixture";
 
 /// The 8-byte marker the fixture's `DELAY_IAT_RVA` static holds until this generator replaces it. The two constants
 /// are the same number on purpose: the fixture cannot share a constant with this crate, and a mismatch fails loudly
@@ -175,12 +181,14 @@ const GUARD_CF_DLL_CHARACTERISTIC: u16 = 0x4000;
 /// `IMAGE_REL_BASED_DIR64` and `IMAGE_REL_BASED_ABSOLUTE` (`winnt.h`).
 const KIND_DIR64: u16 = 10;
 
-/// The five artifacts one generator run produces.
+/// The six artifacts one generator run produces.
 pub struct Artifacts {
     /// `target/test-titles/basic/basic.exe`: the baseline title, with its current build options and import table.
     pub baseline: PathBuf,
     /// `target/test-titles/overlay/basic.exe`: the same title built with [`OVERLAY_FEATURE`].
     pub overlay: PathBuf,
+    /// `target/test-titles/graphics/basic.exe`: the same title built with [`GRAPHICS_FEATURE`].
+    pub graphics: PathBuf,
     /// `target/test-titles/guarded/basic.exe`: the baseline bytes with the accepted inactive guard table profile.
     pub guarded: PathBuf,
     /// `target/test-titles/guarded-active/basic.exe`: the same image with `GuardFlags = 0x100`.
@@ -194,6 +202,12 @@ pub fn run(root: &Path) -> Result<Artifacts, Box<dyn Error>> {
     let (baseline_built, baseline_bytes) = build(&root, None, BUILD_DIR, "basic")?;
     let (overlay_built, overlay_bytes) =
         build(&root, Some(OVERLAY_FEATURE), OVERLAY_BUILD_DIR, "overlay")?;
+    let (graphics_built, graphics_bytes) = build(
+        &root,
+        Some(GRAPHICS_FEATURE),
+        GRAPHICS_BUILD_DIR,
+        "graphics",
+    )?;
 
     // Patch all three guard variants before installing anything: a failed patch leaves the last complete artifact set
     // in place instead of a fresh baseline/overlay beside stale guard artifacts.
@@ -207,6 +221,7 @@ pub fn run(root: &Path) -> Result<Artifacts, Box<dyn Error>> {
     let out_dir = |name: &str| root.join("target").join("test-titles").join(name);
     let baseline = install_bytes(&baseline_bytes, &baseline_built, &out_dir("basic"))?;
     let overlay = install_bytes(&overlay_bytes, &overlay_built, &out_dir("overlay"))?;
+    let graphics = install_bytes(&graphics_bytes, &graphics_built, &out_dir("graphics"))?;
     let guarded = install_bytes(&guarded_bytes, &baseline_built, &out_dir("guarded"))?;
     let guarded_active = install_bytes(
         &guarded_active_bytes,
@@ -222,6 +237,7 @@ pub fn run(root: &Path) -> Result<Artifacts, Box<dyn Error>> {
     Ok(Artifacts {
         baseline,
         overlay,
+        graphics,
         guarded,
         guarded_active,
         guarded_zero_table,
