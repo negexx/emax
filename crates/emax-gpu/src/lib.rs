@@ -9,6 +9,8 @@ pub mod ownership;
 mod presentation;
 pub mod probe;
 pub mod submit;
+#[cfg(test)]
+mod synthetic_replay;
 
 pub use device::{AdapterInfo, GpuDevice, create_device, create_device_with_debug};
 pub use error::GpuError;
