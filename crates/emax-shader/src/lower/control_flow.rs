@@ -1608,11 +1608,12 @@ mod tests {
     }
 
     #[test]
-    fn a_back_edge_from_an_arm_is_unsupported() {
+    fn a_back_edge_to_the_entry_is_unsupported() {
         let mut function = function(&diamond(Opcode::SCbranchScc1), &iface());
         let Exit::Branch { not_taken, .. } = function.blocks[0].exit else {
             panic!("the entry branch");
         };
+        // The back edge targets the entry block, which proof rule P3 refuses.
         function.blocks[not_taken].exit = Exit::Jump(0);
         let error = refusal(&function);
         assert_eq!(
@@ -1671,8 +1672,8 @@ mod tests {
         ]
     }
 
-    /// The uniform diamond refuses a mask write: the arm and entry paths lower through the C3
-    /// scalar ALU, whose destination must be an ordinary SGPR.
+    /// The uniform diamond refuses a mask write: on the routed path proof rule P8 in
+    /// `uniform::prove` rejects a write to `S106`-`S127` before anything is lowered.
     #[test]
     fn the_uniform_diamond_refuses_a_mask_write() {
         for (name, mask) in [
