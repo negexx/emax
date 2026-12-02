@@ -291,7 +291,7 @@ if ($null -ne $summary) {
         $summaryAgrees = $summaryAgrees -and ($summary.verified -eq $true) -and ($null -ne $summary.first_unresolved)
     }
     if (-not $summaryAgrees) {
-        Write-Warning 'summary disagrees with the raw report; record a protocol finding'
+        Write-Warning 'summary disagrees with the raw report; record a tooling finding'
     }
 } else {
     Write-Warning 'summary unavailable; record a protocol finding'

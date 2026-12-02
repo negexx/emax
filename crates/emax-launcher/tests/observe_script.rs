@@ -90,3 +90,17 @@ fn observe_script_requires_title_parameters() {
         );
     }
 }
+
+#[test]
+fn observe_script_labels_cross_check_mismatches_as_tooling_findings() {
+    let text = script();
+    for label in [
+        "summary disagrees with the raw report; record a tooling finding",
+        "census disagrees with the raw report; record a tooling finding",
+    ] {
+        assert!(
+            text.contains(label),
+            "a cross-check mismatch must be labelled a tooling finding: {label}"
+        );
+    }
+}
