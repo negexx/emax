@@ -24,6 +24,11 @@ fn graphics_title_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-titles/graphics")
 }
 
+/// The generated startup fixture's folder: the same image with the two runtime-contract imports.
+fn startup_title_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-titles/startup")
+}
+
 /// The accepted inactive-guard artifact's folder.
 fn guarded_title_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-titles/guarded")
@@ -984,6 +989,81 @@ fn run_test_title_graphics_mode_requires_an_exact_argument() {
         assert!(report.traps.is_empty(), "{argument}: {:?}", report.traps);
         assert!(report.first_trap.is_none(), "{argument}: {report:#?}");
         assert_graphics_bindings(&report, 0, 0);
+    }
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn run_test_title_startup_imports_cross_the_mapped_iat() {
+    // The fixture walks its own one-entry initializer table through the bound `_initterm_e` and registers one callback
+    // through the counted `_crt_atexit` stub, then returns 0x45. The same image must hold at the preferred base and
+    // under a forced relocation, so the startup rows are not an accident of one mapping.
+    const RUNTIME: &str = "api-ms-win-crt-runtime-l1-1-0.dll";
+    for (tag, base_policy, relocated) in [
+        (
+            "startup-entry",
+            emax_loader::BasePolicy::AllowRelocate,
+            false,
+        ),
+        (
+            "startup-entry-relocated",
+            emax_loader::BasePolicy::ForceRelocate,
+            true,
+        ),
+    ] {
+        let scratch = Scratch::new(tag);
+        let title_args = [OsString::from("--emax-mode=startup-entry")];
+        let report = run_from(
+            &startup_title_dir(),
+            &scratch,
+            base_policy,
+            Duration::from_secs(30),
+            &title_args,
+        );
+
+        assert!(report.mapped, "{report:#?}");
+        assert!(report.protocol_complete, "{report:#?}");
+        assert!(report.incomplete.is_none(), "{report:#?}");
+        assert_eq!(report.outcome, "returned", "{report:#?}");
+        assert_eq!(
+            report.exit_code, 0x45,
+            "the initializer ran and the registration stub returned zero: {report:#?}"
+        );
+        assert_eq!(report.child_exit_code, Some(0x45), "{report:#?}");
+        assert_eq!(report.relocated, relocated, "{report:#?}");
+        assert!(report.traps.is_empty(), "{:?}", report.traps);
+        assert!(report.first_trap.is_none(), "{report:#?}");
+        assert_eq!(
+            rule_of(&report, RUNTIME, "_initterm_e"),
+            "system_dll",
+            "{report:#?}"
+        );
+        assert_eq!(
+            rule_of(&report, RUNTIME, "_crt_atexit"),
+            "stub",
+            "{report:#?}"
+        );
+        assert_eq!(
+            calls_of(&report, RUNTIME, "_crt_atexit"),
+            1,
+            "the fixture registered exactly one callback: {report:#?}"
+        );
+        assert_eq!(
+            report
+                .stub_calls
+                .get("api-ms-win-crt-runtime-l1-1-0.dll!_crt_atexit"),
+            Some(&1),
+            "{report:#?}"
+        );
+        assert_eq!(
+            report
+                .imports
+                .iter()
+                .filter(|row| row.dll.eq_ignore_ascii_case(RUNTIME))
+                .count(),
+            2,
+            "the startup module carries exactly the two contract rows: {report:#?}"
+        );
     }
 }
 

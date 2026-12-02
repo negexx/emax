@@ -43,6 +43,13 @@
 //!   `0x55` only when the refusal HRESULT and the output-slot canary match.
 //! - `--emax-mode=graphics-unknown`: call the intentionally unbound `EmaxSyntheticUnknownGraphicsImport`, so the
 //!   loader's trap ends the process instead of this mode returning `0x58`.
+//!
+//! Built with the `startup-fixture` feature — `cargo xtask gen-test-title` writes that variant to
+//! `target/test-titles/startup` — the title declares the two `api-ms-win-crt-runtime-l1-1-0` startup imports and adds:
+//!
+//! - `--emax-mode=startup-entry`: walk a project-owned one-entry initializer table with the real `_initterm_e`
+//!   passthrough and register one callback through the counted `_crt_atexit` stub; return `0x45` only when both
+//!   succeeded.
 #![no_std]
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -53,6 +60,8 @@ mod guard;
 mod imports;
 #[cfg(feature = "overlay-fixture")]
 mod overlay;
+#[cfg(feature = "startup-fixture")]
+mod startup;
 mod tls;
 
 use core::hint::black_box;
@@ -563,6 +572,10 @@ pub extern "system" fn start() -> u32 {
     }
     #[cfg(feature = "graphics-fixture")]
     if let Some(code) = graphics::selected_mode() {
+        return code;
+    }
+    #[cfg(feature = "startup-fixture")]
+    if let Some(code) = startup::selected_mode() {
         return code;
     }
     if mode_is(HANG_MODE) {
