@@ -1,7 +1,7 @@
 // Ported from VIctory (github.com/fxceless/victory-fork, GPL-3.0-or-later), crates/victory-shader/src/emit/shader.rs @ 4c60466140f4. Changes: the container scaffold reduced to the C3 straight-line compute subset, user data as root constants at b0 space 0, buffers through the resource descriptor heap, and the SFI0 flags written from emax's `usage` scan.
 
-//! The compute lowering: C3's straight-line programs, and C4's uniform SCC diamond and
-//! canonical EXEC `if/else`, to DXIL.
+//! The compute lowering: C3's straight-line programs, and C4's uniform SCC diamond, canonical
+//! EXEC `if/else` and counted uniform loop, to DXIL.
 //!
 //! A program is decoded, put in SSA ([`crate::ir`]) and lowered one instruction at a time. The
 //! subset is exact: the scalar and vector ALU instructions of a straight-line compute shader,
@@ -9,12 +9,14 @@
 //! scheduling hint) and `s_endpgm` (the end of the module). Anything else is refused with
 //! [`ShaderError::Unsupported`] at the instruction that needs it; nothing is emitted.
 //!
-//! Two multi-block shapes are accepted, both proved by the `control_flow` pass: the uniform SCC
+//! Three multi-block shapes are accepted, all proved by the `control_flow` pass: the uniform SCC
 //! diamond (a `s_cmp_eq_u32` of uniform values, `s_cbranch_scc0`/`s_cbranch_scc1`, two forward
-//! arms and one join ending in `s_endpgm`) and the canonical EXEC `if/else` (a saved mask, a
+//! arms and one join ending in `s_endpgm`), the canonical EXEC `if/else` (a saved mask, a
 //! per-lane `v_cmpx_eq_u32`, `s_cbranch_execz`, a complementary mask at the transition and a
-//! restore at the join). Every other multi-block program is refused at the instruction that
-//! leaves the shape.
+//! restore at the join), and the counted uniform loop (a `raw_count & 63` bound, an induction
+//! from zero to it and an accumulator add per iteration, emitted as a real DXIL loop with two
+//! `i32` header phis). Every other multi-block program is refused at the instruction that leaves
+//! the shape.
 //!
 //! Binding (spec decision 3): user SGPRs `s0..s{n-1}` arrive as root constants, a CBV at `b0`
 //! in space 0. A 64-bit global address splits into window = high 32 bits and offset = low
@@ -70,9 +72,10 @@ pub struct Translated {
 /// lowering is [`ShaderError::Unsupported`]. The IR removes data-free scheduling hints before
 /// the lowering (`s_waitcnt`, `s_nop`, `s_clause`, `s_inst_prefetch`, `s_sleep`,
 /// `s_ttracedata`, `v_nop`, ...), so a program containing them is accepted and they produce no
-/// DXIL. A single block must end in `s_endpgm`; the two accepted multi-block shapes are the
-/// uniform SCC diamond and the canonical EXEC `if/else` the `control_flow` pass proves, and any
-/// other terminator or extra block is refused at the instruction that leaves the shape.
+/// DXIL. A single block must end in `s_endpgm`; the three accepted multi-block shapes are the
+/// uniform SCC diamond, the canonical EXEC `if/else` and the counted uniform loop the
+/// `control_flow` pass proves, and any other terminator or extra block is refused at the
+/// instruction that leaves the shape.
 pub fn translate_compute(
     code: &[u32],
     iface: &ComputeInterface,
