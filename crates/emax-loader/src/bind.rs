@@ -1395,7 +1395,7 @@ mod tests {
             // The argc/argv pointer getters hand out the same shared startup state.
             "__p___argc",
             "__p___argv",
-            "__p__wargv",
+            "__p___wargv",
         ] {
             assert_startup_import_traps(RUNTIME, symbol);
         }
