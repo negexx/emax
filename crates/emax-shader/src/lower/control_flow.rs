@@ -56,13 +56,36 @@ pub(super) fn try_build(
     }
     // Both C4 forms are one 1-D group of 1..=1024 invocations: `v0` is the group-local X and
     // the EXEC memory proof is bounded by the group. C3's single block above keeps whatever
-    // group the interface declares.
+    // group the interface declares. A dropped hint can empty block 0, so the refusal site is
+    // the function's first instruction in `ir::block_order`, not the entry block's.
     match iface.threads {
         [lanes, 1, 1] if (1..=1024).contains(&lanes) => {}
         _ => {
-            if let Some(first) = function.blocks[0].insts.first() {
-                return Err(unsupported(first));
-            }
+            // `block_order` contracts on every exit target being inside the function (P1); the
+            // guard runs before P1, so a malformed CFG searches in code order instead. P1 would
+            // report the out-of-range exit, but the group guard still refuses first.
+            let in_range = function.blocks.iter().all(|block| {
+                block
+                    .exit
+                    .successors()
+                    .iter()
+                    .all(|&target| target < function.blocks.len())
+            });
+            let order = if in_range {
+                ir::block_order(function)
+            } else {
+                (0..function.blocks.len()).collect()
+            };
+            let first = order
+                .into_iter()
+                .find_map(|block| function.blocks[block].insts.first());
+            return Err(match first {
+                Some(inst) => unsupported(inst),
+                None => ShaderError::Malformed {
+                    pc: 0,
+                    what: "a program without instructions",
+                },
+            });
         }
     }
     // The canonical region saves EXEC and predicates with `v_cmpx_eq_u32`; every other
@@ -1538,6 +1561,32 @@ mod tests {
         iface.threads = [4, 2, 1];
         let out = translated(&[mov_v(0, 128), Instr::canonical(Opcode::SEndpgm)], &iface);
         assert_eq!(&out.dxil[..4], b"DXBC", "the C3 container");
+    }
+
+    #[test]
+    fn the_group_guard_applies_when_the_entry_block_is_empty() {
+        // `s_waitcnt` is a dropped hint, so block 0 has no instructions and the self-targeting
+        // `s_branch` is the first instruction in `ir::block_order`. The guard must refuse the
+        // 2-D group at that branch, before block 0's emptiness reaches another proof rule.
+        let items = vec![
+            Item::Inst(Instr::canonical(Opcode::SWaitcnt)),
+            Item::Label("L"),
+            Item::Branch(Opcode::SBranch, "L"),
+        ];
+        let function = function(&assemble(&items), &iface());
+        assert!(
+            function.blocks[0].insts.is_empty(),
+            "the s_waitcnt is dropped"
+        );
+        let mut iface = iface();
+        iface.threads = [2, 2, 1];
+        assert_eq!(
+            refusal_with(&function, &iface),
+            ShaderError::Unsupported {
+                pc: 1,
+                mnemonic: "s_branch",
+            }
+        );
     }
 
     #[test]

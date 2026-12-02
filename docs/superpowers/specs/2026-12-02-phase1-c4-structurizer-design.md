@@ -54,7 +54,7 @@ Per-lane branches and EXEC regions (stage two), divergent loops (stage three), V
 | P11 | With more than one invocation (`threads != [1, 1, 1]`), no `global_load_dword`/`global_store_dword` sits in a block on a cycle. | `Unsupported` at the memory instruction |
 | P12 | Every block reaches an `Exit::End` block. Controls: `p12_a_loop_with_no_end_is_refused` (no end at all) and `p12_a_spin_beside_an_end_is_refused` (a cycle beside an end). | `Unsupported` at the block's last instruction, or `Malformed` at its pc when it is empty |
 
-The 1-D group guard in `try_build` stays unchanged and is checked first.
+The 1-D group guard in `try_build` is checked first.
 
 **Emission.**
 - Lay the blocks out in reverse postorder from block 0.
