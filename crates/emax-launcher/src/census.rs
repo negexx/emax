@@ -78,7 +78,7 @@ pub struct FamilyTally {
 
 /// Import counts per fixed module bucket, in [`ModuleBucket::ALL`] order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct FamilyTallies([FamilyTally; 14]);
+pub struct FamilyTallies([FamilyTally; ModuleBucket::ALL.len()]);
 
 impl FamilyTallies {
     fn get_mut(&mut self, bucket: ModuleBucket) -> &mut FamilyTally {
@@ -619,6 +619,17 @@ mod tests {
             CensusError::TooManyImports { count, limit }
                 if count == MAX_IMPORT_ROWS + 1 && limit == MAX_IMPORT_ROWS
         ));
+    }
+
+    #[test]
+    fn every_bucket_resolves_to_its_own_family_slot() {
+        assert!(
+            ModuleBucket::ALL
+                .iter()
+                .enumerate()
+                .all(|(index, bucket)| bucket_index(*bucket) == index),
+            "every bucket must resolve to the family slot at its own index in ModuleBucket::ALL"
+        );
     }
 
     #[test]
