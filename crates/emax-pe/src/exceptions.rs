@@ -608,7 +608,8 @@ impl PeImage<'_> {
                 });
             }
             if let Some(previous) = previous_offset {
-                if code_offset >= previous {
+                // Multiple operations can describe effects that take place at the same offset.
+                if code_offset > previous {
                     return Err(PeError::Malformed {
                         what: "unwind code order",
                         offset: header_offset + cursor,
@@ -1063,6 +1064,31 @@ mod tests {
     }
 
     #[test]
+    fn unwind_codes_sharing_one_prolog_offset_are_accepted() {
+        // Version 1, no flags, prolog 1, three codes: UWOP_SAVE_NONVOL (RBX at [rsp+8]) and UWOP_ALLOC_SMALL (8
+        // bytes) both become active at prolog offset 1, immediately after the push.
+        let bytes = one_entry_unwind_image(
+            &[
+                0x01, 0x01, 0x03, 0x00, 0x01, 0x34, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00,
+            ],
+            0x1000,
+            0x1010,
+            0x40,
+        );
+        let table = PeImage::parse(&bytes)
+            .expect("the fixture parses")
+            .exception_table()
+            .expect("codes that share a prolog offset are accepted")
+            .expect("the fixture has a table");
+
+        let unwind = table.entries[0]
+            .unwind
+            .as_ref()
+            .expect("the entry has unwind info");
+        assert_eq!(unwind.count_of_codes, 3);
+    }
+
+    #[test]
     fn valid_unw_handler_is_reportable() {
         // Version 1, UNW_FLAG_UHANDLER, no prolog/codes, termination handler at RVA 0x1000.
         let bytes = one_entry_unwind_image(
@@ -1166,6 +1192,13 @@ mod tests {
         let mut multi_slot = valid.clone();
         multi_slot[0x04..0x06].copy_from_slice(&[0x04, 0x24]); // UWOP_SAVE_NONVOL needs a second slot
         assert_malformed(table_error(&multi_slot, 0x2030, 36), "unwind code slots");
+
+        let mut increasing_offsets = valid.clone();
+        increasing_offsets[..8].copy_from_slice(&[0x01, 0x04, 0x02, 0x00, 0x01, 0x02, 0x04, 0x02]);
+        assert_malformed(
+            table_error(&increasing_offsets, 0x2030, 36),
+            "unwind code order",
+        );
 
         // B at the last four bytes of the section: its EHANDLER trailer runs past the section's mapped bytes.
         let mut truncated_trailer = valid.clone();
