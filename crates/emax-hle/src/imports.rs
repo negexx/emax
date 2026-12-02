@@ -364,6 +364,106 @@ static TABLE: RuleTable = RuleTable(&[
         key: Key::Name("SetUnhandledExceptionFilter"),
         rule: Rule::Stub { ret: 0 },
     },
+    // CRT heap and startup state setters (`2026-12-02-phase1-boot-startup-imports-design.md`): the process heap lives
+    // outside the title-memory registry by design, the host installs no new handler, and the stdio/locale rows only
+    // validate or read startup state. Each export is required because its result is a pointer or status the caller
+    // uses.
+    ImportRule {
+        dll: "api-ms-win-crt-heap-l1-1-0",
+        key: Key::Name("malloc"),
+        rule: Rule::RequiredSystemDll {
+            dll: "ucrtbase.dll",
+            symbol: "malloc",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-heap-l1-1-0",
+        key: Key::Name("calloc"),
+        rule: Rule::RequiredSystemDll {
+            dll: "ucrtbase.dll",
+            symbol: "calloc",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-heap-l1-1-0",
+        key: Key::Name("realloc"),
+        rule: Rule::RequiredSystemDll {
+            dll: "ucrtbase.dll",
+            symbol: "realloc",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-heap-l1-1-0",
+        key: Key::Name("free"),
+        rule: Rule::RequiredSystemDll {
+            dll: "ucrtbase.dll",
+            symbol: "free",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-heap-l1-1-0",
+        key: Key::Name("_aligned_malloc"),
+        rule: Rule::RequiredSystemDll {
+            dll: "ucrtbase.dll",
+            symbol: "_aligned_malloc",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-heap-l1-1-0",
+        key: Key::Name("_aligned_free"),
+        rule: Rule::RequiredSystemDll {
+            dll: "ucrtbase.dll",
+            symbol: "_aligned_free",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-heap-l1-1-0",
+        key: Key::Name("_callnewh"),
+        rule: Rule::RequiredSystemDll {
+            dll: "ucrtbase.dll",
+            symbol: "_callnewh",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-heap-l1-1-0",
+        key: Key::Name("_set_new_mode"),
+        rule: Rule::RequiredSystemDll {
+            dll: "ucrtbase.dll",
+            symbol: "_set_new_mode",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-heap-l1-1-0",
+        key: Key::Name("_query_new_mode"),
+        rule: Rule::RequiredSystemDll {
+            dll: "ucrtbase.dll",
+            symbol: "_query_new_mode",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-stdio-l1-1-0",
+        key: Key::Name("_set_fmode"),
+        rule: Rule::RequiredSystemDll {
+            dll: "ucrtbase.dll",
+            symbol: "_set_fmode",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-stdio-l1-1-0",
+        key: Key::Name("__p__commode"),
+        rule: Rule::RequiredSystemDll {
+            dll: "ucrtbase.dll",
+            symbol: "__p__commode",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-locale-l1-1-0",
+        key: Key::Name("_configthreadlocale"),
+        rule: Rule::RequiredSystemDll {
+            dll: "ucrtbase.dll",
+            symbol: "_configthreadlocale",
+        },
+    },
 ]);
 
 /// Resolves an import: DLL names are compared case-insensitively and with or without the `.dll` suffix; names are
@@ -628,8 +728,9 @@ mod tests {
         );
     }
 
-    /// The reviewed CRT startup roster: runtime contract, exact symbol, and the same-named `ucrtbase.dll` export.
-    const CRT_PASSTHROUGH: [(&str, &str); 5] = [
+    /// The reviewed CRT startup roster: runtime, heap, stdio and locale contracts, exact symbols, and the same-named
+    /// `ucrtbase.dll` export.
+    const CRT_PASSTHROUGH: [(&str, &str); 17] = [
         ("api-ms-win-crt-runtime-l1-1-0", "_initterm_e"),
         ("api-ms-win-crt-runtime-l1-1-0", "_initterm"),
         (
@@ -641,6 +742,22 @@ mod tests {
             "_get_wide_winmain_command_line",
         ),
         ("api-ms-win-crt-runtime-l1-1-0", "_errno"),
+        // The process heap, outside the title-memory registry by design.
+        ("api-ms-win-crt-heap-l1-1-0", "malloc"),
+        ("api-ms-win-crt-heap-l1-1-0", "calloc"),
+        ("api-ms-win-crt-heap-l1-1-0", "realloc"),
+        ("api-ms-win-crt-heap-l1-1-0", "free"),
+        ("api-ms-win-crt-heap-l1-1-0", "_aligned_malloc"),
+        ("api-ms-win-crt-heap-l1-1-0", "_aligned_free"),
+        // New-handler state; the host installs none.
+        ("api-ms-win-crt-heap-l1-1-0", "_callnewh"),
+        ("api-ms-win-crt-heap-l1-1-0", "_set_new_mode"),
+        ("api-ms-win-crt-heap-l1-1-0", "_query_new_mode"),
+        // The default file mode and commode state; neither opens a file.
+        ("api-ms-win-crt-stdio-l1-1-0", "_set_fmode"),
+        ("api-ms-win-crt-stdio-l1-1-0", "__p__commode"),
+        // The calling thread's locale flag; startup queries it with 0.
+        ("api-ms-win-crt-locale-l1-1-0", "_configthreadlocale"),
     ];
 
     /// The reviewed CRT startup stubs: registrations into host-shared startup state that must never reach the process's
@@ -678,21 +795,33 @@ mod tests {
 
     #[test]
     fn crt_contract_rows_are_exactly_the_reviewed_roster() {
-        const CONTRACT: &str = "api-ms-win-crt-runtime-l1-1-0";
+        // Every contract that carries a reviewed row, in the order the rows appear in `TABLE`.
+        const CONTRACTS: [&str; 4] = [
+            "api-ms-win-crt-runtime-l1-1-0",
+            "api-ms-win-crt-heap-l1-1-0",
+            "api-ms-win-crt-stdio-l1-1-0",
+            "api-ms-win-crt-locale-l1-1-0",
+        ];
 
         let mut expected: Vec<(&str, &str, RuleKind)> = Vec::new();
-        for (contract, symbol) in CRT_PASSTHROUGH {
-            expected.push((contract, symbol, RuleKind::SystemDll));
-        }
-        for (contract, symbol) in CRT_STUBS {
-            expected.push((contract, symbol, RuleKind::Stub));
+        for contract in CONTRACTS {
+            for (row_contract, symbol) in CRT_PASSTHROUGH {
+                if row_contract == contract {
+                    expected.push((row_contract, symbol, RuleKind::SystemDll));
+                }
+            }
+            for (row_contract, symbol) in CRT_STUBS {
+                if row_contract == contract {
+                    expected.push((row_contract, symbol, RuleKind::Stub));
+                }
+            }
         }
 
         let rows: Vec<(&str, &str, RuleKind)> = TABLE
             .0
             .iter()
             .filter_map(|row| match &row.key {
-                Key::Name(symbol) if row.dll == CONTRACT => {
+                Key::Name(symbol) if CONTRACTS.contains(&row.dll) => {
                     Some((row.dll, *symbol, RuleSource::of(row.rule).kind))
                 }
                 _ => None,
@@ -700,7 +829,7 @@ mod tests {
             .collect();
         assert_eq!(
             rows, expected,
-            "the runtime contract holds exactly the reviewed startup rows, in order"
+            "the CRT contracts hold exactly the reviewed startup rows, in order"
         );
 
         for (contract, symbol) in CRT_PASSTHROUGH {

@@ -869,6 +869,20 @@ mod tests {
         address
     }
 
+    /// Binds `symbol` from `dll` to `ucrtbase.dll` and reinterprets the checked address as the caller's documented C
+    /// signature.
+    fn crt_export<F: Copy>(dll: &str, symbol: &str) -> F {
+        let address = bind_api_set_export_from(dll, symbol, "ucrtbase.dll");
+        assert_eq!(
+            std::mem::size_of::<F>(),
+            std::mem::size_of::<u64>(),
+            "{symbol} must be a function pointer"
+        );
+        // SAFETY: `bind_api_set_export_from` verified the slot holds `ucrtbase.dll`'s export for `symbol`; every caller
+        // supplies that export's documented C signature, whose function pointer is eight bytes on x64 like the slot.
+        unsafe { std::mem::transmute_copy(&address) }
+    }
+
     #[test]
     fn sysinfo_api_set_binds_windows_file_time() {
         use windows::Win32::Foundation::FILETIME;
@@ -1440,6 +1454,116 @@ mod tests {
             addresses[0], addresses[1],
             "the narrow and wide command-line getters are different exports"
         );
+    }
+
+    #[test]
+    fn crt_heap_round_trips_through_ucrtbase() {
+        use std::ffi::c_void;
+
+        const HEAP: &str = "api-ms-win-crt-heap-l1-1-0.dll";
+        let malloc: unsafe extern "C" fn(usize) -> *mut c_void = crt_export(HEAP, "malloc");
+        let calloc: unsafe extern "C" fn(usize, usize) -> *mut c_void = crt_export(HEAP, "calloc");
+        let realloc: unsafe extern "C" fn(*mut c_void, usize) -> *mut c_void =
+            crt_export(HEAP, "realloc");
+        let free: unsafe extern "C" fn(*mut c_void) = crt_export(HEAP, "free");
+        let aligned_malloc: unsafe extern "C" fn(usize, usize) -> *mut c_void =
+            crt_export(HEAP, "_aligned_malloc");
+        let aligned_free: unsafe extern "C" fn(*mut c_void) = crt_export(HEAP, "_aligned_free");
+
+        // SAFETY: `malloc` is ucrtbase's allocator, which returns a writable block of at least 64 bytes or null; the
+        // block is checked before any access and freed by the matching export below.
+        let block = unsafe { malloc(64) };
+        assert!(!block.is_null(), "malloc answers");
+        // SAFETY: the block is non-null and holds at least the 64 bytes just requested.
+        unsafe { std::ptr::write_bytes(block.cast::<u8>(), 0xA5, 64) };
+
+        // SAFETY: `realloc` receives the live `malloc` block; it either moves it and preserves 64 bytes or fails and
+        // leaves the original allocated, which the null check and later `free` handle.
+        let grown = unsafe { realloc(block, 4096) };
+        assert!(!grown.is_null(), "realloc grows");
+        // SAFETY: `grown` points at 4096 writable bytes and the first 64 came from the original block.
+        unsafe {
+            for offset in 0..64 {
+                assert_eq!(*grown.cast::<u8>().add(offset), 0xA5);
+            }
+        }
+
+        // `usize::MAX` cannot be an allocation size on this platform, so the call fails without releasing `grown`.
+        // SAFETY: `realloc` receives the live `grown` block and leaves it untouched on failure.
+        let failed = unsafe { realloc(grown, usize::MAX) };
+        assert!(failed.is_null(), "an impossible growth fails");
+        // SAFETY: on failure `realloc` left `grown` allocated; this overwrites its first bytes and reads one back.
+        unsafe {
+            std::ptr::write_bytes(grown.cast::<u8>(), 0x5A, 64);
+            assert_eq!(
+                *grown.cast::<u8>(),
+                0x5A,
+                "the original block survives a failed realloc"
+            );
+        }
+        // SAFETY: `grown` is a live block from `malloc`/`realloc` and is not used after this call.
+        unsafe { free(grown) };
+
+        // SAFETY: `calloc` returns a writable zeroed block of 16 * 8 bytes or null, checked before any access.
+        let zeroed = unsafe { calloc(16, 8) };
+        assert!(!zeroed.is_null(), "calloc answers");
+        // SAFETY: `zeroed` is non-null and holds 128 bytes, all zero per `calloc`'s contract.
+        unsafe {
+            for offset in 0..128 {
+                assert_eq!(*zeroed.cast::<u8>().add(offset), 0, "calloc zeroes");
+            }
+        }
+        // SAFETY: `zeroed` is a live block from `calloc` and is not used after this call.
+        unsafe { free(zeroed) };
+
+        // SAFETY: `_aligned_malloc` returns a writable 128-byte block aligned to 64 bytes or null, checked below.
+        let aligned = unsafe { aligned_malloc(128, 64) };
+        assert!(!aligned.is_null(), "_aligned_malloc answers");
+        assert_eq!(
+            aligned as usize % 64,
+            0,
+            "_aligned_malloc honours the requested alignment"
+        );
+        // SAFETY: `aligned` is a live block of 128 bytes from `_aligned_malloc`.
+        unsafe { std::ptr::write_bytes(aligned.cast::<u8>(), 0xC3, 128) };
+        // SAFETY: `aligned` came from `_aligned_malloc` and is not used after this call.
+        unsafe { aligned_free(aligned) };
+    }
+
+    #[test]
+    fn crt_state_getters_answer() {
+        const HEAP: &str = "api-ms-win-crt-heap-l1-1-0.dll";
+        const STDIO: &str = "api-ms-win-crt-stdio-l1-1-0.dll";
+        const LOCALE: &str = "api-ms-win-crt-locale-l1-1-0.dll";
+
+        let commode: unsafe extern "C" fn() -> *mut i32 = crt_export(STDIO, "__p__commode");
+        // SAFETY: `__p__commode` is documented as `int* (void)` and returns the address of the CRT's commode mode.
+        let commode = unsafe { commode() };
+        assert!(!commode.is_null(), "__p__commode answers with an address");
+
+        let config_thread_locale: unsafe extern "C" fn(i32) -> i32 =
+            crt_export(LOCALE, "_configthreadlocale");
+        // SAFETY: `_configthreadlocale(0)` only queries the calling thread's per-thread locale flag; zero is the
+        // documented query value, so it mutates nothing.
+        let per_thread = unsafe { config_thread_locale(0) };
+        assert!(
+            per_thread == 1 || per_thread == 2,
+            "_configthreadlocale(0) reports the current per-thread setting, got {per_thread}"
+        );
+
+        let query_new_mode: unsafe extern "C" fn() -> i32 = crt_export(HEAP, "_query_new_mode");
+        // SAFETY: `_query_new_mode` takes no arguments and only reads the current new-handler mode.
+        let new_mode = unsafe { query_new_mode() };
+        assert!(
+            new_mode == 0 || new_mode == 1,
+            "_query_new_mode reports a documented mode, got {new_mode}"
+        );
+
+        // These setters mutate this process's shared CRT state, so bind them and check the address through the helper
+        // without calling them; `_callnewh` would run an installed handler.
+        let _: unsafe extern "C" fn(usize) -> i32 = crt_export(HEAP, "_callnewh");
+        let _: unsafe extern "C" fn(i32) -> i32 = crt_export(HEAP, "_set_new_mode");
+        let _: unsafe extern "C" fn(i32) -> i32 = crt_export(STDIO, "_set_fmode");
     }
 
     #[test]
