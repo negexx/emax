@@ -1,5 +1,5 @@
-//! The uniform control-flow proof: a reducible CFG whose conditional exits are
-//! `s_cbranch_scc0/1` on an `s_cmp_eq_u32` in the same block, with no mask or system register
+//! The uniform control-flow proof and its DXIL emission: a reducible CFG whose conditional exits
+//! are `s_cbranch_scc0/1` on an `s_cmp_eq_u32` in the same block, with no mask or system register
 //! read or written.
 //!
 //! The proof is the security boundary for the generic lowering. It checks, in this order, that
@@ -12,23 +12,22 @@
 //! multi-invocation program keeps memory out of cycles (P11). The design's rule table is
 //! normative; each rule reports its exact error.
 //!
-//! Nothing is emitted here. The `build` the next task adds consumes the [`Proof`] this returns.
+//! [`build`] lays the blocks out in reverse postorder, materializes the root inputs in the entry,
+//! gives every live phi one `i32` DXIL phi, and terminates each block on the edge the IR's exit
+//! names. The caller applies [`Lowerer::finish`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use crate::dxil::bitcode::{Bin, Term, V};
 use crate::error::ShaderError;
 use crate::ir::{self, Exit, Reg};
-use crate::lower::ComputeInterface;
+use crate::lower::{ComputeInterface, Kind, Lowerer, Typed};
 
-use super::{unsupported, unsupported_at};
+use super::{dominate_inputs, lower_checked, lower_compare, unsupported, unsupported_at};
 
 /// What the proof hands the emitter: the reverse-postorder layout, the block of every
 /// conditional's `s_cmp_eq_u32` within its instruction list, and the blocks that end the program.
 #[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by uniform::build in task 4")
-)]
 pub(super) struct Proof {
     pub(super) order: Vec<usize>,
     pub(super) compares: HashMap<usize, usize>,
@@ -235,6 +234,211 @@ pub(super) fn prove(
     })
 }
 
+/// Emits a proved uniform program: one DXIL block per IR block in reverse postorder, an `i32`
+/// phi for every live IR phi, and the IR's exits as DXIL terminators.
+///
+/// The proof is the security boundary; every rule it checks is assumed here. The caller applies
+/// [`Lowerer::finish`].
+#[cfg_attr(not(test), expect(dead_code, reason = "routed in task 5"))]
+pub(super) fn build(
+    function: &ir::Function,
+    iface: &ComputeInterface,
+) -> Result<Lowerer, ShaderError> {
+    let proof = prove(function, iface)?;
+    let mut lowerer = Lowerer::new(iface);
+    lowerer.inputs = function
+        .inputs
+        .iter()
+        .map(|&(reg, value)| (value, reg))
+        .collect();
+    dominate_inputs(&mut lowerer, function, false)?;
+    if proof.order.is_empty() {
+        return Ok(lowerer);
+    }
+
+    // One DXIL block per IR block; the entry reuses the block the inputs were materialized in.
+    let mut blocks: HashMap<usize, usize> = HashMap::with_capacity(proof.order.len());
+    for (position, &ir_block) in proof.order.iter().enumerate() {
+        let dx = if position == 0 {
+            lowerer.block
+        } else {
+            lowerer.m.new_block()
+        };
+        blocks.insert(ir_block, dx);
+    }
+
+    // A phi is live when an instruction reads it or a live phi takes it as an argument. The rest
+    // are the masked-lane background, whose values no operand ever requests.
+    let mut live: HashSet<ir::Value> = function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.insts)
+        .flat_map(|inst| inst.reads.iter().map(|&(_, value)| value))
+        .collect();
+    loop {
+        let mut changed = false;
+        for phi in function.blocks.iter().flat_map(|block| &block.phis) {
+            if live.contains(&phi.value) {
+                for &arg in &phi.args {
+                    changed |= live.insert(arg);
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Every live phi exists before its block is lowered; its incoming values arrive on the edges.
+    let mut incoming: HashMap<ir::Value, Vec<(V, usize)>> = HashMap::new();
+    for &ir_block in &proof.order {
+        let dx = dx_of(&blocks, ir_block)?;
+        for phi in &function.blocks[ir_block].phis {
+            if !live.contains(&phi.value) {
+                continue;
+            }
+            let value = lowerer.m.phi(dx, lowerer.types.i32)?;
+            lowerer.values.insert(
+                phi.value,
+                Typed {
+                    v: value,
+                    kind: Kind::I32,
+                },
+            );
+            incoming.insert(phi.value, Vec::with_capacity(phi.args.len()));
+        }
+    }
+
+    for &ir_block in &proof.order {
+        let dx = dx_of(&blocks, ir_block)?;
+        lowerer.block = dx;
+        let block = &function.blocks[ir_block];
+        let compare = proof.compares.get(&ir_block).copied();
+        let terminator = block.insts.last().is_some_and(|inst| {
+            matches!(
+                inst.name(),
+                "s_branch" | "s_cbranch_scc0" | "s_cbranch_scc1" | "s_endpgm"
+            )
+        });
+        let mut condition = None;
+        let body = &block.insts[..block.insts.len() - usize::from(terminator)];
+        for (index, inst) in body.iter().enumerate() {
+            if compare == Some(index) {
+                condition = Some(lower_compare(&mut lowerer, inst)?);
+            } else {
+                lower_checked(&mut lowerer, inst)?;
+            }
+        }
+
+        // Each successor's phi takes this block's argument at this block's position in the
+        // successor's predecessor list, converted to `i32` inside this block.
+        for successor in block.exit.successors() {
+            let target = &function.blocks[successor];
+            let position = target
+                .preds
+                .iter()
+                .position(|&pred| pred == ir_block)
+                .ok_or_else(|| {
+                    ShaderError::internal("a successor that does not name this block")
+                })?;
+            for phi in &target.phis {
+                let Some(edge) = incoming.get_mut(&phi.value) else {
+                    continue;
+                };
+                let context = edge_context(block, target)?;
+                let arg = *phi.args.get(position).ok_or_else(|| {
+                    ShaderError::internal("a phi shorter than its block's predecessors")
+                })?;
+                let typed = lowerer.value(context, arg)?;
+                edge.push((lowerer.as_kind(typed, Kind::I32)?, dx));
+            }
+        }
+
+        match block.exit {
+            Exit::Branch { taken, not_taken } => {
+                let branch = block
+                    .insts
+                    .last()
+                    .ok_or_else(|| ShaderError::internal("a conditional exit without a branch"))?;
+                let condition = condition.ok_or_else(|| {
+                    ShaderError::internal("a conditional exit without its compare")
+                })?;
+                // `scc0` takes the branch when the equality is false.
+                let condition = if branch.name() == "s_cbranch_scc0" {
+                    let one = lowerer.m.bool(true);
+                    lowerer.bin(Bin::Xor, condition, one)?
+                } else {
+                    condition
+                };
+                lowerer.m.terminate(
+                    dx,
+                    Term::CondBr(
+                        condition,
+                        dx_of(&blocks, taken)?,
+                        dx_of(&blocks, not_taken)?,
+                    ),
+                )?;
+            }
+            Exit::Jump(target) => lowerer.m.terminate(dx, Term::Br(dx_of(&blocks, target)?))?,
+            Exit::End => {}
+            Exit::Indirect => {
+                return Err(ShaderError::internal(
+                    "an indirect exit the uniform proof accepted",
+                ));
+            }
+        }
+    }
+
+    match proof.ends[..] {
+        // A uniform infinite loop has no end block: one shared block with no predecessors is
+        // left for `finish` to close.
+        [] => lowerer.block = lowerer.m.new_block(),
+        [end] => lowerer.block = dx_of(&blocks, end)?,
+        _ => {
+            let ret = lowerer.m.new_block();
+            for &end in &proof.ends {
+                lowerer.m.terminate(dx_of(&blocks, end)?, Term::Br(ret))?;
+            }
+            lowerer.block = ret;
+        }
+    }
+
+    for &ir_block in &proof.order {
+        for phi in &function.blocks[ir_block].phis {
+            let Some(edge) = incoming.remove(&phi.value) else {
+                continue;
+            };
+            let typed = lowerer
+                .values
+                .get(&phi.value)
+                .copied()
+                .ok_or_else(|| ShaderError::internal("a phi without its DXIL value"))?;
+            lowerer.m.set_phi(typed.v, edge)?;
+        }
+    }
+    Ok(lowerer)
+}
+
+/// The DXIL block the layout gave an IR block.
+fn dx_of(blocks: &HashMap<usize, usize>, ir_block: usize) -> Result<usize, ShaderError> {
+    blocks
+        .get(&ir_block)
+        .copied()
+        .ok_or_else(|| ShaderError::internal("an exit to a block the layout does not contain"))
+}
+
+/// The instruction to report a phi argument's refusal at: the predecessor's last instruction, or
+/// the successor's first when the predecessor has none.
+fn edge_context<'a>(from: &'a ir::Block, to: &'a ir::Block) -> Result<&'a ir::Inst, ShaderError> {
+    from.insts
+        .last()
+        .or_else(|| to.insts.first())
+        .ok_or(ShaderError::Malformed {
+            pc: to.pc,
+            what: "a block without instructions",
+        })
+}
+
 /// The pc a block's exit error reports: its last instruction, or the block itself when empty.
 fn last_pc(block: &ir::Block) -> usize {
     block.insts.last().map_or(block.pc, |inst| inst.pc)
@@ -266,6 +470,7 @@ fn on_cycle(function: &ir::Function, start: usize) -> bool {
 mod tests {
     use std::collections::HashMap;
 
+    use crate::dxil::bitcode::{Bin, Cast, Module, Op, Term, TypeDef, V, for_each_operand, pred};
     use crate::error::ShaderError;
     use crate::generated::Opcode;
     use crate::ir::{self, Exit, Reg};
@@ -273,7 +478,7 @@ mod tests {
     use crate::lower::test_support::*;
     use crate::lower::{ComputeInterface, Lowerer};
 
-    use super::prove;
+    use super::{build, prove};
 
     /// One instruction, a branch to a label, or the label itself. Branch offsets are patched
     /// from the assembled dword positions.
@@ -871,6 +1076,765 @@ mod tests {
                 pc: add.pc,
                 mnemonic: "s_add_u32",
             }
+        );
+    }
+
+    // --- the generic emitter ---
+
+    const RAW: u32 = 0;
+    const SEED: u32 = 1;
+    const STEP: u32 = 2;
+    const BOUND: u8 = 6;
+    const INDUCTION: u8 = 4;
+    const ACC: u8 = 7;
+
+    fn counted_iface() -> ComputeInterface {
+        ComputeInterface {
+            wave64: false,
+            vgprs: 4,
+            user_sgprs: 3,
+            threads: [1, 1, 1],
+        }
+    }
+
+    /// The counted fixture of `counted.rs`: the preheader computes the six-bit bound and the two
+    /// initial values, the header compares the induction against the bound, the body updates both
+    /// loop-carried values and jumps back, and the exit stores them.
+    fn counted_items() -> Vec<Item> {
+        vec![
+            Item::Inst(sop2(Opcode::SAndB32, BOUND, RAW, 128 + 63)),
+            Item::Inst(mov_s(INDUCTION, 128)),
+            Item::Inst(mov_s(ACC, SEED)),
+            Item::Label("header"),
+            Item::Inst(cmp_eq(INDUCTION, BOUND)),
+            Item::Branch(Opcode::SCbranchScc1, "exit"),
+            Item::Label("body"),
+            Item::Inst(sop2(Opcode::SAddU32, ACC, u32::from(ACC), STEP)),
+            Item::Inst(sop2(
+                Opcode::SAddU32,
+                INDUCTION,
+                u32::from(INDUCTION),
+                128 + 1,
+            )),
+            Item::Branch(Opcode::SBranch, "header"),
+            Item::Label("exit"),
+            Item::Inst(mov_v(2, 128)),
+            Item::Inst(mov_v(3, 129)),
+            Item::Inst(mov_v(0, u32::from(ACC))),
+            Item::Inst(store(0)),
+            Item::Inst(mov_v(0, u32::from(INDUCTION))),
+            Item::Inst(store(4)),
+            Item::Inst(Instr::canonical(Opcode::SEndpgm)),
+        ]
+    }
+
+    fn cbranch(opcode: Opcode, delta: i16) -> Instr {
+        with(opcode, &[("SIMM16", u32::from(delta as u16))])
+    }
+
+    fn branch(delta: i16) -> Instr {
+        with(Opcode::SBranch, &[("SIMM16", u32::from(delta as u16))])
+    }
+
+    /// The uniform diamond of `control_flow.rs`'s tests: entry compare, integer fall-through
+    /// arm, f32 branch target, and a join that merges both arm values and stores the result.
+    fn hand_diamond() -> Vec<Instr> {
+        vec![
+            cmp_eq(0, 1),
+            cbranch(Opcode::SCbranchScc1, 3),
+            mov_v(6, 2),
+            mov_v(2, 3),
+            branch(4),
+            mov_v(6, 2),
+            mov_v(2, 240),
+            mov_v(3, 242),
+            vop2(Opcode::VAddF32, 2, 256 + 2, 3),
+            vop2(Opcode::VAddNcU32, 2, 256 + 2, 6),
+            mov_v(4, 128),
+            mov_v(5, 128),
+            global(Opcode::GlobalStoreDword, 4, 2),
+            Instr::canonical(Opcode::SEndpgm),
+        ]
+    }
+
+    /// A chained diamond: the entry's two ways meet at `J`, whose `v1` phi only the second
+    /// diamond's join at `K` takes, as an argument, before the store reads it.
+    fn chained_diamond_items() -> Vec<Item> {
+        vec![
+            Item::Inst(mov_v(1, 135)), // v1 = 7
+            Item::Inst(cmp_eq(0, 1)),
+            Item::Branch(Opcode::SCbranchScc1, "J"),
+            Item::Inst(mov_v(1, 128)), // fall: v1 = 0
+            Item::Branch(Opcode::SBranch, "J"),
+            Item::Label("J"),
+            Item::Inst(cmp_eq(0, 1)),
+            Item::Branch(Opcode::SCbranchScc1, "K"),
+            Item::Inst(mov_v(1, 130)), // J's false way: v1 = 2
+            Item::Label("K"),
+            Item::Inst(mov_v(4, 128)),
+            Item::Inst(mov_v(5, 129)),
+            Item::Inst(global(Opcode::GlobalStoreDword, 4, 1)),
+            Item::Inst(Instr::canonical(Opcode::SEndpgm)),
+        ]
+    }
+
+    /// A phi's incoming values, or a panic for a non-phi.
+    fn phi_incoming(m: &Module, phi: u32) -> Vec<V> {
+        match &m.insts[phi as usize].op {
+            Op::Phi(incoming) => incoming.iter().map(|&(value, _)| value).collect(),
+            _ => panic!("a phi instruction"),
+        }
+    }
+
+    /// Every `dx.op.<name>` call with the block that holds it, in layout order.
+    fn call_sites(m: &Module, name: &str) -> Vec<(usize, u32)> {
+        let mut found = Vec::new();
+        for (block, body) in m.blocks.iter().enumerate() {
+            for &index in body.phis.iter().chain(&body.body) {
+                if let Some(Op::Call(f, _)) = m.insts.get(index as usize).map(|inst| &inst.op)
+                    && m.funcs[*f as usize].name == name
+                {
+                    found.push((block, index));
+                }
+            }
+        }
+        found
+    }
+
+    /// The blocks whose terminator names `block`.
+    fn dx_predecessors(m: &Module, block: usize) -> Vec<usize> {
+        m.blocks
+            .iter()
+            .enumerate()
+            .filter(|&(_, body)| match body.term {
+                Some(Term::Br(target)) => target == block,
+                Some(Term::CondBr(_, taken, falls)) => taken == block || falls == block,
+                _ => false,
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// The refusal `build` gives; a lowered program is a test failure.
+    fn build_refusal(function: &ir::Function, iface: &ComputeInterface) -> ShaderError {
+        match build(function, iface).and_then(Lowerer::finish) {
+            Err(error) => error,
+            Ok(_) => panic!("the program lowered, expected a refusal"),
+        }
+    }
+
+    #[test]
+    fn nested_loops_emit_one_dx_block_per_ir_block() {
+        let iface = single();
+        let items = nested_items();
+        let function = function(&assemble(&items), &iface);
+        let registers = |ir_block: usize| -> Vec<Reg> {
+            function.blocks[ir_block]
+                .phis
+                .iter()
+                .map(|phi| phi.reg)
+                .collect()
+        };
+        let outer_ir = labelled(&function, &items, "outer");
+        let inner_ir = labelled(&function, &items, "inner");
+        assert_eq!(
+            registers(outer_ir),
+            vec![Reg::S(4), Reg::S(7), Reg::S(9)],
+            "the outer header merges i, acc and j"
+        );
+        assert_eq!(
+            registers(inner_ir),
+            vec![Reg::S(4), Reg::S(7)],
+            "the inner header merges i and acc"
+        );
+
+        let built = build(&function, &iface)
+            .and_then(Lowerer::finish)
+            .expect("the nested loops lower");
+        let m = &built.module;
+        assert_eq!(
+            m.blocks.len(),
+            function.blocks.len(),
+            "one DXIL block per IR block"
+        );
+
+        // The entry falls into the outer header; the outer header's false way runs the reset and
+        // reaches the inner one.
+        let Some(Term::Br(outer)) = m.blocks[0].term else {
+            panic!("the entry falls into the outer header");
+        };
+        let Some(Term::CondBr(_, _, reset)) = m.blocks[outer].term else {
+            panic!("the outer header branches");
+        };
+        let Some(Term::Br(inner)) = m.blocks[reset].term else {
+            panic!("the reset block falls into the inner header");
+        };
+        for (header, ir_block) in [(outer, outer_ir), (inner, inner_ir)] {
+            assert_eq!(
+                m.blocks[header].phis.len(),
+                function.blocks[ir_block].phis.len(),
+                "every live header phi is emitted"
+            );
+            let mut predecessors = dx_predecessors(m, header);
+            assert_eq!(predecessors.len(), 2, "a loop header has two predecessors");
+            predecessors.sort_unstable();
+            for &phi in &m.blocks[header].phis {
+                assert!(
+                    matches!(
+                        m.types.get(m.insts[phi as usize].ty.0 as usize),
+                        Some(TypeDef::Int(32))
+                    ),
+                    "a loop-carried value is an i32"
+                );
+                let Op::Phi(incoming) = &m.insts[phi as usize].op else {
+                    panic!("a header phi");
+                };
+                let mut edges: Vec<usize> = incoming.iter().map(|&(_, block)| block).collect();
+                edges.sort_unstable();
+                assert_eq!(edges, predecessors, "one incoming per emitted predecessor");
+            }
+        }
+
+        let exit = m
+            .blocks
+            .iter()
+            .position(|block| matches!(block.term, Some(Term::Ret)))
+            .expect("the exit ends the program");
+        let stores = call_sites(m, "dx.op.rawBufferStore.i32");
+        assert_eq!(stores.len(), 3, "the exit's three stores");
+        assert!(
+            stores.iter().all(|&(block, _)| block == exit),
+            "the stores sit in the exit block"
+        );
+    }
+
+    #[test]
+    fn counted_loop_uses_two_i32_header_phis_on_real_edges() {
+        let iface = counted_iface();
+        let function = function(&assemble(&counted_items()), &iface);
+        let built = build(&function, &iface)
+            .and_then(Lowerer::finish)
+            .expect("the counted loop lowers");
+        let m = &built.module;
+        assert_eq!(m.blocks.len(), 4, "preheader, header, body and exit");
+        let Some(Term::Br(header)) = m.blocks[0].term else {
+            panic!("the preheader falls through to the header");
+        };
+        assert_eq!(header, 1, "the header is emitted second");
+        assert_eq!(m.blocks[header].phis.len(), 2, "i and acc");
+        for &phi in &m.blocks[header].phis {
+            assert!(
+                matches!(
+                    m.types.get(m.insts[phi as usize].ty.0 as usize),
+                    Some(TypeDef::Int(32))
+                ),
+                "a loop-carried value is an i32"
+            );
+        }
+        let Some(Term::CondBr(condition, exit, body)) = m.blocks[header].term else {
+            panic!("the header ends in the conditional branch");
+        };
+        assert_ne!(exit, body, "the true and false ways differ");
+        let Some(Term::Br(back)) = m.blocks[body].term else {
+            panic!("the body ends in a branch");
+        };
+        assert_eq!(back, header, "the body branches back to the header");
+        let Some(Term::Ret) = m.blocks[exit].term else {
+            panic!("the exit ends the program");
+        };
+
+        for &phi in &m.blocks[header].phis {
+            let Op::Phi(incoming) = &m.insts[phi as usize].op else {
+                panic!("a header phi");
+            };
+            let mut blocks: Vec<usize> = incoming.iter().map(|&(_, block)| block).collect();
+            blocks.sort_unstable();
+            assert_eq!(
+                blocks,
+                vec![0, body],
+                "each phi pairs the preheader and body edges"
+            );
+        }
+
+        let V::Inst(compare) = condition else {
+            panic!("the branch condition is the lowered equality");
+        };
+        assert!(
+            matches!(m.insts[compare as usize].op, Op::Cmp(pred::EQ, ..)),
+            "the header compares for equality"
+        );
+
+        for name in [
+            "dx.op.createHandleFromBinding",
+            "dx.op.cbufferLoadLegacy.i32",
+        ] {
+            let sites = call_sites(m, name);
+            assert_eq!(sites.len(), 1, "one `{name}`");
+            assert_eq!(sites[0].0, 0, "`{name}` is materialized in the preheader");
+            let index = sites[0].1;
+            let position = m.blocks[0]
+                .body
+                .iter()
+                .position(|&i| i == index)
+                .expect("the root read is in the preheader body");
+            for (block, body) in m.blocks.iter().enumerate() {
+                for &i in &body.body {
+                    if i == index {
+                        continue;
+                    }
+                    let mut uses = false;
+                    for_each_operand(&m.insts[i as usize].op, |v| uses |= v == V::Inst(index));
+                    if !uses {
+                        continue;
+                    }
+                    if block == 0 {
+                        let use_position = m.blocks[0]
+                            .body
+                            .iter()
+                            .position(|&use_index| use_index == i)
+                            .expect("the use is in the preheader body");
+                        assert!(
+                            use_position > position,
+                            "the `{name}` result is read after it is made"
+                        );
+                    }
+                    // Every other block is reached from the entry, so block 0 dominates it.
+                }
+            }
+        }
+
+        let loads = call_sites(m, "dx.op.rawBufferLoad.i32");
+        assert!(loads.is_empty(), "the loop performs no loads");
+        let stores = call_sites(m, "dx.op.rawBufferStore.i32");
+        assert_eq!(stores.len(), 2, "two exit stores");
+        for &(block, _) in &stores {
+            assert_eq!(block, exit, "memory operations occur only on the exit");
+        }
+        let phis: Vec<V> = m.blocks[header].phis.iter().map(|&i| V::Inst(i)).collect();
+        let mut stored = Vec::new();
+        for &(_, index) in &stores {
+            let Op::Call(_, args) = &m.insts[index as usize].op else {
+                panic!("the raw buffer store call");
+            };
+            stored.push(args[4]);
+        }
+        assert!(
+            stored.iter().all(|value| phis.contains(value)),
+            "the exit stores both loop-carried values"
+        );
+        assert_ne!(stored[0], stored[1], "acc and i are distinct");
+    }
+
+    #[test]
+    fn scc0_branch_inverts_the_compare() {
+        let iface = single();
+        let mut items = diamond_items();
+        let at = branch_index(&items, Opcode::SCbranchScc1, 0);
+        items[at] = Item::Branch(Opcode::SCbranchScc0, "T");
+        let function = function(&assemble(&items), &iface);
+        let built = build(&function, &iface)
+            .and_then(Lowerer::finish)
+            .expect("the scc0 diamond lowers");
+        let m = &built.module;
+        let Some(Term::CondBr(condition, taken, falls)) = m.blocks[0].term else {
+            panic!("the entry ends in a conditional branch");
+        };
+        assert_ne!(taken, falls, "two arms");
+        let compare = m.blocks[0]
+            .body
+            .iter()
+            .copied()
+            .find(|&index| matches!(m.insts[index as usize].op, Op::Cmp(pred::EQ, ..)))
+            .expect("the lowered compare");
+        let V::Inst(index) = condition else {
+            panic!("the scc0 condition is an instruction");
+        };
+        match m.insts[index as usize].op {
+            Op::Bin(Bin::Xor, value, one) => {
+                assert_eq!(value, V::Inst(compare), "scc0 inverts the compare");
+                assert_eq!(m.int_value(one), Some(-1), "i1 true");
+            }
+            _ => panic!("scc0 lowers as the inverted compare"),
+        }
+    }
+
+    #[test]
+    fn phi_args_follow_predecessor_positions() {
+        let iface = single();
+        let items = nested_items();
+        let mut function = function(&assemble(&items), &iface);
+        let outer = labelled(&function, &items, "outer");
+        function.blocks[outer].preds.reverse();
+        for phi in &mut function.blocks[outer].phis {
+            phi.args.reverse();
+        }
+        let index = function.blocks[outer]
+            .phis
+            .iter()
+            .position(|phi| phi.reg == Reg::S(4))
+            .expect("the outer header merges i");
+        let built = build(&function, &iface)
+            .and_then(Lowerer::finish)
+            .expect("the reordered predecessors lower");
+        let m = &built.module;
+        let outer_dx = m
+            .blocks
+            .iter()
+            .position(|block| block.phis.len() == 3)
+            .expect("the outer header");
+        let phi = m.blocks[outer_dx].phis[index];
+        let Op::Phi(incoming) = &m.insts[phi as usize].op else {
+            panic!("a header phi");
+        };
+        let (value, _) = *incoming
+            .iter()
+            .find(|&&(_, block)| block == 0)
+            .expect("the entry edge");
+        assert_eq!(m.int_value(value), Some(0), "the entry edge carries i = 0");
+    }
+
+    #[test]
+    fn two_program_ends_share_one_return() {
+        let items = vec![
+            Item::Inst(cmp_eq(0, 1)),
+            Item::Branch(Opcode::SCbranchScc1, "T"),
+            Item::Inst(mov_v(4, 128)),
+            Item::Inst(mov_v(5, 129)),
+            Item::Inst(mov_v(6, 130)),
+            Item::Inst(global(Opcode::GlobalStoreDword, 4, 6)),
+            Item::Inst(Instr::canonical(Opcode::SEndpgm)),
+            Item::Label("T"),
+            Item::Inst(mov_v(4, 128)),
+            Item::Inst(mov_v(5, 129)),
+            Item::Inst(mov_v(6, 131)),
+            Item::Inst(global(Opcode::GlobalStoreDword, 4, 6)),
+            Item::Inst(Instr::canonical(Opcode::SEndpgm)),
+        ];
+        let iface = single();
+        let function = function(&assemble(&items), &iface);
+        assert_eq!(function.blocks.len(), 3, "the entry and two ends");
+        let built = build(&function, &iface)
+            .and_then(Lowerer::finish)
+            .expect("both ends lower");
+        let m = &built.module;
+        let returns: Vec<usize> = m
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|&(_, block)| matches!(block.term, Some(Term::Ret)))
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(returns.len(), 1, "the two ends share one return");
+        let Some(Term::CondBr(_, taken, falls)) = m.blocks[0].term else {
+            panic!("the entry branch");
+        };
+        for arm in [taken, falls] {
+            let Some(Term::Br(target)) = m.blocks[arm].term else {
+                panic!("an end block branches to the shared return");
+            };
+            assert_eq!(target, returns[0], "both ends branch to the return");
+        }
+    }
+
+    #[test]
+    fn a_value_undefined_on_one_path_is_unsupported() {
+        let mut items = diamond_items();
+        let at = item_index(&items, "v_mov_b32", 1);
+        items[at] = Item::Inst(mov_v(2, 130));
+        let pc = item_pc(&items, at);
+        let iface = single();
+        let function = function(&assemble(&items), &iface);
+        assert_eq!(
+            build_refusal(&function, &iface),
+            ShaderError::Unsupported {
+                pc,
+                mnemonic: "v_mov_b32",
+            }
+        );
+    }
+
+    #[test]
+    fn a_system_sgpr_live_in_is_unsupported() {
+        let mut items = nested_items();
+        let at = item_index(&items, "s_add_u32", 0);
+        set_field(&mut items, at, "SSRC1", 20);
+        let pc = item_pc(&items, at);
+        let iface = single();
+        let function = function(&assemble(&items), &iface);
+        assert_eq!(
+            build_refusal(&function, &iface),
+            ShaderError::Unsupported {
+                pc,
+                mnemonic: "s_add_u32",
+            }
+        );
+    }
+
+    /// A phi read only as the masked-lane `preserved` background is dead: the join's `v6` write
+    /// overwrites it, so no operand reads it. The arm that leaves `v6` alone would contribute the
+    /// unmaterialised `V6` input, which the liveness filter never asks for.
+    #[test]
+    fn a_phi_read_only_as_a_preserved_value_is_not_materialized() {
+        let iface = single();
+        let mut items = diamond_items();
+        let at = label_index(&items, "T") + 1;
+        items.insert(at, Item::Inst(mov_v(6, 130))); // the T arm writes v6
+        let at = label_index(&items, "J") + 1;
+        items.insert(at, Item::Inst(mov_v(6, 130))); // the join overwrites v6
+        let function = function(&assemble(&items), &iface);
+
+        let join = labelled(&function, &items, "J");
+        let phi = function.blocks[join]
+            .phis
+            .iter()
+            .find(|phi| phi.reg == Reg::V(6))
+            .expect("the join merges v6");
+        assert_ne!(phi.args[0], phi.args[1], "the arms disagree on v6");
+        assert!(
+            function.blocks[join]
+                .insts
+                .iter()
+                .any(|inst| inst.preserved.iter().any(|&(_, value)| value == phi.value)),
+            "the join's write only preserves v6"
+        );
+        assert!(
+            !function
+                .blocks
+                .iter()
+                .flat_map(|block| &block.insts)
+                .any(|inst| inst.reads.iter().any(|&(_, value)| value == phi.value)),
+            "no operand reads the v6 phi"
+        );
+
+        let built = build(&function, &iface)
+            .and_then(Lowerer::finish)
+            .expect("the dead v6 phi is not materialized");
+        let m = &built.module;
+        let join_dx = m
+            .blocks
+            .iter()
+            .position(|block| matches!(block.term, Some(Term::Ret)))
+            .expect("the join");
+        assert_eq!(
+            m.blocks[join_dx].phis.len(),
+            1,
+            "only the stored v1 phi is emitted"
+        );
+    }
+
+    /// The transitive half of the liveness fixpoint: `J`'s `v1` phi is used only as an argument
+    /// of `K`'s, and no instruction reads it.
+    #[test]
+    fn a_phi_used_only_by_another_phi_is_materialized() {
+        let iface = single();
+        let items = chained_diamond_items();
+        let function = function(&assemble(&items), &iface);
+        let first = labelled(&function, &items, "J");
+        let second = labelled(&function, &items, "K");
+        assert_eq!(
+            function.blocks[first].phis.len(),
+            1,
+            "the first join merges v1"
+        );
+        assert_eq!(
+            function.blocks[second].phis.len(),
+            1,
+            "the second join merges v1"
+        );
+        let inner_ir = function.blocks[first].phis[0].value;
+        assert!(
+            function.blocks[second].phis[0].args.contains(&inner_ir),
+            "the second phi takes the first as an argument"
+        );
+        assert!(
+            !function
+                .blocks
+                .iter()
+                .flat_map(|block| &block.insts)
+                .any(|inst| inst.reads.iter().any(|&(_, value)| value == inner_ir)),
+            "no instruction reads the first join's phi"
+        );
+
+        let built = build(&function, &iface)
+            .and_then(Lowerer::finish)
+            .expect("the chained diamond lowers");
+        let m = &built.module;
+        let phis: Vec<u32> = m
+            .blocks
+            .iter()
+            .flat_map(|block| block.phis.iter().copied())
+            .collect();
+        assert_eq!(phis.len(), 2, "both joins emit their phi");
+        let outer = phis
+            .iter()
+            .copied()
+            .find(|&phi| {
+                phi_incoming(m, phi).iter().any(|&value| {
+                    phis.iter()
+                        .any(|&other| other != phi && value == V::Inst(other))
+                })
+            })
+            .expect("one phi takes the other as an argument");
+        let inner = phis
+            .iter()
+            .copied()
+            .find(|&phi| phi != outer)
+            .expect("the other join's phi");
+        assert!(
+            phi_incoming(m, inner)
+                .iter()
+                .all(|&value| value != V::Inst(outer)),
+            "the first phi does not take the second"
+        );
+        assert!(
+            m.blocks.iter().all(|block| {
+                block.body.iter().all(|&index| {
+                    let mut uses = false;
+                    for_each_operand(&m.insts[index as usize].op, |v| {
+                        uses |= v == V::Inst(inner);
+                    });
+                    !uses
+                })
+            }),
+            "the first join's phi is only an argument of the second"
+        );
+        let stores = call_sites(m, "dx.op.rawBufferStore.i32");
+        assert_eq!(stores.len(), 1, "one store");
+        let Op::Call(_, args) = &m.insts[stores[0].1 as usize].op else {
+            panic!("the raw buffer store call");
+        };
+        assert_eq!(args[4], V::Inst(outer), "the store reads the outer phi");
+    }
+
+    /// `hand_diamond`'s join merges an `i32` arm with an `f32` one; each incoming value is
+    /// converted to `i32` inside its own block, so the f32 edge carries a bitcast.
+    #[test]
+    fn a_mixed_kind_join_converts_every_incoming_to_i32() {
+        let iface = iface();
+        let function = function(&hand_diamond(), &iface);
+        let built = build(&function, &iface)
+            .and_then(Lowerer::finish)
+            .expect("the diamond lowers");
+        let m = &built.module;
+        let join = m
+            .blocks
+            .iter()
+            .position(|block| matches!(block.term, Some(Term::Ret)))
+            .expect("the join");
+        assert_eq!(
+            m.blocks[join].phis.len(),
+            1,
+            "the mixed dword survives the folding"
+        );
+        let phi = m.blocks[join].phis[0];
+        assert!(
+            matches!(
+                m.types.get(m.insts[phi as usize].ty.0 as usize),
+                Some(TypeDef::Int(32))
+            ),
+            "the join value is an i32"
+        );
+        let Op::Phi(incoming) = &m.insts[phi as usize].op else {
+            panic!("a join phi");
+        };
+        for &(value, _) in incoming {
+            let ty = m.type_of(value).expect("the incoming value is typed");
+            assert!(
+                matches!(m.types.get(ty.0 as usize), Some(TypeDef::Int(32))),
+                "every incoming value is i32"
+            );
+        }
+        let Some(Term::CondBr(_, taken, _)) = m.blocks[0].term else {
+            panic!("the entry branches");
+        };
+        let (value, _) = *incoming
+            .iter()
+            .find(|&&(_, edge)| edge == taken)
+            .expect("the f32 arm's edge");
+        let V::Inst(index) = value else {
+            panic!("the f32 arm's argument is an instruction");
+        };
+        let Op::Cast(Cast::Bitcast, inner) = m.insts[index as usize].op else {
+            panic!("the f32 argument is bitcast to i32 in its arm");
+        };
+        let ty = m.type_of(inner).expect("the arm's value is typed");
+        assert!(
+            matches!(m.types.get(ty.0 as usize), Some(TypeDef::Float)),
+            "the arm's value is f32"
+        );
+    }
+
+    /// A uniform infinite loop has no end block: `build` leaves one shared, unreachable block
+    /// for `finish` to close with the module's single return.
+    #[test]
+    fn a_uniform_infinite_loop_gets_one_unreachable_return() {
+        let items = vec![
+            Item::Branch(Opcode::SBranch, "H"),
+            Item::Label("H"),
+            Item::Inst(cmp_eq(0, 1)),
+            Item::Branch(Opcode::SCbranchScc1, "H"),
+            Item::Branch(Opcode::SBranch, "H"),
+        ];
+        let iface = single();
+        let function = function(&assemble(&items), &iface);
+        assert!(
+            function
+                .blocks
+                .iter()
+                .all(|block| !matches!(block.exit, Exit::End)),
+            "the fixture has no end block"
+        );
+        let built = build(&function, &iface)
+            .and_then(Lowerer::finish)
+            .expect("the infinite loop lowers");
+        let m = &built.module;
+        let returns: Vec<usize> = m
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|&(_, block)| matches!(block.term, Some(Term::Ret)))
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(returns.len(), 1, "one return closes the module");
+        assert!(
+            dx_predecessors(m, returns[0]).is_empty(),
+            "the return block is unreachable"
+        );
+        assert_ne!(returns[0], 0, "the entry is a branch, not the closed block");
+    }
+
+    #[test]
+    fn generic_lowering_is_no_larger_than_the_hand_shapes() {
+        let iface = iface();
+        let diamond = function(&hand_diamond(), &iface);
+        let generic = build(&diamond, &iface)
+            .and_then(Lowerer::finish)
+            .expect("the diamond lowers generically")
+            .instruction_count;
+        let hand = super::super::try_build(&diamond, &iface)
+            .expect("the hand diamond lowers")
+            .expect("the diamond is not the C3 path")
+            .instruction_count;
+        println!("uniform diamond: generic {generic}, hand {hand}");
+        assert!(
+            generic <= hand,
+            "the diamond: generic {generic} > hand {hand}"
+        );
+
+        let iface = counted_iface();
+        let counted = function(&assemble(&counted_items()), &iface);
+        let generic = build(&counted, &iface)
+            .and_then(Lowerer::finish)
+            .expect("the counted loop lowers generically")
+            .instruction_count;
+        let hand = super::super::try_build(&counted, &iface)
+            .expect("the hand counted loop lowers")
+            .expect("the counted loop is not the C3 path")
+            .instruction_count;
+        println!("counted loop: generic {generic}, hand {hand}");
+        assert!(
+            generic <= hand,
+            "the counted loop: generic {generic} > hand {hand}"
         );
     }
 }
