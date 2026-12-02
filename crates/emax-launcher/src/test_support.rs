@@ -369,6 +369,117 @@ pub fn guarded_a5_image() -> Vec<u8> {
     a5_image(0x94, 0x100, &[0x1000, 0x1008], 12)
 }
 
+/// The A5 prerequisite image with the approved inactive-guard profile: `GuardFlags == 0` and coherent CFG, XFG and
+/// CastGuard metadata whose preferred-base VAs point into `.gdata`.
+pub fn inactive_guard_image() -> Vec<u8> {
+    a5_image_with_guard(
+        0x140,
+        0,
+        &[0x1000, 0x1008],
+        12,
+        Some(GuardProfile {
+            config_len: 0x140,
+            out_of_image_check: false,
+            short_cf_table: false,
+            zero_table: false,
+        }),
+    )
+}
+
+/// The verified zero-table profile: the same backed CFG check/dispatch, XFG and CastGuard metadata with the CF table
+/// field absent and the count zero.
+pub fn zero_table_guard_image() -> Vec<u8> {
+    a5_image_with_guard(
+        0x140,
+        0,
+        &[0x1000, 0x1008],
+        12,
+        Some(GuardProfile {
+            config_len: 0x140,
+            out_of_image_check: false,
+            short_cf_table: false,
+            zero_table: true,
+        }),
+    )
+}
+
+/// The zero-table profile with an unbacked CFG check pointer, which the shared classification still refuses.
+pub fn zero_table_unbacked_check_image() -> Vec<u8> {
+    a5_image_with_guard(
+        0x140,
+        0,
+        &[0x1000, 0x1008],
+        12,
+        Some(GuardProfile {
+            config_len: 0x140,
+            out_of_image_check: true,
+            short_cf_table: false,
+            zero_table: true,
+        }),
+    )
+}
+
+/// The same image with the CFG check pointer outside every section, which the shared classification refuses.
+pub fn out_of_image_guard_check_image() -> Vec<u8> {
+    a5_image_with_guard(
+        0x140,
+        0,
+        &[0x1000, 0x1008],
+        12,
+        Some(GuardProfile {
+            config_len: 0x140,
+            out_of_image_check: true,
+            short_cf_table: false,
+            zero_table: false,
+        }),
+    )
+}
+
+/// The same image whose declared load-config size stops below `GuardFlags` while a CFG field is present: the flags
+/// field is what makes the guard metadata interpretable, so the shared classification refuses the shape.
+pub fn guard_fields_without_flags_image() -> Vec<u8> {
+    a5_image_with_guard(
+        0x90,
+        0,
+        &[0x1000, 0x1008],
+        12,
+        Some(GuardProfile {
+            config_len: 0x90,
+            out_of_image_check: false,
+            short_cf_table: false,
+            zero_table: false,
+        }),
+    )
+}
+
+/// The same image whose CF table starts one byte later than the accepted profile's, leaving 0x6F bytes in `.gdata`
+/// while the declared 28 four-byte entries need 0x70: one byte short of the entries' extent is refused.
+pub fn short_cfg_table_image() -> Vec<u8> {
+    a5_image_with_guard(
+        0x140,
+        0,
+        &[0x1000, 0x1008],
+        12,
+        Some(GuardProfile {
+            config_len: 0x140,
+            out_of_image_check: false,
+            short_cf_table: true,
+            zero_table: false,
+        }),
+    )
+}
+
+/// The inactive-guard fields the fixture writes: coherent, backed metadata, optionally with an unbacked check pointer.
+struct GuardProfile {
+    /// The declared load-config size; fields past it are absent.
+    config_len: u32,
+    out_of_image_check: bool,
+    /// Shift the CF table one byte into the section and declare 28 four-byte entries, one byte past its end.
+    short_cf_table: bool,
+    /// Leave the CF table field and count zero: the verified zero-table profile.
+    zero_table: bool,
+}
+
 /// The same image with one callback outside `SizeOfImage`: `emax-pe` accepts it, a boot refuses it.
 pub fn outside_callback_image() -> Vec<u8> {
     a5_image(0x70, 0, &[0x1000, 0x9000], 12)
@@ -429,6 +540,16 @@ pub fn prefix_overflow_image() -> Vec<u8> {
 }
 
 fn a5_image(config_size: u32, guard_flags: u32, callbacks: &[u32], exception_size: u32) -> Vec<u8> {
+    a5_image_with_guard(config_size, guard_flags, callbacks, exception_size, None)
+}
+
+fn a5_image_with_guard(
+    config_size: u32,
+    guard_flags: u32,
+    callbacks: &[u32],
+    exception_size: u32,
+    guard: Option<GuardProfile>,
+) -> Vec<u8> {
     let mut data = vec![0u8; DATA_LEN];
 
     // Normal imports: one descriptor whose lookup table carries the names and whose IAT carries the same thunks, then
@@ -474,13 +595,16 @@ fn a5_image(config_size: u32, guard_flags: u32, callbacks: &[u32], exception_siz
         );
     }
 
-    // Load config: `Size` plus, when the declared size reaches them, the security cookie and guard flags.
-    put_u32(&mut data, LOAD_CONFIG, config_size);
-    if config_size >= 0x70 {
-        put_u64(&mut data, LOAD_CONFIG + 0x58, data_va(SECURITY_COOKIE));
-    }
-    if config_size >= 0x94 {
-        put_u32(&mut data, LOAD_CONFIG + 0x90, guard_flags);
+    // Load config: `Size` plus, when the declared size reaches them, the security cookie and guard flags. The
+    // inactive-guard profiles put their table in `.gdata` instead, so it cannot overwrite this payload.
+    if guard.is_none() {
+        put_u32(&mut data, LOAD_CONFIG, config_size);
+        if config_size >= 0x70 {
+            put_u64(&mut data, LOAD_CONFIG + 0x58, data_va(SECURITY_COOKIE));
+        }
+        if config_size >= 0x94 {
+            put_u32(&mut data, LOAD_CONFIG + 0x90, guard_flags);
+        }
     }
 
     // One runtime function whose range holds the entry point; its unwind info is a version 1 header with no codes.
@@ -503,7 +627,7 @@ fn a5_image(config_size: u32, guard_flags: u32, callbacks: &[u32], exception_siz
         0xA000 | (RELOC_SLOT as u16 & 0x0FFF),
     );
 
-    PeBuilder::new()
+    let mut builder = PeBuilder::new()
         .entry_rva(ENTRY_RVA)
         .stack_and_heap(STACK_HEAP)
         .section(
@@ -512,7 +636,17 @@ fn a5_image(config_size: u32, guard_flags: u32, callbacks: &[u32], exception_siz
             &[0xC3; 0x200],
             FUNCTION_END - FUNCTION_BEGIN,
             TEXT_CHARACTERISTICS,
-        )
+        );
+    if let Some(profile) = &guard {
+        builder = builder.section(
+            ".gdata",
+            GUARD_SECTION_RVA,
+            &guard_section(profile),
+            GUARD_SECTION_LEN,
+            DATA_CHARACTERISTICS,
+        );
+    }
+    builder = builder
         .section(
             ".rdata",
             0x2000,
@@ -537,14 +671,67 @@ fn a5_image(config_size: u32, guard_flags: u32, callbacks: &[u32], exception_siz
         )
         .directory(emax_pe::DirectoryIndex::Tls as usize, data_rva(TLS_DIR), 40)
         .directory(
-            emax_pe::DirectoryIndex::LoadConfig as usize,
-            data_rva(LOAD_CONFIG),
-            config_size,
-        )
-        .directory(
             emax_pe::DirectoryIndex::DelayImport as usize,
             data_rva(DELAY_DIR),
             64,
-        )
-        .build()
+        );
+    builder = match guard.as_ref() {
+        Some(profile) => builder.directory(
+            emax_pe::DirectoryIndex::LoadConfig as usize,
+            GUARD_SECTION_RVA,
+            profile.config_len,
+        ),
+        None => builder.directory(
+            emax_pe::DirectoryIndex::LoadConfig as usize,
+            data_rva(LOAD_CONFIG),
+            config_size,
+        ),
+    };
+    builder.build()
+}
+
+const GUARD_SECTION_RVA: u32 = 0x3000;
+const GUARD_SECTION_LEN: u32 = 0x200;
+
+/// The `.gdata` payload: the load config at offset 0 and its guard pointer slots at 0x180, all backed.
+fn guard_section(profile: &GuardProfile) -> Vec<u8> {
+    const CHECK: usize = 0x180;
+    const DISPATCH: usize = 0x188;
+    const TABLE: usize = 0x190;
+    const CAST_GUARD: usize = 0x198;
+    let slot = |offset: usize| IMAGE_BASE + u64::from(GUARD_SECTION_RVA) + offset as u64;
+    let mut gdata = vec![0u8; GUARD_SECTION_LEN as usize];
+    put_u32(&mut gdata, 0, profile.config_len);
+    put_u64(&mut gdata, 0x58, data_va(SECURITY_COOKIE));
+    put_u64(
+        &mut gdata,
+        0x70,
+        if profile.out_of_image_check {
+            IMAGE_BASE + 0x9000
+        } else {
+            slot(CHECK)
+        },
+    );
+    put_u64(&mut gdata, 0x78, slot(DISPATCH));
+    if !profile.zero_table {
+        let table = if profile.short_cf_table {
+            TABLE + 1
+        } else {
+            TABLE
+        };
+        put_u64(&mut gdata, 0x80, slot(table));
+        put_u64(
+            &mut gdata,
+            0x88,
+            if profile.short_cf_table { 28 } else { 4 },
+        );
+    }
+    if profile.config_len >= 0x94 {
+        put_u32(&mut gdata, 0x90, 0);
+    }
+    put_u64(&mut gdata, 0x118, slot(CHECK));
+    put_u64(&mut gdata, 0x120, slot(DISPATCH));
+    put_u64(&mut gdata, 0x128, slot(TABLE));
+    put_u64(&mut gdata, 0x130, slot(CAST_GUARD));
+    gdata
 }

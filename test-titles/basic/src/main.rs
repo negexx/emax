@@ -22,6 +22,11 @@
 //! - `--emax-mode=hang`: sleep in one-second steps for a bounded minute; the launcher's deadline ends it first.
 //! - `--emax-mode=tls-loading-template|tls-loading-zero|tls-worker-template|tls-worker-zero`: negative controls that
 //!   poison the calling thread's own block first, so each TLS check must report its documented non-`0x45` code.
+//! - `--emax-mode=guard-marker`: call the delay stub from the process-attach callback. A run whose report has no stub
+//!   call proves the host never ran a title callback.
+//!
+//! When the image carries a load config directory (the `cargo xtask gen-test-title` guarded artifacts), `guard::probe`
+//! runs first and checks the rebased guard metadata; the plain control has no directory, so its path is unchanged.
 //!
 //! Built with the `overlay-fixture` feature — `cargo xtask gen-test-title` writes that variant to
 //! `target/test-titles/overlay` — the title also declares the six `KERNELBASE` file imports and adds two modes:
@@ -44,6 +49,7 @@
 
 #[cfg(feature = "graphics-fixture")]
 mod graphics;
+mod guard;
 mod imports;
 #[cfg(feature = "overlay-fixture")]
 mod overlay;
@@ -108,6 +114,9 @@ const TLS_LOADING_TEMPLATE_MODE: &[u8] = b"--emax-mode=tls-loading-template";
 const TLS_LOADING_ZERO_MODE: &[u8] = b"--emax-mode=tls-loading-zero";
 const TLS_WORKER_TEMPLATE_MODE: &[u8] = b"--emax-mode=tls-worker-template";
 const TLS_WORKER_ZERO_MODE: &[u8] = b"--emax-mode=tls-worker-zero";
+/// The pre-entry-refusal control: call the delay stub from the process-attach callback. The call is counted in the
+/// report, so an empty count proves the host ran no title callback.
+pub(crate) const GUARD_MARKER_MODE: &[u8] = b"--emax-mode=guard-marker";
 /// The byte a TLS poison mode writes; not the template's first byte and not zero.
 const TLS_POISON: u8 = 0xAA;
 /// The command-line value the launcher test passes; absent from the CLI's own runs.
@@ -232,6 +241,11 @@ pub extern "system" fn __CxxFrameHandler3() -> ! {
 /// Remembers the base the loader mapped the title at, from the process-attach callback's module handle.
 pub fn remember_title_base(module: *mut core::ffi::c_void) {
     TITLE_BASE.store(module as usize, Ordering::Release);
+}
+
+/// The base the process-attach callback recorded, or zero when it has not run.
+pub(crate) fn title_base() -> usize {
+    TITLE_BASE.load(Ordering::Acquire)
 }
 
 /// The process's command line as UTF-16, without its NUL.
@@ -538,6 +552,11 @@ unsafe extern "system" fn worker(parameter: *mut core::ffi::c_void) -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn start() -> u32 {
+    // The guarded artifacts carry a load config directory; the plain control does not and skips this. A failing guard
+    // check returns its own code before the happy path can mask it.
+    if let Some(code) = guard::probe() {
+        return code;
+    }
     #[cfg(feature = "overlay-fixture")]
     if let Some(code) = overlay::selected_mode() {
         return code;

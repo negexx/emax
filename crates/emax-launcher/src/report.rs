@@ -553,7 +553,7 @@ fn readiness(
 
     match &parsed.load_config {
         Ok(Some(config)) => {
-            if let Err(feature) = config.boot_support() {
+            if let Err(feature) = config.boot_support(image) {
                 blockers.push(ReadinessBlocker::LoadConfig {
                     feature: Some(load_config_feature(feature)),
                 });

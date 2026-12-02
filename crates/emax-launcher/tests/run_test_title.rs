@@ -24,6 +24,21 @@ fn graphics_title_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-titles/graphics")
 }
 
+/// The accepted inactive-guard artifact's folder.
+fn guarded_title_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-titles/guarded")
+}
+
+/// The active-guard artifact's folder, which the host must refuse before entry.
+fn guarded_active_title_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-titles/guarded-active")
+}
+
+/// The verified zero-table guard artifact's folder.
+fn guarded_zero_table_title_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-titles/guarded-zero-table")
+}
+
 /// A scratch directory under `target/`, removed when dropped. Never shared: a run writes a fixed carrier file name
 /// into the scratch directory, so two runs must not use one.
 struct Scratch(PathBuf);
@@ -244,6 +259,496 @@ fn run_test_title_relocated_exits_0x45() {
     );
     assert!(report.traps.is_empty(), "{:?}", report.traps);
     assert_title_bindings(&report);
+}
+
+/// Runs one of the guard artifacts through the real host. `title` is the artifact's folder; its single `basic.exe` is
+/// resolved by the launcher.
+fn run_in(
+    title: &Path,
+    scratch: &Scratch,
+    base_policy: emax_loader::BasePolicy,
+    title_args: &[OsString],
+) -> RunReport {
+    run_title(
+        title,
+        None,
+        Path::new(HOST),
+        scratch.path(),
+        RunOptions {
+            base_policy,
+            timeout: Duration::from_secs(30),
+            title_args,
+        },
+    )
+    .expect("the generated title runs")
+}
+
+/// Asserts the generated guard artifact really carries a nonzero load config directory, so a probe that silently
+/// skips a missing directory cannot pass a guarded boot test.
+fn assert_guarded_artifact_carries_a_load_config(title: &Path) {
+    let bytes = std::fs::read(title.join("basic.exe")).expect("read the guarded artifact");
+    let image = emax_pe::PeImage::parse(&bytes).expect("the guarded artifact parses");
+    let config = image
+        .load_config()
+        .expect("the guarded artifact's load config parses")
+        .expect("the guarded artifact carries a load config");
+    assert_ne!(config.rva.0, 0, "the load config directory is nonzero");
+    assert_eq!(config.size, 0x140, "the generated load config size");
+}
+
+/// Asserts the generated zero-table artifact really carries the shape the tests claim: a nonzero load config, zero
+/// guard flags, the backed CFG check/dispatch pair and no CF table or count.
+fn assert_zero_table_artifact_carries_no_cf_table(title: &Path) {
+    let bytes = std::fs::read(title.join("basic.exe")).expect("read the zero-table artifact");
+    let image = emax_pe::PeImage::parse(&bytes).expect("the zero-table artifact parses");
+    let config = image
+        .load_config()
+        .expect("the zero-table artifact's load config parses")
+        .expect("the zero-table artifact carries a load config");
+    assert_ne!(config.rva.0, 0, "the load config directory is nonzero");
+    assert_eq!(config.size, 0x140, "the generated load config size");
+    assert_eq!(config.guard_flags, Some(0), "GuardFlags is zero");
+    assert_eq!(
+        config.guard_cf_function_table, None,
+        "the CF table field is absent"
+    );
+    assert_eq!(
+        config.guard_cf_function_count,
+        Some(0),
+        "the CF table count is zero"
+    );
+    assert!(config.guard_cf_check_function_pointer.is_some());
+    assert!(config.guard_cf_dispatch_function_pointer.is_some());
+    assert!(config.guard_xfg_check_function_pointer.is_some());
+    assert!(config.cast_guard_os_determined_failure_mode.is_some());
+}
+
+/// Copies the accepted guard artifact into `scratch`, pointing its CFG check field at the dispatch slot instead of
+/// the check slot. The classifier still accepts the backed field; the fixture's probe must reject the wrong value.
+fn guard_artifact_with_a_wrong_cf_check_field(scratch: &Scratch) -> PathBuf {
+    let source = guarded_title_dir().join("basic.exe");
+    let mut bytes = std::fs::read(&source).expect("read the guarded artifact");
+    let image = emax_pe::PeImage::parse(&bytes).expect("the guarded artifact parses");
+    let config = image
+        .load_config()
+        .expect("the guarded artifact's load config parses")
+        .expect("the guarded artifact carries a load config");
+    let check = config
+        .guard_cf_check_function_pointer
+        .expect("the CF check field is present");
+    let dispatch = config
+        .guard_cf_dispatch_function_pointer
+        .expect("the CF dispatch field is present");
+    assert_ne!(
+        check.get(),
+        dispatch.get(),
+        "the check and dispatch slots differ"
+    );
+    let config_at = image
+        .rva_to_offset(config.rva, config.size)
+        .expect("the load config is file-backed");
+    bytes[config_at + 0x70..config_at + 0x78].copy_from_slice(&dispatch.get().to_le_bytes());
+    let title = scratch.path().join("title");
+    std::fs::create_dir_all(&title).expect("create the broken title folder");
+    std::fs::write(title.join("basic.exe"), bytes).expect("write the broken title");
+    title
+}
+
+/// Copies the generated guard artifact `source` into `scratch`, zeroing the CFG check slot's content at
+/// `load_config_rva + 0x140`. The classifier never reads slot contents, so the image is accepted; the fixture's probe
+/// must compare the zeroed slot and reject it.
+fn guard_artifact_with_a_zero_cf_check_slot(source: &Path, scratch: &Scratch) -> PathBuf {
+    let mut bytes = std::fs::read(source).expect("read the guard artifact");
+    let image = emax_pe::PeImage::parse(&bytes).expect("the guard artifact parses");
+    let config = image
+        .load_config()
+        .expect("the guard artifact's load config parses")
+        .expect("the guard artifact carries a load config");
+    let slot_rva = config
+        .rva
+        .0
+        .checked_add(0x140)
+        .expect("the CF check slot RVA fits");
+    assert_eq!(
+        config.guard_cf_check_function_pointer.map(|va| va.get()),
+        Some(
+            image
+                .headers()
+                .preferred_base
+                .get()
+                .wrapping_add(u64::from(slot_rva))
+        ),
+        "the CF check field names the slot this test zeroes"
+    );
+    let slot_at = image
+        .rva_to_offset(emax_pe::Rva(slot_rva), 8)
+        .expect("the CF check slot is file-backed");
+    bytes[slot_at..slot_at + 8].fill(0);
+    let title = scratch.path().join("title");
+    std::fs::create_dir_all(&title).expect("create the broken title folder");
+    std::fs::write(title.join("basic.exe"), bytes).expect("write the broken title");
+    title
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn run_test_title_guarded_metadata_boots_at_preferred_base() {
+    // The accepted `GuardFlags == 0` profile: the title's own guard probe checks its rebased load config and slot
+    // contents before the happy path, so `0x45` is only returned when every guard check passed.
+    let scratch = Scratch::new("guarded-preferred");
+    let title = guarded_title_dir();
+    assert_guarded_artifact_carries_a_load_config(&title);
+    let before = tree_digest(&title);
+    assert!(
+        before.contains_key("basic.exe"),
+        "the guarded artifact is there: {before:?}"
+    );
+
+    let report = run_in(
+        &title,
+        &scratch,
+        emax_loader::BasePolicy::AllowRelocate,
+        &happy_arguments(&scratch),
+    );
+
+    assert_eq!(
+        report.exit_code, 0x45,
+        "the guard probe and the happy path passed at the preferred base: {report:#?}"
+    );
+    assert_eq!(report.title_exe, "basic.exe");
+    assert_eq!(report.preferred_base, 0x1_4000_0000);
+    assert!(!report.relocated, "the preferred base was free");
+    assert_eq!(report.actual_base, report.preferred_base);
+    assert!(report.traps.is_empty(), "{:?}", report.traps);
+    assert_title_bindings(&report);
+    assert_eq!(
+        before,
+        tree_digest(&title),
+        "the title folder is byte-identical after a run"
+    );
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn run_test_title_guarded_metadata_boots_when_relocated() {
+    // The guard probe compares each field and nonzero slot content with `actual base + expected RVA`, so passing here
+    // proves the ordinary relocation pass rebased them; no guard initialization is performed or expected.
+    let scratch = Scratch::new("guarded-relocated");
+    let title = guarded_title_dir();
+    assert_guarded_artifact_carries_a_load_config(&title);
+    let before = tree_digest(&title);
+
+    let report = run_in(
+        &title,
+        &scratch,
+        emax_loader::BasePolicy::ForceRelocate,
+        &happy_arguments(&scratch),
+    );
+
+    assert_eq!(
+        report.exit_code, 0x45,
+        "the guard fields and slot contents were rebased to the actual base: {report:#?}"
+    );
+    assert!(report.relocated, "the image was forced elsewhere");
+    assert_ne!(report.actual_base, report.preferred_base);
+    assert_eq!(
+        report.actual_base % 0x1_0000,
+        0,
+        "an allocation granularity"
+    );
+    assert!(report.traps.is_empty(), "{:?}", report.traps);
+    assert_title_bindings(&report);
+    assert_eq!(
+        before,
+        tree_digest(&title),
+        "the title folder is byte-identical after a run"
+    );
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn run_test_title_guarded_zero_table_boots_at_preferred_base() {
+    // The verified zero-table profile: the backed CFG check/dispatch pair with the table absent and the count zero.
+    // The title's own probe checks the zero shape after ordinary relocation, so `0x45` means every guard check
+    // passed.
+    let scratch = Scratch::new("guarded-zero-table-preferred");
+    let title = guarded_zero_table_title_dir();
+    assert_zero_table_artifact_carries_no_cf_table(&title);
+    let before = tree_digest(&title);
+    assert!(
+        before.contains_key("basic.exe"),
+        "the zero-table artifact is there: {before:?}"
+    );
+
+    let report = run_in(
+        &title,
+        &scratch,
+        emax_loader::BasePolicy::AllowRelocate,
+        &happy_arguments(&scratch),
+    );
+
+    assert_eq!(
+        report.exit_code, 0x45,
+        "the zero-table probe and the happy path passed at the preferred base: {report:#?}"
+    );
+    assert_eq!(report.title_exe, "basic.exe");
+    assert_eq!(report.preferred_base, 0x1_4000_0000);
+    assert!(!report.relocated, "the preferred base was free");
+    assert_eq!(report.actual_base, report.preferred_base);
+    assert!(report.traps.is_empty(), "{:?}", report.traps);
+    assert_title_bindings(&report);
+    assert_eq!(
+        before,
+        tree_digest(&title),
+        "the title folder is byte-identical after a run"
+    );
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn run_test_title_guarded_zero_table_boots_when_relocated() {
+    // The probe compares each nonzero field and slot with `actual base + expected RVA`, and the table field and count
+    // with zero. Passing here proves the ordinary relocation pass rebased the check/dispatch/XFG/CastGuard metadata
+    // and left the absent table field at zero; no guard initialization is performed or expected.
+    let scratch = Scratch::new("guarded-zero-table-relocated");
+    let title = guarded_zero_table_title_dir();
+    assert_zero_table_artifact_carries_no_cf_table(&title);
+    let before = tree_digest(&title);
+
+    let report = run_in(
+        &title,
+        &scratch,
+        emax_loader::BasePolicy::ForceRelocate,
+        &happy_arguments(&scratch),
+    );
+
+    assert_eq!(
+        report.exit_code, 0x45,
+        "the zero-table fields and slot contents were rebased to the actual base: {report:#?}"
+    );
+    assert!(report.relocated, "the image was forced elsewhere");
+    assert_ne!(report.actual_base, report.preferred_base);
+    assert_eq!(
+        report.actual_base % 0x1_0000,
+        0,
+        "an allocation granularity"
+    );
+    assert!(report.traps.is_empty(), "{:?}", report.traps);
+    assert_title_bindings(&report);
+    assert_eq!(
+        before,
+        tree_digest(&title),
+        "the title folder is byte-identical after a run"
+    );
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn run_test_title_guarded_zero_table_probe_reports_a_zeroed_cf_check_slot() {
+    // The zero-table probe arm's negative control: the classifier accepts the image because it never reads slot
+    // contents, so only the probe's mapped slot comparison can turn the zeroed check slot into `0x57`. The same arm
+    // checks the table field and count are both zero, so an arm that skipped the slot checks and returned early would
+    // finish at `0x45`.
+    let scratch = Scratch::new("guarded-zero-table-zero-slot");
+    let title = guard_artifact_with_a_zero_cf_check_slot(
+        &guarded_zero_table_title_dir().join("basic.exe"),
+        &scratch,
+    );
+    let before = tree_digest(&title);
+
+    let report = run_in(
+        &title,
+        &scratch,
+        emax_loader::BasePolicy::AllowRelocate,
+        &[],
+    );
+
+    assert_eq!(
+        report.exit_code, 0x57,
+        "the zero-table probe compared the mapped CF check slot's content: {report:#?}"
+    );
+    assert_eq!(report.outcome, "returned", "{report:#?}");
+    assert_eq!(report.child_exit_code, Some(0x57), "{report:#?}");
+    assert!(
+        report.mapped,
+        "the modified image was mapped and entered, so the code came from the title: {report:#?}"
+    );
+    assert!(report.traps.is_empty(), "{:?}", report.traps);
+    assert_eq!(
+        before,
+        tree_digest(&title),
+        "the title folder is byte-identical after a run"
+    );
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn run_test_title_guarded_active_refuses_before_entry() {
+    // The title argument arms a delay-stub call in the process-attach callback. The host must refuse the active
+    // metadata before mapping, so the report carries no binding, no stub call and no title code.
+    let scratch = Scratch::new("guarded-active");
+    let title = guarded_active_title_dir();
+    assert_guarded_artifact_carries_a_load_config(&title);
+    let before = tree_digest(&title);
+    let title_args = [OsString::from("--emax-mode=guard-marker")];
+
+    let report = run_in(
+        &title,
+        &scratch,
+        emax_loader::BasePolicy::AllowRelocate,
+        &title_args,
+    );
+
+    assert_eq!(report.outcome, "refused", "{report:#?}");
+    assert_eq!(
+        report.refusal.as_deref(),
+        Some("unsupported_load_config"),
+        "{report:#?}"
+    );
+    assert_eq!(
+        report.exit_code,
+        emax_loader::ExitCode::LoaderFailed as u32,
+        "{report:#?}"
+    );
+    assert_eq!(
+        report.child_exit_code,
+        Some(emax_loader::ExitCode::LoaderFailed as u32),
+        "{report:#?}"
+    );
+    assert!(
+        !report.mapped,
+        "the load config is refused before the reservation is committed: {report:#?}"
+    );
+    assert!(report.protocol_complete, "{report:#?}");
+    assert!(report.incomplete.is_none(), "{report:#?}");
+    assert!(report.traps.is_empty(), "{:?}", report.traps);
+    assert!(
+        report.imports.is_empty(),
+        "nothing was bound before the refusal: {:#?}",
+        report.imports
+    );
+    assert!(
+        report.stub_calls.is_empty(),
+        "the callback marker was never called: {:?}",
+        report.stub_calls
+    );
+    assert!(
+        report
+            .host_diagnostic
+            .as_deref()
+            .is_some_and(|message| message.contains("guard flags 0x100")),
+        "{:?}",
+        report.host_diagnostic
+    );
+    assert_eq!(
+        before,
+        tree_digest(&title),
+        "the title folder is byte-identical after a run"
+    );
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn run_test_title_guarded_marker_counts_the_tls_callback() {
+    // The positive control for the active-refusal test's empty count: the same marker argument on the accepted
+    // artifact makes the process-attach callback call the delay stub once, and the happy path calls it once more.
+    let scratch = Scratch::new("guarded-marker");
+    let title = guarded_title_dir();
+    assert_guarded_artifact_carries_a_load_config(&title);
+    let mut title_args = happy_arguments(&scratch);
+    title_args.push(OsString::from("--emax-mode=guard-marker"));
+
+    let report = run_in(
+        &title,
+        &scratch,
+        emax_loader::BasePolicy::AllowRelocate,
+        &title_args,
+    );
+
+    assert_eq!(report.exit_code, 0x45, "{report:#?}");
+    assert_eq!(report.outcome, "returned", "{report:#?}");
+    assert_eq!(
+        calls_of(&report, "emax_synthetic_delay.dll", "DelayProbe"),
+        2,
+        "the process-attach callback's marker call plus the happy path's own call: {report:#?}"
+    );
+    assert_eq!(
+        report.stub_calls.get(DETACH_PROBE_ROW),
+        Some(&2),
+        "the fixed mapping counted both delay calls: {report:#?}"
+    );
+    assert!(report.traps.is_empty(), "{:?}", report.traps);
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn run_test_title_guarded_probe_reports_a_wrong_cf_check_field() {
+    // A real-launcher negative control for the probe itself: the copied artifact keeps a structurally valid,
+    // backed CF check field, but it names the dispatch slot instead of the check slot. Only the probe's mapped-image
+    // comparison can turn that into `0x53`; a probe that returned `None` unconditionally would return `0x45`.
+    let scratch = Scratch::new("guarded-wrong-check");
+    let title = guard_artifact_with_a_wrong_cf_check_field(&scratch);
+    let before = tree_digest(&title);
+
+    let report = run_in(
+        &title,
+        &scratch,
+        emax_loader::BasePolicy::AllowRelocate,
+        &[],
+    );
+
+    assert_eq!(
+        report.exit_code, 0x53,
+        "the probe read the mapped CF check field and named it: {report:#?}"
+    );
+    assert_eq!(report.outcome, "returned", "{report:#?}");
+    assert_eq!(report.child_exit_code, Some(0x53), "{report:#?}");
+    assert!(
+        report.mapped,
+        "the modified image was mapped and entered, so the code came from the title: {report:#?}"
+    );
+    assert!(report.traps.is_empty(), "{:?}", report.traps);
+    assert_eq!(
+        before,
+        tree_digest(&title),
+        "the title folder is byte-identical after a run"
+    );
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn run_test_title_guarded_probe_reports_a_zeroed_cf_check_slot() {
+    // The slot-path negative control: the classifier accepts the image because it never reads slot contents, so only
+    // the probe's mapped slot comparison can turn the zeroed check slot into `0x57`. A `slot()` that always returned
+    // `None` would let this run finish at `0x45`.
+    let scratch = Scratch::new("guarded-zero-slot");
+    let title =
+        guard_artifact_with_a_zero_cf_check_slot(&guarded_title_dir().join("basic.exe"), &scratch);
+    let before = tree_digest(&title);
+
+    let report = run_in(
+        &title,
+        &scratch,
+        emax_loader::BasePolicy::AllowRelocate,
+        &[],
+    );
+
+    assert_eq!(
+        report.exit_code, 0x57,
+        "the probe compared the mapped CF check slot's content: {report:#?}"
+    );
+    assert_eq!(report.outcome, "returned", "{report:#?}");
+    assert_eq!(report.child_exit_code, Some(0x57), "{report:#?}");
+    assert!(
+        report.mapped,
+        "the modified image was mapped and entered, so the code came from the title: {report:#?}"
+    );
+    assert!(report.traps.is_empty(), "{:?}", report.traps);
+    assert_eq!(
+        before,
+        tree_digest(&title),
+        "the title folder is byte-identical after a run"
+    );
 }
 
 #[test]
