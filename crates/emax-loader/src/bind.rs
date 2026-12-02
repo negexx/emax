@@ -2184,6 +2184,161 @@ mod tests {
         }
     }
 
+    /// The memory mutation entry points the invariant covers: the three the contract roster supports plus the
+    /// Ex/mapping spellings a title could import instead, none of which may reach a System32 passthrough.
+    const MEMORY_MUTATIONS: [&str; 10] = [
+        "VirtualAlloc",
+        "VirtualAllocEx",
+        "VirtualFree",
+        "VirtualFreeEx",
+        "VirtualProtect",
+        "VirtualProtectEx",
+        "MapViewOfFile",
+        "MapViewOfFileEx",
+        "UnmapViewOfFile",
+        "CreateFileMappingW",
+    ];
+
+    /// Binds one import through one production binder variant and returns its manifest rule and address-table slot,
+    /// without calling the slot: a trap thunk would end the test process.
+    fn memory_contract_binding(overlay: bool, dll: &str, symbol: &str) -> (BindRule, u64) {
+        let sink = sink();
+        let bytes = api_set_import_image(dll, symbol);
+        let pe = PeImage::parse(&bytes).expect("the fixture parses");
+        let image = map(&pe, true).expect("the fixture maps elsewhere");
+        let bound = if overlay {
+            bind_imports_with_overlay(&pe, &image, sink, Telemetry::detached())
+        } else {
+            bind_imports_with_telemetry(&pe, &image, sink, Telemetry::detached())
+        }
+        .expect("the production binder resolves the import");
+        let entries = bound.manifest().entries();
+        assert_eq!(entries.len(), 1, "{dll}!{symbol}");
+        // SAFETY: `0x2050` is the fixture's checked address-table slot, and binding has just written it.
+        let slot = unsafe { read_slot(&image, 0x2050) };
+        (entries[0].rule, slot)
+    }
+
+    #[test]
+    fn core_contract_no_system_dll_row_reaches_a_memory_mutation() {
+        const CONTRACT: &str = "api-ms-win-core-memory-l1-1-0.dll";
+
+        // Table-wide: under every contract in the table, no row naming a memory mutation may forward it through
+        // either System32 passthrough variant. Only the kernelx forwards may answer these names.
+        for (dll, key, rule) in emax_hle::imports::rows() {
+            let ImportKey::Name(symbol) = key else {
+                continue;
+            };
+            if !MEMORY_MUTATIONS.contains(&symbol) {
+                continue;
+            }
+            assert!(
+                !matches!(
+                    rule,
+                    Rule::SystemDll { .. } | Rule::RequiredSystemDll { .. }
+                ),
+                "{dll}!{symbol} must not pass a memory mutation through to System32: {rule:?}"
+            );
+        }
+
+        // Both production binder variants, over every spelling: the rule is never a System32 passthrough, so a
+        // title cannot mutate memory behind the registry's back. The slot is read, never called.
+        for symbol in MEMORY_MUTATIONS {
+            for (label, overlay) in [("default", false), ("overlay", true)] {
+                let (rule, _) = memory_contract_binding(overlay, CONTRACT, symbol);
+                assert!(
+                    !matches!(rule, BindRule::SystemDll | BindRule::PassthroughUnavailable),
+                    "{label} binder reached a System32 passthrough for {CONTRACT}!{symbol}: {rule:?}"
+                );
+            }
+        }
+
+        // Direct kernel32/kernelbase aliases stay outside the roster: no row, so the unknown-import trap.
+        for dll in ["kernel32", "kernelbase"] {
+            for symbol in MEMORY_MUTATIONS {
+                assert_eq!(
+                    lookup(dll, ImportKey::Name(symbol)),
+                    None,
+                    "{dll}!{symbol} must keep the unknown-import trap"
+                );
+            }
+        }
+        // The forwarders do not re-export VirtualAlloc under the other memory contracts.
+        for dll in [
+            "api-ms-win-core-memory-l1-1-1",
+            "api-ms-win-core-memory-l1-1-2",
+        ] {
+            assert_eq!(
+                lookup(dll, ImportKey::Name("VirtualAlloc")),
+                None,
+                "{dll}!VirtualAlloc must keep the unknown-import trap"
+            );
+        }
+    }
+
+    #[test]
+    fn core_contract_memory_import_binds_the_registry_forward() {
+        const CONTRACT: &str = "api-ms-win-core-memory-l1-1-0.dll";
+        let sink = sink();
+        // The production IAT target: each contract slot must hold the kernelx forward the rule names, not the
+        // host's own mutation export.
+        let forwards = [
+            (
+                "VirtualAlloc",
+                emax_hle::kernelx::VirtualAlloc as *const () as usize as u64,
+            ),
+            (
+                "VirtualFree",
+                emax_hle::kernelx::VirtualFree as *const () as usize as u64,
+            ),
+            (
+                "VirtualProtect",
+                emax_hle::kernelx::VirtualProtect as *const () as usize as u64,
+            ),
+        ];
+
+        for (name, expected) in forwards {
+            let bytes = api_set_import_image(CONTRACT, name);
+            let pe = PeImage::parse(&bytes).expect("the fixture parses");
+            let image = map(&pe, true).expect("the fixture maps elsewhere");
+            let bound = bind_imports_with_telemetry(&pe, &image, sink, Telemetry::detached())
+                .expect("the production binder resolves the contract import");
+
+            let entries = bound.manifest().entries();
+            assert_eq!(entries.len(), 1, "{CONTRACT}!{name}");
+            assert_eq!(
+                entries[0].rule,
+                BindRule::Hle,
+                "{CONTRACT}!{name} must bind the registry forward, not a passthrough or a trap"
+            );
+            assert_eq!(bound.thunks().thunk_count(), 0, "{CONTRACT}!{name}");
+            // SAFETY: `0x2050` is the fixture's checked address-table slot, and binding has just written it.
+            let slot = unsafe { read_slot(&image, 0x2050) };
+            assert_eq!(
+                slot, expected,
+                "{CONTRACT}!{name} must bind the production forward itself"
+            );
+            let passthrough = system_export("kernel32.dll", name)
+                .expect("Kernel32 loads")
+                .expect("the documented export exists");
+            assert_ne!(
+                slot, passthrough,
+                "{CONTRACT}!{name} must not bind the host's own mutation export"
+            );
+        }
+
+        let bound = sink.events();
+        for (name, _) in forwards {
+            assert!(
+                bound.iter().any(|event| matches!(
+                    event,
+                    Event::Bound { import, rule: "hle", .. } if import == name
+                )),
+                "{CONTRACT}!{name} must be reported as an HLE binding: {bound:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_failed_bind_leaves_every_slot_unchanged() {
         let sink = sink();

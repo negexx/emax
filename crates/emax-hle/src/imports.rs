@@ -500,6 +500,36 @@ static TABLE: RuleTable = RuleTable(&[
             symbol: "VirtualQuery",
         },
     },
+    // Core memory and thread contracts (`2026-12-02-phase1-boot-startup-imports-design.md`): the three memory
+    // mutations, thread creation and the wait bind the same kernelx forwards as their kernelx imports, so no title
+    // mutation or thread bypasses the title-memory registry or the loader's thread accounting. The contracts are
+    // exact: direct kernel32/kernelbase spellings and the memory-l1-1-1/-l1-1-2 variants keep the unknown-import
+    // trap.
+    ImportRule {
+        dll: "api-ms-win-core-memory-l1-1-0",
+        key: Key::Name("VirtualAlloc"),
+        rule: Rule::Hle(kernelx::VirtualAlloc as *const ()),
+    },
+    ImportRule {
+        dll: "api-ms-win-core-memory-l1-1-0",
+        key: Key::Name("VirtualFree"),
+        rule: Rule::Hle(kernelx::VirtualFree as *const ()),
+    },
+    ImportRule {
+        dll: "api-ms-win-core-memory-l1-1-0",
+        key: Key::Name("VirtualProtect"),
+        rule: Rule::Hle(kernelx::VirtualProtect as *const ()),
+    },
+    ImportRule {
+        dll: "api-ms-win-core-processthreads-l1-1-0",
+        key: Key::Name("CreateThread"),
+        rule: Rule::Hle(kernelx::CreateThread as *const ()),
+    },
+    ImportRule {
+        dll: "api-ms-win-core-synch-l1-1-0",
+        key: Key::Name("WaitForSingleObject"),
+        rule: Rule::Hle(kernelx::WaitForSingleObject as *const ()),
+    },
 ]);
 
 /// Resolves an import: DLL names are compared case-insensitively and with or without the `.dll` suffix; names are
@@ -510,6 +540,20 @@ pub fn lookup(dll: &str, key: ImportKey<'_>) -> Option<RuleSource> {
         .iter()
         .find(|rule| dll_matches(rule.dll, dll) && key_matches(&rule.key, key))
         .map(|rule| RuleSource::of(rule.rule))
+}
+
+/// Every row in the table, in table order: the DLL name as spelled, the import it answers to, and its rule.
+///
+/// [`lookup`] answers one import at a time; this census lets a caller assert table-wide invariants that no single
+/// lookup can express (the loader's memory-mutation invariant is one).
+pub fn rows() -> impl Iterator<Item = (&'static str, ImportKey<'static>, Rule)> {
+    TABLE.0.iter().map(|row| {
+        let key = match &row.key {
+            Key::Name(name) => ImportKey::Name(name),
+            Key::Ordinal(ordinal) => ImportKey::Ordinal(*ordinal),
+        };
+        (row.dll, key, row.rule)
+    })
 }
 
 /// True when `queried` names `table`, ignoring ASCII case and a `.dll` suffix on either side.
@@ -740,6 +784,43 @@ mod tests {
         }
     }
 
+    /// The reviewed core memory and thread contracts (`2026-12-02-phase1-boot-startup-imports-design.md`): API-set
+    /// contract, exact symbol, and the same-named `kernelx` forward it must bind.
+    const CORE_MEMORY_AND_THREAD: [(&str, &str); 5] = [
+        ("api-ms-win-core-memory-l1-1-0", "VirtualAlloc"),
+        ("api-ms-win-core-memory-l1-1-0", "VirtualFree"),
+        ("api-ms-win-core-memory-l1-1-0", "VirtualProtect"),
+        ("api-ms-win-core-processthreads-l1-1-0", "CreateThread"),
+        ("api-ms-win-core-synch-l1-1-0", "WaitForSingleObject"),
+    ];
+
+    #[test]
+    fn core_contract_memory_and_thread_imports_bind_the_kernelx_forwards() {
+        for (contract, symbol) in CORE_MEMORY_AND_THREAD {
+            let expected = match symbol {
+                "VirtualAlloc" => kernelx::VirtualAlloc as *const (),
+                "VirtualFree" => kernelx::VirtualFree as *const (),
+                "VirtualProtect" => kernelx::VirtualProtect as *const (),
+                "CreateThread" => kernelx::CreateThread as *const (),
+                "WaitForSingleObject" => kernelx::WaitForSingleObject as *const (),
+                other => panic!("{other} has no kernelx forward"),
+            };
+            // The row must answer the exact contract spelling, and the suffix/case variants the loader accepts for
+            // every row, so the title's import table spelling cannot select a different rule.
+            for variant in [
+                contract.to_owned(),
+                format!("{contract}.dll"),
+                contract.to_ascii_uppercase(),
+                format!("{}.DLL", contract.to_ascii_uppercase()),
+            ] {
+                let source = lookup(&variant, ImportKey::Name(symbol))
+                    .unwrap_or_else(|| panic!("{variant}!{symbol} resolves"));
+                assert_eq!(source.kind, RuleKind::Hle, "{variant}!{symbol}");
+                assert_eq!(source.rule, Rule::Hle(expected), "{variant}!{symbol}");
+            }
+        }
+    }
+
     #[test]
     fn unlisted_startup_names_and_memory_mutations_have_no_rule() {
         for (dll, symbol) in [
@@ -754,7 +835,6 @@ mod tests {
             // The l1-1-1 contract exports this thread mutation, but no startup row binds it, so the new boundary
             // keeps its unknown-import trap.
             ("api-ms-win-core-processthreads-l1-1-1", "SetThreadContext"),
-            ("api-ms-win-core-memory-l1-1-0", "VirtualAlloc"),
             // The memory mutations exist only through the kernelx forwards, never as system-DLL aliases.
             ("kernel32", "VirtualAlloc"),
             ("kernelbase", "VirtualFree"),
