@@ -695,7 +695,7 @@ fn fill_pattern(upload: &ID3D12Resource, bytes: u64) -> Result<(), GpuError> {
     // SAFETY: Map succeeded, so `mapped` points at `bytes` writable bytes that stay mapped until
     // the Unmap below; nothing else references them.
     let staging = unsafe { std::slice::from_raw_parts_mut(mapped.cast::<u8>(), bytes as usize) };
-    for (index, chunk) in staging.chunks_exact_mut(4).enumerate() {
+    for (index, chunk) in staging.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         chunk.copy_from_slice(&expected_word(index).to_le_bytes());
     }
     // SAFETY: the resource is mapped (above) and `staging` is not used past this point.
@@ -708,9 +708,11 @@ fn expected_word(index: usize) -> u32 {
 }
 
 fn pattern_matches(view: &[u8]) -> bool {
-    view.chunks_exact(4)
+    view.as_chunks::<4>()
+        .0
+        .iter()
         .enumerate()
-        .all(|(index, chunk)| chunk == expected_word(index).to_le_bytes())
+        .all(|(index, chunk)| *chunk == expected_word(index).to_le_bytes())
 }
 
 /// One `SEC_COMMIT` or committed `SEC_RESERVE` section with the title's own view and G1's second

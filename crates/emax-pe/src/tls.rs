@@ -112,7 +112,7 @@ impl PeImage<'_> {
     fn read_callbacks(&self, rva: Rva, image_base: u64) -> Result<Vec<TitleVa>, PeError> {
         let (base, table) = self.table_at(rva)?;
         let mut callbacks = Vec::new();
-        for (index, chunk) in table.chunks_exact(8).enumerate() {
+        for (index, chunk) in table.as_chunks::<8>().0.iter().enumerate() {
             let callback = u64_at(chunk, 0, "TLS callback")?;
             if callback == 0 {
                 return Ok(callbacks);

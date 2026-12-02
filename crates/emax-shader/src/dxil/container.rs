@@ -390,13 +390,15 @@ fn hash(data: &[u8]) -> [u8; 16] {
     tail.extend(((len as u32) << 1 | 1).to_le_bytes());
     let mut state = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
     for block in data[..len - left]
-        .chunks_exact(64)
-        .chain(tail.chunks_exact(64))
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .chain(tail.as_chunks::<64>().0.iter())
     {
         md5_block(&mut state, block);
     }
     let mut out = [0; 16];
-    for (o, s) in out.chunks_exact_mut(4).zip(state) {
+    for (o, s) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
         o.copy_from_slice(&s.to_le_bytes());
     }
     out
@@ -406,7 +408,9 @@ fn md5_block(state: &mut [u32; 4], block: &[u8]) {
     // Called with exactly 64 bytes (one MD5 block).
     const S: [u32; 16] = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
     let x: Vec<u32> = block
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     let [mut a, mut b, mut c, mut d] = *state;

@@ -66,8 +66,10 @@ impl PeImage<'_> {
         };
         let mut listed = Vec::with_capacity(names as usize);
         for (index, (name_rva, ordinal)) in name_table
-            .chunks_exact(4)
-            .zip(ordinal_table.chunks_exact(2))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(ordinal_table.as_chunks::<2>().0)
             .enumerate()
         {
             if u32::from(u16_at(ordinal, 0, "export name ordinal")?) >= functions {

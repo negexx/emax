@@ -56,7 +56,9 @@ impl RelocationBlock<'_> {
     /// `Malformed` in both views.
     fn checked_entries(&self) -> impl Iterator<Item = Result<Relocation, PeError>> + '_ {
         self.entries
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .enumerate()
             .map(|(index, entry)| {
                 let value = u16_at(entry, 0, "relocation entry")?;

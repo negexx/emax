@@ -171,16 +171,18 @@ fn create_buffer(
 unsafe fn fill_chunk(mapped: *mut u8, bytes: u64, index: u32) {
     // SAFETY: the caller guarantees `bytes` writable, unaliased bytes at `mapped`.
     let staging = unsafe { std::slice::from_raw_parts_mut(mapped, bytes as usize) };
-    for (word, chunk) in staging.chunks_exact_mut(4).enumerate() {
+    for (word, chunk) in staging.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         chunk.copy_from_slice(&chunk_word(index, word).to_le_bytes());
     }
 }
 
 fn matches_pattern(samples: &[u8], chunk_index: u32, first_word: usize) -> bool {
     samples
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .enumerate()
-        .all(|(i, bytes)| bytes == chunk_word(chunk_index, first_word + i).to_le_bytes())
+        .all(|(i, bytes)| *bytes == chunk_word(chunk_index, first_word + i).to_le_bytes())
 }
 
 /// Counts how many chunks of `plan` have their sampled bytes, read through `view`, matching the
@@ -683,7 +685,9 @@ mod tests {
         for chunk in plan {
             let start = chunk.offset as usize;
             for (word, bytes) in view[start..start + chunk.bytes as usize]
-                .chunks_exact_mut(4)
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
                 .enumerate()
             {
                 bytes.copy_from_slice(&chunk_word(chunk.index, word).to_le_bytes());

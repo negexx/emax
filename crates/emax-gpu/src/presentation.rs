@@ -290,7 +290,7 @@ impl Readback {
                 .get(start..)
                 .and_then(|row| row.get(..row_bytes))
                 .ok_or(GpuError::Unsupported("a footprint that covers every row"))?;
-            for texel in pixels_in_row.chunks_exact(4) {
+            for texel in pixels_in_row.as_chunks::<4>().0 {
                 pixels.push([texel[0], texel[1], texel[2], texel[3]]);
             }
         }

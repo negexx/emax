@@ -151,7 +151,9 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<ParsedHeaders, PeError> {
     let directories = optional
         .get(OPTIONAL_FIXED_LEN..)
         .unwrap_or_default()
-        .chunks_exact(DIRECTORY_LEN)
+        .as_chunks::<DIRECTORY_LEN>()
+        .0
+        .iter()
         .take(count.min(room))
         .map(|entry| {
             Ok(DataDirectory {

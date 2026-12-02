@@ -92,11 +92,10 @@ impl Sha256 {
             self.compress(&block);
             self.filled = 0;
         }
-        let mut blocks = bytes.chunks_exact(BLOCK);
-        for block in &mut blocks {
+        let (blocks, rest) = bytes.as_chunks::<BLOCK>();
+        for block in blocks {
             self.compress(block);
         }
-        let rest = blocks.remainder();
         self.block[..rest.len()].copy_from_slice(rest);
         self.filled = rest.len();
     }
@@ -109,7 +108,7 @@ impl Sha256 {
         }
         self.update_padding(&bit_length.to_be_bytes());
         let mut out = [0u8; 32];
-        for (chunk, word) in out.chunks_exact_mut(4).zip(self.state) {
+        for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
             chunk.copy_from_slice(&word.to_be_bytes());
         }
         out
@@ -125,7 +124,7 @@ impl Sha256 {
     fn compress(&mut self, block: &[u8]) {
         let rounds = &constants().1;
         let mut schedule = [0u32; 64];
-        for (word, chunk) in schedule.iter_mut().zip(block.chunks_exact(4)) {
+        for (word, chunk) in schedule.iter_mut().zip(block.as_chunks::<4>().0) {
             *word = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
         for index in 16..64 {
