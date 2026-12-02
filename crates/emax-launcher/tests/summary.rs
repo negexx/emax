@@ -12,7 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use emax_launcher::cli::{CliError, RUN_REPORT_LIMIT, run_with};
 use emax_launcher::run::RUN_REPORT_SCHEMA_VERSION;
 use emax_launcher::summary::{
-    A5Summary, ModuleBucket, SchemaFault, SummaryError, SummaryOutcome, SummaryTrapKind, summarize,
+    A5Summary, ModuleBucket, SUMMARY_SCHEMA_VERSION, SchemaFault, SummaryError, SummaryOutcome,
+    SummaryTrapKind, summarize,
 };
 use emax_loader::events::MAX_IMPORT_ROWS;
 use serde_json::{Value, json};
@@ -24,8 +25,9 @@ const SECRET_RULE: &str = "zzsecret-rule-4f1a";
 const SECRET_IMPORT: &str = "ZzSecretImport4f1a";
 const SECRET_ORDINAL: &str = "ZzSecretOrdinal4f1a";
 const SECRET_TRAP: &str = "ZzSecretTrapText4f1a";
+const SECRET_FAMILY: &str = "zzsecret-4f1a";
 
-const FORBIDDEN: [&str; 7] = [
+const FORBIDDEN: [&str; 8] = [
     SECRET_IMAGE,
     SECRET_PATH,
     SECRET_MODULE,
@@ -33,6 +35,7 @@ const FORBIDDEN: [&str; 7] = [
     SECRET_IMPORT,
     SECRET_ORDINAL,
     SECRET_TRAP,
+    SECRET_FAMILY,
 ];
 
 /// Walks a decoded JSON value and asserts that no object key or string value carries a forbidden marker. Comparing
@@ -212,7 +215,7 @@ fn summary_never_copies_title_strings() {
     let fixture = secret_report();
     let summary = summarize_value(&fixture).expect("the synthetic report summarizes");
 
-    assert_eq!(summary.schema_version, 1);
+    assert_eq!(summary.schema_version, SUMMARY_SCHEMA_VERSION);
     assert_eq!(summary.outcome, SummaryOutcome::Trapped);
     assert!(summary.verified);
     assert_eq!(summary.import_count, 5);
@@ -257,6 +260,105 @@ fn summary_never_copies_title_strings() {
     assert_eq!(value["modules"]["kernel32.dll"]["imports"], 1);
     assert_eq!(value["modules"]["other"]["imports"], 3);
     assert_eq!(value["first_unresolved"], "kernelx.dll");
+}
+
+#[test]
+fn summary_family_buckets_classify_api_sets_and_d3d12() {
+    let cases = [
+        ("kernel32.dll", "kernel32.dll"),
+        ("KERNELBASE.DLL", "kernelbase.dll"),
+        ("kernelx.dll", "kernelx.dll"),
+        ("xgameruntime.dll", "xgameruntime.dll"),
+        ("d3d12_x.dll", "d3d12_x.dll"),
+        ("D3D12_X.DLL", "d3d12_x.dll"),
+        ("d3d12_xs.dll", "d3d12_xs.dll"),
+        ("xaudio2_9.dll", "xaudio2_9.dll"),
+        ("API-MS-WIN-CORE-SYNCH-L1-2-0.DLL", "api_set_core"),
+        ("api-ms-win-crt-runtime-l1-1-0.dll", "api_set_crt"),
+        ("api-ms-win-eventing-provider-l1-1-0.dll", "api_set_other"),
+        ("ext-ms-win-foo-l1-1-0.dll", "ext_ms"),
+        ("d3d12core.dll", "d3d12_other"),
+        ("vcruntime140.dll", "msvc_runtime"),
+        ("ucrtbase.dll", "msvc_runtime"),
+        (r"C:\x\api-ms-win-core-a.dll", "other"),
+        ("api-ms-win-core-a.dll.zz", "other"),
+        ("api-ms-win-core-a b.dll", "other"),
+        ("api-ms-win-core-a", "other"),
+        ("d3d12_x.dll.zz", "other"),
+        ("ucrtbase.exe", "other"),
+        ("", "other"),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(
+            ModuleBucket::classify(input).as_str(),
+            expected,
+            "classifying {input:?}"
+        );
+    }
+
+    assert_eq!(
+        ModuleBucket::classify("API-MS-WIN-CORE-SYNCH-L1-2-0.DLL"),
+        ModuleBucket::ApiSetCore
+    );
+    assert_eq!(
+        ModuleBucket::classify("api-ms-win-crt-runtime-l1-1-0.dll"),
+        ModuleBucket::ApiSetCrt
+    );
+    assert_eq!(
+        ModuleBucket::classify("api-ms-win-eventing-provider-l1-1-0.dll"),
+        ModuleBucket::ApiSetOther
+    );
+    assert_eq!(
+        ModuleBucket::classify("ext-ms-win-foo-l1-1-0.dll"),
+        ModuleBucket::ExtMs
+    );
+    assert_eq!(
+        ModuleBucket::classify("d3d12_xs.dll"),
+        ModuleBucket::D3d12Xs
+    );
+    assert_eq!(
+        ModuleBucket::classify("d3d12core.dll"),
+        ModuleBucket::D3d12Other
+    );
+    assert_eq!(
+        ModuleBucket::classify("vcruntime140.dll"),
+        ModuleBucket::MsvcRuntime
+    );
+}
+
+#[test]
+fn summary_v2_reports_family_counts_without_copying_names() {
+    let core_dll = format!("api-ms-win-core-{SECRET_FAMILY}.dll");
+    let crt_dll = format!("api-ms-win-crt-{SECRET_FAMILY}.dll");
+    let mut report = base_report();
+    report["outcome"] = json!("trapped");
+    report["exit_code"] = json!(0xE0A0_0002u32);
+    report["child_exit_code"] = json!(0xE0A0_0002u32);
+    report["import_count"] = json!(3);
+    report["imports"] = json!([
+        {"id": 0, "dll": core_dll, "import": SECRET_IMPORT, "rule": "trap", "calls": 0},
+        {"id": 1, "dll": crt_dll, "import": SECRET_IMPORT, "rule": "hle", "calls": 0},
+        {"id": 2, "dll": "d3d12_xs.dll", "import": SECRET_IMPORT, "rule": "hle", "calls": 0}
+    ]);
+    report["first_trap"] =
+        json!({"kind": "unresolved_import", "import": 0, "dll": core_dll, "name": SECRET_TRAP});
+    report["traps"] = json!([format!("{SECRET_MODULE}!{SECRET_IMPORT} ({SECRET_TRAP})")]);
+
+    let summary = summarize_value(&report).expect("the synthetic report summarizes");
+    assert_eq!(summary.schema_version, 2);
+    assert!(summary.verified, "the trap row and status confirm the run");
+    assert_eq!(summary.first_unresolved, Some(ModuleBucket::ApiSetCore));
+    assert_eq!(summary.modules.api_set_core.imports, 1);
+    assert_eq!(summary.modules.api_set_crt.imports, 1);
+    assert_eq!(summary.modules.d3d12_xs.imports, 1);
+
+    let value = serde_json::to_value(&summary).expect("the summary serialises");
+    assert_eq!(value["modules"]["api_set_core"]["imports"], 1);
+    assert_eq!(value["modules"]["api_set_crt"]["imports"], 1);
+    assert_eq!(value["modules"]["d3d12_xs.dll"]["imports"], 1);
+    assert_eq!(value["first_unresolved"], "api_set_core");
+    assert_no_forbidden(&value, "summary JSON");
+    assert_eq!(SUMMARY_SCHEMA_VERSION, 2);
 }
 
 #[test]
@@ -700,7 +802,7 @@ fn summarize_writes_explicit_and_default_output_paths() {
     let value: Value =
         serde_json::from_str(&fs::read_to_string(&explicit).expect("read the explicit summary"))
             .expect("the summary is JSON");
-    assert_eq!(value["schema_version"], 1);
+    assert_eq!(value["schema_version"], SUMMARY_SCHEMA_VERSION);
     assert_eq!(value["outcome"], "returned");
     assert_eq!(value["verified"], true);
 
@@ -775,7 +877,7 @@ fn summarize_writes_a_separate_output_and_leaves_the_input_untouched() {
     );
     let value: Value = serde_json::from_str(&fs::read_to_string(&out).expect("read the summary"))
         .expect("the summary is JSON");
-    assert_eq!(value["schema_version"], 1);
+    assert_eq!(value["schema_version"], SUMMARY_SCHEMA_VERSION);
     assert_eq!(value["outcome"], "returned");
 
     // The summary is published through a temporary file beside the output, so none is left behind.

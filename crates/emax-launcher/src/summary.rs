@@ -4,9 +4,11 @@
 //! the trap text. The summary is the only form intended to leave the machine, so it is built from a fixed vocabulary —
 //! the labelled outcome, status bits, numeric counts, counts per fixed bind rule and per fixed platform module bucket.
 //! An input DLL string keeps its platform name only when it is exactly one of the fixed labels, compared
-//! case-insensitively; every path, lookalike, suffixed or otherwise unknown string is aggregated under `other` and is
-//! never written to the summary or to a summary diagnostic. A rule token is parsed only against the fixed vocabulary
-//! and is never copied.
+//! case-insensitively. Otherwise it is lowercased and must consist only of `[a-z0-9._-]` and end in `.dll`; a name that
+//! then starts with one of the fixed public family prefixes (`api-ms-win-core-`, `api-ms-win-crt-`, `api-ms-`,
+//! `ext-ms-`, `d3d12`, `vcruntime`, `msvcp`, `ucrtbase` or `concrt`) joins that family bucket by its prefix alone. Every
+//! path, lookalike, suffixed or otherwise unknown string is aggregated under `other` and is never written to the
+//! summary or to a summary diagnostic. A rule token is parsed only against the fixed vocabulary and is never copied.
 //!
 //! The reader is capped at [`RUN_REPORT_LIMIT`] (the 64 MiB the CLI also caps a persisted report at) and at
 //! [`MAX_IMPORT_ROWS`] import rows. The bounded input is materialized once as a `serde_json::Value` to check the
@@ -33,7 +35,7 @@ use crate::cli::{CliError, RUN_REPORT_LIMIT};
 use crate::protocol::RUN_REPORT_SCHEMA_VERSION;
 
 /// The summary's own schema version.
-pub const SUMMARY_SCHEMA_VERSION: u32 = 1;
+pub const SUMMARY_SCHEMA_VERSION: u32 = 2;
 
 /// One labelled run outcome, restricted to the run report's fixed vocabulary. An unrecognised token is `unknown`,
 /// never carried through as text.
@@ -123,19 +125,33 @@ pub enum ModuleBucket {
     KernelX,
     XGameRuntime,
     D3d12X,
+    D3d12Xs,
     XAudio2_9,
+    ApiSetCore,
+    ApiSetCrt,
+    ApiSetOther,
+    ExtMs,
+    D3d12Other,
+    MsvcRuntime,
     Other,
 }
 
 impl ModuleBucket {
     /// Every bucket, in the summary's stable output order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 14] = [
         Self::Kernel32,
         Self::KernelBase,
         Self::KernelX,
         Self::XGameRuntime,
         Self::D3d12X,
+        Self::D3d12Xs,
         Self::XAudio2_9,
+        Self::ApiSetCore,
+        Self::ApiSetCrt,
+        Self::ApiSetOther,
+        Self::ExtMs,
+        Self::D3d12Other,
+        Self::MsvcRuntime,
         Self::Other,
     ];
 
@@ -146,13 +162,21 @@ impl ModuleBucket {
             Self::KernelX => "kernelx.dll",
             Self::XGameRuntime => "xgameruntime.dll",
             Self::D3d12X => "d3d12_x.dll",
+            Self::D3d12Xs => "d3d12_xs.dll",
             Self::XAudio2_9 => "xaudio2_9.dll",
+            Self::ApiSetCore => "api_set_core",
+            Self::ApiSetCrt => "api_set_crt",
+            Self::ApiSetOther => "api_set_other",
+            Self::ExtMs => "ext_ms",
+            Self::D3d12Other => "d3d12_other",
+            Self::MsvcRuntime => "msvc_runtime",
             Self::Other => "other",
         }
     }
 
-    /// The bucket for one input DLL label. Only an exact, whole-label match (case-insensitively) keeps a platform
-    /// name; a path, a suffix, a lookalike or any other string is `other`.
+    /// The bucket for one input DLL label. An exact, whole-label match (case-insensitively) keeps a platform name.
+    /// Otherwise the lowercased name must be made only of `[a-z0-9._-]` and end in `.dll`; a fixed family prefix then
+    /// selects its family bucket. A path, a suffix, a lookalike or any other string is `other`.
     pub fn classify(dll: &str) -> Self {
         if dll.eq_ignore_ascii_case("kernel32.dll") {
             Self::Kernel32
@@ -164,10 +188,39 @@ impl ModuleBucket {
             Self::XGameRuntime
         } else if dll.eq_ignore_ascii_case("d3d12_x.dll") {
             Self::D3d12X
+        } else if dll.eq_ignore_ascii_case("d3d12_xs.dll") {
+            Self::D3d12Xs
         } else if dll.eq_ignore_ascii_case("xaudio2_9.dll") {
             Self::XAudio2_9
         } else {
-            Self::Other
+            let lower = dll.to_ascii_lowercase();
+            let family_name = lower.bytes().all(|byte| {
+                byte.is_ascii_lowercase()
+                    || byte.is_ascii_digit()
+                    || matches!(byte, b'.' | b'_' | b'-')
+            });
+            if !family_name || !lower.ends_with(".dll") {
+                return Self::Other;
+            }
+            if lower.starts_with("api-ms-win-core-") {
+                Self::ApiSetCore
+            } else if lower.starts_with("api-ms-win-crt-") {
+                Self::ApiSetCrt
+            } else if lower.starts_with("api-ms-") {
+                Self::ApiSetOther
+            } else if lower.starts_with("ext-ms-") {
+                Self::ExtMs
+            } else if lower.starts_with("d3d12") {
+                Self::D3d12Other
+            } else if lower.starts_with("vcruntime")
+                || lower.starts_with("msvcp")
+                || lower.starts_with("ucrtbase")
+                || lower.starts_with("concrt")
+            {
+                Self::MsvcRuntime
+            } else {
+                Self::Other
+            }
         }
     }
 }
@@ -200,8 +253,22 @@ pub struct ModuleCounts {
     pub xgameruntime: BucketCounts,
     #[serde(rename = "d3d12_x.dll")]
     pub d3d12_x: BucketCounts,
+    #[serde(rename = "d3d12_xs.dll")]
+    pub d3d12_xs: BucketCounts,
     #[serde(rename = "xaudio2_9.dll")]
     pub xaudio2_9: BucketCounts,
+    #[serde(rename = "api_set_core")]
+    pub api_set_core: BucketCounts,
+    #[serde(rename = "api_set_crt")]
+    pub api_set_crt: BucketCounts,
+    #[serde(rename = "api_set_other")]
+    pub api_set_other: BucketCounts,
+    #[serde(rename = "ext_ms")]
+    pub ext_ms: BucketCounts,
+    #[serde(rename = "d3d12_other")]
+    pub d3d12_other: BucketCounts,
+    #[serde(rename = "msvc_runtime")]
+    pub msvc_runtime: BucketCounts,
     #[serde(rename = "other")]
     pub other: BucketCounts,
 }
@@ -214,7 +281,14 @@ impl ModuleCounts {
             ModuleBucket::KernelX => &self.kernelx,
             ModuleBucket::XGameRuntime => &self.xgameruntime,
             ModuleBucket::D3d12X => &self.d3d12_x,
+            ModuleBucket::D3d12Xs => &self.d3d12_xs,
             ModuleBucket::XAudio2_9 => &self.xaudio2_9,
+            ModuleBucket::ApiSetCore => &self.api_set_core,
+            ModuleBucket::ApiSetCrt => &self.api_set_crt,
+            ModuleBucket::ApiSetOther => &self.api_set_other,
+            ModuleBucket::ExtMs => &self.ext_ms,
+            ModuleBucket::D3d12Other => &self.d3d12_other,
+            ModuleBucket::MsvcRuntime => &self.msvc_runtime,
             ModuleBucket::Other => &self.other,
         }
     }
@@ -226,7 +300,14 @@ impl ModuleCounts {
             ModuleBucket::KernelX => &mut self.kernelx,
             ModuleBucket::XGameRuntime => &mut self.xgameruntime,
             ModuleBucket::D3d12X => &mut self.d3d12_x,
+            ModuleBucket::D3d12Xs => &mut self.d3d12_xs,
             ModuleBucket::XAudio2_9 => &mut self.xaudio2_9,
+            ModuleBucket::ApiSetCore => &mut self.api_set_core,
+            ModuleBucket::ApiSetCrt => &mut self.api_set_crt,
+            ModuleBucket::ApiSetOther => &mut self.api_set_other,
+            ModuleBucket::ExtMs => &mut self.ext_ms,
+            ModuleBucket::D3d12Other => &mut self.d3d12_other,
+            ModuleBucket::MsvcRuntime => &mut self.msvc_runtime,
             ModuleBucket::Other => &mut self.other,
         }
     }
