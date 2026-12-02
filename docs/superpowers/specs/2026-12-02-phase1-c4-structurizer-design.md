@@ -90,6 +90,10 @@ Inputs are synthetic and built with the encoder. The oracle shares no code with 
 - The generic path's optimized instruction counts for the uniform diamond and counted loop fixtures are no larger than the hand paths' counts, and are pinned in a test.
 - `counted.rs` and the uniform-diamond recognizer are deleted. The C4 spec carries a pointer to this design. ADR 0007 is Proposed.
 
+## Instruction counts
+
+Measured at `c02752d`, before both hand paths were deleted: the hand-written uniform diamond emitted 15 optimized instructions and the hand-written counted loop 16. `uniform_instruction_counts_are_pinned` in `crates/emax-shader/src/lower/control_flow/uniform.rs` pins the generic path at the same 15 and 16.
+
 ## Open risk recorded for the owner
 
 C3, the uniform diamond and now this path all assume that one wave's memory operations keep their order across DXIL invocations. A load of an address that another invocation stores to, or two differing stores to one address, can give a different result than on RDNA. P11 keeps loops from adding to this. The hazard itself predates this slice and belongs to C5.

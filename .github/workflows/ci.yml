@@ -145,3 +145,24 @@ jobs:
         shell: pwsh
         timeout-minutes: 20
         run: cargo xtask probe --adapter warp --runtime both --ci
+
+  # The workspace declares rust-version = "1.88". This job is deliberately separate from
+  # `hosted`: it proves the declared MSRV still builds, and is not a required tests job.
+  msrv:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # pinned action commit
+        with:
+          toolchain: "1.88"
+
+      - name: Check
+        shell: pwsh
+        # rust-toolchain.toml pins `channel = "stable"`, which would override the job's toolchain.
+        env:
+          RUSTUP_TOOLCHAIN: "1.88"
+        run: cargo check --workspace --all-targets
