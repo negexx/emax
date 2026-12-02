@@ -1567,6 +1567,102 @@ mod tests {
         }
     }
 
+    /// A `_PVFV`/`_tls_callback_type` the startup registration stubs accept and must never call: while the terminating
+    /// paths trap, no registered handler can run.
+    static REGISTRATION_CALLBACK_RUNS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn registration_callback() {
+        REGISTRATION_CALLBACK_RUNS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn crt_startup_stubs_bind_counted_thunks() {
+        const RUNTIME: &str = "api-ms-win-crt-runtime-l1-1-0.dll";
+        const ERRORHANDLING: &str = "api-ms-win-core-errorhandling-l1-1-0.dll";
+        REGISTRATION_CALLBACK_RUNS.store(0, Ordering::SeqCst);
+
+        for (dll, symbol) in [
+            (RUNTIME, "_set_app_type"),
+            (RUNTIME, "_crt_atexit"),
+            (RUNTIME, "_crt_at_quick_exit"),
+            (RUNTIME, "_register_thread_local_exe_atexit_callback"),
+            (ERRORHANDLING, "SetUnhandledExceptionFilter"),
+        ] {
+            let sink = sink();
+            let counters = bank();
+            let bytes = api_set_import_image(dll, symbol);
+            let pe = PeImage::parse(&bytes).expect("the fixture parses");
+            let image = map(&pe, true).expect("the fixture maps elsewhere");
+            let bound = bind_imports_with_telemetry(&pe, &image, sink, Telemetry::attach(counters))
+                .expect("the production binder resolves the import");
+
+            let entries = bound.manifest().entries();
+            assert_eq!(entries.len(), 1, "{dll}!{symbol}");
+            assert_eq!(
+                entries[0].rule,
+                BindRule::Stub,
+                "{dll}!{symbol} must bind a counted stub, never a trap or a passthrough"
+            );
+            assert_eq!(
+                bound.thunks().thunk_count(),
+                1,
+                "{dll}!{symbol} is served by exactly one thunk"
+            );
+
+            // SAFETY: `0x2050` is the fixture's checked address-table slot, and binding has just written the stub
+            // thunk there. Each transmute below gives that thunk the documented x64 signature from the task's roster;
+            // the thunk ignores every argument.
+            let address = unsafe { read_slot(&image, 0x2050) };
+            match symbol {
+                "_set_app_type" => {
+                    // void (_crt_app_type): the GUI app type is the one that would make shared-CRT reports modal.
+                    let stub: extern "system" fn(i32) = unsafe { std::mem::transmute(address) };
+                    stub(1);
+                }
+                "_crt_atexit" => {
+                    // int (_PVFV)
+                    let stub: extern "system" fn(Option<unsafe extern "C" fn()>) -> i32 =
+                        unsafe { std::mem::transmute(address) };
+                    assert_eq!(stub(Some(registration_callback)), 0, "{dll}!{symbol}");
+                }
+                "_crt_at_quick_exit" => {
+                    // int (_PVFV)
+                    let stub: extern "system" fn(Option<unsafe extern "C" fn()>) -> i32 =
+                        unsafe { std::mem::transmute(address) };
+                    assert_eq!(stub(Some(registration_callback)), 0, "{dll}!{symbol}");
+                }
+                "_register_thread_local_exe_atexit_callback" => {
+                    // void (_tls_callback_type)
+                    let stub: extern "system" fn(Option<unsafe extern "C" fn()>) =
+                        unsafe { std::mem::transmute(address) };
+                    stub(Some(registration_callback));
+                }
+                "SetUnhandledExceptionFilter" => {
+                    use windows::Win32::System::Diagnostics::Debug::LPTOP_LEVEL_EXCEPTION_FILTER;
+
+                    // LPTOP_LEVEL_EXCEPTION_FILTER (LPTOP_LEVEL_EXCEPTION_FILTER): the process filter stays
+                    // host-owned, so a title install returns "no previous filter".
+                    let stub: extern "system" fn(
+                        LPTOP_LEVEL_EXCEPTION_FILTER,
+                    )
+                        -> LPTOP_LEVEL_EXCEPTION_FILTER = unsafe { std::mem::transmute(address) };
+                    assert!(stub(None).is_none(), "{dll}!{symbol}");
+                }
+                other => panic!("{dll}!{other} has no typed call"),
+            }
+            assert_eq!(
+                counters.count(ImportId::new(0)),
+                Some(1),
+                "{dll}!{symbol} counted its manifest row exactly once"
+            );
+            assert_eq!(
+                REGISTRATION_CALLBACK_RUNS.load(Ordering::SeqCst),
+                0,
+                "{dll}!{symbol} must not run a registered callback"
+            );
+        }
+    }
+
     static RELEASES: AtomicUsize = AtomicUsize::new(0);
 
     fn count_release(_module: HMODULE) {

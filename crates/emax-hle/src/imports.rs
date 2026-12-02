@@ -335,6 +335,35 @@ static TABLE: RuleTable = RuleTable(&[
             symbol: "_errno",
         },
     },
+    // Counted stubs for host-shared startup state (`2026-12-02-phase1-boot-startup-imports-design.md`): the app type
+    // would make shared-CRT reports modal, the two atexit registrations would enter the host's exit table (which
+    // nothing runs while `exit`/`quick_exit` trap), a second thread-local callback registration calls `terminate`, and
+    // the process exception filter stays host-owned. Each returns zero.
+    ImportRule {
+        dll: "api-ms-win-crt-runtime-l1-1-0",
+        key: Key::Name("_set_app_type"),
+        rule: Rule::Stub { ret: 0 },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-runtime-l1-1-0",
+        key: Key::Name("_crt_atexit"),
+        rule: Rule::Stub { ret: 0 },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-runtime-l1-1-0",
+        key: Key::Name("_crt_at_quick_exit"),
+        rule: Rule::Stub { ret: 0 },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-runtime-l1-1-0",
+        key: Key::Name("_register_thread_local_exe_atexit_callback"),
+        rule: Rule::Stub { ret: 0 },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-errorhandling-l1-1-0",
+        key: Key::Name("SetUnhandledExceptionFilter"),
+        rule: Rule::Stub { ret: 0 },
+    },
 ]);
 
 /// Resolves an import: DLL names are compared case-insensitively and with or without the `.dll` suffix; names are
@@ -614,8 +643,17 @@ mod tests {
         ("api-ms-win-crt-runtime-l1-1-0", "_errno"),
     ];
 
-    /// The reviewed CRT startup stubs. The startup runtime has none: every in-scope function is a real UCRT export.
-    const CRT_STUBS: [(&str, &str); 0] = [];
+    /// The reviewed CRT startup stubs: registrations into host-shared startup state that must never reach the process's
+    /// UCRT. Each returns zero.
+    const CRT_STUBS: [(&str, &str); 4] = [
+        ("api-ms-win-crt-runtime-l1-1-0", "_set_app_type"),
+        ("api-ms-win-crt-runtime-l1-1-0", "_crt_atexit"),
+        ("api-ms-win-crt-runtime-l1-1-0", "_crt_at_quick_exit"),
+        (
+            "api-ms-win-crt-runtime-l1-1-0",
+            "_register_thread_local_exe_atexit_callback",
+        ),
+    ];
 
     #[test]
     fn crt_passthrough_rows_resolve_to_the_same_ucrtbase_export() {
@@ -691,6 +729,41 @@ mod tests {
                 Rule::Stub { ret: 0 },
                 "{contract}!{symbol} is a counted stub returning zero"
             );
+        }
+    }
+
+    #[test]
+    fn crt_startup_registrations_are_counted_stubs_returning_zero() {
+        const RUNTIME: &str = "api-ms-win-crt-runtime-l1-1-0";
+        const ERRORHANDLING: &str = "api-ms-win-core-errorhandling-l1-1-0";
+
+        for (contract, symbol) in [
+            (RUNTIME, "_set_app_type"),
+            (RUNTIME, "_crt_atexit"),
+            (RUNTIME, "_crt_at_quick_exit"),
+            (RUNTIME, "_register_thread_local_exe_atexit_callback"),
+            (ERRORHANDLING, "SetUnhandledExceptionFilter"),
+        ] {
+            // The row must spell the contract exactly, without the `.dll` suffix, so a wildcard or alias cannot answer
+            // a registration that would change the shared host state.
+            let row = TABLE
+                .0
+                .iter()
+                .find(|row| row.dll == contract && key_matches(&row.key, ImportKey::Name(symbol)))
+                .unwrap_or_else(|| panic!("{contract}!{symbol} has a row"));
+            assert_eq!(row.rule, Rule::Stub { ret: 0 }, "{contract}!{symbol}");
+
+            for variant in [
+                contract.to_owned(),
+                format!("{contract}.dll"),
+                contract.to_ascii_uppercase(),
+                format!("{}.DLL", contract.to_ascii_uppercase()),
+            ] {
+                let source = lookup(&variant, ImportKey::Name(symbol))
+                    .unwrap_or_else(|| panic!("{variant}!{symbol} resolves"));
+                assert_eq!(source.kind, RuleKind::Stub, "{variant}!{symbol}");
+                assert_eq!(source.rule, Rule::Stub { ret: 0 }, "{variant}!{symbol}");
+            }
         }
     }
 
