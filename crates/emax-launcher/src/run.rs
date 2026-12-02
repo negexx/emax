@@ -406,7 +406,7 @@ fn manifest_rows(manifest: &ManifestDecode) -> u32 {
 ///
 /// `exe` must be a bare file name: a path with a directory part or `..` would name a file outside the title folder,
 /// which is not the title's image.
-fn resolve_image(title_dir: &Path, exe: Option<&str>) -> Result<PathBuf, RunError> {
+pub(crate) fn resolve_image(title_dir: &Path, exe: Option<&str>) -> Result<PathBuf, RunError> {
     if let Some(exe) = exe {
         let path = title_dir.join(exe);
         let is_exe = path

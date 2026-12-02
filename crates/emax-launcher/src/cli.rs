@@ -1,6 +1,7 @@
 //! Command-line front end: `emax-launcher inspect <title-dir> [--out <path>]`,
 //! `emax-launcher run <title-dir> [--exe <file>] [--out <path>] [--require-preferred] [--timeout <seconds>]
-//! [--relocate] [--overlay <absolute-dir>] [-- <title args...>]`
+//! [--relocate] [--overlay <absolute-dir>] [-- <title args...>]`,
+//! `emax-launcher census <title-dir> [--exe <file>] [--out <path>] [--detail <path>]`
 //! and `emax-launcher summarize <run-report.json> [--out <path>]`.
 
 use std::ffi::{OsStr, OsString};
@@ -14,16 +15,21 @@ use std::time::Duration;
 use emax_loader::BasePolicy;
 use serde::Serialize;
 
+use crate::census::{
+    self, CENSUS_DETAIL_FILE_NAME, CENSUS_SCHEMA_VERSION, CensusDetail, CensusError,
+};
 use crate::inspect::{self, InspectError};
 use crate::run::{self, DEFAULT_TIMEOUT, RunError, RunReport};
 use crate::summary::{self, SummaryError};
 
 const USAGE: &str = "usage: emax-launcher inspect <title-dir> [--out <path>]\n       \
 emax-launcher run <title-dir> [--exe <file>] [--out <path>] [--require-preferred] [--timeout <seconds>] [--relocate] [--overlay <absolute-dir>] [-- <title args...>]\n       \
-emax-launcher summarize <run-report.json> [--out <path>]";
+emax-launcher summarize <run-report.json> [--out <path>]\n       \
+emax-launcher census <title-dir> [--exe <file>] [--out <path>] [--detail <path>]";
 const DEFAULT_INSPECT_OUT: &str = "report.json";
 const DEFAULT_RUN_OUT: &str = "run-report.json";
 const DEFAULT_SUMMARY_OUT: &str = "a5-summary.json";
+const DEFAULT_CENSUS_OUT: &str = "census.json";
 /// The cap on a persisted run report: the same 64 MiB the summarizer reads.
 pub const RUN_REPORT_LIMIT: u64 = 64 * 1024 * 1024;
 
@@ -32,6 +38,7 @@ pub enum CliError {
     Usage(String),
     Inspect(InspectError),
     Run(RunError),
+    Census(CensusError),
     Summarize(SummaryError),
     Write {
         path: PathBuf,
@@ -51,6 +58,7 @@ impl CliError {
             Self::Usage(_) => 2,
             Self::Inspect(_)
             | Self::Run(_)
+            | Self::Census(_)
             | Self::Summarize(_)
             | Self::Write { .. }
             | Self::Stdout(_)
@@ -65,6 +73,7 @@ impl fmt::Display for CliError {
             Self::Usage(message) => f.write_str(message),
             Self::Inspect(err) => write!(f, "{err}"),
             Self::Run(err) => write!(f, "{err}"),
+            Self::Census(err) => write!(f, "{err}"),
             Self::Summarize(err) => write!(f, "{err}"),
             Self::Write { path, source } => write!(f, "cannot write {}: {source}", path.display()),
             Self::Stdout(source) => write!(f, "cannot write output: {source}"),
@@ -79,6 +88,7 @@ impl std::error::Error for CliError {
             Self::Usage(_) => None,
             Self::Inspect(err) => Some(err),
             Self::Run(err) => Some(err),
+            Self::Census(err) => Some(err),
             Self::Summarize(err) => Some(err),
             Self::Write { source, .. } | Self::Stdout(source) => Some(source),
             Self::Serialize(err) => Some(err),
@@ -135,6 +145,12 @@ pub fn run_with<W: Write, E: Write>(
         Command::Summarize(SummarizeArgs { input, out }) => {
             summarize_report(&input, out.as_deref(), stdout).map(|()| 0)
         }
+        Command::Census(CensusArgs {
+            title_dir,
+            exe,
+            out,
+            detail,
+        }) => census_title(&title_dir, exe.as_deref(), &out, detail.as_deref(), stdout).map(|()| 0),
     }
 }
 
@@ -293,6 +309,90 @@ fn inspect_title<W: Write>(title_dir: &Path, out: &Path, stdout: &mut W) -> Resu
         writeln!(stdout, "{}", image.summary()).map_err(CliError::Stdout)?;
     }
     Ok(())
+}
+
+/// Censuses one root image and writes the fixed-label summary and, when asked for, the local detail listing.
+///
+/// Every guard runs before the image is read and before either file is written: a detail listing under any basename
+/// but the fixed local-only name, a destination inside the title folder, a detail destination that resolves to the
+/// summary's own file, and an image that is a symbolic link or reparse point are all refused. Stdout carries only the
+/// fixed-label line [`census::Census::line`] builds.
+fn census_title<W: Write>(
+    title_dir: &Path,
+    exe: Option<&str>,
+    out: &Path,
+    detail: Option<&Path>,
+    stdout: &mut W,
+) -> Result<(), CliError> {
+    if !title_dir.is_dir() {
+        return Err(CliError::Usage(format!(
+            "not a title folder: {}",
+            title_dir.display()
+        )));
+    }
+    check_out(title_dir, out)?;
+    if let Some(detail) = detail {
+        check_detail_name(detail)?;
+        check_out(title_dir, detail)?;
+        check_census_alias(out, detail)?;
+    }
+    let image = run::resolve_image(title_dir, exe).map_err(CliError::Run)?;
+    let metadata = fs::symlink_metadata(&image)
+        .map_err(|source| CliError::Census(CensusError::Read(source)))?;
+    if is_link_or_reparse(&metadata) {
+        return Err(CliError::Usage(format!(
+            "refusing to census a symbolic link or reparse point image: {}",
+            image.display()
+        )));
+    }
+    let census = census::census_image(&image).map_err(CliError::Census)?;
+    let summary = census.summary().map_err(CliError::Census)?;
+    write_json_replacing(out, &summary)?;
+    if let Some(detail) = detail {
+        let listing = CensusDetail {
+            schema_version: CENSUS_SCHEMA_VERSION,
+            local_only: true,
+            rows: census.rows(),
+        };
+        write_json_replacing(detail, &listing)?;
+    }
+    writeln!(stdout, "{}", census.line()).map_err(CliError::Stdout)?;
+    Ok(())
+}
+
+/// Refuses a detail listing under any basename but the one fixed local-only name, case-insensitively on Windows.
+fn check_detail_name(detail: &Path) -> Result<(), CliError> {
+    let named = detail
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.eq_ignore_ascii_case(CENSUS_DETAIL_FILE_NAME));
+    if named {
+        Ok(())
+    } else {
+        Err(CliError::Usage(format!(
+            "the detail listing must be named {CENSUS_DETAIL_FILE_NAME}"
+        )))
+    }
+}
+
+/// Refuses a detail destination that resolves to the summary's own file. Both sides are canonicalised even when they
+/// do not exist yet, and the comparison is case-insensitive on Windows, where the file system is.
+fn check_census_alias(out: &Path, detail: &Path) -> Result<(), CliError> {
+    let out_path = canonical_allow_missing(out).map_err(|source| CliError::Write {
+        path: out.to_path_buf(),
+        source,
+    })?;
+    let detail_path = canonical_allow_missing(detail).map_err(|source| CliError::Write {
+        path: detail.to_path_buf(),
+        source,
+    })?;
+    if !same_path(&out_path, &detail_path) {
+        return Ok(());
+    }
+    Err(CliError::Usage(format!(
+        "refusing to write the census summary and the detail listing to the same file: {}",
+        detail.display()
+    )))
 }
 
 fn run_title<W: Write, E: Write>(
@@ -740,6 +840,7 @@ enum Command {
     Help,
     Inspect(InspectArgs),
     Run(RunArgs),
+    Census(CensusArgs),
     Summarize(SummarizeArgs),
 }
 
@@ -747,6 +848,14 @@ enum Command {
 struct InspectArgs {
     title_dir: PathBuf,
     out: PathBuf,
+}
+
+#[derive(Debug)]
+struct CensusArgs {
+    title_dir: PathBuf,
+    exe: Option<String>,
+    out: PathBuf,
+    detail: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -776,6 +885,7 @@ fn parse_args(args: &[OsString]) -> Result<Command, CliError> {
         Some(command) if command == OsStr::new("inspect") => parse_inspect(&args[1..]),
         Some(command) if command == OsStr::new("run") => parse_run(&args[1..]),
         Some(command) if command == OsStr::new("summarize") => parse_summarize(&args[1..]),
+        Some(command) if command == OsStr::new("census") => parse_census(&args[1..]),
         _ => Err(usage()),
     }
 }
@@ -813,6 +923,61 @@ fn parse_inspect(args: &[OsString]) -> Result<Command, CliError> {
     Ok(Command::Inspect(InspectArgs {
         title_dir: title_dir.ok_or_else(usage)?,
         out: out.unwrap_or_else(|| PathBuf::from(DEFAULT_INSPECT_OUT)),
+    }))
+}
+
+fn parse_census(args: &[OsString]) -> Result<Command, CliError> {
+    let usage = || CliError::Usage(USAGE.to_string());
+    let mut title_dir = None;
+    let mut exe = None;
+    let mut out = None;
+    let mut detail = None;
+    let mut positional_only = false;
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if !positional_only {
+            if arg == "--" {
+                positional_only = true;
+                continue;
+            }
+            if arg == "-h" || arg == "--help" {
+                return Ok(Command::Help);
+            }
+            if arg == "--exe" {
+                let value = rest.next().ok_or_else(usage)?;
+                let name = value.to_str().ok_or_else(usage)?;
+                if exe.replace(name.to_owned()).is_some() {
+                    return Err(usage());
+                }
+                continue;
+            }
+            if arg == "--out" {
+                let value = rest.next().ok_or_else(usage)?;
+                if out.replace(PathBuf::from(value)).is_some() {
+                    return Err(usage());
+                }
+                continue;
+            }
+            if arg == "--detail" {
+                let value = rest.next().ok_or_else(usage)?;
+                if detail.replace(PathBuf::from(value)).is_some() {
+                    return Err(usage());
+                }
+                continue;
+            }
+            if arg.to_string_lossy().starts_with('-') {
+                return Err(usage());
+            }
+        }
+        if title_dir.replace(PathBuf::from(arg)).is_some() {
+            return Err(usage());
+        }
+    }
+    Ok(Command::Census(CensusArgs {
+        title_dir: title_dir.ok_or_else(usage)?,
+        exe,
+        out: out.unwrap_or_else(|| PathBuf::from(DEFAULT_CENSUS_OUT)),
+        detail,
     }))
 }
 
@@ -992,7 +1157,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::test_support::{ScratchDir, pe32plus_with_export_dir};
+    use crate::test_support::{ScratchDir, a5_prerequisite_image, pe32plus_with_export_dir};
 
     fn run_args(items: &[&OsStr]) -> Result<u32, CliError> {
         let owned: Vec<OsString> = items.iter().map(|item| item.to_os_string()).collect();
@@ -1116,6 +1281,267 @@ mod tests {
 
         assert!(matches!(err, CliError::Usage(_)));
         assert!(!title.join("x.json").exists());
+    }
+
+    /// Overwrites the first `from` marker in `bytes` with `to`, which must be at least as long and fit the slot the
+    /// fixture reserved for it. The replacement carries its own NUL, so the parser sees the new name.
+    fn overwrite_in_place(bytes: &mut [u8], from: &[u8], to: &[u8]) {
+        assert!(to.len() >= from.len(), "the replacement must fit its slot");
+        let at = bytes
+            .windows(from.len())
+            .position(|window| window == from)
+            .expect("the fixture holds the marker to replace");
+        bytes[at..at + to.len()].copy_from_slice(to);
+    }
+
+    #[test]
+    fn census_command_writes_fixed_label_counts() {
+        let dir = ScratchDir::new("census-counts");
+        let title = dir.path().join("title");
+        dir.write("title/probe.exe", &a5_prerequisite_image());
+        let out = dir.path().join("census.json");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let code = run_with(
+            &[
+                OsString::from("census"),
+                title.into_os_string(),
+                OsString::from("--out"),
+                out.clone().into_os_string(),
+            ],
+            &mut stdout,
+            &mut stderr,
+        )
+        .expect("the census command succeeds");
+
+        assert_eq!(code, 0);
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out).expect("census.json is written"))
+                .expect("census.json is JSON");
+        assert_eq!(
+            value["schema_version"],
+            crate::census::CENSUS_SCHEMA_VERSION
+        );
+        assert_eq!(value["import_count"], 3);
+        assert_eq!(value["delay_import_count"], 1);
+        assert_eq!(value["families"]["kernelx.dll"]["hle"], 2);
+        assert_eq!(value["families"]["xaudio2_9.dll"]["imports"], 1);
+        let audio = &value["families"]["xaudio2_9.dll"];
+        assert!(
+            audio["system_dll"] == 1 || audio["passthrough_unavailable"] == 1,
+            "the delay row did not land in a host-DLL rule: {audio}"
+        );
+        assert!(
+            !dir.path().join("census-detail.json").exists(),
+            "no detail listing was asked for"
+        );
+        let line = String::from_utf8(stdout).expect("stdout is UTF-8");
+        assert!(line.starts_with("census: 3 imports (1 delay): "), "{line}");
+        assert!(
+            stderr.is_empty(),
+            "the command writes no diagnostics on stderr: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+    }
+
+    #[test]
+    fn census_command_keeps_names_out_of_shareable_output() {
+        let dir = ScratchDir::new("census-markers");
+        let title = dir.path().join("title");
+        let mut image = a5_prerequisite_image();
+        overwrite_in_place(&mut image, b"xaudio2_9.dll\0", b"zzsecret-4f1a.dll\0");
+        overwrite_in_place(&mut image, b"XAudio2Create\0", b"ZzSecretImp4f1a\0");
+        dir.write("title/probe.exe", &image);
+        let out = dir.path().join("census.json");
+        let detail = dir.path().join("census-detail.json");
+        let mut stdout = Vec::new();
+
+        let code = run_with(
+            &[
+                OsString::from("census"),
+                title.into_os_string(),
+                OsString::from("--out"),
+                out.clone().into_os_string(),
+                OsString::from("--detail"),
+                detail.clone().into_os_string(),
+            ],
+            &mut stdout,
+            &mut Vec::new(),
+        )
+        .expect("the census succeeds on the marker image");
+
+        assert_eq!(code, 0);
+        let shareable = std::fs::read_to_string(&out).expect("census.json is written");
+        let printed = String::from_utf8(stdout).expect("stdout is UTF-8");
+        for marker in ["zzsecret-4f1a.dll", "ZzSecretImp4f1a"] {
+            assert!(
+                !shareable.contains(marker),
+                "{marker} leaked into census.json"
+            );
+            assert!(!printed.contains(marker), "{marker} leaked into stdout");
+        }
+        let local = std::fs::read_to_string(&detail).expect("the detail listing is written");
+        let decoded: serde_json::Value =
+            serde_json::from_str(&local).expect("the detail listing is JSON");
+        assert_eq!(decoded["local_only"], true);
+        assert_eq!(
+            decoded["schema_version"],
+            crate::census::CENSUS_SCHEMA_VERSION
+        );
+        for marker in ["zzsecret-4f1a.dll", "ZzSecretImp4f1a"] {
+            assert!(
+                local.contains(marker),
+                "the detail listing lost {marker}, so the markers were not in the input"
+            );
+        }
+    }
+
+    #[test]
+    fn census_command_refuses_a_misnamed_or_aliased_detail() {
+        let dir = ScratchDir::new("census-detail-guard");
+        let title = dir.path().join("title");
+        dir.write("title/probe.exe", &a5_prerequisite_image());
+        let out = dir.path().join("census.json");
+        let same = dir.path().join("census-detail.json");
+
+        // A detail listing under any other basename is refused.
+        let misnamed = dir.path().join("rows.json");
+        let error = run_with(
+            &[
+                OsString::from("census"),
+                title.clone().into_os_string(),
+                OsString::from("--out"),
+                out.clone().into_os_string(),
+                OsString::from("--detail"),
+                misnamed.clone().into_os_string(),
+            ],
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .expect_err("a misnamed detail listing must be refused");
+        assert!(matches!(error, CliError::Usage(_)), "{error:?}");
+        assert_eq!(error.exit_code(), 2);
+        assert!(!out.exists(), "nothing is written before the refusal");
+        assert!(!misnamed.exists(), "nothing is written before the refusal");
+
+        // The summary and the detail listing may not name the same file.
+        let error = run_with(
+            &[
+                OsString::from("census"),
+                title.clone().into_os_string(),
+                OsString::from("--out"),
+                same.clone().into_os_string(),
+                OsString::from("--detail"),
+                same.clone().into_os_string(),
+            ],
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .expect_err("one path for both outputs must be refused");
+        assert!(matches!(error, CliError::Usage(_)), "{error:?}");
+        assert_eq!(error.exit_code(), 2);
+        assert!(!same.exists(), "nothing is written before the refusal");
+
+        // Windows spelling is case-insensitive: one missing file spelled two ways is one file.
+        #[cfg(windows)]
+        {
+            let alias = dir.path().join("CENSUS-DETAIL.JSON");
+            let error = run_with(
+                &[
+                    OsString::from("census"),
+                    title.clone().into_os_string(),
+                    OsString::from("--out"),
+                    same.clone().into_os_string(),
+                    OsString::from("--detail"),
+                    alias.clone().into_os_string(),
+                ],
+                &mut Vec::new(),
+                &mut Vec::new(),
+            )
+            .expect_err("a case alias of the summary output must be refused");
+            assert!(matches!(error, CliError::Usage(_)), "{error:?}");
+            assert_eq!(error.exit_code(), 2);
+            assert!(!same.exists(), "nothing is written before the refusal");
+            assert!(!alias.exists(), "nothing is written before the refusal");
+        }
+
+        // A selected image that is a reparse point is refused before it is read.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::symlink_file;
+
+            let linked = ScratchDir::new("census-linked-image");
+            let target = linked.path().join("target.exe");
+            std::fs::write(&target, a5_prerequisite_image()).expect("write the link target");
+            let linked_title = linked.path().join("title");
+            std::fs::create_dir_all(&linked_title).expect("create the linked title folder");
+            let image = linked_title.join("probe.exe");
+            if let Err(err) = symlink_file(&target, &image) {
+                eprintln!("skipping the linked-image refusal: cannot create symlinks ({err})");
+            } else {
+                let linked_out = linked.path().join("census.json");
+                let error = run_with(
+                    &[
+                        OsString::from("census"),
+                        linked_title.into_os_string(),
+                        OsString::from("--out"),
+                        linked_out.clone().into_os_string(),
+                    ],
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                )
+                .expect_err("a linked image must be refused");
+                assert!(matches!(error, CliError::Usage(_)), "{error:?}");
+                assert_eq!(error.exit_code(), 2);
+                assert!(
+                    !linked_out.exists(),
+                    "nothing is written before the refusal"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn census_command_refuses_output_inside_the_title_folder() {
+        let dir = ScratchDir::new("census-out-inside");
+        let title = dir.path().join("title");
+        dir.write("title/probe.exe", &a5_prerequisite_image());
+        dir.write("title/sub/keep.txt", b"x");
+        let outside = dir.path().join("census.json");
+
+        let cases: [(PathBuf, Option<PathBuf>); 4] = [
+            (title.join("census.json"), None),
+            (title.join("sub").join("census.json"), None),
+            (outside.clone(), Some(title.join("census-detail.json"))),
+            (
+                outside.clone(),
+                Some(title.join("sub").join("census-detail.json")),
+            ),
+        ];
+
+        for (out, detail) in cases {
+            let mut args = vec![
+                OsString::from("census"),
+                title.clone().into_os_string(),
+                OsString::from("--out"),
+                out.clone().into_os_string(),
+            ];
+            if let Some(detail) = &detail {
+                args.push(OsString::from("--detail"));
+                args.push(detail.clone().into_os_string());
+            }
+
+            let error = run_with(&args, &mut Vec::new(), &mut Vec::new())
+                .expect_err("an output inside the title folder must be refused");
+
+            assert!(matches!(error, CliError::Usage(_)), "{error:?}");
+            assert_eq!(error.exit_code(), 2);
+            assert!(!out.exists(), "no summary is written: {out:?}");
+            if let Some(detail) = detail {
+                assert!(!detail.exists(), "no detail is written: {detail:?}");
+            }
+        }
     }
 
     #[test]
@@ -1397,6 +1823,10 @@ mod tests {
     #[test]
     fn run_usage_error_names_the_run_command() {
         assert!(USAGE.contains("emax-launcher run <title-dir>"), "{USAGE}");
+        assert!(
+            USAGE.contains("emax-launcher census <title-dir>"),
+            "{USAGE}"
+        );
         assert!(USAGE.contains("--exe <file>"), "{USAGE}");
         assert!(USAGE.contains("--relocate"), "{USAGE}");
         assert!(USAGE.contains("--require-preferred"), "{USAGE}");
