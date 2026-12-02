@@ -4,12 +4,7 @@ use std::time::{Duration, Instant};
 
 use emax_core::switches::TestAdapter;
 use windows::Win32::Foundation::S_OK;
-use windows::Win32::Graphics::Direct3D12::{
-    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-    D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Resource,
-};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON;
 
 use crate::error::GpuError;
 use crate::ownership::QueueKind;
@@ -33,45 +28,6 @@ fn device() -> GpuDevice {
 
 fn spine(dev: &GpuDevice) -> Spine {
     Spine::new(dev, SpineConfig::default()).expect("the spine must start")
-}
-
-fn render_target(dev: &GpuDevice) -> ID3D12Resource {
-    let heap = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_DEFAULT,
-        CreationNodeMask: 1,
-        VisibleNodeMask: 1,
-        ..Default::default()
-    };
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-        Width: u64::from(WIDTH),
-        Height: HEIGHT,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-        ..Default::default()
-    };
-    let mut resource: Option<ID3D12Resource> = None;
-    // SAFETY: the heap properties, the description and the out slot outlive the call, the
-    // device is live, and a render target passes no optimized clear value.
-    unsafe {
-        dev.device.CreateCommittedResource(
-            &heap,
-            D3D12_HEAP_FLAG_NONE,
-            &desc,
-            D3D12_RESOURCE_STATE_COMMON,
-            None,
-            &mut resource,
-        )
-    }
-    .expect("a committed render target must be created");
-    resource.expect("a successful create reports a resource")
 }
 
 fn wait_until(what: &str, cond: impl Fn() -> bool) {
@@ -125,8 +81,8 @@ fn offscreen_clear_reads_both_rows_and_retires_frames() {
     dev.clear_validation_messages()
         .expect("the info queue must be available");
     let spine = spine(&dev);
-    let target =
-        ClearTarget::new(&dev, render_target(&dev)).expect("the clear target must be created");
+    let target = ClearTarget::offscreen_rgba8(&dev, WIDTH, HEIGHT)
+        .expect("the clear target must be created");
     let readback = Readback::new(&dev, &target.desc()).expect("the readback must be created");
 
     let footprint = readback.footprint();
@@ -206,8 +162,8 @@ fn clear_resources_survive_a_timed_out_ticket() {
         .submit(QueueKind::Direct, vec![Item::Wait(gate.clone(), 1)])
         .expect("the held submission must be accepted");
 
-    let target =
-        ClearTarget::new(&dev, render_target(&dev)).expect("the clear target must be created");
+    let target = ClearTarget::offscreen_rgba8(&dev, WIDTH, HEIGHT)
+        .expect("the clear target must be created");
     let witness = target.drop_witness();
     let readback = Readback::new(&dev, &target.desc()).expect("the readback must be created");
     let clear = submit_clear(

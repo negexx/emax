@@ -1,14 +1,25 @@
-//! Bounded decoding of synthetic replay wire fixtures.
+//! Bounded decoding and GPU replay of synthetic fixtures.
 //!
 //! The v1 fixture is a fixed 16-byte record: `EMXR`, version 1, width and height in `1..=256`,
 //! the `R8G8B8A8_UNORM` format tag, the full-target-clear opcode and four RGBA8 bytes. The
 //! reader consumes at most 17 bytes, so a larger file is rejected as trailing input without
-//! its size driving any allocation.
+//! its size driving any allocation. A valid record clears an offscreen target through the G1
+//! spine and returns the exact pixels read back from the device.
 
 use std::error::Error;
 use std::fmt;
 use std::io::Read;
 use std::path::Path;
+use std::time::Duration;
+
+use emax_core::switches::TestAdapter;
+use windows::Win32::Foundation::S_OK;
+use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON;
+
+use crate::device::create_device;
+use crate::error::GpuError;
+use crate::presentation::{ClearTarget, Readback, submit_clear};
+use crate::submit::{Spine, SpineConfig};
 
 const MAGIC: [u8; 4] = *b"EMXR";
 const VERSION: u16 = 1;
@@ -25,6 +36,14 @@ struct ReplayFrame {
     rgba: [u8; 4],
 }
 
+/// The exact pixels a replay read back, in row-major order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayOutput {
+    pub width: u16,
+    pub height: u16,
+    pub pixels: Vec<[u8; 4]>,
+}
+
 #[derive(Debug)]
 pub enum ReplayError {
     Length,
@@ -34,6 +53,8 @@ pub enum ReplayError {
     Format(u8),
     Opcode(u8),
     Io(std::io::Error),
+    Gpu(GpuError),
+    Validation { count: usize },
 }
 
 impl fmt::Display for ReplayError {
@@ -52,6 +73,10 @@ impl fmt::Display for ReplayError {
             }
             ReplayError::Opcode(opcode) => write!(f, "unknown replay opcode {opcode}"),
             ReplayError::Io(_) => f.write_str("reading the replay fixture failed"),
+            ReplayError::Gpu(_) => f.write_str("the replay's GPU operation failed"),
+            ReplayError::Validation { count } => {
+                write!(f, "the replay recorded {count} validation errors")
+            }
         }
     }
 }
@@ -60,12 +85,14 @@ impl Error for ReplayError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             ReplayError::Io(error) => Some(error),
+            ReplayError::Gpu(error) => Some(error),
             ReplayError::Length
             | ReplayError::Magic
             | ReplayError::Version(_)
             | ReplayError::Dimensions { .. }
             | ReplayError::Format(_)
-            | ReplayError::Opcode(_) => None,
+            | ReplayError::Opcode(_)
+            | ReplayError::Validation { .. } => None,
         }
     }
 }
@@ -119,6 +146,81 @@ fn read_frame(mut reader: impl Read) -> Result<ReplayFrame, ReplayError> {
 fn load_frame(path: &Path) -> Result<ReplayFrame, ReplayError> {
     let file = std::fs::File::open(path).map_err(ReplayError::Io)?;
     read_frame(file)
+}
+
+/// Loads and validates the fixture, and only then hands it to `replay`.
+fn load_and_replay<T>(
+    path: &Path,
+    replay: impl FnOnce(ReplayFrame) -> Result<T, ReplayError>,
+) -> Result<T, ReplayError> {
+    let frame = load_frame(path)?;
+    replay(frame)
+}
+
+/// Replays one on-disk fixture through the G1 clear path and returns its exact pixels.
+pub fn run_synthetic_replay(
+    path: &Path,
+    adapter: TestAdapter,
+) -> Result<ReplayOutput, ReplayError> {
+    load_and_replay(path, |frame| replay_frame(frame, adapter))
+}
+
+fn replay_frame(frame: ReplayFrame, adapter: TestAdapter) -> Result<ReplayOutput, ReplayError> {
+    let device = create_device(adapter).map_err(ReplayError::Gpu)?;
+    device
+        .clear_validation_messages()
+        .map_err(ReplayError::Gpu)?;
+    let spine = Spine::new(&device, SpineConfig::default()).map_err(ReplayError::Gpu)?;
+    let target =
+        ClearTarget::offscreen_rgba8(&device, u32::from(frame.width), u32::from(frame.height))
+            .map_err(ReplayError::Gpu)?;
+    let readback = Readback::new(&device, &target.desc()).map_err(ReplayError::Gpu)?;
+    let color = [
+        f32::from(frame.rgba[0]) / 255.0,
+        f32::from(frame.rgba[1]) / 255.0,
+        f32::from(frame.rgba[2]) / 255.0,
+        f32::from(frame.rgba[3]) / 255.0,
+    ];
+    let ticket = submit_clear(
+        &spine,
+        &target,
+        color,
+        D3D12_RESOURCE_STATE_COMMON,
+        Some(&readback),
+    )
+    .map_err(ReplayError::Gpu)?;
+    ticket
+        .wait(Duration::from_secs(30))
+        .map_err(ReplayError::Gpu)?;
+    let pixels = readback.pixels().map_err(ReplayError::Gpu)?;
+    let expected = usize::from(frame.width) * usize::from(frame.height);
+    if pixels.len() != expected {
+        return Err(ReplayError::Gpu(GpuError::Unsupported(
+            "a readback that covers every replay pixel",
+        )));
+    }
+
+    let _ = spine.end_frame();
+    drop(spine);
+    let reason = device.removed_reason();
+    if reason != S_OK {
+        return Err(ReplayError::Gpu(GpuError::DeviceRemoved(reason.0)));
+    }
+    let errors = device.validation_errors().map_err(ReplayError::Gpu)?;
+    if !errors.is_empty() {
+        for message in &errors {
+            tracing::error!(message = %message, "synthetic replay validation error");
+        }
+        return Err(ReplayError::Validation {
+            count: errors.len(),
+        });
+    }
+
+    Ok(ReplayOutput {
+        width: frame.width,
+        height: frame.height,
+        pixels,
+    })
 }
 
 #[cfg(test)]
@@ -468,5 +570,69 @@ mod tests {
                 .to_string(),
             "fixture read failed"
         );
+    }
+
+    fn assert_replayed(output: &ReplayOutput, expected: [u8; 4]) {
+        assert_eq!(output.width, 3, "the replayed width must be the fixture's");
+        assert_eq!(
+            output.height, 2,
+            "the replayed height must be the fixture's"
+        );
+        assert_eq!(
+            output.pixels.len(),
+            6,
+            "the replay must return every one of the six pixels"
+        );
+        for (index, pixel) in output.pixels.iter().enumerate() {
+            assert_eq!(pixel, &expected, "pixel {index} must be {expected:?}");
+        }
+    }
+
+    #[test]
+    fn replay_gpu_reads_two_disk_fixtures() {
+        let adapter = TestAdapter::from_env().expect("EMAX_TEST_ADAPTER must be valid");
+        let scratch = ScratchDir::new();
+        let red = scratch.write(
+            "red.emxr",
+            &[
+                b'E', b'M', b'X', b'R', // magic
+                1, 0, // version 1
+                3, 0, // width 3
+                2, 0, // height 2
+                1, // R8G8B8A8_UNORM
+                1, // full-target clear
+                255, 0, 0, 255, // opaque red
+            ],
+        );
+        let mixed = scratch.write(
+            "mixed.emxr",
+            &[
+                b'E', b'M', b'X', b'R', // magic
+                1, 0, // version 1
+                3, 0, // width 3
+                2, 0, // height 2
+                1, // R8G8B8A8_UNORM
+                1, // full-target clear
+                17, 81, 193, 128, // translucent mixed color
+            ],
+        );
+
+        let red_output = run_synthetic_replay(&red, adapter).expect("the red replay must succeed");
+        assert_replayed(&red_output, [255, 0, 0, 255]);
+        let mixed_output =
+            run_synthetic_replay(&mixed, adapter).expect("the mixed replay must succeed");
+        assert_replayed(&mixed_output, [17, 81, 193, 128]);
+    }
+
+    #[test]
+    fn replay_gpu_rejects_bad_file_before_gpu() {
+        let scratch = ScratchDir::new();
+        let mut bytes = VALID.to_vec();
+        bytes.push(0);
+        let path = scratch.write("invalid.emxr", &bytes);
+        let result: Result<(), ReplayError> = load_and_replay(&path, |_frame| {
+            panic!("a rejected fixture must never reach the GPU replay");
+        });
+        assert!(matches!(result, Err(ReplayError::Length)), "{result:?}");
     }
 }
