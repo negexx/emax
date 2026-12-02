@@ -1117,6 +1117,81 @@ mod tests {
     }
 
     #[test]
+    fn core_contract_startup_queries_bind_kernel32() {
+        use std::ffi::c_void;
+
+        use windows::Win32::Foundation::{GetLastError, SetLastError};
+        use windows::Win32::System::Memory::MEMORY_BASIC_INFORMATION;
+        use windows::Win32::System::Threading::STARTUPINFOW;
+
+        const PROCESSTHREADS: &str = "api-ms-win-core-processthreads-l1-1-0.dll";
+        const ERRORHANDLING: &str = "api-ms-win-core-errorhandling-l1-1-0.dll";
+        const MEMORY: &str = "api-ms-win-core-memory-l1-1-0.dll";
+
+        // SAFETY: GetLastError only reads the calling thread's last-error slot.
+        let original = unsafe { GetLastError() };
+
+        let get_startup_info = bind_api_set_export(PROCESSTHREADS, "GetStartupInfoW");
+        let get_last_error = bind_api_set_export(ERRORHANDLING, "GetLastError");
+        let set_last_error = bind_api_set_export(ERRORHANDLING, "SetLastError");
+        let virtual_query = bind_api_set_export(MEMORY, "VirtualQuery");
+
+        // SAFETY: the binder installed the verified, live Kernel32 exports, whose documented x64 ABIs are the
+        // signatures transmuted here. `startup` and `information` are typed, aligned locals that outlive every call;
+        // `GetStartupInfoW` only fills the structure it is handed, `VirtualQuery` only reads address-space metadata for
+        // the queried address and writes the out structure, and the last-error pair only touches this thread's slot.
+        let (startup, information, written, last_error) = unsafe {
+            let get_startup_info: unsafe extern "system" fn(*mut STARTUPINFOW) =
+                std::mem::transmute(get_startup_info);
+            let get_last_error: unsafe extern "system" fn() -> u32 =
+                std::mem::transmute(get_last_error);
+            let set_last_error: unsafe extern "system" fn(u32) =
+                std::mem::transmute(set_last_error);
+            let virtual_query: unsafe extern "system" fn(
+                *const c_void,
+                *mut MEMORY_BASIC_INFORMATION,
+                usize,
+            ) -> usize = std::mem::transmute(virtual_query);
+
+            let mut startup = STARTUPINFOW {
+                cb: size_of::<STARTUPINFOW>() as u32,
+                ..Default::default()
+            };
+            get_startup_info(&mut startup);
+
+            let mut information = MEMORY_BASIC_INFORMATION::default();
+            let queried = (&raw const startup).cast::<c_void>();
+            let written = virtual_query(
+                queried,
+                &mut information,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            );
+
+            set_last_error(0x1234);
+            let last_error = get_last_error();
+            (startup, information, written, last_error)
+        };
+        // SAFETY: SetLastError only writes the calling thread's last-error slot, and `original` came from that slot.
+        unsafe { SetLastError(original) };
+
+        assert_eq!(
+            startup.cb,
+            size_of::<STARTUPINFOW>() as u32,
+            "GetStartupInfoW reports the STARTUPINFOW size it filled"
+        );
+        assert_eq!(
+            written,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+            "VirtualQuery reports the information size it wrote"
+        );
+        assert_ne!(information.RegionSize, 0, "the queried region has a size");
+        assert_eq!(
+            last_error, 0x1234,
+            "the bound last-error pair round-trips through the calling thread's slot"
+        );
+    }
+
+    #[test]
     fn sysinfo_api_set_delay_import_resolves_through_the_production_binder() {
         const API_SET: &str = "api-ms-win-core-sysinfo-l1-1-0.dll";
         const SYMBOL: &str = "GetTickCount64";

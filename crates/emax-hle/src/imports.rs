@@ -464,6 +464,42 @@ static TABLE: RuleTable = RuleTable(&[
             symbol: "_configthreadlocale",
         },
     },
+    // Core startup queries (`2026-12-02-phase1-boot-startup-imports-design.md`): the process startup record, the calling
+    // thread's error slot (which the file hooks set through the same pair), and the memory query an allocator uses to
+    // describe a block. Each is required because the caller reads the structure or value it produces, so an absent
+    // export traps instead of installing the `E_FAIL` stub, and each target is the same-named Kernel32.dll export.
+    ImportRule {
+        dll: "api-ms-win-core-processthreads-l1-1-0",
+        key: Key::Name("GetStartupInfoW"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "GetStartupInfoW",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-errorhandling-l1-1-0",
+        key: Key::Name("GetLastError"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "GetLastError",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-errorhandling-l1-1-0",
+        key: Key::Name("SetLastError"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "SetLastError",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-memory-l1-1-0",
+        key: Key::Name("VirtualQuery"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "VirtualQuery",
+        },
+    },
 ]);
 
 /// Resolves an import: DLL names are compared case-insensitively and with or without the `.dll` suffix; names are
@@ -663,12 +699,58 @@ mod tests {
         }
     }
 
+    /// The reviewed core startup query roster (`2026-12-02-phase1-boot-startup-imports-design.md`): API-set contract,
+    /// exact symbol, and the same-named `kernel32.dll` export the caller requires.
+    const CORE_STARTUP_QUERIES: [(&str, &str); 4] = [
+        ("api-ms-win-core-processthreads-l1-1-0", "GetStartupInfoW"),
+        ("api-ms-win-core-errorhandling-l1-1-0", "GetLastError"),
+        ("api-ms-win-core-errorhandling-l1-1-0", "SetLastError"),
+        ("api-ms-win-core-memory-l1-1-0", "VirtualQuery"),
+    ];
+
+    #[test]
+    fn core_contract_startup_queries_are_exact_required_kernel32_rows() {
+        for (contract, symbol) in CORE_STARTUP_QUERIES {
+            // The row must spell the contract exactly, without the `.dll` suffix, so the table reads as the API-set
+            // contract the title imports rather than a wildcard or alias.
+            let row = TABLE
+                .0
+                .iter()
+                .find(|row| row.dll == contract && key_matches(&row.key, ImportKey::Name(symbol)))
+                .unwrap_or_else(|| {
+                    panic!("{contract}!{symbol} has a row with the exact contract spelling")
+                });
+            let expected = Rule::RequiredSystemDll {
+                dll: "kernel32.dll",
+                symbol,
+            };
+            assert_eq!(row.rule, expected, "{contract}!{symbol}");
+
+            for variant in [
+                contract.to_owned(),
+                format!("{contract}.dll"),
+                contract.to_ascii_uppercase(),
+                format!("{}.DLL", contract.to_ascii_uppercase()),
+            ] {
+                let source = lookup(&variant, ImportKey::Name(symbol))
+                    .unwrap_or_else(|| panic!("{variant}!{symbol} resolves"));
+                assert_eq!(source.kind, RuleKind::SystemDll, "{variant}!{symbol}");
+                assert_eq!(source.rule, expected, "{variant}!{symbol}");
+            }
+        }
+    }
+
     #[test]
     fn unlisted_startup_names_and_memory_mutations_have_no_rule() {
         for (dll, symbol) in [
-            // Unlisted names under a contract that is otherwise in the table.
+            // Unlisted names under a contract that is otherwise in the table. The last-error pair is the only
+            // errorhandling row the startup block binds; the exception, error-mode and thread-ending entry points keep
+            // the trap.
             ("api-ms-win-core-processthreads-l1-1-0", "OpenThread"),
+            ("api-ms-win-core-processthreads-l1-1-0", "ExitProcess"),
             ("api-ms-win-core-processthreads-l1-1-0", "TerminateProcess"),
+            ("api-ms-win-core-errorhandling-l1-1-0", "RaiseException"),
+            ("api-ms-win-core-errorhandling-l1-1-0", "SetErrorMode"),
             // The l1-1-1 contract exports this thread mutation, but no startup row binds it, so the new boundary
             // keeps its unknown-import trap.
             ("api-ms-win-core-processthreads-l1-1-1", "SetThreadContext"),
