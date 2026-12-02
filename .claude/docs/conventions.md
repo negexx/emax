@@ -15,6 +15,7 @@
 - Types and traits: `PascalCase`; functions, variables, fields: `snake_case`
 - Constants and statics: `SCREAMING_SNAKE_CASE`
 - Env switches: `EMAX_<AREA>_<NAME>`, registered in `emax-core`'s switch registry
+- Launch-protocol variables are the exception (ADR 0006): launcher↔host plumbing, listed in `PROTOCOL_VARIABLES`, scrubbed before title code, no expiry
 - Console API names keep their original spelling where they mirror an ABI (`PresentX`, `XMemAlloc`) inside `#[allow(non_snake_case)]` modules only
 
 ## Rust
