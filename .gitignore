@@ -12,6 +12,7 @@ census-detail*
 census*.json
 a5-summary*
 emax-boot*
+.emax-summary-*.tmp
 
 # Python research scripts
 __pycache__/

@@ -34,6 +34,7 @@ const PRIVATE_ARTIFACT_PATTERNS: &[(&str, &str)] = &[
     ("census", ".json"),
     ("a5-summary", ""),
     ("emax-boot", ""),
+    (".emax-summary-", ".tmp"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1708,6 +1709,7 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         fs::copy(root.join(".gitignore"), dir.join(".gitignore")).expect("copy .gitignore");
         let forced = [
+            "evidence/.emax-summary-2026-11-28.tmp",
             "evidence/2026-11-28/report.json",
             "evidence/report-2026-11-28.json",
             "evidence/run-report.json",
@@ -1729,6 +1731,7 @@ mod tests {
             "report-2026-11-28.json",
             "census-detail-2026-11-28.jsonl",
             "emax-boot-2026.log",
+            ".emax-summary-9999.tmp",
         ] {
             fs::write(dir.join("evidence").join("ignored").join(name), b"{}")
                 .expect("write ignored artifact");
@@ -1747,6 +1750,7 @@ mod tests {
             "report-2026-11-28.json",
             "census-detail-2026-11-28.jsonl",
             "emax-boot-2026.log",
+            ".emax-summary-9999.tmp",
         ] {
             assert!(
                 !listed.contains(&PathBuf::from("evidence").join("ignored").join(name)),
@@ -1766,6 +1770,10 @@ mod tests {
         assert_eq!(
             flagged,
             vec![
+                (
+                    PathBuf::from("evidence/.emax-summary-2026-11-28.tmp"),
+                    FindingKind::LocalA5Artifact(".emax-summary-2026-11-28.tmp".to_owned()),
+                ),
                 (
                     PathBuf::from("evidence/2026-11-28/report.json"),
                     FindingKind::LocalA5Artifact("report.json".to_owned()),
@@ -1796,6 +1804,32 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn flags_interrupted_summary_temp_files() {
+        for name in [
+            ".emax-summary-1234.tmp",
+            "evidence/.emax-summary-run.tmp",
+            ".EMAX-SUMMARY-X.TMP",
+        ] {
+            let expected = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
+            assert_eq!(
+                kinds(name, b"{}"),
+                vec![FindingKind::LocalA5Artifact(expected)],
+                "{name} is an interrupted local summary write"
+            );
+        }
+        for benign in [
+            ".emax-summary.tmp",
+            ".emax-summary-1234.txt",
+            "emax-summary.tmp",
+        ] {
+            assert!(
+                kinds(benign, b"{}").is_empty(),
+                "{benign} is not an interrupted summary write"
+            );
+        }
     }
 
     #[test]
