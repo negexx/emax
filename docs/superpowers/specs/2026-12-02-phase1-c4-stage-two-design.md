@@ -134,8 +134,10 @@ Task order measures the hand path's optimized instruction count for the existing
 
 | Fixture | Hand path | Generic |
 |---|---|---|
-| EXEC `if/else`, wave32 | 22 | *(pinned in task 9)* |
-| EXEC `if/else`, wave64 | 22 | *(pinned in task 9)* |
+| EXEC `if/else`, wave32 | 22 | 25 |
+| EXEC `if/else`, wave64 | 22 | 25 |
+
+The generic path is three instructions larger at both widths: it emits the negated execz condition and the two transition-mask instructions the hand path drops, and none of the pre-approved passes removes them. `recognize_exec`/`build_exec` therefore stay, routed only for this shape; closing the gap is a follow-up.
 
 ## Tests
 

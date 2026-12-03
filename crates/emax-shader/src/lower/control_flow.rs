@@ -91,10 +91,12 @@ pub(super) fn try_build(
         }
     }
     if stage_two {
-        // The canonical EXEC region keeps its own proof until task 9 retires it, so its
-        // instruction counts stay comparable. Any other first-block `s_cbranch_execz` is not
-        // the hand shape: recognition falls through to the general proof instead of returning
-        // the recognizer's error.
+        // The canonical EXEC region keeps its own proof: stage two's per-invocation lowering
+        // needs three more instructions for this shape (a negated execz condition and the
+        // transition's two mask instructions), and none of the pre-approved clean-up passes
+        // removes them. `stage_two_instruction_counts_are_pinned` records the gap. Any other
+        // first-block `s_cbranch_execz` is not the hand shape: recognition falls through to the
+        // general proof instead of returning the recognizer's error.
         let exec = function.blocks[0]
             .insts
             .last()
@@ -182,9 +184,11 @@ pub(super) fn live_phis(function: &ir::Function) -> HashSet<ir::Value> {
 
 /// Materializes every entry SGPR the function reads in the entry block, so the root CBV handle
 /// and its dwords dominate both arms and the join. On the EXEC path the group-local invocation
-/// X (`v0`) becomes `dx.op.threadIdInGroup`, also in the entry block. With `live`, the arguments
-/// of a phi outside the set are skipped: the uniform path never emits those phis, so their
-/// arguments are not live-ins. Without it every phi's arguments count, as the EXEC path needs.
+/// X (`v0`) becomes `dx.op.threadIdInGroup`, also in the entry block, and any other VGPR live-in
+/// becomes `undef`: it has no value at shader start and DXIL has no VGPR input. With `live`, the
+/// arguments of a phi outside the set are skipped: the uniform path never emits those phis, so
+/// their arguments are not live-ins. Without it every phi's arguments count, as the EXEC path
+/// needs.
 fn dominate_inputs(
     lowerer: &mut Lowerer,
     function: &ir::Function,
@@ -192,6 +196,7 @@ fn dominate_inputs(
     live: Option<&HashSet<ir::Value>>,
 ) -> Result<(), ShaderError> {
     let mut used: HashSet<ir::Value> = HashSet::new();
+    let mut operands: HashSet<ir::Value> = HashSet::new();
     for block in &function.blocks {
         for phi in &block.phis {
             if live.is_some_and(|live| !live.contains(&phi.value)) {
@@ -203,6 +208,8 @@ fn dominate_inputs(
             used.extend(inst.reads.iter().map(|&(_, value)| value));
             used.extend(inst.exec_mask.iter().map(|&(_, value)| value));
             used.extend(inst.preserved.iter().map(|&(_, value)| value));
+            operands.extend(inst.reads.iter().map(|&(_, value)| value));
+            operands.extend(inst.exec_mask.iter().map(|&(_, value)| value));
         }
     }
     for &(reg, value) in &function.inputs {
@@ -226,6 +233,15 @@ fn dominate_inputs(
                     95,
                     &[zero],
                 )?;
+                lowerer.values.insert(value, Typed { v, kind: Kind::I32 });
+            }
+            // A per-lane form reads only `v0`; any other VGPR has no value at shader start, and
+            // DXIL has no VGPR input. A `preserved` read can still make its masked-lane
+            // background live at a join, where the register's undefined value is `undef`. An
+            // operand read stays unmaterialized and fails in `Lowerer::value`.
+            Reg::V(code) if local && code != 0 && !operands.contains(&value) => {
+                let ty = lowerer.types.i32;
+                let v = lowerer.m.undef(ty);
                 lowerer.values.insert(value, Typed { v, kind: Kind::I32 });
             }
             _ => {}
@@ -2861,32 +2877,47 @@ mod tests {
     }
 
     /// The shader-compiler rule tracks one count per program so a lowering or optimiser
-    /// regression shows up in review. These are the hand EXEC path's optimized counts, measured
-    /// before stage two's routing replaces it; `stage_two_instruction_counts_are_pinned` pins
-    /// the generic path against them.
+    /// regression shows up in review. The canonical EXEC `if/else` keeps the hand path: stage
+    /// two's per-invocation lowering needs three more instructions for this shape (the negated
+    /// execz condition and the transition's two mask instructions), and none of the four
+    /// pre-approved clean-up passes removes them. The generic column may only shrink; the
+    /// spec's "Instruction counts" section records the gap as a follow-up.
     #[test]
-    fn exec_hand_instruction_counts_are_pinned() {
+    fn stage_two_instruction_counts_are_pinned() {
         let iface = exec_iface();
         let wave32_function = function(&assemble(&exec_items(false, false)), &iface);
-        let wave32 = super::recognize_exec(&wave32_function, &iface)
+        let hand_wave32 = super::recognize_exec(&wave32_function, &iface)
             .and_then(|diamond| super::build_exec(&wave32_function, &iface, &diamond))
             .and_then(Lowerer::finish)
-            .expect("the wave32 EXEC diamond lowers")
+            .expect("the wave32 EXEC diamond lowers on the hand path")
+            .instruction_count;
+        let generic_wave32 = super::lanes::lower(&wave32_function, &iface)
+            .and_then(Lowerer::finish)
+            .expect("the wave32 EXEC diamond lowers on stage two")
             .instruction_count;
 
         let mut iface = exec_iface();
         iface.wave64 = true;
         let wave64_function = function(&assemble(&exec_items(true, false)), &iface);
-        let wave64 = super::recognize_exec(&wave64_function, &iface)
+        let hand_wave64 = super::recognize_exec(&wave64_function, &iface)
             .and_then(|diamond| super::build_exec(&wave64_function, &iface, &diamond))
             .and_then(Lowerer::finish)
-            .expect("the wave64 EXEC diamond lowers")
+            .expect("the wave64 EXEC diamond lowers on the hand path")
+            .instruction_count;
+        let generic_wave64 = super::lanes::lower(&wave64_function, &iface)
+            .and_then(Lowerer::finish)
+            .expect("the wave64 EXEC diamond lowers on stage two")
             .instruction_count;
 
         assert_eq!(
-            [wave32, wave64],
+            [hand_wave32, hand_wave64],
             [22, 22],
             "the hand EXEC path's emitted instruction counts (wave32, wave64)"
+        );
+        assert_eq!(
+            [generic_wave32, generic_wave64],
+            [25, 25],
+            "stage two's emitted instruction counts (wave32, wave64)"
         );
     }
 
