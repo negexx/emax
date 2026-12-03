@@ -400,6 +400,16 @@ impl PeImage<'_> {
         &self,
         work: &mut WorkBudget,
     ) -> Result<Option<RuntimeFunctionTable>, PeError> {
+        self.exception_table_bounded(work, MAX_RUNTIME_FUNCTIONS)
+    }
+
+    /// [`Self::exception_table_within`] with an explicit row cap, so a test can exercise the row-cap boundary
+    /// without building a 24 MiB table.
+    fn exception_table_bounded(
+        &self,
+        work: &mut WorkBudget,
+        max_rows: usize,
+    ) -> Result<Option<RuntimeFunctionTable>, PeError> {
         let Some(directory) = self.data_directory(DirectoryIndex::Exception) else {
             return Ok(None);
         };
@@ -418,10 +428,10 @@ impl PeImage<'_> {
         let (offset, bytes) =
             self.range_at_rva(directory.rva, directory.size, "exception directory")?;
         let count = (directory.size / RUNTIME_FUNCTION_LEN) as usize;
-        if count > MAX_RUNTIME_FUNCTIONS {
+        if count > max_rows {
             return Err(PeError::TooManyEntries {
                 what: "runtime functions",
-                limit: MAX_RUNTIME_FUNCTIONS,
+                limit: max_rows,
             });
         }
         work.spend(count * RUNTIME_FUNCTION_LEN as usize)?;
@@ -786,8 +796,9 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        ExceptionSummary, MAX_CHAIN_LINKS, MAX_RUNTIME_FUNCTIONS, MAX_UNWIND_WORK,
-        RECORD_SHARE_WORK, RUNTIME_FUNCTION_LEN, RuntimeFunction, SpanSet, WorkBudget, parse_work,
+        ExceptionSummary, MAX_CHAIN_LINKS, MAX_RUNTIME_FUNCTIONS, MAX_UNWIND_WORK, RECORD_NODE_WORK,
+        RECORD_PARSE_WORK, RECORD_SHARE_WORK, RUNTIME_FUNCTION_LEN, RuntimeFunction, SpanSet, WorkBudget,
+        parse_work,
     };
     use crate::test_builder::{PeBuilder, full_directory_fixture, image_with_data, put_u32};
     use crate::{DirectoryIndex, PeError, PeImage, Rva};
@@ -1454,6 +1465,35 @@ mod tests {
     }
 
     #[test]
+    fn a_cached_record_exactly_at_the_link_bound_is_accepted() {
+        // Both rows name C0, whose chain alone is 32 links. The second row's cache hit is links 0 + depth 32, which
+        // is the last accepted value; only a 33rd link is refused.
+        let mut data = long_chain_data();
+        put_u32(&mut data, 0x22C + 8, 0x2000);
+        let bytes = unwind_image(&data, 0x220, 24);
+        let image = PeImage::parse(&bytes).expect("the fixture parses");
+
+        let table = image
+            .exception_table()
+            .expect("a hit exactly at the link bound is accepted")
+            .expect("the fixture has a table");
+        assert_eq!(table.entries.len(), 2);
+        assert!(
+            Arc::ptr_eq(
+                table.entries[0]
+                    .unwind
+                    .as_ref()
+                    .expect("the first row has its record"),
+                table.entries[1]
+                    .unwind
+                    .as_ref()
+                    .expect("the second row has its record"),
+            ),
+            "the second row reuses the already-validated chain"
+        );
+    }
+
+    #[test]
     fn unwind_work_over_the_budget_is_a_typed_error() {
         let bytes = shared_record_image();
         let image = PeImage::parse(&bytes).expect("the fixture parses");
@@ -1501,6 +1541,58 @@ mod tests {
                 limit,
             })
         );
+    }
+
+    #[test]
+    fn the_work_budget_is_inclusive_at_its_exact_limit() {
+        let bytes = shared_record_image();
+        let image = PeImage::parse(&bytes).expect("the fixture parses");
+        // Four rows, one record parse and three cache hits. The rows are charged before the first record is read;
+        // every later charge is a reference bump for the shared record. The record charge is spelled out from its
+        // three documented terms so this test pins the arithmetic rather than restating `parse_work`.
+        let record_work = RECORD_PARSE_WORK + RECORD_NODE_WORK + SHARED_RECORD.len();
+        let exact = SHARED_ROWS * row_work() + record_work + (SHARED_ROWS - 1) * RECORD_SHARE_WORK;
+
+        let mut below = WorkBudget::new(exact - 1);
+        assert_eq!(
+            image.exception_table_within(&mut below).err(),
+            Some(PeError::WorkBudgetExceeded {
+                what: "unwind metadata",
+                limit: exact - 1,
+            })
+        );
+
+        for limit in [exact, exact + 1] {
+            let mut work = WorkBudget::new(limit);
+            image
+                .exception_table_within(&mut work)
+                .expect("a budget at or above the exact cost is accepted")
+                .expect("the fixture has a table");
+            assert_eq!(work.spent, exact, "no work is charged twice");
+        }
+    }
+
+    #[test]
+    fn the_row_cap_is_inclusive_and_checked_before_any_allocation() {
+        let bytes = valid_unwind_image();
+        let image = PeImage::parse(&bytes).expect("the fixture parses");
+
+        let mut at_cap = WorkBudget::new(MAX_UNWIND_WORK);
+        let table = image
+            .exception_table_bounded(&mut at_cap, 3)
+            .expect("exactly the cap is accepted")
+            .expect("the fixture has a table");
+        assert_eq!(table.entries.len(), 3);
+
+        let mut below = WorkBudget::new(MAX_UNWIND_WORK);
+        assert_eq!(
+            image.exception_table_bounded(&mut below, 2).err(),
+            Some(PeError::TooManyEntries {
+                what: "runtime functions",
+                limit: 2,
+            })
+        );
+        assert_eq!(below.spent, 0, "the row cap is checked before the rows are charged");
     }
 
     /// Work one row of a full table costs: its twelve table bytes and its entry.
