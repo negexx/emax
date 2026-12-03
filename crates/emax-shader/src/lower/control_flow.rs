@@ -1359,7 +1359,7 @@ fn unsupported_at(block: &ir::Block) -> ShaderError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dxil::bitcode::{Bin, Cast, Module, Op, TypeDef};
+    use crate::dxil::bitcode::{Bin, Cast, Const, Module, Op, TypeDef};
     use crate::generated::Opcode;
     use crate::isa::Instr;
     use crate::lower::test_support::*;
@@ -3063,6 +3063,30 @@ mod tests {
                 Ok(_) => panic!("the fallback swallowed the hand error {error:?}"),
             }
         }
+    }
+
+    /// A VGPR live-in that no operand reads is materialized as `undef` on the hand path too.
+    /// The hand path's 22-instruction count is unchanged.
+    #[test]
+    fn a_preserved_only_vgpr_live_in_is_undef_on_the_hand_path() {
+        let iface = exec_iface();
+        let function = function(&assemble(&exec_items(false, false)), &iface);
+        let diamond = super::recognize_exec(&function, &iface).expect("the EXEC diamond");
+        let lowerer =
+            super::build_exec(&function, &iface, &diamond).expect("the EXEC diamond lowers");
+        let (_, value) = function
+            .inputs
+            .iter()
+            .find(|(reg, _)| *reg == Reg::V(5))
+            .expect("v5 is a preserved-only live-in");
+        let typed = lowerer.values.get(value).expect("v5 is materialized");
+        let V::Const(index) = typed.v else {
+            panic!("v5 is an undefined constant");
+        };
+        assert!(
+            matches!(lowerer.m.consts[index as usize].1, Const::Undef),
+            "a preserved-only VGPR live-in is undef on the hand path"
+        );
     }
 
     #[test]

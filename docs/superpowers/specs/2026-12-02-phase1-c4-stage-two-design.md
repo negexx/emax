@@ -122,13 +122,15 @@ Stage two's proof runs these rules in this order before anything is emitted. Sta
 
 ### Emission
 
-- **Layout.** Stage one's back end does the layout: reverse postorder, phis, shared return. Root inputs and `v0` are materialized in the entry (`dominate_inputs` with `local = true` where `v0` is read). A VGPR live-in that only a masked-lane `preserved` read requests has no value at shader start; it is materialized as `undef` in the entry.
+- **Layout.** Stage one's back end does the layout: reverse postorder, phis, shared return. Root inputs and `v0` are materialized in the entry (`dominate_inputs` with `local = true` where `v0` is read). A VGPR live-in that only a masked-lane `preserved` read requests has no value at shader start; it is materialized as `undef` in the entry, on both per-lane paths (stage two and the hand EXEC diamond). The hand path's 22-instruction count is unchanged; `a_preserved_only_vgpr_live_in_is_undef_on_the_hand_path` pins it.
 - **Liveness (corrected after the builder check).** Stage two computes its own phi liveness, in which a phi is live when read through `reads`, `exec_mask` (as a mask) or `preserved` / the reaching definition (as a `select` else-value or a skip-edge phi). Mask phis become `i1` phis; data phis stay `i32`. Stage one's `live_phis`, and its pinned test `a_phi_read_only_as_a_preserved_value_is_not_materialized`, are untouched.
 - **Branches.** An execz exit becomes `CondBr(¬bit, taken, not_taken)`. (`s_cbranch_execnz` is refused by Q3, so it never reaches emission.) Taking the not-taken edge of an execz adds the bit to the target's path condition.
 - **Mask operations** lower to `i1` operations. Masks are never materialized as integers.
 - **Guarded VALU.** A VALU instruction whose guard is implied by the path condition lowers as stage one does. The implication runs per invocation: the entry EXEC leaf is cofactored to true, because the entry EXEC bit is always true for a live invocation, so an entry-EXEC guard on the entry path is implied; a narrowed guard is still checked. Otherwise the instruction is computed unconditionally, and each written dword becomes `select(guard, new, old)`, where `old` is the reaching definition defined under "The idea". It is never treated as undefined.
 - **Guarded memory.** A memory instruction whose guard is not implied (under the same entry-EXEC cofactor; a narrowed guard is still checked) splits the DXIL block into `if (guard) { op }` plus a join, with a phi for a load's result against its preserved value.
 - **Compares** lower to `icmp` with the matching signed or unsigned predicate, and are ANDed with the current guard.
+
+The proof and emitter are atomic: Q1–Q13 run before anything is emitted, but the emitter can still return a typed `ShaderError` before `finish` for a VALU modifier the unmodified lowering would drop, a guarded destination with no reaching definition (the `select`/join-phi site), and an opcode outside the C3 subset. "A destination with no reaching definition at all is refused" names the emitter, not a proof rule.
 
 ### Instruction counts
 
@@ -152,7 +154,8 @@ All inputs are synthetic programs built with the encoder in the test. The oracle
 - **Unit tests** in `control_flow` for:
   - the mask evaluator (each operation, the absorption case, the node cap, split pairs);
   - each rule's negative control;
-  - routing: uniform programs still take stage one's path.
+  - routing: uniform programs still take stage one's path;
+  - the hand path's preserved-only VGPR `undef`.
 - **`lower_validate`** against the pinned `dxil.dll`:
   - skipped `if/else`, skipless `if` and nested `if`s, in wave32 and wave64;
   - a VCC-sourced `s_and_saveexec`;
@@ -220,4 +223,5 @@ The reason: per invocation, a bitwise mask operation is width-independent, so wi
 
 - **The C5 memory-ordering hazard is unchanged.** Q10 adds no new shared-address cases.
 - **VOPC inactive-lane semantics.** The "inactive lanes write 0" reading of RDNA2 VOPC must be confirmed against AMD's ISA document. If it is wrong, the compare row of the mask table changes.
+- **All-ones EXEC and partial waves.** An all-ones EXEC is treated as true. In a partial wave (for example, a group of 8 in wave32), hardware also runs phantom lanes 8..31 under `s_mov exec, -1`; DXIL has no such invocations. Real titles should not depend on this.
 - **Runaway uniform loops** (from stage one) remain the owner's open decision.
