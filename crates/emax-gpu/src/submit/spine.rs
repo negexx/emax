@@ -14,17 +14,17 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use tracing::error;
+use tracing::{error, info};
 use windows::Win32::Foundation::{HANDLE, WAIT_FAILED, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandList, ID3D12Device};
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 use windows::Win32::System::Threading::{WaitForMultipleObjects, WaitForSingleObject};
 use windows::core::Interface;
 
-use emax_diag::frame_log::{CpuTotals, FrameLogSink};
+use emax_diag::frame_log::{CpuTotals, FrameError, FrameLogSink};
 
 use super::completion::{self, OutcomeSender, SubmissionTicket};
-use super::frame_log::{FrameAssembly, FrameLogHandle};
+use super::frame_log::{FrameAssembly, FrameLogHandle, Unread};
 use super::frames::Progress;
 use super::queues::{Queues, TitleFence};
 use super::record::{Allocator, Recorded, Recorder};
@@ -1249,29 +1249,57 @@ fn run_complete(
         }
     }
 
-    // A normal shutdown drains every queue before setting `stopping`, so finish every frame that
-    // is now complete before this thread exits: the tests read the file after the spine drops.
-    // A failed spine skips this; its one error record belongs to the failure handling.
-    if progress.error().is_none() && frame_log.is_some() {
-        take_messages(&messages, &mut issued, &mut pending, &mut frame_log);
-        let completed = queues.completed();
-        if !completed.contains(&u64::MAX) {
-            // The drain has passed every submission, so every notice it queued is now due. The
-            // shutdown pass finishes records only: it does not run callbacks or publish
-            // outcomes, as before.
-            for index in 0..QUEUES {
-                while pending[index]
-                    .front()
-                    .is_some_and(|notice| notice.value <= completed[index])
-                {
-                    let Some(notice) = pending[index].pop_front() else {
-                        break;
-                    };
-                    record_contribution(&notice, &timers, &mut frame_log);
-                }
-            }
+    // A failure's record and a normal shutdown's last records both need the messages sent just
+    // before the loop ended: drain them once, then take one of the two paths.
+    take_messages(&messages, &mut issued, &mut pending, &mut frame_log);
+    match progress.error() {
+        Some(cause) => {
+            // A failed spine writes exactly one record, then stops. A timer slot is no longer
+            // safe to read, so the batches whose notices were drained above count untimed.
             if let Some(frame_log) = &mut frame_log {
-                frame_log.finish_ready(&completed, &issued);
+                frame_log.fail(
+                    frame_error(&cause),
+                    &issued,
+                    pending.iter().flatten().map(|notice| Unread {
+                        queue: notice.queue,
+                        value: notice.value,
+                        batches: notice.batches,
+                        copy_bytes: notice.copy_bytes,
+                    }),
+                );
+            }
+        }
+        None => {
+            // A normal shutdown drains every queue before setting `stopping`, so finish every
+            // frame that is now complete before this thread exits: the tests read the file
+            // after the spine drops.
+            if frame_log.is_some() {
+                let completed = queues.completed();
+                if !completed.contains(&u64::MAX) {
+                    // The drain has passed every submission, so every notice it queued is now
+                    // due. The shutdown pass finishes records only: it does not run callbacks
+                    // or publish outcomes, as before.
+                    for index in 0..QUEUES {
+                        while pending[index]
+                            .front()
+                            .is_some_and(|notice| notice.value <= completed[index])
+                        {
+                            let Some(notice) = pending[index].pop_front() else {
+                                break;
+                            };
+                            record_contribution(&notice, &timers, &mut frame_log);
+                        }
+                    }
+                    if let Some(frame_log) = &mut frame_log {
+                        frame_log.finish_ready(&completed, &issued);
+                    }
+                }
+                if let Some(frame_log) = &frame_log {
+                    info!(
+                        frames = frame_log.unfinished(&issued),
+                        "frames unfinished at shutdown; their records are not written"
+                    );
+                }
             }
         }
     }
@@ -1445,6 +1473,15 @@ fn queue_error(cause: windows::core::Error, device: &ID3D12Device) -> GpuError {
         GpuError::DeviceRemoved(device_reason(device))
     } else {
         GpuError::Fence(cause)
+    }
+}
+
+/// The frame log's cause for a spine failure: only a removed device is named; every other
+/// failure ends the log with `SpineFailed`.
+fn frame_error(cause: &GpuError) -> FrameError {
+    match cause {
+        GpuError::DeviceRemoved(_) => FrameError::DeviceRemoved,
+        _ => FrameError::SpineFailed,
     }
 }
 

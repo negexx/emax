@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use emax_diag::frame_log::{
-    CpuTotals, FrameLogSink, FrameRecord, QueueSet, QueueTotals, SCHEMA_VERSION,
+    CpuTotals, FrameError, FrameLogSink, FrameRecord, QueueSet, QueueTotals, SCHEMA_VERSION,
 };
 
 use super::timers::Timing;
@@ -87,12 +87,27 @@ pub(super) struct FrameAssembly {
     /// Each queue's timestamp frequency, read once when its timers were created. `None` means
     /// the queue has no timers, so its batches can never be timed.
     frequencies: [Option<u64>; QUEUES],
+    /// The number and values of the last frame the title ended. A failure record that belongs to
+    /// the open frame is numbered from this one.
+    last_frame: u64,
+    last_values: Values,
+    /// Set once the failure record has been sent: nothing after it is written.
+    stopped: bool,
 }
 
 struct PendingFrame {
     frame: u64,
     values: Values,
     cpu: CpuTotals,
+}
+
+/// A dispatched submission whose timer slot a failure leaves unread. Its batches and declared
+/// bytes still count, but the batch counts untimed rather than report a guessed duration.
+pub(super) struct Unread {
+    pub(super) queue: QueueKind,
+    pub(super) value: u64,
+    pub(super) batches: u64,
+    pub(super) copy_bytes: u64,
 }
 
 /// What one completed submission adds to the frame that owns its fence value.
@@ -112,6 +127,9 @@ impl FrameAssembly {
             pending: VecDeque::new(),
             contributions: std::array::from_fn(|_| VecDeque::new()),
             frequencies,
+            last_frame: 0,
+            last_values: [0; QUEUES],
+            stopped: false,
         }
     }
 
@@ -134,14 +152,19 @@ impl FrameAssembly {
         });
     }
 
-    /// Queues a frame the title ended.
+    /// Queues a frame the title ended, remembering it as the last one for the failure record.
     pub(super) fn frame_ended(&mut self, frame: u64, values: Values, cpu: CpuTotals) {
+        self.last_frame = frame;
+        self.last_values = values;
         self.pending.push_back(PendingFrame { frame, values, cpu });
     }
 
     /// Sends every pending frame, in order, whose queues have completed and whose notices have
     /// all arrived.
     pub(super) fn finish_ready(&mut self, completed: &Values, issued: &Values) {
+        if self.stopped {
+            return;
+        }
         while self
             .pending
             .front()
@@ -153,6 +176,55 @@ impl FrameAssembly {
             let record = self.assemble(frame);
             self.sink.send(record);
         }
+    }
+
+    /// Writes the one record a failure leaves behind and stops: nothing after it is sent.
+    ///
+    /// The record belongs to the oldest ended-but-incomplete frame; when every ended frame has
+    /// finished, it belongs to the open frame, numbered as the next `end_frame` would be and
+    /// bounded by the highest issued notice. It carries the totals recorded up to the chosen
+    /// frame's values, plus the dispatched submissions in `unread`. No timer slot is read after
+    /// a failure, so an unread batch counts untimed instead of reporting a guessed duration.
+    pub(super) fn fail(
+        &mut self,
+        error: FrameError,
+        issued: &Values,
+        unread: impl IntoIterator<Item = Unread>,
+    ) {
+        let target = match self.pending.pop_front() {
+            Some(frame) => frame,
+            None => PendingFrame {
+                frame: self.last_frame.wrapping_add(1),
+                values: *issued,
+                cpu: CpuTotals {
+                    submit_ns: 0,
+                    submits: 0,
+                    wait_ahead_ns: 0,
+                },
+            },
+        };
+        for notice in unread {
+            let index = notice.queue as usize;
+            if notice.value <= target.values[index] {
+                self.contributions[index].push_back(Contribution {
+                    value: notice.value,
+                    batches: notice.batches,
+                    copy_bytes: notice.copy_bytes,
+                    timed: Vec::new(),
+                });
+            }
+        }
+        let mut record = self.assemble(target);
+        record.error = Some(error);
+        self.sink.send(record);
+        self.stopped = true;
+    }
+
+    /// The number of frames the log did not write: every ended-but-incomplete frame, plus the
+    /// open frame when work was submitted after the last `end_frame`.
+    pub(super) fn unfinished(&self, issued: &Values) -> usize {
+        let open = usize::from((0..QUEUES).any(|index| issued[index] > self.last_values[index]));
+        self.pending.len() + open
     }
 
     fn assemble(&mut self, frame: PendingFrame) -> FrameRecord {

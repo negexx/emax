@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use emax_core::switches::TestAdapter;
-use emax_diag::frame_log::{FrameLog, FrameRecord};
+use emax_diag::frame_log::{FrameError, FrameLog, FrameRecord};
 use emax_gpu::ownership::QueueKind;
 use emax_gpu::submit::{Item, Spine, SpineConfig, TitleFence, submit_latency_workload};
 use emax_gpu::{GpuDevice, GpuError, create_device};
@@ -160,6 +160,11 @@ fn cpu_submits_counts_submit_calls_and_queue_submissions_count_batches() {
     assert_eq!(records.len(), 1);
     let record = &records[0];
     assert_eq!(record.cpu.submits, 3, "every submit call is counted");
+    assert!(
+        record.cpu.submit_ns > 0,
+        "the three submit calls must take measurable time, got {} ns",
+        record.cpu.submit_ns
+    );
     assert_eq!(
         record.queues.direct.submissions, 2,
         "only the two Lists items that reached ExecuteCommandLists count"
@@ -225,11 +230,41 @@ fn wait_ahead_time_is_attributed_to_the_next_ended_frame() {
         records[0].cpu.wait_ahead_ns, 0,
         "no wait happened before the first frame ended"
     );
-    assert!(
-        records[1].cpu.wait_ahead_ns > 0,
-        "the wait must be attributed to the frame ended after it, got {}",
-        records[1].cpu.wait_ahead_ns
+    let second = &records[1];
+    assert_eq!(
+        second.cpu.submits, 0,
+        "the second frame took no submit calls of its own"
     );
+    assert_eq!(
+        second.cpu.submit_ns, 0,
+        "the second frame took no submit time of its own"
+    );
+    assert!(
+        second.cpu.wait_ahead_ns > 0,
+        "the wait must be attributed to the frame ended after it, got {}",
+        second.cpu.wait_ahead_ns
+    );
+    for (queue, totals) in [
+        ("direct", &second.queues.direct),
+        ("compute", &second.queues.compute),
+        ("copy", &second.queues.copy),
+    ] {
+        assert_eq!(totals.submissions, 0, "queue {queue} ran nothing");
+        assert_eq!(totals.timed, 0, "queue {queue} timed nothing");
+        assert_eq!(totals.untimed, 0, "queue {queue} has no untimed batch");
+        assert_eq!(
+            totals.busy_ns,
+            Some(0),
+            "queue {queue} that ran nothing reports Some(0)"
+        );
+        assert_eq!(
+            totals.span_ns,
+            Some(0),
+            "queue {queue} that ran nothing reports Some(0)"
+        );
+    }
+    assert_eq!(second.copy_bytes, 0, "the second frame declared no bytes");
+    assert_eq!(second.error, None, "the second frame logged no failure");
 }
 
 #[test]
@@ -523,4 +558,101 @@ fn no_frame_log_creates_no_query_heaps() {
     let spine = Spine::new(&dev, SpineConfig::default()).expect("the spine must start");
 
     assert_eq!(spine.timer_heaps(), 0);
+}
+
+#[test]
+fn device_removed_writes_one_final_error_record() {
+    let dev = device();
+    let (spine, path) = logged_spine(&dev, "device-removed");
+    let release = TitleFence::new(&dev).expect("the title fence must be created");
+
+    // The direct queue waits on a fence the test never signals, so frames 1 and 2 end but their
+    // work never completes.
+    spine
+        .submit(QueueKind::Direct, vec![Item::Wait(release, 1)])
+        .expect("the held submission must be accepted");
+    assert_eq!(spine.end_frame(), 1);
+    assert_eq!(spine.end_frame(), 2);
+    // Work submitted after the last end_frame belongs to the open frame, not to the record.
+    spine
+        .submit(QueueKind::Direct, vec![Item::CopyBytes(4_096)])
+        .expect("the open frame's work must be accepted");
+
+    spine.inject_device_removed();
+    let _ = spine.wait_frames_ahead(0);
+    drop(spine);
+
+    let records = read_records(&path);
+    let error_records = records
+        .iter()
+        .filter(|record| record.error.is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        error_records.len(),
+        1,
+        "a failure writes exactly one error record"
+    );
+    let last = records
+        .last()
+        .expect("the error record must be the last line");
+    assert_eq!(
+        last.error,
+        Some(FrameError::DeviceRemoved),
+        "the last record must name the removed device"
+    );
+    assert_eq!(
+        last.frame, 1,
+        "the error record belongs to the oldest ended-but-incomplete frame"
+    );
+}
+
+#[test]
+fn dropping_the_spine_with_frames_in_flight_flushes_a_complete_file() {
+    let dev = device();
+    let (spine, path) = logged_spine(&dev, "in-flight");
+
+    submit_latency_workload(&spine, 1).expect("the frame's copy must complete");
+    assert_eq!(spine.end_frame(), 1);
+    // Work submitted after the last end_frame is the open frame's: it is not written.
+    submit_latency_workload(&spine, 1).expect("the open frame's copy must complete");
+    drop(spine);
+
+    let records = read_records(&path);
+    assert_eq!(records.len(), 1, "only the ended frame is written");
+    assert_eq!(records[0].frame, 1);
+    assert_eq!(records[0].error, None);
+}
+
+#[test]
+fn no_record_after_the_error_record() {
+    let dev = device();
+    let (spine, path) = logged_spine(&dev, "after-error");
+    let release = TitleFence::new(&dev).expect("the title fence must be created");
+
+    spine
+        .submit(QueueKind::Direct, vec![Item::Wait(release, 1)])
+        .expect("the held submission must be accepted");
+    assert_eq!(spine.end_frame(), 1);
+
+    spine.inject_device_removed();
+    let _ = spine.wait_frames_ahead(0);
+    // The spine has already failed; extending the log must not add a record after the error.
+    let _ = spine.end_frame();
+    let _ = spine.submit(QueueKind::Direct, vec![Item::CopyBytes(1_024)]);
+    drop(spine);
+
+    let records = read_records(&path);
+    assert_eq!(
+        records
+            .iter()
+            .filter(|record| record.error.is_some())
+            .count(),
+        1,
+        "a failure writes exactly one error record"
+    );
+    assert_eq!(
+        records.last().and_then(|record| record.error.clone()),
+        Some(FrameError::DeviceRemoved),
+        "the error record must stay the last line"
+    );
 }
