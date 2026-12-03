@@ -88,7 +88,7 @@
 - Produces:
   - `pub struct FrameLog;` with `pub fn create(path: &Path, capacity: usize) -> Result<FrameLogSink, DiagError>`. It creates or truncates the file and spawns the writer thread `emax-frame-log`.
   - `pub struct FrameLogSink`, not `Clone`, `Send`, with:
-    - `pub fn send(&self, record: FrameRecord)`: it never blocks. When the channel is full it increments an internal dropped counter, and the next accepted record gets `dropped_records` set to the count, which is then reset to 0.
+    - `pub fn send(&self, record: FrameRecord)`: it never blocks. When the channel is full it increments an internal dropped counter. The **writer** sets `dropped_records` on the next record it writes to the number dropped since the last written record, then resets it (the design's semantics; amended 2026-12-03, as Task 2 implemented).
     - `Drop`: closes the channel, joins the writer thread and flushes the file.
   - `DiagError::FrameLogIo { reason: String }`, returned only from `create`. Write errors after creation are logged once through `tracing::warn!`, and the writer stops writing.
 
@@ -167,7 +167,7 @@
 - Modify: `crates/emax-gpu/src/submit/{timers.rs,queues.rs}`
 
 **Interfaces:**
-- Produces: copy-queue timers exist only when `D3D12_OPTIONS3.CopyQueueTimestampQueriesSupported` is set and ctx7 confirms that a copy list can resolve `COPY_QUEUE_TIMESTAMP` queries. If it can't, copy is treated as unsupported. Without support, every copy batch counts `untimed`, and `busy_ns`/`span_ns` are `None` when the copy queue ran work.
+- Produces: copy-queue timers exist only when `D3D12_FEATURE_DATA_D3D12_OPTIONS3.CopyQueueTimestampQueriesSupported` is set (check the exact field name in the `windows` crate) **and** `GetTimestampFrequency` on the copy queue succeeds; it returns `E_FAIL` on an unsupported copy queue, which means unsupported, not an error. ctx7 (2026-12-03) confirms a copy list may call `ResolveQueryData` on a `COPY_QUEUE_TIMESTAMP` heap, with the destination buffer in `COPY_DEST` (the readback heap's resting state). Without support, every copy batch counts `untimed`, and `busy_ns`/`span_ns` are `None` when the copy queue ran work.
 
   A `#[doc(hidden)] pub fn copy_timestamps_supported(&self) -> bool` on `Spine` lets the test check against the adapter.
 
@@ -197,6 +197,7 @@
 
   Unfinished frames and work submitted after the last `end_frame` are not written. Their count goes to `tracing::info!`.
 
+- [ ] **Step 0: Strengthen two Task 3 tests (reviewer follow-up, 2026-12-03).** In the CPU-counts test, assert `submit_ns > 0` for a frame with at least one submit. In the wait-ahead test, assert the second, post-work empty frame has zero counts on every queue and `cpu.submits == 0`. Run `cargo nextest run -p emax-gpu --test frame_log`; expected PASS.
 - [ ] **Step 1: Write failing tests:**
   - `device_removed_writes_one_final_error_record` (`inject_device_removed` after two ended frames and one open; the last line has `"error":"device_removed"`, and there is exactly one error line);
   - `dropping_the_spine_with_frames_in_flight_flushes_a_complete_file` (Review Focus 1; read the file only after the drop);
