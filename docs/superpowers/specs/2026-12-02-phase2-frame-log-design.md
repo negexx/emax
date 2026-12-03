@@ -109,7 +109,7 @@ One JSON object per line. Durations are `u64` nanoseconds. Queue keys are always
 
 **Consequences:**
 - `SpineConfig` loses its `Copy`, `PartialEq` and `Eq` derives.
-- Existing struct-literal uses get `..SpineConfig::default()`. That includes `g1_spine.rs` (about line 2336), which may be edited for exactly that.
+- Existing struct-literal uses get `..SpineConfig::default()`. There are exactly two on `origin/main`: `g1_spine.rs` (about line 2336) and `g1_windows.rs` (about line 1924). Each may be edited for exactly that. *(Amended 2026-12-03: `g1_windows.rs` was missing.)*
 
 **The synthetic replay:**
 - It produces N frames by clearing the same fixture N times on **one** device and spine, with a readback every frame. Today it builds one spine per fixture.
@@ -152,7 +152,7 @@ One JSON object per line. Durations are `u64` nanoseconds. Queue keys are always
   - `crates/emax-gpu/src/presentation.rs` (`submit_clear` only)
   - `crates/emax-gpu/src/{lib.rs,error.rs}`
   - new tests
-  - minimal edits to `g1_spine.rs` and `g1_gate.rs`, as stated above
+  - minimal edits to `g1_spine.rs`, `g1_windows.rs` and `g1_gate.rs`, as stated above
   - both crates' `Cargo.toml`, and `Cargo.lock` as a result
   - this spec and its plan
 - **Read but don't change:** `crates/emax-gpu/src/memory/**` and `ownership.rs`.

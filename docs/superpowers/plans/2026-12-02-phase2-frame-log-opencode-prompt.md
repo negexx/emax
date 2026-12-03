@@ -99,7 +99,7 @@ Implement the EMAX Phase 2 frame log and GPU timers slice. Design and planning a
   - `presentation.rs` (`submit_clear` only)
   - `emax-gpu`'s `lib.rs` and `error.rs`
   - the new `tests/frame_log.rs`
-  - `g1_spine.rs`, only for `..SpineConfig::default()`
+  - `g1_spine.rs` and `g1_windows.rs`, only for `..SpineConfig::default()`
   - `g1_gate.rs`, only to add the one test
   - both `Cargo.toml` files, and `Cargo.lock`
   - the spec, the plan

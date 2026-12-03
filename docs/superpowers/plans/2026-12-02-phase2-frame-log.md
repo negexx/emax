@@ -20,7 +20,7 @@
   - `crates/emax-gpu/src/presentation.rs` (`submit_clear` only)
   - `crates/emax-gpu/src/{lib.rs,error.rs}`
   - the new `crates/emax-gpu/tests/frame_log.rs`
-  - `g1_spine.rs`, only for `..SpineConfig::default()`
+  - `g1_spine.rs` and `g1_windows.rs`, only for `..SpineConfig::default()`
   - `g1_gate.rs`, only to add one test
   - both crates' `Cargo.toml` and `Cargo.lock`
   - the spec and this plan
@@ -108,7 +108,7 @@
 - Modify: `crates/emax-gpu/Cargo.toml` (add the `emax-diag` path dependency)
 - Modify: `crates/emax-gpu/src/submit/{mod.rs,spine.rs,completion.rs}`
 - Create: `crates/emax-gpu/src/submit/frame_log.rs` (the spine side: CPU counters, the pending-frame queue, record assembly)
-- Modify: `crates/emax-gpu/tests/g1_spine.rs` (`..SpineConfig::default()` only)
+- Modify: `crates/emax-gpu/tests/g1_spine.rs` (~line 2336) and `crates/emax-gpu/tests/g1_windows.rs` (~line 1924), each a one-line `..SpineConfig::default()` edit only (amended 2026-12-03)
 - Create: `crates/emax-gpu/tests/frame_log.rs`
 
 **Interfaces:**
