@@ -752,14 +752,15 @@ fn part_and_section_windows_round_trip_or_report_device13() {
     assert!(errors.is_empty(), "validation errors: {errors:#?}");
 }
 
-/// The guard for B-M2, stated as observed: a lease may outlive its window while the range stays
-/// pinned, and a copy recorded through the lease after the synchronous close must still round-trip
-/// to the title's view. B-M2 was not reproduced: the close unmaps G1's own section view before that
-/// copy is recorded, and the copy still lands in the title's view because it writes through the
-/// placed buffer's own GPU mapping, which the lease's COM reference keeps alive. If releasing the
-/// view ever invalidated the placed buffer, this test would fail.
+/// Observed-behaviour guard for B-M2: a lease may outlive its window while the range stays pinned,
+/// and a copy recorded through the lease after the synchronous close must still round-trip to the
+/// title's view. B-M2 was not reproduced: the close unmaps G1's own section view before that copy
+/// is recorded, and the copy still lands in the title's view because it writes through the placed
+/// buffer's own GPU mapping, which the lease's COM reference keeps alive. This pins what WARP and
+/// the hardware adapter do; it is not a guarantee that the unmap-before-lease-drop order is sound.
+/// If releasing the view ever invalidated the placed buffer, this test would fail.
 #[test]
-fn a_held_lease_keeps_the_section_view_mapped_past_close() {
+fn a_lease_copy_after_close_observes_the_title_view() {
     let dev = device();
     dev.clear_validation_messages()
         .expect("the info queue must be available");

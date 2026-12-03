@@ -62,6 +62,9 @@ impl WindowPolicy {
     /// What a shipping build opens: whole allocations only.
     pub const SHIPPING: WindowPolicy = WindowPolicy {
         parts: false,
+        // Section views stay off in shipping until the unmap moves to the last pin owner: a live
+        // `BufferLease` can keep the heap alive past `release_view`'s unmap, which is undefined
+        // behaviour under the `OpenExistingHeapFromAddress1` contract.
         section_views: false,
     };
 
@@ -196,17 +199,28 @@ impl InPlaceHeap {
         }
     }
 
-    /// Unmaps G1's own view, after the heap over it is released.
+    /// Unmaps G1's own view.
+    ///
+    /// G1 releases its own heap reference before this call, but a live [`BufferLease`] owns its
+    /// own clone of the placed buffer and can keep the heap alive past the unmap. That is only
+    /// reachable through [`WindowPolicy::measuring`] (the `test-memory` feature); shipping keeps
+    /// section views off. `a_lease_copy_after_close_observes_the_title_view` pins the observed
+    /// WARP/hardware behaviour, not a contract.
     fn release_view(&mut self) {
         let Some(view) = self.view.take() else {
             return;
         };
         // SAFETY: `view` is the address `MapViewOfFile3` returned in `Shared::open_window` for this
         // heap's section, and this `Option` took exclusive ownership of it only when the heap
-        // opened; `Window::drop` and `InPlaceHeap::drop` call this after releasing that heap. The
-        // `OpenExistingHeapFromAddress1` failure never stores its mapping here and unmaps its own
-        // address directly; a later failure (`CreatePlacedResource`) drops an `InPlaceHeap` that
-        // holds the stored view and unmaps it here. Each mapping still has exactly one unmap.
+        // opened; `Window::drop` and `InPlaceHeap::drop` call this after releasing G1's own heap
+        // reference. A live `BufferLease` can keep the heap alive past this unmap, which is
+        // undefined behaviour under the `OpenExistingHeapFromAddress1` contract; it is only
+        // reachable through `WindowPolicy::measuring()` because `SHIPPING` has
+        // `section_views: false`. `a_lease_copy_after_close_observes_the_title_view` pins the
+        // observed WARP/hardware behaviour, not the contract. The `OpenExistingHeapFromAddress1`
+        // failure never stores its mapping here and unmaps its own address directly; a later
+        // failure (`CreatePlacedResource`) drops an `InPlaceHeap` that holds the stored view and
+        // unmaps it here. Each mapping still has exactly one unmap.
         let _ = unsafe {
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
                 Value: view as *mut c_void,
