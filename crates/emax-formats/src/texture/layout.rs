@@ -714,6 +714,12 @@ mod tests {
         let two_byte = Layout::new(&desc(1024, 1024, 8, 2, Swizzle::SW_64KB_Z_X)).unwrap();
         assert_eq!((two_byte.first_tail_mip, two_byte.size), (4, 2_883_584));
         assert_eq!((two_byte.mips[4].pitch, two_byte.mips[4].rows), (128, 128));
+
+        // A mip between the fixed and unfixed tail heights: the fixed height
+        // is 128, so 32x256 (mip 1) stays outside and 16x128 (mip 2) enters.
+        // A multiplication instead of the division would accept 32x256.
+        let tall = Layout::new(&desc(64, 512, 5, 1, Swizzle::SW_64KB_Z_X)).unwrap();
+        assert_eq!((tall.first_tail_mip, tall.size), (2, 262_144));
     }
 
     /// `ComputeThinBlockDimension` in addrlib (MIT, `gfx10addrlib.cpp` as
