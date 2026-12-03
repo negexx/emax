@@ -683,3 +683,773 @@ fn c4_nested_uniform_loops_match_hlsl() {
         }
     }
 }
+
+// --- C4 stage two: per-lane control flow at 1, 8 and 64 invocations ---
+
+/// Every stage two fixture runs at a single invocation, a quarter of a wave32, and a full wave64
+/// group, so the mask bookkeeping and the per-lane values are exercised at both width extremes.
+const STAGE_TWO_GROUPS: [u32; 3] = [1, 8, 64];
+
+fn stage_two_iface(wave64: bool, threads: u32) -> ComputeInterface {
+    ComputeInterface {
+        wave64,
+        vgprs: VGPRS,
+        user_sgprs: 0,
+        threads: [threads, 1, 1],
+    }
+}
+
+/// A VOPC compare: the 9-bit source is the inline constant and the 8-bit field the VGPR.
+fn vopc(opcode: Opcode, src0: u32, src1: u8) -> Instr {
+    let mut instr = Instr::new(opcode, Encoding::Vopc);
+    assert!(instr.fields.set("SRC0", src0));
+    assert!(instr.fields.set("VSRC1", u32::from(src1)));
+    instr
+}
+
+/// `s_mov_b{32,64} dst, src`: a mask copy in the width the fixture declares.
+fn mask_mov(dst: u8, src: u32, wave64: bool) -> Instr {
+    instr(
+        if wave64 {
+            Opcode::SMovB64
+        } else {
+            Opcode::SMovB32
+        },
+        &[("SDST", u32::from(dst)), ("SSRC0", src)],
+    )
+}
+
+/// `s_and_saveexec_b{32,64} dst, vcc`: save EXEC and narrow it with the VCC predicate.
+fn saveexec_vcc(dst: u8, wave64: bool) -> Instr {
+    instr(
+        if wave64 {
+            Opcode::SAndSaveexecB64
+        } else {
+            Opcode::SAndSaveexecB32
+        },
+        &[("SDST", u32::from(dst)), ("SSRC0", 106)],
+    )
+}
+
+/// `s_andn2_b{32,64} exec, saved, exec`: the lanes the then arm did not take.
+fn andn2_saved(saved: u8, wave64: bool) -> Instr {
+    instr(
+        if wave64 {
+            Opcode::SAndn2B64
+        } else {
+            Opcode::SAndn2B32
+        },
+        &[("SDST", 126), ("SSRC0", u32::from(saved)), ("SSRC1", 126)],
+    )
+}
+
+/// The `4 * local X` address every per-lane fixture stores its own word at.
+fn lshl2_v0(dst: u8) -> Instr {
+    vop2(Opcode::VLshlrevB32, dst, 130, 0)
+}
+
+fn divergent_if_else_program(wave64: bool) -> Vec<u32> {
+    let mut asm = Asm::default();
+    let mut labels = HashMap::new();
+
+    asm.push(lshl2_v0(2)); // v2 = 4 * local X
+    asm.push(mov_v(3, 129)); // window 1
+    asm.push(lit_v(1, 300)); // the else arm's value
+    asm.push(vop2(Opcode::VAndB32, 4, 129, 0)); // v4 = local X & 1
+    asm.push(mask_mov(8, 126, wave64)); // s8 = exec
+    asm.push(vopc(Opcode::VCmpxNeU32, 128, 4)); // EXEC = odd lanes
+    asm.branch(Opcode::SCbranchExecz, "TRANSITION");
+
+    // Then: odd lanes.
+    asm.push(lit_v(1, 200));
+    asm.branch(Opcode::SBranch, "TRANSITION");
+
+    // The else lanes are the saved mask minus the then lanes.
+    labels.insert("TRANSITION", asm.instrs.len());
+    asm.push(andn2_saved(8, wave64));
+    asm.branch(Opcode::SCbranchExecz, "JOIN");
+
+    // Else: even lanes keep the entry's 300.
+    asm.push(lit_v(1, 300));
+    asm.branch(Opcode::SBranch, "JOIN");
+
+    labels.insert("JOIN", asm.instrs.len());
+    asm.push(mask_mov(126, 8, wave64)); // restore EXEC
+    asm.push(global_store(2, 1, 0));
+    asm.push(end());
+    asm.finish(&labels)
+}
+
+fn divergent_if_else_hlsl(threads: u32) -> String {
+    format!(
+        r#"
+[numthreads({threads}, 1, 1)]
+void main(uint3 tid : SV_GroupThreadID)
+{{
+    uint i = tid.x;
+    uint value = 300;
+    if ((i & 1) != 0) {{
+        value = 200;
+    }}
+    RWByteAddressBuffer output = ResourceDescriptorHeap[NonUniformResourceIndex(1)];
+    output.Store(4 * i, value);
+}}
+"#
+    )
+}
+
+#[test]
+fn c4_divergent_if_else_on_v0_matches_hlsl() {
+    let harness = Harness::new().expect("the WARP differential harness starts");
+
+    for wave64 in [false, true] {
+        let width = if wave64 { 64 } else { 32 };
+        for threads in STAGE_TWO_GROUPS {
+            let iface = stage_two_iface(wave64, threads);
+            let code = divergent_if_else_program(wave64);
+            let hlsl = divergent_if_else_hlsl(threads);
+            let mut expected = vec![0u32; WINDOW_WORDS];
+            for lane in 0..threads as usize {
+                expected[lane] = if lane & 1 != 0 { 200 } else { 300 };
+            }
+            let (lowered, oracle) = harness
+                .run_with_hlsl(&code, &iface, &[], &[], &hlsl)
+                .unwrap_or_else(|error| panic!("wave{width} threads {threads}: {error}"));
+            assert_eq!(
+                lowered, oracle,
+                "wave{width} threads {threads}: the lowering and the oracle disagree on the whole output window"
+            );
+            assert_eq!(
+                lowered, expected,
+                "wave{width} threads {threads}: each lane keeps the value of the arm it took"
+            );
+        }
+    }
+}
+
+fn nested_ifs_program(wave64: bool) -> Vec<u32> {
+    let mut asm = Asm::default();
+    let mut labels = HashMap::new();
+
+    asm.push(lshl2_v0(2)); // v2 = 4 * local X
+    asm.push(mov_v(3, 129)); // window 1
+    asm.push(lit_v(1, 10)); // the value no predicate changes
+    asm.push(vop2(Opcode::VAndB32, 5, 129, 0)); // v5 = local X & 1
+    asm.push(vopc(Opcode::VCmpNeU32, 128, 5)); // p1 = local X odd
+    asm.push(saveexec_vcc(4, wave64)); // s4 = exec, EXEC &= p1
+    asm.branch(Opcode::SCbranchExecz, "OUTER");
+
+    // Outer then: value 20 unless the inner predicate also holds.
+    asm.push(lit_v(1, 20));
+    asm.push(vop2(Opcode::VAndB32, 6, 130, 0)); // v6 = local X & 2
+    asm.push(vopc(Opcode::VCmpNeU32, 128, 6)); // p2 = local X bit 1
+    asm.push(saveexec_vcc(8, wave64)); // s8 = exec, EXEC &= p2
+    asm.branch(Opcode::SCbranchExecz, "INNER");
+
+    // Inner then: both predicates hold.
+    asm.push(lit_v(1, 30));
+
+    labels.insert("INNER", asm.instrs.len());
+    asm.push(mask_mov(126, 8, wave64)); // restore the outer predicate
+    asm.branch(Opcode::SBranch, "OUTER");
+
+    labels.insert("OUTER", asm.instrs.len());
+    asm.push(mask_mov(126, 4, wave64)); // restore the entry EXEC
+    asm.push(global_store(2, 1, 0));
+    asm.push(end());
+    asm.finish(&labels)
+}
+
+fn nested_ifs_hlsl(threads: u32) -> String {
+    format!(
+        r#"
+[numthreads({threads}, 1, 1)]
+void main(uint3 tid : SV_GroupThreadID)
+{{
+    uint i = tid.x;
+    uint value = 10;
+    if ((i & 1) != 0) {{
+        value = 20;
+        if ((i & 2) != 0) {{
+            value = 30;
+        }}
+    }}
+    RWByteAddressBuffer output = ResourceDescriptorHeap[NonUniformResourceIndex(1)];
+    output.Store(4 * i, value);
+}}
+"#
+    )
+}
+
+#[test]
+fn c4_nested_ifs_match_hlsl() {
+    let harness = Harness::new().expect("the WARP differential harness starts");
+
+    for wave64 in [false, true] {
+        let width = if wave64 { 64 } else { 32 };
+        for threads in STAGE_TWO_GROUPS {
+            let iface = stage_two_iface(wave64, threads);
+            let code = nested_ifs_program(wave64);
+            let hlsl = nested_ifs_hlsl(threads);
+            let mut expected = vec![0u32; WINDOW_WORDS];
+            for lane in 0..threads as usize {
+                expected[lane] = if lane & 1 == 0 {
+                    10
+                } else if lane & 2 == 0 {
+                    20
+                } else {
+                    30
+                };
+            }
+            let (lowered, oracle) = harness
+                .run_with_hlsl(&code, &iface, &[], &[], &hlsl)
+                .unwrap_or_else(|error| panic!("wave{width} threads {threads}: {error}"));
+            assert_eq!(
+                lowered, oracle,
+                "wave{width} threads {threads}: the lowering and the oracle disagree on the whole output window"
+            );
+            assert_eq!(
+                lowered, expected,
+                "wave{width} threads {threads}: the inner predicate only overwrites the outer arm"
+            );
+        }
+    }
+}
+
+fn skipless_if_program(wave64: bool) -> Vec<u32> {
+    let mut asm = Asm::default();
+
+    asm.push(lshl2_v0(2)); // v2 = 4 * local X
+    asm.push(mov_v(3, 129)); // window 1
+    asm.push(lit_v(1, 10)); // the preserved value
+    asm.push(vop2(Opcode::VAndB32, 4, 129, 0)); // v4 = local X & 1
+    asm.push(mask_mov(8, 126, wave64)); // s8 = exec
+    asm.push(vopc(Opcode::VCmpxNeU32, 128, 4)); // EXEC = odd lanes
+    asm.push(lit_v(1, 20)); // only the odd lanes write
+    asm.push(mask_mov(126, 8, wave64)); // restore EXEC
+    asm.push(global_store(2, 1, 0));
+    asm.push(end());
+    asm.finish(&HashMap::new())
+}
+
+fn skipless_if_hlsl(threads: u32) -> String {
+    format!(
+        r#"
+[numthreads({threads}, 1, 1)]
+void main(uint3 tid : SV_GroupThreadID)
+{{
+    uint i = tid.x;
+    uint value = 10;
+    if ((i & 1) != 0) {{
+        value = 20;
+    }}
+    RWByteAddressBuffer output = ResourceDescriptorHeap[NonUniformResourceIndex(1)];
+    output.Store(4 * i, value);
+}}
+"#
+    )
+}
+
+#[test]
+fn c4_skipless_if_matches_hlsl() {
+    let harness = Harness::new().expect("the WARP differential harness starts");
+
+    for wave64 in [false, true] {
+        let width = if wave64 { 64 } else { 32 };
+        for threads in STAGE_TWO_GROUPS {
+            let iface = stage_two_iface(wave64, threads);
+            let code = skipless_if_program(wave64);
+            let hlsl = skipless_if_hlsl(threads);
+            let mut expected = vec![0u32; WINDOW_WORDS];
+            for lane in 0..threads as usize {
+                expected[lane] = if lane & 1 != 0 { 20 } else { 10 };
+            }
+            let (lowered, oracle) = harness
+                .run_with_hlsl(&code, &iface, &[], &[], &hlsl)
+                .unwrap_or_else(|error| panic!("wave{width} threads {threads}: {error}"));
+            assert_eq!(
+                lowered, oracle,
+                "wave{width} threads {threads}: the lowering and the oracle disagree on the whole output window"
+            );
+            assert_eq!(
+                lowered, expected,
+                "wave{width} threads {threads}: the unguarded lanes keep the old value"
+            );
+        }
+    }
+}
+
+fn vcc_sourced_mask_program(wave64: bool) -> Vec<u32> {
+    let mut asm = Asm::default();
+    let mut labels = HashMap::new();
+
+    asm.push(lshl2_v0(2)); // v2 = 4 * local X
+    asm.push(mov_v(3, 129)); // window 1
+    asm.push(lit_v(1, 10));
+    asm.push(vop2(Opcode::VAndB32, 4, 129, 0)); // v4 = local X & 1
+    asm.push(vopc(Opcode::VCmpNeU32, 128, 4)); // VCC = odd lanes
+    asm.push(saveexec_vcc(8, wave64)); // s8 = exec, EXEC &= VCC
+    asm.branch(Opcode::SCbranchExecz, "END");
+
+    // Then: the VCC-sourced mask's lanes add five.
+    asm.push(vop2(Opcode::VAddNcU32, 1, 133, 1)); // v1 = 5 + v1
+
+    labels.insert("END", asm.instrs.len());
+    asm.push(mask_mov(126, 8, wave64)); // restore EXEC
+    asm.push(global_store(2, 1, 0));
+    asm.push(end());
+    asm.finish(&labels)
+}
+
+fn vcc_sourced_mask_hlsl(threads: u32) -> String {
+    format!(
+        r#"
+[numthreads({threads}, 1, 1)]
+void main(uint3 tid : SV_GroupThreadID)
+{{
+    uint i = tid.x;
+    uint value = 10;
+    if ((i & 1) != 0) {{
+        value += 5;
+    }}
+    RWByteAddressBuffer output = ResourceDescriptorHeap[NonUniformResourceIndex(1)];
+    output.Store(4 * i, value);
+}}
+"#
+    )
+}
+
+#[test]
+fn c4_vcc_sourced_mask_matches_hlsl() {
+    let harness = Harness::new().expect("the WARP differential harness starts");
+
+    for wave64 in [false, true] {
+        let width = if wave64 { 64 } else { 32 };
+        for threads in STAGE_TWO_GROUPS {
+            let iface = stage_two_iface(wave64, threads);
+            let code = vcc_sourced_mask_program(wave64);
+            let hlsl = vcc_sourced_mask_hlsl(threads);
+            let mut expected = vec![0u32; WINDOW_WORDS];
+            for lane in 0..threads as usize {
+                expected[lane] = if lane & 1 != 0 { 15 } else { 10 };
+            }
+            let (lowered, oracle) = harness
+                .run_with_hlsl(&code, &iface, &[], &[], &hlsl)
+                .unwrap_or_else(|error| panic!("wave{width} threads {threads}: {error}"));
+            assert_eq!(
+                lowered, oracle,
+                "wave{width} threads {threads}: the lowering and the oracle disagree on the whole output window"
+            );
+            assert_eq!(
+                lowered, expected,
+                "wave{width} threads {threads}: a VCC-sourced saveexec is the compare's predicate"
+            );
+        }
+    }
+}
+
+fn signed_compare_program(wave64: bool) -> Vec<u32> {
+    let mut asm = Asm::default();
+
+    asm.push(lshl2_v0(2)); // v2 = 4 * local X
+    asm.push(mov_v(3, 128)); // window 0
+    asm.push(global_load(2, 4, 0)); // v4 = input[local X]
+    asm.push(mov_v(1, 128)); // the value non-negative lanes keep
+    asm.push(mask_mov(8, 126, wave64)); // s8 = exec
+    asm.push(vopc(Opcode::VCmpxGtI32, 128, 4)); // EXEC = input < 0, signed
+    asm.push(mov_v(1, 256 + 4)); // v1 = v4 on the negative lanes
+    asm.push(mask_mov(126, 8, wave64)); // restore EXEC
+    asm.push(mov_v(3, 129)); // window 1
+    asm.push(global_store(2, 1, 0));
+    asm.push(end());
+    asm.finish(&HashMap::new())
+}
+
+/// The signed inputs include -1, `i32::MIN`, `i32::MAX`, zero and two more negatives, so an
+/// unsigned compare and a signed one disagree on the result.
+fn signed_compare_input(threads: u32) -> Vec<u32> {
+    (0..threads)
+        .map(|lane| match lane % 8 {
+            0 => 0xFFFF_FFFF,
+            1 => 0x8000_0000,
+            2 => 0x7FFF_FFFF,
+            3 => 0,
+            4 => 5,
+            5 => 0xFFFF_FFFD,
+            6 => 100,
+            _ => 0xFFFF_FF00,
+        })
+        .collect()
+}
+
+fn signed_compare_hlsl(threads: u32) -> String {
+    format!(
+        r#"
+[numthreads({threads}, 1, 1)]
+void main(uint3 tid : SV_GroupThreadID)
+{{
+    uint i = tid.x;
+    RWByteAddressBuffer input = ResourceDescriptorHeap[NonUniformResourceIndex(0)];
+    int x = (int)input.Load(4 * i);
+    uint value = 0;
+    if (x < 0) {{
+        value = (uint)x;
+    }}
+    RWByteAddressBuffer output = ResourceDescriptorHeap[NonUniformResourceIndex(1)];
+    output.Store(4 * i, value);
+}}
+"#
+    )
+}
+
+#[test]
+fn c4_signed_compare_with_negative_inputs_matches_hlsl() {
+    let harness = Harness::new().expect("the WARP differential harness starts");
+
+    for wave64 in [false, true] {
+        let width = if wave64 { 64 } else { 32 };
+        for threads in STAGE_TWO_GROUPS {
+            let iface = stage_two_iface(wave64, threads);
+            let code = signed_compare_program(wave64);
+            let hlsl = signed_compare_hlsl(threads);
+            let input = signed_compare_input(threads);
+            let mut expected = vec![0u32; WINDOW_WORDS];
+            for lane in 0..threads as usize {
+                expected[lane] = if (input[lane] as i32) < 0 {
+                    input[lane]
+                } else {
+                    0
+                };
+            }
+            let (lowered, oracle) = harness
+                .run_with_hlsl(&code, &iface, &input, &[], &hlsl)
+                .unwrap_or_else(|error| panic!("wave{width} threads {threads}: {error}"));
+            assert_eq!(
+                lowered, oracle,
+                "wave{width} threads {threads}: the lowering and the oracle disagree on the whole output window"
+            );
+            assert_eq!(
+                lowered, expected,
+                "wave{width} threads {threads}: the signed compare treats the high bit as negative"
+            );
+        }
+    }
+}
+
+fn uniform_diamond_mixed_program(wave64: bool) -> Vec<u32> {
+    let mut asm = Asm::default();
+    let mut labels = HashMap::new();
+
+    asm.push(lshl2_v0(2)); // v2 = 4 * local X
+    asm.push(mov_v(3, 129)); // window 1
+    asm.push(instr(Opcode::SCmpEqU32, &[("SSRC0", 0), ("SSRC1", 1)]));
+    asm.branch(Opcode::SCbranchScc0, "ELSE");
+
+    // Then: a per-lane if inside the uniform arm, merged into the join's value.
+    asm.push(lit_v(1, 1));
+    asm.push(vop2(Opcode::VAndB32, 4, 129, 0)); // v4 = local X & 1
+    asm.push(mask_mov(8, 126, wave64)); // s8 = exec
+    asm.push(vopc(Opcode::VCmpxNeU32, 128, 4)); // EXEC = odd lanes
+    asm.push(lit_v(1, 2));
+    asm.push(mask_mov(126, 8, wave64)); // restore EXEC
+    asm.branch(Opcode::SBranch, "JOIN");
+
+    labels.insert("ELSE", asm.instrs.len());
+    asm.push(lit_v(1, 3));
+    asm.branch(Opcode::SBranch, "JOIN");
+
+    labels.insert("JOIN", asm.instrs.len());
+    asm.push(global_store(2, 1, 0));
+    asm.push(end());
+    asm.finish(&labels)
+}
+
+fn uniform_diamond_mixed_hlsl(threads: u32) -> String {
+    format!(
+        r#"
+cbuffer Root : register(b0) {{ uint4 root[2]; }}
+[numthreads({threads}, 1, 1)]
+void main(uint3 tid : SV_GroupThreadID)
+{{
+    uint i = tid.x;
+    uint a = root[0][0];
+    uint b = root[0][1];
+    RWByteAddressBuffer output = ResourceDescriptorHeap[NonUniformResourceIndex(1)];
+    uint value;
+    if (a == b) {{
+        value = 1;
+        if ((i & 1) != 0) {{
+            value = 2;
+        }}
+    }} else {{
+        value = 3;
+    }}
+    output.Store(4 * i, value);
+}}
+"#
+    )
+}
+
+#[test]
+fn c4_uniform_diamond_mixed_with_a_per_lane_if_matches_hlsl() {
+    let harness = Harness::new().expect("the WARP differential harness starts");
+
+    for wave64 in [false, true] {
+        let width = if wave64 { 64 } else { 32 };
+        for threads in STAGE_TWO_GROUPS {
+            let mut iface = stage_two_iface(wave64, threads);
+            iface.user_sgprs = 8;
+            let code = uniform_diamond_mixed_program(wave64);
+            let hlsl = uniform_diamond_mixed_hlsl(threads);
+
+            for (name, roots, equal) in [
+                ("equal", vec![5u32, 5, 0, 0, 0, 0, 0, 0], true),
+                ("unequal", vec![5u32, 6, 0, 0, 0, 0, 0, 0], false),
+            ] {
+                let mut expected = vec![0u32; WINDOW_WORDS];
+                for lane in 0..threads as usize {
+                    expected[lane] = if equal {
+                        if lane & 1 != 0 { 2 } else { 1 }
+                    } else {
+                        3
+                    };
+                }
+                let (lowered, oracle) = harness
+                    .run_with_hlsl(&code, &iface, &[], &roots, &hlsl)
+                    .unwrap_or_else(|error| {
+                        panic!("wave{width} threads {threads} {name}: {error}")
+                    });
+                assert_eq!(
+                    lowered, oracle,
+                    "wave{width} threads {threads} {name}: the lowering and the oracle disagree on the whole output window"
+                );
+                assert_eq!(
+                    lowered, expected,
+                    "wave{width} threads {threads} {name}: the uniform arm selects the per-lane value"
+                );
+            }
+        }
+    }
+}
+
+fn lane_private_stores_program(wave64: bool) -> Vec<u32> {
+    let mut asm = Asm::default();
+    let mut labels = HashMap::new();
+
+    asm.push(lshl2_v0(2)); // v2 = 4 * local X
+    asm.push(mov_v(3, 129)); // window 1
+    asm.push(vop2(Opcode::VAndB32, 4, 129, 0)); // v4 = local X & 1
+    asm.push(mask_mov(8, 126, wave64)); // s8 = exec
+    asm.push(vopc(Opcode::VCmpxNeU32, 128, 4)); // EXEC = odd lanes
+    asm.branch(Opcode::SCbranchExecz, "TRANSITION");
+
+    // Then: odd lanes store 0xA1 at word `local X`.
+    asm.push(lit_v(5, 0xA1));
+    asm.push(global_store(2, 5, 0));
+    asm.branch(Opcode::SBranch, "TRANSITION");
+
+    labels.insert("TRANSITION", asm.instrs.len());
+    asm.push(andn2_saved(8, wave64));
+    asm.branch(Opcode::SCbranchExecz, "JOIN");
+
+    // Else: even lanes store 0xB2 at word `64 + local X`.
+    asm.push(lit_v(6, 0xB2));
+    asm.push(global_store(2, 6, 256));
+    asm.branch(Opcode::SBranch, "JOIN");
+
+    // Join: every lane stores 0xC3 at word `128 + local X`.
+    labels.insert("JOIN", asm.instrs.len());
+    asm.push(mask_mov(126, 8, wave64)); // restore EXEC
+    asm.push(lit_v(7, 0xC3));
+    asm.push(global_store(2, 7, 512));
+    asm.push(end());
+    asm.finish(&labels)
+}
+
+fn lane_private_stores_hlsl(threads: u32) -> String {
+    format!(
+        r#"
+[numthreads({threads}, 1, 1)]
+void main(uint3 tid : SV_GroupThreadID)
+{{
+    uint i = tid.x;
+    RWByteAddressBuffer output = ResourceDescriptorHeap[NonUniformResourceIndex(1)];
+    if ((i & 1) != 0) {{
+        output.Store(4 * i, 0xA1u);
+    }} else {{
+        output.Store(256 + 4 * i, 0xB2u);
+    }}
+    output.Store(512 + 4 * i, 0xC3u);
+}}
+"#
+    )
+}
+
+#[test]
+fn c4_lane_private_stores_in_both_arms_match_hlsl() {
+    let harness = Harness::new().expect("the WARP differential harness starts");
+
+    for wave64 in [false, true] {
+        let width = if wave64 { 64 } else { 32 };
+        for threads in STAGE_TWO_GROUPS {
+            let iface = stage_two_iface(wave64, threads);
+            let code = lane_private_stores_program(wave64);
+            let hlsl = lane_private_stores_hlsl(threads);
+            let mut expected = vec![0u32; WINDOW_WORDS];
+            for lane in 0..threads as usize {
+                if lane & 1 != 0 {
+                    expected[lane] = 0xA1;
+                } else {
+                    expected[64 + lane] = 0xB2;
+                }
+                expected[128 + lane] = 0xC3;
+            }
+            let (lowered, oracle) = harness
+                .run_with_hlsl(&code, &iface, &[], &[], &hlsl)
+                .unwrap_or_else(|error| panic!("wave{width} threads {threads}: {error}"));
+            assert_eq!(
+                lowered, oracle,
+                "wave{width} threads {threads}: the lowering and the oracle disagree on the whole output window"
+            );
+            assert_eq!(
+                lowered, expected,
+                "wave{width} threads {threads}: each arm writes only its own lanes' private range"
+            );
+        }
+    }
+}
+
+fn guarded_rmw_program(wave64: bool) -> Vec<u32> {
+    let mut asm = Asm::default();
+
+    asm.push(lshl2_v0(2)); // v2 = 4 * local X
+    asm.push(mov_v(3, 129)); // window 1
+    asm.push(lit_v(1, 100)); // the old value
+    asm.push(lit_v(5, 7)); // the addend
+    asm.push(vop2(Opcode::VAndB32, 4, 129, 0)); // v4 = local X & 1
+    asm.push(mask_mov(8, 126, wave64)); // s8 = exec
+    asm.push(vopc(Opcode::VCmpxNeU32, 128, 4)); // EXEC = odd lanes
+    asm.push(vop2(Opcode::VAddNcU32, 1, 256 + 1, 5)); // v1 = v1 + v5 where guarded
+    asm.push(mask_mov(126, 8, wave64)); // restore EXEC
+    asm.push(global_store(2, 1, 0));
+    asm.push(end());
+    asm.finish(&HashMap::new())
+}
+
+fn guarded_rmw_hlsl(threads: u32) -> String {
+    format!(
+        r#"
+[numthreads({threads}, 1, 1)]
+void main(uint3 tid : SV_GroupThreadID)
+{{
+    uint i = tid.x;
+    uint value = 100;
+    if ((i & 1) != 0) {{
+        value += 7;
+    }}
+    RWByteAddressBuffer output = ResourceDescriptorHeap[NonUniformResourceIndex(1)];
+    output.Store(4 * i, value);
+}}
+"#
+    )
+}
+
+#[test]
+fn c4_guarded_rmw_keeps_the_old_value_matches_hlsl() {
+    let harness = Harness::new().expect("the WARP differential harness starts");
+
+    for wave64 in [false, true] {
+        let width = if wave64 { 64 } else { 32 };
+        for threads in STAGE_TWO_GROUPS {
+            let iface = stage_two_iface(wave64, threads);
+            let code = guarded_rmw_program(wave64);
+            let hlsl = guarded_rmw_hlsl(threads);
+            let mut expected = vec![0u32; WINDOW_WORDS];
+            for lane in 0..threads as usize {
+                expected[lane] = if lane & 1 != 0 { 107 } else { 100 };
+            }
+            let (lowered, oracle) = harness
+                .run_with_hlsl(&code, &iface, &[], &[], &hlsl)
+                .unwrap_or_else(|error| panic!("wave{width} threads {threads}: {error}"));
+            assert_eq!(
+                lowered, oracle,
+                "wave{width} threads {threads}: the lowering and the oracle disagree on the whole output window"
+            );
+            assert_eq!(
+                lowered, expected,
+                "wave{width} threads {threads}: the read-modify-write selects the old value where it is guarded off"
+            );
+        }
+    }
+}
+
+fn v0_without_masks_program() -> Vec<u32> {
+    let mut asm = Asm::default();
+
+    asm.push(lshl2_v0(2)); // v2 = 4 * local X
+    asm.push(mov_v(3, 128)); // window 0
+    asm.push(global_load(2, 4, 0)); // v4 = input[local X]
+    asm.push(mov_v(3, 129)); // window 1
+    asm.push(vop2(Opcode::VAddNcU32, 5, 256 + 4, 0)); // v5 = v4 + local X
+    asm.push(global_store(2, 5, 0));
+    asm.push(end());
+    asm.finish(&HashMap::new())
+}
+
+fn v0_without_masks_hlsl(threads: u32) -> String {
+    format!(
+        r#"
+[numthreads({threads}, 1, 1)]
+void main(uint3 tid : SV_GroupThreadID)
+{{
+    uint x = tid.x;
+    RWByteAddressBuffer input = ResourceDescriptorHeap[NonUniformResourceIndex(0)];
+    RWByteAddressBuffer output = ResourceDescriptorHeap[NonUniformResourceIndex(1)];
+    uint value = input.Load(4 * x);
+    output.Store(4 * x, value + x);
+}}
+"#
+    )
+}
+
+#[test]
+fn c4_v0_without_masks_matches_hlsl() {
+    let harness = Harness::new().expect("the WARP differential harness starts");
+
+    for wave64 in [false, true] {
+        let width = if wave64 { 64 } else { 32 };
+        for threads in STAGE_TWO_GROUPS {
+            let iface = stage_two_iface(wave64, threads);
+            let code = v0_without_masks_program();
+            let hlsl = v0_without_masks_hlsl(threads);
+            let input: Vec<u32> = (0..threads)
+                .map(|lane| lane.wrapping_mul(13).wrapping_add(7))
+                .collect();
+            let mut expected = vec![0u32; WINDOW_WORDS];
+            for lane in 0..threads as usize {
+                expected[lane] = input[lane].wrapping_add(lane as u32);
+            }
+
+            let translated = translate_compute(&code, &iface)
+                .unwrap_or_else(|error| panic!("wave{width} threads {threads}: {error}"));
+            let text = disasm::disassemble(&translated.dxil)
+                .unwrap_or_else(|error| panic!("wave{width} threads {threads}: {error}"));
+            assert!(
+                text.contains("@dx.op.threadIdInGroup.i32"),
+                "wave{width} threads {threads}: stage two materializes the group-local X\n{text}"
+            );
+
+            let (lowered, oracle) = harness
+                .run_with_hlsl(&code, &iface, &input, &[], &hlsl)
+                .unwrap_or_else(|error| panic!("wave{width} threads {threads}: {error}"));
+            assert_eq!(
+                lowered, oracle,
+                "wave{width} threads {threads}: the lowering and the oracle disagree on the whole output window"
+            );
+            assert_eq!(
+                lowered, expected,
+                "wave{width} threads {threads}: the input and the group-local X are per lane"
+            );
+        }
+    }
+}
