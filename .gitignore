@@ -6,12 +6,12 @@
 target/
 
 # Local A5 evidence — private title details, never commit
-report.json
-run-report.json
-a5-summary.json
-emax-boot.json
-census.json
-census-detail.json
+report*.json
+run-report*
+census-detail*
+census*.json
+a5-summary*
+emax-boot*
 
 # Python research scripts
 __pycache__/

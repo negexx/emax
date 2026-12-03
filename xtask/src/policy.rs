@@ -24,15 +24,16 @@ const MAX_READ_BYTES: u64 = 2 * 1024 * 1024;
 /// The inspect and run reports and the A5a boot descriptor carry private title details, and
 /// `census-detail.json` carries row-level DLL and import names and is local only. `census.json` and
 /// `a5-summary.json` hold only fixed labels and numbers and are shareable at the operator's discretion,
-/// but every name here is still rejected so evidence stays out of the tree. The names are the
-/// launcher's defaults, matched case-insensitively by file name at any depth.
-const PRIVATE_ARTIFACT_NAMES: &[&str] = &[
-    "report.json",
-    "run-report.json",
-    "a5-summary.json",
-    "emax-boot.json",
-    "census.json",
-    "census-detail.json",
+/// but every name here is still rejected so evidence stays out of the tree. Each entry is a
+/// `<prefix>*<suffix>` file-name pattern, matched case-insensitively at any depth, which also covers
+/// timestamped variants the launcher or an operator may write.
+const PRIVATE_ARTIFACT_PATTERNS: &[(&str, &str)] = &[
+    ("report", ".json"),
+    ("run-report", ""),
+    ("census-detail", ""),
+    ("census", ".json"),
+    ("a5-summary", ""),
+    ("emax-boot", ""),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +61,7 @@ pub enum FindingKind {
     ShaderTestsPublishEnabled,
     UnfilteredRunIgnored,
     LocalA5Artifact(String),
+    PrivateSchemaKey(&'static str),
     UserPath,
 }
 
@@ -245,21 +247,21 @@ fn check_name(path: &Path) -> Vec<Finding> {
         findings.push(finding(path, None, FindingKind::BcpackTable));
     }
     if let Some(artifact) = a5_artifact_name(path) {
-        findings.push(finding(
-            path,
-            None,
-            FindingKind::LocalA5Artifact(artifact.to_owned()),
-        ));
+        findings.push(finding(path, None, FindingKind::LocalA5Artifact(artifact)));
     }
     findings
 }
 
-fn a5_artifact_name(path: &Path) -> Option<&'static str> {
+fn a5_artifact_name(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
-    PRIVATE_ARTIFACT_NAMES
+    PRIVATE_ARTIFACT_PATTERNS
         .iter()
-        .copied()
-        .find(|artifact| *artifact == name)
+        .any(|(prefix, suffix)| {
+            name.len() >= prefix.len() + suffix.len()
+                && name.starts_with(prefix)
+                && name.ends_with(suffix)
+        })
+        .then_some(name)
 }
 
 pub fn check_content(path: &Path, bytes: &[u8]) -> Vec<Finding> {
@@ -274,6 +276,18 @@ pub fn check_content(path: &Path, bytes: &[u8]) -> Vec<Finding> {
     let mut claimed = literal_spans;
     claimed.extend(group_spans);
     claimed.sort_by_key(|span| span.start);
+    let json = is_json_data(path);
+    if json
+        && text.contains("\"dll\"")
+        && text.contains("\"import\"")
+        && let Some(position) = text.find("\"imports\"")
+    {
+        findings.push(finding(
+            path,
+            Some(line_of(&newlines, position)),
+            FindingKind::PrivateSchemaKey("imports"),
+        ));
+    }
     let mut offset = 0;
     for (index, line) in text.split('\n').enumerate() {
         let number = index + 1;
@@ -281,9 +295,52 @@ pub fn check_content(path: &Path, bytes: &[u8]) -> Vec<Finding> {
         if line_has_user_path(line) {
             findings.push(finding(path, Some(number), FindingKind::UserPath));
         }
+        if json {
+            if line.contains("\"host_diagnostic\"") {
+                findings.push(finding(
+                    path,
+                    Some(number),
+                    FindingKind::PrivateSchemaKey("host_diagnostic"),
+                ));
+            }
+            if line_has_true_key(line, "local_only") {
+                findings.push(finding(
+                    path,
+                    Some(number),
+                    FindingKind::PrivateSchemaKey("local_only"),
+                ));
+            }
+        }
         offset += line.len() + 1;
     }
     findings
+}
+
+fn is_json_data(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("json") || extension.eq_ignore_ascii_case("jsonl")
+        })
+}
+
+fn line_has_true_key(line: &str, key: &str) -> bool {
+    let needle = format!("\"{key}\"");
+    let Some(start) = line.find(&needle) else {
+        return false;
+    };
+    let rest = line[start + needle.len()..].trim_start();
+    let Some(rest) = rest.strip_prefix(':') else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let Some(after) = rest.strip_prefix("true") else {
+        return false;
+    };
+    after
+        .chars()
+        .next()
+        .is_none_or(|ch| !ch.is_ascii_alphanumeric())
 }
 
 /// Account segments that stand for a person rather than naming one, so they may appear in
@@ -961,6 +1018,10 @@ impl fmt::Display for FindingKind {
                 f,
                 "absolute user path (a real account name; use a placeholder or <checkout>)"
             ),
+            Self::PrivateSchemaKey(key) => write!(
+                f,
+                "launcher-private JSON schema key {key} (title details stay in local reports)"
+            ),
         }
     }
 }
@@ -1597,11 +1658,17 @@ mod tests {
     fn local_a5_artifact_names_are_rejected_at_any_depth() {
         let artifacts = [
             "report.json",
+            "report-2026-11-28.json",
             "run-report.json",
+            "run-report-2026-11-28.txt",
             "a5-summary.json",
+            "a5-summary-2026-11-28.md",
             "emax-boot.json",
+            "emax-boot-2026-11-28.log",
             "census.json",
+            "census-2026-11-28.json",
             "census-detail.json",
+            "census-detail-2026-11-28.jsonl",
         ];
         for name in artifacts {
             assert_eq!(
@@ -1625,12 +1692,10 @@ mod tests {
             "my-report.json",
             "report.json.bak",
             "summary.json",
-            "a5-summary.jsonl",
-            "emax-boot.json.txt",
             "notes/report.json.md",
             "census.json.md",
             "my-census.json",
-            "census-detail.jsonl",
+            "reports.md",
         ] {
             assert!(
                 kinds(benign, b"{}").is_empty(),
@@ -1644,8 +1709,11 @@ mod tests {
         fs::copy(root.join(".gitignore"), dir.join(".gitignore")).expect("copy .gitignore");
         let forced = [
             "evidence/2026-11-28/report.json",
+            "evidence/report-2026-11-28.json",
             "evidence/run-report.json",
-            "evidence/a5-summary.json",
+            "evidence/run-report-2026-11-28.txt",
+            "evidence/a5-summary-2026-11-28.md",
+            "evidence/census-2026-11-28.json",
             "evidence/Nested/EMAX-BOOT.JSON",
         ];
         for path in forced {
@@ -1656,11 +1724,15 @@ mod tests {
             git(&dir, &["add", "-f", path]);
         }
         fs::create_dir_all(dir.join("evidence").join("ignored")).expect("create ignored directory");
-        fs::write(
-            dir.join("evidence").join("ignored").join("run-report.json"),
-            b"{}",
-        )
-        .expect("write ignored artifact");
+        for name in [
+            "run-report.json",
+            "report-2026-11-28.json",
+            "census-detail-2026-11-28.jsonl",
+            "emax-boot-2026.log",
+        ] {
+            fs::write(dir.join("evidence").join("ignored").join(name), b"{}")
+                .expect("write ignored artifact");
+        }
         fs::create_dir_all(dir.join("target").join("a5")).expect("create target directory");
         fs::write(dir.join("target").join("a5").join("a5-summary.json"), b"{}")
             .expect("write synthetic artifact under target");
@@ -1670,10 +1742,17 @@ mod tests {
             listed.contains(&PathBuf::from("evidence/2026-11-28/report.json")),
             "a force-added artifact stays visible to the policy listing"
         );
-        assert!(
-            !listed.contains(&PathBuf::from("evidence/ignored/run-report.json")),
-            "the ignore rules keep untracked artifacts out of the listing"
-        );
+        for name in [
+            "run-report.json",
+            "report-2026-11-28.json",
+            "census-detail-2026-11-28.jsonl",
+            "emax-boot-2026.log",
+        ] {
+            assert!(
+                !listed.contains(&PathBuf::from("evidence").join("ignored").join(name)),
+                "the ignore rules keep untracked {name} out of the listing"
+            );
+        }
         assert!(
             !listed.contains(&PathBuf::from("target/a5/a5-summary.json")),
             "the target exclusion covers synthetic artifacts"
@@ -1696,8 +1775,20 @@ mod tests {
                     FindingKind::LocalA5Artifact("emax-boot.json".to_owned()),
                 ),
                 (
-                    PathBuf::from("evidence/a5-summary.json"),
-                    FindingKind::LocalA5Artifact("a5-summary.json".to_owned()),
+                    PathBuf::from("evidence/a5-summary-2026-11-28.md"),
+                    FindingKind::LocalA5Artifact("a5-summary-2026-11-28.md".to_owned()),
+                ),
+                (
+                    PathBuf::from("evidence/census-2026-11-28.json"),
+                    FindingKind::LocalA5Artifact("census-2026-11-28.json".to_owned()),
+                ),
+                (
+                    PathBuf::from("evidence/report-2026-11-28.json"),
+                    FindingKind::LocalA5Artifact("report-2026-11-28.json".to_owned()),
+                ),
+                (
+                    PathBuf::from("evidence/run-report-2026-11-28.txt"),
+                    FindingKind::LocalA5Artifact("run-report-2026-11-28.txt".to_owned()),
                 ),
                 (
                     PathBuf::from("evidence/run-report.json"),
@@ -1705,6 +1796,66 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn flags_private_launcher_schema_keys_in_json() {
+        for (text, key) in [
+            ("{\"local_only\": true}\n", "local_only"),
+            (
+                "{\n  \"local_only\": true,\n  \"schema_version\": 1\n}\n",
+                "local_only",
+            ),
+            (
+                "{\"host_diagnostic\": \"emax-host: failed\"}\n",
+                "host_diagnostic",
+            ),
+            (
+                "{\"imports\": [{\"dll\": \"title.dll\", \"import\": \"XStart\"}]}\n",
+                "imports",
+            ),
+            (
+                "{\n  \"imports\": [\n    {\n      \"dll\": \"title.dll\",\n      \"import\": \"XStart\"\n    }\n  ]\n}\n",
+                "imports",
+            ),
+        ] {
+            assert_eq!(
+                kinds("evidence/notes.json", text.as_bytes()),
+                vec![FindingKind::PrivateSchemaKey(key)],
+                "{text:?} carries the private {key} key"
+            );
+        }
+    }
+
+    #[test]
+    fn private_schema_keys_are_reported_in_json_with_a_benign_name() {
+        assert_eq!(
+            kinds("evidence/census-data.jsonl", b"{\"local_only\": true}\n"),
+            vec![FindingKind::PrivateSchemaKey("local_only")]
+        );
+        assert_eq!(
+            kinds(
+                "evidence/data.json",
+                b"{\"imports\": [{\"dll\": \"a.dll\", \"import\": \"B\"}]}\n"
+            ),
+            vec![FindingKind::PrivateSchemaKey("imports")]
+        );
+    }
+
+    #[test]
+    fn allows_json_without_private_schema_keys() {
+        for text in [
+            "{\"local_only\": false}\n",
+            "{\"imports_count\": 3, \"dll\": \"not-a-row\"}\n",
+            "{\"host_diagnostic_notes\": \"none\"}\n",
+        ] {
+            assert!(
+                kinds("evidence/notes.json", text.as_bytes())
+                    .into_iter()
+                    .all(|kind| !matches!(kind, FindingKind::PrivateSchemaKey(_))),
+                "{text:?} is not a private schema key"
+            );
+        }
     }
 
     #[test]
