@@ -557,12 +557,31 @@ pub(crate) fn host_message(stderr: &[u8]) -> String {
         .map(str::trim)
         .find(|line| !line.is_empty())
         .unwrap_or_default();
-    let scrubbed = scrub_paths(line);
-    let mut message: String = scrubbed.chars().take(LIMIT).collect();
-    if scrubbed.chars().nth(LIMIT).is_some() {
+    let escaped = escape_control(&scrub_paths(line));
+    let mut message: String = escaped.chars().take(LIMIT).collect();
+    if escaped.chars().nth(LIMIT).is_some() {
         message.push('…');
     }
     message
+}
+
+/// `text` with every control character escaped the way the `emax_diag::ring` bounded sink escapes one: newline,
+/// carriage return and tab become `\n`, `\r` and `\t`; every other control character becomes its Unicode escape.
+///
+/// That sink's `BoundedText` is private to its crate and this crate does not depend on `emax-diag`, so this is a local
+/// copy of its escaping; the tests pin the same cases the sink's tests do.
+fn escape_control(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            _ if ch.is_control() => escaped.push_str(&ch.escape_unicode().to_string()),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
 }
 
 /// `text` with its first drive or UNC path replaced by `<path>`.
@@ -880,6 +899,25 @@ mod tests {
             Some("emax-host: cannot parse the image")
         );
         assert!(report.incomplete.is_some());
+    }
+
+    #[test]
+    fn control_characters_in_the_host_stderr_come_out_escaped() {
+        // The title owns this line; an ESC sequence must not reach the terminal that repeats the diagnostic.
+        let message = host_diagnostic(b"title says \x1b[31mred\x1b[0m and \x00 nul\tend")
+            .expect("the title wrote a line");
+        assert!(!message.chars().any(char::is_control), "{message:?}");
+        assert_eq!(
+            message,
+            "title says \\u{1b}[31mred\\u{1b}[0m and \\u{0} nul\\tend"
+        );
+    }
+
+    #[test]
+    fn a_bare_carriage_return_in_the_host_stderr_is_escaped() {
+        let message = host_diagnostic(b"overwrite\rprogress").expect("the title wrote a line");
+        assert!(!message.contains('\r'), "{message:?}");
+        assert_eq!(message, "overwrite\\rprogress");
     }
 
     #[test]
