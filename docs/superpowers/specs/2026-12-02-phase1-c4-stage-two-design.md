@@ -113,12 +113,12 @@ Stage two's proof runs these rules in this order before anything is emitted. Sta
 | Q5 | No whole-wave observation: a mask value read by anything other than a mask operation or an `exec_mask` is refused at that reader. That covers VALU or SALU arithmetic, `s_cmp`, `s_bcnt1`, `s_ff1`, a memory address or store data, and `v_readlane`/`v_readfirstlane`/DPP/`ds_swizzle`. It also covers the **SCC written by a mask operation or saveexec** (`writes_scc`), which is a whole-wave "any lane set" test: any reader of that SCC (`s_cbranch_scc*`, `s_cselect`, `s_cmov`, `s_addc`, `s_subb`, …) is refused. |
 | Q6 | Compares: only `v_cmp`/`v_cmpx` with `eq, ne, lt, le, gt, ge` on `u32` or `i32`, in VOPC or VOP3 form. Other compares are refused. |
 | Q7 | Acyclic divergence: no execz/execnz branch, and no mask write other than the entry, in a block on a cycle. Stage one's uniform loops are still accepted where their blocks carry no mask activity. |
-| Q8 | Scalars in divergent blocks: no SALU or SMEM instruction whose written values are read outside the divergent region, and no `s_cbranch_scc*` inside a divergent block. Mask operations are exempt. Hardware runs scalar work whenever any lane is active, which one invocation cannot know. |
+| Q8 | Scalars in divergent blocks: no SALU or SMEM instruction whose written values are read outside the divergent region, and no `s_cbranch_scc*` inside a divergent block. Mask operations are exempt. Hardware runs scalar work whenever any lane is active, which one invocation cannot know. The Q13 region-local SALU exception does not widen this: a scalar value read outside the divergent set is still refused, and Q8's SCC-branch control remains Q8-exclusive. |
 | Q9 | Mask joins: at a join, every phi over a mask value that is read in any way — through `reads`, `exec_mask` or `preserved` — has canonically equal incoming expressions. The expected case is the standard EXEC restore: absorption makes `(e ∧ c) ∨ e = e`. Anything else is refused at the join's first reader. (Stage one's `live_phis` counts only `reads`, by design; stage two uses its own liveness, below.) |
 | Q10 | Memory under a guard: a `global_load_dword`/`global_store_dword` whose guard is not implied by its block's path condition, or that sits in a divergent block, must have a lane-private static address range. Generalize the existing EXEC path's `prove_memory` (base + `v0`-indexed, bounded by the group). The implication runs per invocation: the entry EXEC bit is true for a live invocation, so the entry EXEC leaf is cofactored to true — an instruction whose path condition is the entry's and whose guard is the entry EXEC is unconditional, while a narrowed guard is still checked. Shared addresses are refused until C5. |
 | Q11 | P11 holds: with more than one invocation, no memory instruction in a block on a cycle. |
 | Q12 | P12 holds: every block reaches an end. |
-| Q13 | Execz skips: for each `s_cbranch_execz` in block B with taken target T, (a) T is B's immediate post-dominator, and (b) every instruction on every path from B's not-taken successor to T has a guard that implies B's exec bit and writes no EXEC bit that is not implied by it (EXEC is not widened before T). The restore that widens EXEC must be in T or after it. An early-out execz to an end-only block satisfies this when that block is the post-dominator. Refused at the branch. |
+| Q13 | Execz skips: for each `s_cbranch_execz` in block B with taken target T, (a) T is B's immediate post-dominator, and (b) every instruction on every path from B's not-taken successor to T has a guard that implies B's exec bit and writes no EXEC bit that is not implied by it (EXEC is not widened before T). The restore that widens EXEC must be in T or after it. An early-out execz to an end-only block satisfies this when that block is the post-dominator. Refused at the branch. A non-mask SALU in the skipped region is exempt from the guard implication only when it is an ordinary C3 scalar ALU op with no side effect (no memory, message, trap or `s_setreg`) and no mask-register write; none of its SGPR or SCC writes is read outside the region (a join phi counts as outside, and as live at the target); and every reader inside the region is itself accepted by Q13. A higher-level SALU reader is checked recursively; an EXEC-writing reader must pass the widening test. This is the region-local SALU case; ordinary scalar work and every EXEC write are still checked. |
 
 ### Emission
 
@@ -172,7 +172,8 @@ All inputs are synthetic programs built with the encoder in the test. The oracle
   - a VCC-sourced mask;
   - a signed compare with negative inputs;
   - a uniform SCC diamond mixed with a per-lane `if`;
-  - lane-private stores in both arms.
+  - lane-private stores in both arms;
+  - a region-local SALU `if` body.
 
   The existing `c4_*` tests stay unchanged.
 - **IR `insta` snapshots** change only where intended. Agents never accept snapshots.

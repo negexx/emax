@@ -33,6 +33,14 @@ fn lit_v(dst: u8, value: u32) -> Instr {
     instr
 }
 
+/// `s_mov_b32 dst, <32-bit literal>`.
+fn lit_s(dst: u8, value: u32) -> Instr {
+    let mut instr = Instr::new(Opcode::SMovB32, Encoding::Sop1InstLiteral);
+    assert!(instr.fields.set("SDST", u32::from(dst)));
+    assert!(instr.fields.set_literal(value));
+    instr
+}
+
 fn mov_v(dst: u8, src: u32) -> Instr {
     instr(Opcode::VMovB32, &[("VDST", u32::from(dst)), ("SRC0", src)])
 }
@@ -1451,6 +1459,82 @@ fn c4_v0_without_masks_matches_hlsl() {
             assert_eq!(
                 lowered, expected,
                 "wave{width} threads {threads}: the input and the group-local X are per lane"
+            );
+        }
+    }
+}
+
+/// The ordinary compiler if-body: `s_and_saveexec` narrows EXEC, the skip holds a scalar
+/// constant and a guarded add, and the join restores EXEC and stores the joined value.
+fn region_local_salu_program(wave64: bool) -> Vec<u32> {
+    let mut asm = Asm::default();
+    let mut labels = HashMap::new();
+    let mov = if wave64 {
+        Opcode::SMovB64
+    } else {
+        Opcode::SMovB32
+    };
+
+    asm.push(vop2(Opcode::VLshlrevB32, 4, 130, 0)); // v4 = 4 * local X
+    asm.push(lit_v(2, 5)); // v2 = 5
+    asm.push(lit_v(3, 5)); // v3 = 5
+    asm.push(vop2(Opcode::VAndB32, 1, 129, 0)); // v1 = 1 & local X
+    asm.push(mov_v(5, 129)); // window 1
+    asm.push(instr(mov, &[("SDST", 8), ("SSRC0", 126)])); // s8 = exec
+    asm.push(exec_compare(1)); // EXEC = (0 == v1)
+    asm.branch(Opcode::SCbranchExecz, "END");
+    asm.push(lit_s(4, 0x100)); // s4 = 0x100 in the skipped region
+    asm.push(vop2(Opcode::VAddNcU32, 2, 4, 3)); // v2 = s4 + v3
+    labels.insert("END", asm.instrs.len());
+    asm.push(instr(mov, &[("SDST", 126), ("SSRC0", 8)])); // restore EXEC
+    asm.push(global_store(4, 2, 0)); // output[4 * i] = v2
+    asm.push(end());
+    asm.finish(&labels)
+}
+
+#[test]
+fn c4_region_local_salu_if_body_matches_hlsl() {
+    let harness = Harness::new().expect("the WARP differential harness starts");
+
+    for wave64 in [false, true] {
+        let width = if wave64 { 64 } else { 32 };
+        let code = region_local_salu_program(wave64);
+        for threads in [1u32, 8, 64] {
+            let iface = ComputeInterface {
+                wave64,
+                vgprs: VGPRS,
+                user_sgprs: 0,
+                threads: [threads, 1, 1],
+            };
+            let hlsl = format!(
+                r#"
+[numthreads({threads}, 1, 1)]
+void main(uint3 tid : SV_GroupThreadID)
+{{
+    uint i = tid.x;
+    uint v = 5;
+    if ((i & 1) == 0) {{
+        v = 0x100 + 5;
+    }}
+    RWByteAddressBuffer output = ResourceDescriptorHeap[NonUniformResourceIndex(1)];
+    output.Store(4 * i, v);
+}}
+"#
+            );
+            let mut expected = vec![0u32; WINDOW_WORDS];
+            for (lane, slot) in expected.iter_mut().enumerate().take(threads as usize) {
+                *slot = if lane & 1 == 0 { 0x105 } else { 5 };
+            }
+            let (lowered, oracle) = harness
+                .run_with_hlsl(&code, &iface, &[], &[], &hlsl)
+                .unwrap_or_else(|error| panic!("wave{width} threads {threads}: {error}"));
+            assert_eq!(
+                lowered, oracle,
+                "wave{width} threads {threads}: the lowering and the oracle disagree on the whole output window"
+            );
+            assert_eq!(
+                lowered, expected,
+                "wave{width} threads {threads}: the region-local SALU if-body is per lane"
             );
         }
     }

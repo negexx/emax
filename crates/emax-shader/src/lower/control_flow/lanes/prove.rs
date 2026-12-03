@@ -1151,6 +1151,145 @@ fn is_control_flow(inst: &ir::Inst) -> bool {
     )
 }
 
+/// Every value read by an instruction or phi in a block outside `region`, including values that
+/// reach such a block through a phi. Q8 and Q13 share this read set; it is not a second
+/// dominator analysis.
+fn values_read_outside(function: &ir::Function, region: &HashSet<usize>) -> HashSet<Value> {
+    let mut outside: HashSet<Value> = HashSet::new();
+    for (b, block) in function.blocks.iter().enumerate() {
+        if region.contains(&b) {
+            continue;
+        }
+        for inst in &block.insts {
+            for &(_, value) in inst
+                .reads
+                .iter()
+                .chain(&inst.exec_mask)
+                .chain(&inst.preserved)
+            {
+                outside.insert(value);
+            }
+        }
+        for phi in &block.phis {
+            for &arg in &phi.args {
+                outside.insert(arg);
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        for block in &function.blocks {
+            for phi in &block.phis {
+                if outside.contains(&phi.value) {
+                    for &arg in &phi.args {
+                        changed |= outside.insert(arg);
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    outside
+}
+
+/// The per-region data `region_local_salu_ok` reads: the function, the skipped blocks, the
+/// values read outside them, and the mask proof it consults.
+struct RegionContext<'a> {
+    function: &'a ir::Function,
+    region: &'a HashSet<usize>,
+    outside: &'a HashSet<Value>,
+    masks: &'a Masks,
+    guards: &'a [Vec<MaskExpr>],
+    map: &'a MaskMap,
+}
+
+/// A non-mask SALU in a skipped region is accepted only when it is an ordinary C3 scalar op
+/// with no mask side effect, none of its SGPR/SCC writes is read outside the region, and every
+/// reader inside the region is itself accepted by Q13. A higher-level SALU reader is checked by
+/// the same rule recursively; a reader that writes EXEC must pass Q13's widening test.
+fn region_local_salu_ok(
+    context: &RegionContext<'_>,
+    inst: &ir::Inst,
+    branch_bit: MaskExpr,
+    visiting: &mut HashSet<usize>,
+) -> bool {
+    if !crate::lower::is_scalar_alu(inst.name()) {
+        return false;
+    }
+    if inst.writes.iter().any(|&(reg, _)| is_mask_register(reg)) {
+        return false;
+    }
+    if inst
+        .writes
+        .iter()
+        .any(|&(_, value)| context.outside.contains(&value))
+    {
+        return false;
+    }
+    if !visiting.insert(inst.pc) {
+        return true;
+    }
+    let written: HashSet<Value> = inst.writes.iter().map(|&(_, value)| value).collect();
+    for (b, block) in context.function.blocks.iter().enumerate() {
+        if !context.region.contains(&b) {
+            continue;
+        }
+        for phi in &block.phis {
+            if phi.args.iter().any(|arg| written.contains(arg)) {
+                return false;
+            }
+        }
+        for (index, reader) in block.insts.iter().enumerate() {
+            let reads_written = reader
+                .reads
+                .iter()
+                .chain(&reader.exec_mask)
+                .chain(&reader.preserved)
+                .any(|&(_, value)| written.contains(&value));
+            if !reads_written {
+                continue;
+            }
+            if is_mask_operation(reader, context.map) || is_control_flow(reader) {
+                continue;
+            }
+            if crate::lower::is_scalar_alu(reader.name())
+                && !reader.writes.iter().any(|&(reg, _)| is_mask_register(reg))
+            {
+                if region_local_salu_ok(context, reader, branch_bit, visiting) {
+                    continue;
+                }
+                return false;
+            }
+            if context.masks.implies(context.guards[b][index], branch_bit) {
+                continue;
+            }
+            let mut any_exec = false;
+            let mut exec_ok = true;
+            for &(reg, value) in &reader.writes {
+                if !is_exec_dword(reg) {
+                    continue;
+                }
+                any_exec = true;
+                let Some(written) = bit(context.map, value) else {
+                    exec_ok = false;
+                    break;
+                };
+                if !context.masks.implies(written, branch_bit) {
+                    exec_ok = false;
+                    break;
+                }
+            }
+            if any_exec && exec_ok {
+                continue;
+            }
+            return false;
+        }
+    }
+    true
+}
+
 /// Q13: an execz skips only to its block's immediate post-dominator, and every instruction on
 /// the skipped path carries a guard that implies the branch's EXEC bit. EXEC is not widened
 /// before the target: a written EXEC mask that does not imply the branch bit is refused at the
@@ -1182,15 +1321,29 @@ fn execz_skips(
             if x == taken || !seen.insert(x) {
                 continue;
             }
+            stack.extend(function.blocks[x].exit.successors());
+        }
+        let outside = values_read_outside(function, &seen);
+        let context = RegionContext {
+            function,
+            region: &seen,
+            outside: &outside,
+            masks,
+            guards,
+            map,
+        };
+        for &x in &seen {
             for (index, inst) in function.blocks[x].insts.iter().enumerate() {
                 // Mask operations are per-lane functions of the mask algebra: they need no
                 // execution guard, which is also why Q8 exempts them. A branch has no
-                // `exec_mask` and no effect for a skipped lane. Ordinary scalar work has no
-                // per-lane guard, so it cannot be walked by a skipped lane. An EXEC write is
-                // always checked: widening EXEC before the target re-enables skipped lanes.
+                // `exec_mask` and no effect for a skipped lane. A region-local SALU whose
+                // result cannot be observed outside the region is accepted by the scalar
+                // rule. Ordinary scalar work and every EXEC write are still checked.
+                let mut visiting = HashSet::new();
                 if !is_mask_operation(inst, map)
                     && !is_control_flow(inst)
                     && !masks.implies(guards[x][index], branch_bit)
+                    && !region_local_salu_ok(&context, inst, branch_bit, &mut visiting)
                 {
                     return Err(unsupported(branch));
                 }
@@ -1206,7 +1359,6 @@ fn execz_skips(
                     }
                 }
             }
-            stack.extend(function.blocks[x].exit.successors());
         }
     }
     Ok(())
@@ -1219,7 +1371,7 @@ mod tests {
     use crate::generated::Encoding;
     use crate::generated::Opcode;
     use crate::isa::Instr;
-    use crate::lower::test_support::{function, iface, mov_s, sop2, vop2, with};
+    use crate::lower::test_support::{function, iface, literal_s_mov, mov_s, sop2, vop2, with};
 
     fn end() -> Instr {
         Instr::canonical(Opcode::SEndpgm)
@@ -1236,6 +1388,30 @@ mod tests {
         with(
             Opcode::SCmpEqU32,
             &[("SSRC0", u32::from(a)), ("SSRC1", u32::from(b))],
+        )
+    }
+
+    /// `s_and_saveexec_b{32,64} sD, sS`: save EXEC and narrow it by `sS`.
+    fn saveexec(wave64: bool, dst: u8, src: u32) -> Instr {
+        with(
+            if wave64 {
+                Opcode::SAndSaveexecB64
+            } else {
+                Opcode::SAndSaveexecB32
+            },
+            &[("SDST", u32::from(dst)), ("SSRC0", src)],
+        )
+    }
+
+    /// `s_or_b{32,64} exec, exec, sD`: the standard EXEC restore.
+    fn restore(wave64: bool, saved: u8) -> Instr {
+        with(
+            if wave64 {
+                Opcode::SOrB64
+            } else {
+                Opcode::SOrB32
+            },
+            &[("SDST", 126), ("SSRC0", 126), ("SSRC1", u32::from(saved))],
         )
     }
 
@@ -2455,6 +2631,95 @@ mod tests {
     }
 
     #[test]
+    fn q13_a_region_local_salu_in_a_skipped_region_is_accepted() {
+        // The ordinary compiler if-body: a scalar constant is materialized in the skipped
+        // region and used only by the guarded VALU there. The SALU has no exec_mask, but its
+        // result is unobservable outside the region, so Q13 accepts it.
+        for wide in [false, true] {
+            let iface = if wide { wave64() } else { iface() };
+            let items = vec![
+                Item::Inst(vopc_compare(Opcode::VCmpEqU32, 128, 1)),
+                Item::Inst(saveexec(wide, 8, 106)),
+                Item::Branch(Opcode::SCbranchExecz, "END"),
+                Item::Inst(literal_s_mov(4, 0x100)),
+                Item::Inst(vop2(Opcode::VAddNcU32, 1, 4, 1)),
+                Item::Label("END"),
+                Item::Inst(restore(wide, 8)),
+                Item::Inst(end()),
+            ];
+            let function = function(&assemble(&items), &iface);
+            let result = prove(&function, &iface);
+            assert!(
+                result.is_ok(),
+                "a region-local SALU if-body is accepted in wave64={wide}: {:?}",
+                result.as_ref().err()
+            );
+        }
+    }
+
+    /// Runs Q13 alone: Q8 refuses the same post-join reads, so a direct call isolates the new
+    /// region-local SALU conditions.
+    fn execz_refusal(program: &[Instr], iface: &ComputeInterface) -> ShaderError {
+        let function = function(program, iface);
+        let mut masks = Masks::new(MASK_NODE_CAP);
+        let map = evaluate(&function, &mut masks).expect("the fixture's masks evaluate");
+        let execz = execz_bits(&function, &map).expect("the fixture has the branch bit");
+        let guards = guards(&function, &map, &masks).expect("the fixture's guards read");
+        let post_dominators = post_dominators(&function);
+        execz_skips(&function, &map, &masks, &guards, &execz, &post_dominators)
+            .expect_err("a region-local SALU read outside its region is refused")
+    }
+
+    #[test]
+    fn q13_a_region_local_salu_read_after_the_join_is_unsupported() {
+        let items = vec![
+            Item::Inst(vopc_compare(Opcode::VCmpEqU32, 128, 1)),
+            Item::Inst(saveexec(false, 5, 106)),
+            Item::Branch(Opcode::SCbranchExecz, "END"),
+            Item::Inst(literal_s_mov(4, 0x100)),
+            Item::Label("END"),
+            Item::Inst(restore(false, 5)),
+            Item::Inst(sop2(Opcode::SAddU32, 6, 4, 0)),
+            Item::Inst(end()),
+        ];
+        let pc = item_pc(&items, branch_index(&items, Opcode::SCbranchExecz));
+        assert_eq!(
+            execz_refusal(&assemble(&items), &iface()),
+            ShaderError::Unsupported {
+                pc,
+                mnemonic: "s_cbranch_execz",
+            },
+            "the SALU result is read after the join"
+        );
+    }
+
+    #[test]
+    fn q13_an_scc_write_read_after_the_join_is_unsupported() {
+        let items = vec![
+            Item::Inst(vopc_compare(Opcode::VCmpEqU32, 128, 1)),
+            Item::Inst(saveexec(false, 5, 106)),
+            Item::Branch(Opcode::SCbranchExecz, "END"),
+            Item::Inst(sop2(Opcode::SAddU32, 4, 0, 1)),
+            Item::Label("END"),
+            Item::Inst(with(
+                Opcode::SCselectB32,
+                &[("SDST", 6), ("SSRC0", 0), ("SSRC1", 1)],
+            )),
+            Item::Inst(restore(false, 5)),
+            Item::Inst(end()),
+        ];
+        let pc = item_pc(&items, branch_index(&items, Opcode::SCbranchExecz));
+        assert_eq!(
+            execz_refusal(&assemble(&items), &iface()),
+            ShaderError::Unsupported {
+                pc,
+                mnemonic: "s_cbranch_execz",
+            },
+            "the SALU SCC is read after the join"
+        );
+    }
+
+    #[test]
     fn q13_an_unguarded_instruction_in_the_skipped_region_is_unsupported() {
         let items = vec![
             Item::Inst(vopc_compare(Opcode::VCmpEqU32, 128, 1)),
@@ -2464,7 +2729,7 @@ mod tests {
             )),
             Item::Branch(Opcode::SCbranchExecz, "END"),
             Item::Inst(crate::lower::test_support::mov_v(1, 133)),
-            Item::Inst(sop2(Opcode::SAddU32, 7, 0, 1)),
+            Item::Inst(cmp_eq(0, 1)),
             Item::Label("END"),
             Item::Inst(end()),
         ];
