@@ -24,7 +24,8 @@
 //!
 //! Wave64 masks are two SSA dwords. Each dword gets its own expression, and a pair is valid
 //! only when the halves are canonically equal at the definition and on every incoming edge of
-//! the two dword phis. A `_b32` operation on one half of a wave64 mask is refused.
+//! the two dword phis. A `_b32` operation on one half of a wave64 mask is marked invalid, and
+//! [`first_invalid_read`] exposes the first such use to Q4, which refuses it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -285,6 +286,10 @@ pub(super) struct MaskMap {
     pairs: HashMap<Value, Value>,
     /// Mask values whose incoming edges or halves do not agree: no single bit exists.
     split: HashSet<Value>,
+    /// Values read as masks that are not masks, with the pc that broke the domain.
+    invalid: HashMap<Value, usize>,
+    /// Instructions whose mask use is invalid without a written value to charge.
+    invalid_insts: HashSet<usize>,
     wave64: bool,
 }
 
@@ -294,6 +299,8 @@ impl MaskMap {
             masks: HashMap::new(),
             pairs: HashMap::new(),
             split: HashSet::new(),
+            invalid: HashMap::new(),
+            invalid_insts: HashSet::new(),
             wave64,
         }
     }
@@ -301,7 +308,7 @@ impl MaskMap {
 
 /// The invocation's bit of a mask value. A wave64 value has one only when its halves agree.
 pub(super) fn bit(map: &MaskMap, value: Value) -> Option<MaskExpr> {
-    if map.split.contains(&value) {
+    if map.split.contains(&value) || map.invalid.contains_key(&value) {
         return None;
     }
     let expr = *map.masks.get(&value)?;
@@ -314,11 +321,112 @@ pub(super) fn bit(map: &MaskMap, value: Value) -> Option<MaskExpr> {
     Some(expr)
 }
 
+/// The first instruction that breaks the mask domain, in program order, or `None` when every
+/// mask read has one bit.
+///
+/// [`evaluate`] classifies; this is Q4's only refusal site. Refusing here rather than during
+/// evaluation keeps Q1–Q3's earlier refusals first and makes Q4 load-bearing.
+pub(super) fn first_invalid_read<'a>(
+    map: &MaskMap,
+    function: &'a ir::Function,
+) -> Option<&'a ir::Inst> {
+    for block in &function.blocks {
+        for inst in &block.insts {
+            if produced_invalid(map, inst) || reads_invalid_mask(map, inst) {
+                return Some(inst);
+            }
+        }
+    }
+    None
+}
+
+/// Whether `inst` produced a value the evaluator marked invalid.
+fn produced_invalid(map: &MaskMap, inst: &ir::Inst) -> bool {
+    map.invalid_insts.contains(&inst.pc)
+        || inst
+            .writes
+            .iter()
+            .any(|&(_, value)| map.invalid.contains_key(&value))
+}
+
+/// Whether `inst` reads a mask where one bit is required and the value has none. Constants
+/// `0`/all-ones are valid masks; any other constant is lane-indexed and invalid.
+fn reads_invalid_mask(map: &MaskMap, inst: &ir::Inst) -> bool {
+    if inst
+        .exec_mask
+        .iter()
+        .any(|&(_, value)| bit(map, value).is_none())
+    {
+        return true;
+    }
+    let name = inst.name();
+    if name.contains("saveexec") {
+        let Some(operand) = inst.instr.fields.source("SSRC0") else {
+            return true;
+        };
+        if !operand_has_bit(map, inst, operand) {
+            return true;
+        }
+    }
+    if is_mask_bitwise(map, inst) {
+        let Ok(operands) = source_operands(inst) else {
+            return true;
+        };
+        if operands
+            .iter()
+            .any(|&operand| !operand_has_bit(map, inst, operand))
+        {
+            return true;
+        }
+    }
+    if matches!(name, "s_cbranch_execz" | "s_cbranch_execnz") {
+        return inst
+            .reads
+            .iter()
+            .any(|&(reg, value)| is_exec_code(reg) && bit(map, value).is_none());
+    }
+    false
+}
+
+fn operand_has_bit(map: &MaskMap, inst: &ir::Inst, operand: Operand) -> bool {
+    match mask_register(operand) {
+        Some(code) => inst
+            .read(Reg::S(code))
+            .is_some_and(|value| bit(map, value).is_some()),
+        None => constant_bits(operand).is_some_and(|bits| bits == 0 || bits == u32::MAX),
+    }
+}
+
+/// Whether a plain bitwise operation works on masks: a mask destination, a VCC/EXEC source
+/// operand, or a source or written value the evaluator classified as a mask.
+fn is_mask_bitwise(map: &MaskMap, inst: &ir::Inst) -> bool {
+    let destination = scalar_writes(inst)
+        .iter()
+        .any(|&(code, _)| is_mask_code(code));
+    let operand = source_operands(inst).is_ok_and(|operands| {
+        operands
+            .iter()
+            .any(|&operand| mask_register(operand).is_some_and(is_mask_code))
+    });
+    let value = inst.reads.iter().chain(&inst.writes).any(|&(_, value)| {
+        map.masks.contains_key(&value)
+            || map.split.contains(&value)
+            || map.invalid.contains_key(&value)
+    });
+    is_bitwise(inst.name()) && (destination || operand || value)
+}
+
+fn is_exec_code(reg: Reg) -> bool {
+    matches!(reg, Reg::S(126) | Reg::S(127))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Resolved {
     Mask(MaskExpr),
     /// A mask value whose edges disagree, so it has no single bit.
     Split,
+    /// Read as a mask, but not a mask domain value.
+    Invalid,
     /// The value is defined, but not as a mask.
     NotMask,
     /// No reaching definition at all.
@@ -340,7 +448,9 @@ enum Def<'a> {
 /// Maps every mask value of `function` to its canonical expression.
 ///
 /// `masks` must be a fresh instance: the leaves it hands out are the expression's variables.
-/// The caller owns the node budget ([`MASK_NODE_CAP`] by convention).
+/// The caller owns the node budget ([`MASK_NODE_CAP`] by convention). Domain violations are
+/// recorded in the map and exposed by [`first_invalid_read`]; only crossing the node cap is an
+/// `Err`, charged to the instruction that crossed it.
 pub(super) fn evaluate(function: &ir::Function, masks: &mut Masks) -> Result<MaskMap, ShaderError> {
     let mut eval = Evaluator::new(function, masks);
     eval.seed_entry_exec()?;
@@ -351,7 +461,6 @@ pub(super) fn evaluate(function: &ir::Function, masks: &mut Masks) -> Result<Mas
     for value in values {
         eval.resolve(value, Demand::Optional)?;
     }
-    eval.check_guards()?;
     Ok(eval.finish())
 }
 
@@ -363,6 +472,8 @@ struct Evaluator<'a> {
     resolved: HashMap<Value, Resolved>,
     active: HashSet<Value>,
     pairs: HashMap<Value, Value>,
+    invalid: HashMap<Value, usize>,
+    invalid_insts: HashSet<usize>,
 }
 
 impl<'a> Evaluator<'a> {
@@ -386,6 +497,8 @@ impl<'a> Evaluator<'a> {
             resolved: HashMap::new(),
             active: HashSet::new(),
             pairs: HashMap::new(),
+            invalid: HashMap::new(),
+            invalid_insts: HashSet::new(),
         }
     }
 
@@ -446,11 +559,13 @@ impl<'a> Evaluator<'a> {
         }
         if !self.active.insert(value) {
             // An `Optional` probe that re-enters a value is chasing a loop-carried phi and has
-            // not found a mask there. A mask demand still errors on the same cycle.
+            // not found a mask there. A mask demand meets a mask cycle: mark it invalid so Q4
+            // refuses at the read that demanded it.
             if demand == Demand::Optional {
                 return Ok(Resolved::NotMask);
             }
-            return Err(self.cycle_error(value));
+            self.invalid_def(value);
+            return Ok(Resolved::Invalid);
         }
         let result = match self.defs.get(&value).copied() {
             Some(Def::Inst(inst)) => self.resolve_inst(inst, value, demand),
@@ -488,20 +603,30 @@ impl<'a> Evaluator<'a> {
             .unwrap_or(Resolved::NotMask))
     }
 
-    fn compare(&mut self, inst: &ir::Inst) -> Result<MaskExpr, ShaderError> {
-        let old = self.exec_guard(inst)?;
+    fn compare(&mut self, inst: &ir::Inst) -> Result<(), ShaderError> {
+        let Some(old) = self.exec_guard(inst)? else {
+            self.reject(inst);
+            return Ok(());
+        };
         let Some((_, first)) = scalar_writes(inst).first().copied() else {
-            return Err(unsupported(inst));
+            self.reject(inst);
+            return Ok(());
         };
         let leaf = match self.compare_leaves.get(&first) {
             Some(&leaf) => leaf,
             None => {
-                let leaf = self.masks.leaf(first).map_err(|_| unsupported(inst))?;
+                let leaf = self
+                    .masks
+                    .leaf(first)
+                    .map_err(|_| self.cap_error(Some(inst)))?;
                 self.compare_leaves.insert(first, leaf);
                 leaf
             }
         };
-        let expr = self.masks.and(old, leaf).map_err(|_| unsupported(inst))?;
+        let expr = self
+            .masks
+            .and(old, leaf)
+            .map_err(|_| self.cap_error(Some(inst)))?;
         let writes = scalar_writes(inst);
         for &(_, value) in &writes {
             self.resolved.insert(value, Resolved::Mask(expr));
@@ -509,43 +634,52 @@ impl<'a> Evaluator<'a> {
         if self.function.wave64 && writes.len() >= 2 {
             self.pair(writes[0].1, writes[1].1);
         }
-        Ok(expr)
+        Ok(())
     }
 
     fn saveexec(&mut self, inst: &ir::Inst) -> Result<(), ShaderError> {
         let name = inst.name();
         let wide = name.ends_with("_b64");
         if self.function.wave64 && !wide {
-            return Err(unsupported(inst));
+            self.reject(inst);
+            return Ok(());
         }
-        let old = self.exec_guard(inst)?;
-        let Operand::Sgpr(dst) = inst
-            .instr
-            .fields
-            .scalar("SDST")
-            .ok_or_else(|| unsupported(inst))?
-        else {
-            return Err(unsupported(inst));
+        let Some(old) = self.exec_guard(inst)? else {
+            self.reject(inst);
+            return Ok(());
+        };
+        let Some(Operand::Sgpr(dst)) = inst.instr.fields.scalar("SDST") else {
+            self.reject(inst);
+            return Ok(());
         };
         if wide && (dst % 2 != 0 || dst >= 126) {
-            return Err(unsupported(inst));
+            self.reject(inst);
+            return Ok(());
         }
-        let source = inst
-            .instr
-            .fields
-            .source("SSRC0")
-            .ok_or_else(|| unsupported(inst))?;
-        let src = self.source_mask(inst, source, wide)?;
-        let op = name
+        let Some(source) = inst.instr.fields.source("SSRC0") else {
+            self.reject(inst);
+            return Ok(());
+        };
+        let Some(src) = self.source_mask(inst, source, wide)? else {
+            self.reject(inst);
+            return Ok(());
+        };
+        let Some(op) = name
             .strip_prefix("s_")
             .and_then(|rest| rest.split("_saveexec").next())
-            .ok_or_else(|| unsupported(inst))?;
+        else {
+            self.reject(inst);
+            return Ok(());
+        };
         let result = self
             .apply_stem(op, &[src, old])
-            .map_err(|_| unsupported(inst))?;
+            .map_err(|_| self.cap_error(Some(inst)))?;
 
         if !matches!(dst, 126 | 127) {
-            let saved = self.write_values(inst, dst, if wide { 2 } else { 1 })?;
+            let Some(saved) = self.write_values(inst, dst, if wide { 2 } else { 1 }) else {
+                self.reject(inst);
+                return Ok(());
+            };
             for &value in &saved {
                 self.resolved.insert(value, Resolved::Mask(old));
             }
@@ -554,14 +688,16 @@ impl<'a> Evaluator<'a> {
             }
         }
 
-        let low = self
-            .last_write(inst, 126)
-            .ok_or_else(|| unsupported(inst))?;
+        let Some(low) = self.last_write(inst, 126) else {
+            self.reject(inst);
+            return Ok(());
+        };
         self.resolved.insert(low, Resolved::Mask(result));
         if self.function.wave64 {
-            let high = self
-                .last_write(inst, 127)
-                .ok_or_else(|| unsupported(inst))?;
+            let Some(high) = self.last_write(inst, 127) else {
+                self.reject(inst);
+                return Ok(());
+            };
             self.resolved.insert(high, Resolved::Mask(result));
             self.pair(low, high);
         }
@@ -571,7 +707,10 @@ impl<'a> Evaluator<'a> {
     fn bitwise(&mut self, inst: &ir::Inst, demand: Demand) -> Result<(), ShaderError> {
         let name = inst.name();
         let wide = name.ends_with("_b64");
-        let operands = source_operands(inst)?;
+        let Ok(operands) = source_operands(inst) else {
+            self.reject(inst);
+            return Ok(());
+        };
         let dest_is_mask = scalar_writes(inst)
             .iter()
             .any(|&(code, _)| is_mask_code(code));
@@ -597,24 +736,37 @@ impl<'a> Evaluator<'a> {
             let constant_mask = all_sources_constant_mask(&operands);
             // A single `_b32` constant is not a wave64 mask: two dwords make the pair, so the
             // eager classification only covers whole-width constants. A later mask context
-            // still demands it and refuses the half-width form.
+            // still demands it and marks the half-width form invalid.
             let evaluable = constant_mask && (!self.function.wave64 || wide);
             if !evaluable {
-                return Err(unsupported(inst));
+                self.reject(inst);
+                return Ok(());
             }
         }
         if self.function.wave64 && !wide {
-            return Err(unsupported(inst));
+            self.reject(inst);
+            return Ok(());
         }
         let mut exprs = Vec::with_capacity(operands.len());
         for &operand in &operands {
-            exprs.push(self.source_mask(inst, operand, wide)?);
+            let Some(expr) = self.source_mask(inst, operand, wide)? else {
+                self.reject(inst);
+                return Ok(());
+            };
+            exprs.push(expr);
         }
-        let stem = scalar_stem(name).ok_or_else(|| unsupported(inst))?;
+        let Some(stem) = scalar_stem(name) else {
+            self.reject(inst);
+            return Ok(());
+        };
         let result = self
             .apply_stem(stem, &exprs)
-            .map_err(|_| unsupported(inst))?;
+            .map_err(|_| self.cap_error(Some(inst)))?;
         let writes = scalar_writes(inst);
+        if writes.is_empty() && (dest_is_mask || any_source_mask || demand == Demand::Mask) {
+            self.reject(inst);
+            return Ok(());
+        }
         for &(_, value) in &writes {
             self.resolved.insert(value, Resolved::Mask(result));
         }
@@ -659,8 +811,12 @@ impl<'a> Evaluator<'a> {
         let mut low_args = self.phi_args(low, Demand::Optional)?;
         let mut high_args = self.phi_args(high, Demand::Optional)?;
         let any_mask = |args: &[Resolved]| {
-            args.iter()
-                .any(|result| matches!(result, Resolved::Mask(_) | Resolved::Split))
+            args.iter().any(|result| {
+                matches!(
+                    result,
+                    Resolved::Mask(_) | Resolved::Split | Resolved::Invalid
+                )
+            })
         };
         if demand == Demand::Optional && !any_mask(&low_args) && !any_mask(&high_args) {
             self.remember_phi(low.value, Resolved::NotMask);
@@ -725,7 +881,7 @@ impl<'a> Evaluator<'a> {
 
     fn remember_phi(&mut self, value: Value, result: Resolved) {
         match result {
-            Resolved::Mask(_) | Resolved::Split | Resolved::Missing => {
+            Resolved::Mask(_) | Resolved::Split | Resolved::Invalid | Resolved::Missing => {
                 self.resolved.insert(value, result);
             }
             Resolved::NotMask => {
@@ -747,23 +903,40 @@ impl<'a> Evaluator<'a> {
             .find(|other| other.reg == partner)
     }
 
-    fn exec_guard(&mut self, inst: &ir::Inst) -> Result<MaskExpr, ShaderError> {
-        let low = inst.read(Reg::S(126)).ok_or_else(|| unsupported(inst))?;
-        let low = self.expect_mask(low, inst)?;
+    fn exec_guard(&mut self, inst: &ir::Inst) -> Result<Option<MaskExpr>, ShaderError> {
+        let Some(low) = inst.read(Reg::S(126)) else {
+            return Ok(None);
+        };
+        let Some(low) = self.expect_mask(low, inst)? else {
+            return Ok(None);
+        };
         if self.function.wave64 {
-            let high = inst.read(Reg::S(127)).ok_or_else(|| unsupported(inst))?;
-            let high = self.expect_mask(high, inst)?;
+            let Some(high) = inst.read(Reg::S(127)) else {
+                return Ok(None);
+            };
+            let Some(high) = self.expect_mask(high, inst)? else {
+                return Ok(None);
+            };
             if low != high {
-                return Err(unsupported(inst));
+                return Ok(None);
             }
         }
-        Ok(low)
+        Ok(Some(low))
     }
 
-    fn expect_mask(&mut self, value: Value, inst: &ir::Inst) -> Result<MaskExpr, ShaderError> {
+    /// `Some` when `value` is a mask; otherwise the value is recorded invalid and the caller
+    /// rejects the reading instruction.
+    fn expect_mask(
+        &mut self,
+        value: Value,
+        inst: &ir::Inst,
+    ) -> Result<Option<MaskExpr>, ShaderError> {
         match self.resolve(value, Demand::Mask)? {
-            Resolved::Mask(expr) => Ok(expr),
-            _ => Err(unsupported(inst)),
+            Resolved::Mask(expr) => Ok(Some(expr)),
+            _ => {
+                self.mark_invalid(value, inst.pc);
+                Ok(None)
+            }
         }
     }
 
@@ -772,22 +945,30 @@ impl<'a> Evaluator<'a> {
         inst: &ir::Inst,
         operand: Operand,
         wide: bool,
-    ) -> Result<MaskExpr, ShaderError> {
+    ) -> Result<Option<MaskExpr>, ShaderError> {
         if let Some(code) = mask_register(operand) {
             let pair = wide && self.function.wave64;
             if wide && code % 2 != 0 {
-                return Err(unsupported(inst));
+                return Ok(None);
             }
-            let low = self.read_register(inst, code)?;
-            let low = self.expect_mask(low, inst)?;
+            let Some(low) = inst.read(Reg::S(code)) else {
+                return Ok(None);
+            };
+            let Some(low) = self.expect_mask(low, inst)? else {
+                return Ok(None);
+            };
             if pair {
-                let high = self.read_register(inst, code + 1)?;
-                let high = self.expect_mask(high, inst)?;
+                let Some(high) = inst.read(Reg::S(code + 1)) else {
+                    return Ok(None);
+                };
+                let Some(high) = self.expect_mask(high, inst)? else {
+                    return Ok(None);
+                };
                 if low != high {
-                    return Err(unsupported(inst));
+                    return Ok(None);
                 }
             }
-            Ok(low)
+            Ok(Some(low))
         } else {
             self.constant_mask(inst, operand)
         }
@@ -811,7 +992,7 @@ impl<'a> Evaluator<'a> {
             }
             if matches!(
                 self.resolve(value, Demand::Optional)?,
-                Resolved::Mask(_) | Resolved::Split
+                Resolved::Mask(_) | Resolved::Split | Resolved::Invalid
             ) {
                 return Ok(true);
             }
@@ -819,20 +1000,26 @@ impl<'a> Evaluator<'a> {
         Ok(false)
     }
 
-    fn read_register(&self, inst: &ir::Inst, code: u8) -> Result<Value, ShaderError> {
-        inst.read(Reg::S(code)).ok_or_else(|| unsupported(inst))
-    }
-
     fn constant_mask(
         &mut self,
         inst: &ir::Inst,
         operand: Operand,
-    ) -> Result<MaskExpr, ShaderError> {
-        let bits = constant_bits(operand).ok_or_else(|| unsupported(inst))?;
+    ) -> Result<Option<MaskExpr>, ShaderError> {
+        let Some(bits) = constant_bits(operand) else {
+            return Ok(None);
+        };
         match bits {
-            0 => self.masks.fals().map_err(|_| unsupported(inst)),
-            u32::MAX => self.masks.tru().map_err(|_| unsupported(inst)),
-            _ => Err(unsupported(inst)),
+            0 => self
+                .masks
+                .fals()
+                .map(Some)
+                .map_err(|_| self.cap_error(Some(inst))),
+            u32::MAX => self
+                .masks
+                .tru()
+                .map(Some)
+                .map_err(|_| self.cap_error(Some(inst))),
+            _ => Ok(None),
         }
     }
 
@@ -892,17 +1079,9 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn write_values(
-        &self,
-        inst: &ir::Inst,
-        first: u8,
-        count: u8,
-    ) -> Result<Vec<Value>, ShaderError> {
+    fn write_values(&self, inst: &ir::Inst, first: u8, count: u8) -> Option<Vec<Value>> {
         (0..count)
-            .map(|offset| {
-                self.last_write(inst, first + offset)
-                    .ok_or_else(|| unsupported(inst))
-            })
+            .map(|offset| self.last_write(inst, first + offset))
             .collect()
     }
 
@@ -923,21 +1102,37 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn check_guards(&mut self) -> Result<(), ShaderError> {
-        let function = self.function;
-        let insts: Vec<&ir::Inst> = function
-            .blocks
-            .iter()
-            .flat_map(|block| &block.insts)
-            .collect();
-        for inst in insts {
-            let read_as_mask = !inst.exec_mask.is_empty()
-                || matches!(inst.name(), "s_cbranch_execz" | "s_cbranch_execnz");
-            if read_as_mask {
-                self.exec_guard(inst)?;
-            }
+    /// Records that `value` was read as a mask but is not one, charged to `pc`.
+    fn mark_invalid(&mut self, value: Value, pc: usize) {
+        self.invalid.entry(value).or_insert(pc);
+        self.resolved.insert(value, Resolved::Invalid);
+    }
+
+    /// Records the cycle the evaluator ran into at the value's own definition.
+    fn invalid_def(&mut self, value: Value) {
+        let pc = match self.defs.get(&value).copied() {
+            Some(Def::Inst(inst)) => inst.pc,
+            Some(Def::Phi(_, block)) => self
+                .function
+                .blocks
+                .get(block)
+                .and_then(|block| block.insts.last())
+                .map_or(0, |inst| inst.pc),
+            None => 0,
+        };
+        self.mark_invalid(value, pc);
+    }
+
+    /// Records a domain violation at `inst`, charging every value it writes so that
+    /// [`first_invalid_read`] finds it as the producer.
+    fn reject(&mut self, inst: &ir::Inst) {
+        if inst.writes.is_empty() {
+            self.invalid_insts.insert(inst.pc);
+            return;
         }
-        Ok(())
+        for &(_, value) in &inst.writes {
+            self.mark_invalid(value, inst.pc);
+        }
     }
 
     fn finish(self) -> MaskMap {
@@ -950,10 +1145,12 @@ impl<'a> Evaluator<'a> {
                 Resolved::Split => {
                     map.split.insert(value);
                 }
-                Resolved::NotMask | Resolved::Missing => {}
+                Resolved::Invalid | Resolved::NotMask | Resolved::Missing => {}
             }
         }
         map.pairs = self.pairs;
+        map.invalid = self.invalid;
+        map.invalid_insts = self.invalid_insts;
         map
     }
 
@@ -972,26 +1169,6 @@ impl<'a> Evaluator<'a> {
             },
         }
     }
-
-    fn cycle_error(&self, value: Value) -> ShaderError {
-        match self.defs.get(&value).copied() {
-            Some(Def::Inst(inst)) => unsupported(inst),
-            Some(Def::Phi(_, block)) => self
-                .function
-                .blocks
-                .get(block)
-                .and_then(|block| block.insts.last())
-                .map(unsupported)
-                .unwrap_or(ShaderError::Malformed {
-                    pc: 0,
-                    what: "a cyclic mask phi without an instruction",
-                }),
-            None => ShaderError::Malformed {
-                pc: 0,
-                what: "a cyclic mask value without a definition",
-            },
-        }
-    }
 }
 
 fn combine_phi_results(results: &[Resolved], demand: Demand) -> Resolved {
@@ -1000,6 +1177,7 @@ fn combine_phi_results(results: &[Resolved], demand: Demand) -> Resolved {
     }
     let mut any_mask = false;
     let mut any_split = false;
+    let mut any_invalid = false;
     let mut any_non_mask = false;
     let mut any_missing = false;
     let mut first = None;
@@ -1015,11 +1193,12 @@ fn combine_phi_results(results: &[Resolved], demand: Demand) -> Resolved {
                 }
             }
             Resolved::Split => any_split = true,
+            Resolved::Invalid => any_invalid = true,
             Resolved::NotMask => any_non_mask = true,
             Resolved::Missing => any_missing = true,
         }
     }
-    if !any_mask && !any_split {
+    if !any_mask && !any_split && !any_invalid {
         if demand == Demand::Mask && any_missing {
             return Resolved::Missing;
         }
@@ -1027,6 +1206,9 @@ fn combine_phi_results(results: &[Resolved], demand: Demand) -> Resolved {
     }
     if any_missing {
         return Resolved::Missing;
+    }
+    if any_invalid {
+        return Resolved::Invalid;
     }
     if any_non_mask || any_split || differ {
         return Resolved::Split;
@@ -1136,7 +1318,6 @@ fn all_sources_constant_mask(operands: &[Operand]) -> bool {
 mod tests {
     use super::*;
 
-    use crate::error::ShaderError;
     use crate::generated::{Encoding, Opcode};
     use crate::ir::{self, Reg, Value};
     use crate::isa::Instr;
@@ -1457,7 +1638,7 @@ mod tests {
     }
 
     #[test]
-    fn a_non_zero_or_all_ones_constant_used_as_a_mask_is_unsupported() {
+    fn a_non_zero_or_all_ones_constant_used_as_a_mask_is_invalid() {
         for source in [130, 133, 240] {
             let instrs = vec![
                 with(Opcode::SAndSaveexecB32, &[("SDST", 5), ("SSRC0", source)]),
@@ -1465,15 +1646,14 @@ mod tests {
             ];
             let function = function_of(&instrs, false);
             let mut masks = Masks::new(MASK_NODE_CAP);
-            let error =
-                evaluate(&function, &mut masks).expect_err("a lane-indexed constant is not a mask");
+            let map = evaluate(&function, &mut masks)
+                .expect("classification does not refuse a lane-indexed constant");
+            let invalid = first_invalid_read(&map, &function)
+                .expect("a lane-indexed constant is an invalid mask");
             assert_eq!(
-                error,
-                ShaderError::Unsupported {
-                    pc: 0,
-                    mnemonic: "s_and_saveexec_b32"
-                },
-                "constant code {source} is refused at the saveexec"
+                (invalid.pc, invalid.name()),
+                (0, "s_and_saveexec_b32"),
+                "constant code {source} is invalid at the saveexec"
             );
         }
 
@@ -1529,7 +1709,7 @@ mod tests {
     }
 
     #[test]
-    fn a_b32_op_on_one_half_of_a_wave64_mask_is_refused() {
+    fn a_b32_op_on_one_half_of_a_wave64_mask_is_invalid() {
         let instrs = vec![
             vopc_compare(Opcode::VCmpEqU32, 128, 1),
             with(
@@ -1540,14 +1720,14 @@ mod tests {
         ];
         let function = function_of(&instrs, true);
         let mut masks = Masks::new(MASK_NODE_CAP);
-        let error = evaluate(&function, &mut masks)
-            .expect_err("a _b32 op cannot touch one half of a wave64 mask");
+        let map = evaluate(&function, &mut masks)
+            .expect("classification does not refuse a _b32 op on a wave64 mask half");
+        let invalid = first_invalid_read(&map, &function)
+            .expect("a _b32 op on one half of a wave64 mask is invalid");
         assert_eq!(
-            error,
-            ShaderError::Unsupported {
-                pc: 1,
-                mnemonic: "s_and_b32"
-            }
+            (invalid.pc, invalid.name()),
+            (1, "s_and_b32"),
+            "the half-width mask op is invalid at the bitwise instruction"
         );
     }
 

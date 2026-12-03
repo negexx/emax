@@ -22,7 +22,7 @@ use crate::lower::{ComputeInterface, unsupported};
 
 use super::super::uniform;
 use super::super::unsupported_at;
-use super::mask::{MASK_NODE_CAP, MaskExpr, MaskMap, Masks, bit, evaluate};
+use super::mask::{MASK_NODE_CAP, MaskExpr, MaskMap, Masks, bit, evaluate, first_invalid_read};
 
 /// What a proved stage two program hands its later stages.
 pub(super) struct Proof {
@@ -271,37 +271,18 @@ fn scc_branch(block: &ir::Block, branch: &ir::Inst) -> Result<(), ShaderError> {
     Ok(())
 }
 
-/// Q4: every value read as a mask evaluates to a mask value with one bit. The evaluator's typed
-/// errors are the domain's refusals; the checks after it refuse a mask read whose wave64 halves
-/// disagree, at the reader.
+/// Q4: every value read as a mask has one bit. The evaluator classifies and records domain
+/// violations; this refuses at the first instruction that produced or read an invalid mask.
 fn mask_domain(function: &ir::Function, masks: &mut Masks) -> Result<MaskMap, ShaderError> {
     let map = evaluate(function, masks)?;
-    for block in &function.blocks {
-        for inst in &block.insts {
-            for &(reg, value) in &inst.exec_mask {
-                if !is_exec_dword(reg) || bit(&map, value).is_none() {
-                    return Err(unsupported(inst));
-                }
-            }
-            if is_saveexec(inst) {
-                check_mask_sources(inst, &map, true)?;
-            } else if is_bitwise(inst.name()) && touches_mask(inst, &map) {
-                check_mask_sources(inst, &map, false)?;
-            }
-            if matches!(inst.name(), "s_cbranch_execz" | "s_cbranch_execnz") {
-                for &(reg, value) in &inst.reads {
-                    if is_exec_dword(reg) && bit(&map, value).is_none() {
-                        return Err(unsupported(inst));
-                    }
-                }
-            }
-        }
+    if let Some(inst) = first_invalid_read(&map, function) {
+        return Err(unsupported(inst));
     }
     Ok(map)
 }
 
-/// Whether a bitwise operation touches a mask: a mask destination, a VCC/EXEC source operand,
-/// or a source or written value the evaluator classified as a mask.
+/// Whether a plain bitwise operation works on masks: a mask destination, a VCC/EXEC source
+/// operand, or a source or written value the evaluator classified as a mask.
 fn touches_mask(inst: &ir::Inst, map: &MaskMap) -> bool {
     let destination_mask = inst.writes.iter().any(|&(reg, _)| is_mask_register(reg));
     let operand_mask = source_operands(inst).is_ok_and(|operands| {
@@ -318,27 +299,6 @@ fn touches_mask(inst: &ir::Inst, map: &MaskMap) -> bool {
             .iter()
             .any(|&(_, value)| bit(map, value).is_some());
     destination_mask || operand_mask || value_mask
-}
-
-/// Every register source of a mask operation must have a single bit.
-fn check_mask_sources(inst: &ir::Inst, map: &MaskMap, saveexec: bool) -> Result<(), ShaderError> {
-    let operands: Vec<Operand> = if saveexec {
-        inst.instr.fields.source("SSRC0").into_iter().collect()
-    } else {
-        source_operands(inst)?
-    };
-    for operand in operands {
-        let Some(code) = operand_register(operand) else {
-            continue;
-        };
-        let Some(value) = inst.read(Reg::S(code)) else {
-            continue;
-        };
-        if bit(map, value).is_none() {
-            return Err(unsupported(inst));
-        }
-    }
-    Ok(())
 }
 
 /// Q5: no whole-wave observation. A mask value read as data is refused at its reader, as is a
@@ -819,7 +779,8 @@ fn path_conditions(
     Ok(conditions)
 }
 
-/// Each instruction's guard: the bit of its `exec_mask`, or true when it has none.
+/// Each instruction's guard: the bit of its `exec_mask`, or true when it has none. Q4 has
+/// already refused a mask without one bit, so every `exec_mask` value has one here.
 fn guards(
     function: &ir::Function,
     map: &MaskMap,
@@ -832,19 +793,12 @@ fn guards(
     for block in &function.blocks {
         let mut row = Vec::with_capacity(block.insts.len());
         for inst in &block.insts {
-            let mut guard = None;
-            for &(reg, value) in &inst.exec_mask {
-                if !is_exec_dword(reg) {
-                    return Err(unsupported(inst));
-                }
-                let bit = bit(map, value).ok_or_else(|| unsupported(inst))?;
-                match guard {
-                    None => guard = Some(bit),
-                    Some(first) if first != bit => return Err(unsupported(inst)),
-                    _ => {}
-                }
-            }
-            row.push(guard.unwrap_or(tru));
+            let guard = inst
+                .exec_mask
+                .iter()
+                .find_map(|&(_, value)| bit(map, value))
+                .unwrap_or(tru);
+            row.push(guard);
         }
         rows.push(row);
     }
@@ -1168,6 +1122,25 @@ mod tests {
             ShaderError::Unsupported {
                 pc: 0,
                 mnemonic: "s_and_saveexec_b32",
+            }
+        );
+    }
+
+    #[test]
+    fn q4_a_b32_op_on_one_half_of_a_wave64_mask_is_unsupported() {
+        let program = [
+            vopc_compare(Opcode::VCmpEqU32, 128, 1),
+            with(
+                Opcode::SAndB32,
+                &[("SDST", 5), ("SSRC0", 106), ("SSRC1", 126)],
+            ),
+            end(),
+        ];
+        assert_eq!(
+            refusal(&program, &wave64()),
+            ShaderError::Unsupported {
+                pc: 1,
+                mnemonic: "s_and_b32",
             }
         );
     }
