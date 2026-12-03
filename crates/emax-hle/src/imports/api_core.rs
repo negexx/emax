@@ -754,6 +754,29 @@ pub(super) static ROWS: RuleTable = RuleTable(&[
         key: Key::Name("LoadLibraryW"),
         rule: Rule::Hle(kernelx::module::LoadLibraryW as *const ()),
     },
+    // App-state notifications (`2026-12-03-phase1-core-imports-design.md`): the desktop host is never suspended or
+    // constrained, so each register call hands back a token without ever signalling the routine, and each unregister
+    // call accepts any token.
+    ImportRule {
+        dll: "api-ms-win-core-psm-appnotify-l1-1-0",
+        key: Key::Name("RegisterAppStateChangeNotification"),
+        rule: Rule::Hle(kernelx::RegisterAppStateChangeNotification as *const ()),
+    },
+    ImportRule {
+        dll: "api-ms-win-core-psm-appnotify-l1-1-0",
+        key: Key::Name("UnregisterAppStateChangeNotification"),
+        rule: Rule::Hle(kernelx::UnregisterAppStateChangeNotification as *const ()),
+    },
+    ImportRule {
+        dll: "api-ms-win-core-psm-appnotify-l1-1-1",
+        key: Key::Name("RegisterAppConstrainedChangeNotification"),
+        rule: Rule::Hle(kernelx::RegisterAppConstrainedChangeNotification as *const ()),
+    },
+    ImportRule {
+        dll: "api-ms-win-core-psm-appnotify-l1-1-1",
+        key: Key::Name("UnregisterAppConstrainedChangeNotification"),
+        rule: Rule::Hle(kernelx::UnregisterAppConstrainedChangeNotification as *const ()),
+    },
 ]);
 
 #[cfg(test)]
@@ -1369,6 +1392,59 @@ mod tests {
     }
 
     #[test]
+    fn core_appnotify_rows_bind_the_no_op_entry_points() {
+        const CORE_APPNOTIFY: [(&str, &str); 4] = [
+            (
+                "api-ms-win-core-psm-appnotify-l1-1-0",
+                "RegisterAppStateChangeNotification",
+            ),
+            (
+                "api-ms-win-core-psm-appnotify-l1-1-0",
+                "UnregisterAppStateChangeNotification",
+            ),
+            (
+                "api-ms-win-core-psm-appnotify-l1-1-1",
+                "RegisterAppConstrainedChangeNotification",
+            ),
+            (
+                "api-ms-win-core-psm-appnotify-l1-1-1",
+                "UnregisterAppConstrainedChangeNotification",
+            ),
+        ];
+
+        for (contract, symbol) in CORE_APPNOTIFY {
+            let expected = match symbol {
+                "RegisterAppStateChangeNotification" => {
+                    kernelx::RegisterAppStateChangeNotification as *const ()
+                }
+                "UnregisterAppStateChangeNotification" => {
+                    kernelx::UnregisterAppStateChangeNotification as *const ()
+                }
+                "RegisterAppConstrainedChangeNotification" => {
+                    kernelx::RegisterAppConstrainedChangeNotification as *const ()
+                }
+                "UnregisterAppConstrainedChangeNotification" => {
+                    kernelx::UnregisterAppConstrainedChangeNotification as *const ()
+                }
+                other => panic!("{other} has no appnotify entry point"),
+            };
+            // The row must answer the exact contract spelling, and the suffix/case variants the loader accepts for
+            // every row, so the title's import table spelling cannot select a different rule.
+            for variant in [
+                contract.to_owned(),
+                format!("{contract}.dll"),
+                contract.to_ascii_uppercase(),
+                format!("{}.DLL", contract.to_ascii_uppercase()),
+            ] {
+                let source = lookup(&variant, ImportKey::Name(symbol))
+                    .unwrap_or_else(|| panic!("{variant}!{symbol} resolves"));
+                assert_eq!(source.kind, RuleKind::Hle, "{variant}!{symbol}");
+                assert_eq!(source.rule, Rule::Hle(expected), "{variant}!{symbol}");
+            }
+        }
+    }
+
+    #[test]
     fn core_sleep_contract_binds_the_kernelx_forward() {
         let source = lookup("api-ms-win-core-synch-l1-2-0", ImportKey::Name("Sleep"))
             .expect("the synch-l1-2-0 Sleep row resolves");
@@ -1663,6 +1739,27 @@ mod tests {
                 "api-ms-win-core-libraryloader-l1-2-1",
                 "LoadLibraryW",
                 Rule::Hle(kernelx::module::LoadLibraryW as *const ()),
+            ),
+            // The app-state notification rows, in table order.
+            row(
+                "api-ms-win-core-psm-appnotify-l1-1-0",
+                "RegisterAppStateChangeNotification",
+                Rule::Hle(kernelx::RegisterAppStateChangeNotification as *const ()),
+            ),
+            row(
+                "api-ms-win-core-psm-appnotify-l1-1-0",
+                "UnregisterAppStateChangeNotification",
+                Rule::Hle(kernelx::UnregisterAppStateChangeNotification as *const ()),
+            ),
+            row(
+                "api-ms-win-core-psm-appnotify-l1-1-1",
+                "RegisterAppConstrainedChangeNotification",
+                Rule::Hle(kernelx::RegisterAppConstrainedChangeNotification as *const ()),
+            ),
+            row(
+                "api-ms-win-core-psm-appnotify-l1-1-1",
+                "UnregisterAppConstrainedChangeNotification",
+                Rule::Hle(kernelx::UnregisterAppConstrainedChangeNotification as *const ()),
             ),
         ];
 

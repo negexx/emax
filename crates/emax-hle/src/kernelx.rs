@@ -7,8 +7,14 @@
 //! loader → hle, because the rule table lives here.
 #![allow(non_snake_case)]
 
+mod appnotify;
 pub mod module;
 mod title_memory;
+
+pub use appnotify::{
+    RegisterAppConstrainedChangeNotification, RegisterAppStateChangeNotification,
+    UnregisterAppConstrainedChangeNotification, UnregisterAppStateChangeNotification,
+};
 
 use std::ffi::c_void;
 use std::sync::Arc;
