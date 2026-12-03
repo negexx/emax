@@ -50,6 +50,13 @@
 //! - `--emax-mode=startup-entry`: walk a project-owned one-entry initializer table with the real `_initterm_e`
 //!   passthrough and register one callback through the counted `_crt_atexit` stub; return `0x45` only when both
 //!   succeeded.
+//!
+//! Built with the `runtime-fixture` feature — `cargo xtask gen-test-title` writes that variant to
+//! `target/test-titles/runtime` — the title declares the three `api-ms-win-crt-runtime-l1-1-0` argv imports and adds:
+//!
+//! - `--emax-mode=argv`: configure the process's narrow argv and require it to hold the title's own arguments —
+//!   `argc == 2`, this image's path as `argv[0]`, and the mode token as `argv[1]`; return `0x45` only when all
+//!   three checks passed.
 #![no_std]
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -60,6 +67,8 @@ mod guard;
 mod imports;
 #[cfg(feature = "overlay-fixture")]
 mod overlay;
+#[cfg(feature = "runtime-fixture")]
+mod runtime;
 #[cfg(feature = "startup-fixture")]
 mod startup;
 mod tls;
@@ -576,6 +585,10 @@ pub extern "system" fn start() -> u32 {
     }
     #[cfg(feature = "startup-fixture")]
     if let Some(code) = startup::selected_mode() {
+        return code;
+    }
+    #[cfg(feature = "runtime-fixture")]
+    if let Some(code) = runtime::selected_mode() {
         return code;
     }
     if mode_is(HANG_MODE) {
