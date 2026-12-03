@@ -71,6 +71,10 @@ function norm(p, base = projectDir) {
       throw new Unsafe(`path segment ends in a dot or space: ${p}`);
     }
   }
+  // POSIX resolves ".." after following a symlink (link/.. is the link target's parent),
+  // while path.resolve collapses it lexically first, so the two can name different files.
+  // The edit tools never need "..": refuse it rather than guess which meaning applies.
+  if (s.split(/[\\/]/).includes('..')) throw new Unsafe(`path contains a ".." segment: ${p}`);
   const abs = realish(path.resolve(base, s));
   return win ? abs.toLowerCase() : abs;
 }

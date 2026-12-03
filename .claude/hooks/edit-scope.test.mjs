@@ -43,8 +43,33 @@ test('scope set: inside allowed, outside denied, sibling-prefix denied', () => {
   assert.equal(edit(d, path.join(d, 'crates', 'emax-gpu', 'lib.rs')).denied, true);
   // "emax-shader-extra" shares a prefix with the scope but is not inside it.
   assert.equal(edit(d, path.join(d, 'crates', 'emax-shader-extra', 'x.rs')).denied, true);
-  // ".." escapes are resolved before the check.
-  assert.equal(edit(d, path.join(d, 'crates', 'emax-shader', '..', 'emax-gpu', 'lib.rs')).denied, true);
+});
+
+test('a ".." segment is refused, even one that would stay inside the scope', () => {
+  const d = project();
+  run(d, { args: ['set', 'crates/emax-shader'] });
+  const sep = path.sep;
+  // Built as raw strings: path.join would collapse the ".." before the hook saw it.
+  const raw = (...parts) => parts.join(sep);
+  const r1 = run(d, { input: { tool_input: { file_path: raw(d, 'crates', 'emax-shader', '..', 'emax-gpu', 'lib.rs') } } });
+  assert.ok(blocked(r1));
+  const r2 = run(d, { input: { tool_input: { file_path: raw(d, 'crates', 'emax-shader', 'src', '..', 'a.rs') } } });
+  assert.ok(blocked(r2));
+  assert.ok(blocked(run(d, { input: { cwd: d, tool_input: { file_path: 'crates/emax-shader/../emax-shader/a.rs' } } })));
+});
+
+test('link/.. inside the scope cannot reach the link target\'s parent', (t) => {
+  const d = project();
+  fs.mkdirSync(path.join(d, 'game', 'nested'), { recursive: true });
+  const link = path.join(d, 'crates', 'emax-shader', 'link');
+  try {
+    fs.symlinkSync(path.join(d, 'game', 'nested'), link, process.platform === 'win32' ? 'junction' : 'dir');
+  } catch (e) {
+    t.skip(`cannot create links here: ${e.code}`);
+    return;
+  }
+  run(d, { args: ['set', 'crates/emax-shader'] });
+  assert.ok(blocked(run(d, { input: { tool_input: { file_path: `${link}${path.sep}..${path.sep}new.txt` } } })));
 });
 
 test('relative path resolves against the hook cwd', () => {
