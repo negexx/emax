@@ -87,13 +87,16 @@ pub fn check_file(path: &Path, bytes: &[u8]) -> Vec<Finding> {
     findings
 }
 
-/// A workflow line that runs ignored tests must carry a `-E` filter: ignored tests include ones
-/// that leak commit until reboot and ones that need game data.
+/// A workflow line that runs ignored tests must carry an `-E` filter naming `test_title` or
+/// `game_data_`: ignored tests include ones that leak commit until reboot and ones that need game
+/// data, and a filter such as `all()` selects both.
 fn check_run_ignored(path: &Path, bytes: &[u8]) -> Vec<Finding> {
     let display = display_path(path);
     let is_workflow = display
         .strip_prefix(".github/workflows/")
-        .is_some_and(|rest| !rest.contains('/') && rest.ends_with(".yml"));
+        .is_some_and(|rest| {
+            !rest.contains('/') && (rest.ends_with(".yml") || rest.ends_with(".yaml"))
+        });
     let Ok(text) = std::str::from_utf8(bytes) else {
         return Vec::new();
     };
@@ -102,11 +105,21 @@ fn check_run_ignored(path: &Path, bytes: &[u8]) -> Vec<Finding> {
     }
     text.lines()
         .enumerate()
-        .filter(|(_, line)| {
-            line.contains("--run-ignored") && !line.split_whitespace().any(|word| word == "-E")
-        })
+        .filter(|(_, line)| line.contains("--run-ignored") && !run_ignored_is_filtered(line))
         .map(|(index, _)| finding(path, Some(index + 1), FindingKind::UnfilteredRunIgnored))
         .collect()
+}
+
+fn run_ignored_is_filtered(line: &str) -> bool {
+    let mut words = line.split_whitespace();
+    while let Some(word) = words.next() {
+        if word == "-E" {
+            return words.next().is_some_and(|expression| {
+                expression.contains("test_title") || expression.contains("game_data_")
+            });
+        }
+    }
+    false
 }
 
 const PROBE_FEATURE: &str = "probe-shaders";
@@ -1055,7 +1068,7 @@ impl fmt::Display for FindingKind {
             ),
             Self::UnfilteredRunIgnored => write!(
                 f,
-                "--run-ignored without an -E filter (ignored tests leak commit or need game data)"
+                "--run-ignored without an -E filter naming test_title or game_data_ (ignored tests leak commit or need game data)"
             ),
             Self::LocalA5Artifact(name) => write!(
                 f,
@@ -2188,6 +2201,59 @@ mod tests {
     fn unfiltered_run_ignored_outside_workflows_is_not_flagged() {
         let text = "cargo nextest run --run-ignored only\n";
         assert!(kinds("docs/notes.md", text.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn flags_a_yaml_workflow_run_ignored_without_a_filter() {
+        let text = "      - run: cargo nextest run --workspace --run-ignored only\n";
+        assert_eq!(
+            check_file(Path::new(".github/workflows/gpu.yaml"), text.as_bytes()),
+            vec![Finding {
+                path: PathBuf::from(".github/workflows/gpu.yaml"),
+                line: Some(1),
+                kind: FindingKind::UnfilteredRunIgnored,
+            }]
+        );
+    }
+
+    #[test]
+    fn allows_a_filtered_yaml_workflow() {
+        let text = "          cargo nextest run --run-ignored only -E 'test(/test_title/)'\n";
+        assert!(kinds(".github/workflows/test-title.yaml", text.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn flags_a_run_ignored_filter_that_selects_everything() {
+        for expression in ["'all()'", "\"all()\"", "'not (package(emax-shader))'"] {
+            let text =
+                format!("      - run: cargo nextest run --run-ignored only -E {expression}\n");
+            assert_eq!(
+                check_file(Path::new(".github/workflows/gpu-amd.yml"), text.as_bytes()),
+                vec![Finding {
+                    path: PathBuf::from(".github/workflows/gpu-amd.yml"),
+                    line: Some(1),
+                    kind: FindingKind::UnfilteredRunIgnored,
+                }],
+                "{expression} is not a test_title or game_data_ selection"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_run_ignored_filters_that_name_the_selected_tests() {
+        for expression in [
+            "'test(/test_title/)'",
+            "'test(/^game_data_/)'",
+            "test(/game_data_/)",
+        ] {
+            let text = format!(
+                "          cargo nextest run --workspace --run-ignored only -E {expression}\n"
+            );
+            assert!(
+                kinds(".github/workflows/gpu-amd.yml", text.as_bytes()).is_empty(),
+                "{expression} selects the right ignored tests"
+            );
+        }
     }
 
     #[test]
