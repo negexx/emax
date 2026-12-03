@@ -930,6 +930,26 @@ mod tests {
     }
 
     #[test]
+    fn escape_control_agrees_with_emax_diag_on_the_control_table() {
+        let mut text = String::new();
+        for code in 0x00..=0x1f {
+            text.push(char::from(code));
+        }
+        text.push('\u{7f}');
+        for code in 0x80..=0x9f {
+            text.push(char::from(code));
+        }
+        text.push('\u{2028}');
+        text.push('\u{202e}');
+        text.push_str("plain ASCII and UTF-8: café 中文");
+
+        let ours = escape_control(&text);
+        assert_eq!(ours, emax_diag::escape_control(&text));
+        assert!(!ours.chars().any(char::is_control), "{ours:?}");
+        assert_eq!(escape_control("\n\t\r"), "\\n\\t\\r");
+    }
+
+    #[test]
     fn a_host_diagnostic_carries_no_drive_or_unc_path() {
         let drive = host_diagnostic(
             br"emax-host: cannot use C:\Users\someone\AppData\Local\Temp\zzsecret-run\emax-boot.json: not found",

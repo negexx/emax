@@ -5,14 +5,17 @@
 # Rust
 target/
 
-# Local A5 evidence — private title details, never commit
-report*.json
-run-report*
-census-detail*
-census*.json
-a5-summary*
-emax-boot*
-.emax-summary-*.tmp
+# Local A5 evidence — private title details, never commit. The launcher writes its
+# defaults in the repository root (`report.json`, `run-report.json`, `a5-summary.json`,
+# `census-detail.json`); anchoring keeps a future `tests/fixtures/report_schema.json`
+# visible to git.
+/report*.json
+/run-report*
+/census-detail*
+/census*.json
+/a5-summary*
+/emax-boot*
+/.emax-summary-*.tmp
 
 # Python research scripts
 __pycache__/

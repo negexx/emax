@@ -77,6 +77,11 @@ pub(crate) fn bounded(text: &str, limit: usize) -> String {
     out.into_string()
 }
 
+/// Escapes control characters exactly as the bounded sink does, without a length cap.
+pub fn escape_control(text: &str) -> String {
+    bounded(text, usize::MAX)
+}
+
 pub(crate) struct FieldVisitor {
     message: BoundedText,
     fields: BoundedText,
