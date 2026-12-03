@@ -186,20 +186,34 @@ fn check_run_ignored(path: &Path, bytes: &[u8]) -> Vec<Finding> {
         for range in shell_commands(&block.text) {
             let raw = &block.text[range.clone()];
             // Only an inline quoted YAML scalar loses its outer quotes before the shell sees the
-            // command; block-scalar content keeps every shell quote.
-            let (offset, command) = match block.scalar {
-                ScalarStyle::InlineQuoted => unquote_scalar(raw),
-                ScalarStyle::ShellText => (0, raw),
+            // command; block-scalar content keeps every shell quote. Decode its escapes and strip
+            // the shell comments the decoded text now carries, keeping a byte map back to the
+            // block text so a finding lands on its source line.
+            let (command, map): (String, Vec<usize>) = match block.scalar {
+                ScalarStyle::InlineQuoted => match unquote_scalar(raw) {
+                    Some((offset, quote, value)) => {
+                        let (decoded, decoded_map) = decode_quoted_scalar(value, quote);
+                        let (stripped, stripped_map) = strip_shell_comments(&decoded);
+                        let map = stripped_map
+                            .iter()
+                            .map(|&at| range.start + offset + decoded_map[at])
+                            .collect();
+                        (stripped, map)
+                    }
+                    // An unbalanced scalar is not valid YAML; parse it as plain shell text.
+                    None => (raw.to_owned(), range.clone().collect()),
+                },
+                ScalarStyle::ShellText => (raw.to_owned(), range.clone().collect()),
             };
             // A quoted YAML scalar's semicolons and `&&` are shell separators, not YAML text.
-            for inner in shell_commands(command) {
+            for inner in shell_commands(&command) {
                 let tokens = shell_tokens(&command[inner.clone()]);
                 let flags = ignored_flags(&tokens);
                 if flags.is_empty() || run_ignored_is_filtered(&tokens) {
                     continue;
                 }
                 for flag in flags {
-                    let at = range.start + offset + inner.start + flag;
+                    let at = map[inner.start + flag];
                     if let Some((line_index, _)) =
                         block.lines.iter().find(|(_, span)| span.contains(&at))
                     {
@@ -226,29 +240,148 @@ fn mentions_ignored_flag(line: &str) -> bool {
 
 /// A YAML scalar's own quotes are syntax, not shell quoting: a `run: "..."` value reaches the
 /// shell without them. Strip one matching outer pair when it wraps the whole command, returning
-/// the byte offset of the content in `command`.
-fn unquote_scalar(command: &str) -> (usize, &str) {
+/// the quote character and the byte offset of the content in `command`.
+fn unquote_scalar(command: &str) -> Option<(usize, u8, &str)> {
     let trimmed = command.trim();
-    let Some(quote) = trimmed
-        .chars()
-        .next()
-        .filter(|ch| *ch == '\'' || *ch == '"')
-    else {
-        return (0, command);
+    let quote = match trimmed.as_bytes().first()? {
+        b'\'' => b'\'',
+        b'"' => b'"',
+        _ => return None,
     };
-    if trimmed.len() <= 1 || !trimmed.ends_with(quote) {
-        return (0, command);
+    if trimmed.len() <= 1 || !trimmed.ends_with(quote as char) {
+        return None;
     }
     let leading = command.len() - command.trim_start().len();
-    (leading + 1, &trimmed[1..trimmed.len() - 1])
+    Some((leading + 1, quote, &trimmed[1..trimmed.len() - 1]))
+}
+
+/// The bytes the shell sees after YAML unquotes an inline scalar, with the YAML escapes decoded:
+/// `\n`, `\t`, `\r`, `\\`, `\"`, `\/`, `\xXX`, `\uXXXX`, `\UXXXXXXXX` and the named line and
+/// space escapes. A single-quoted scalar's doubled quote becomes one quote. The map gives each
+/// output byte's offset in `value`.
+fn decode_quoted_scalar(value: &str, quote: u8) -> (String, Vec<usize>) {
+    let bytes = value.as_bytes();
+    let mut out = Vec::new();
+    let mut map = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if quote == b'\'' && bytes[index] == b'\'' && bytes.get(index + 1) == Some(&b'\'') {
+            out.push(b'\'');
+            map.push(index);
+            index += 2;
+            continue;
+        }
+        if quote == b'"'
+            && bytes[index] == b'\\'
+            && let Some((decoded, next)) = decode_yaml_escape(bytes, index)
+        {
+            let mut buffer = [0u8; 4];
+            for &byte in decoded.encode_utf8(&mut buffer).as_bytes() {
+                out.push(byte);
+                map.push(index);
+            }
+            index = next;
+            continue;
+        }
+        out.push(bytes[index]);
+        map.push(index);
+        index += 1;
+    }
+    (String::from_utf8_lossy(&out).into_owned(), map)
+}
+
+/// One YAML double-quoted escape starting at the backslash at `index`: the decoded character and
+/// the index just past the escape. `None` when the escape is unknown or malformed, leaving the
+/// caller to keep the bytes literally.
+fn decode_yaml_escape(bytes: &[u8], index: usize) -> Option<(char, usize)> {
+    let escaped = *bytes.get(index + 1)?;
+    let (decoded, next) = match escaped {
+        b'0' => ('\0', index + 2),
+        b'a' => ('\x07', index + 2),
+        b'b' => ('\x08', index + 2),
+        b't' => ('\t', index + 2),
+        b'n' => ('\n', index + 2),
+        b'v' => ('\x0b', index + 2),
+        b'f' => ('\x0c', index + 2),
+        b'r' => ('\r', index + 2),
+        b'e' => ('\x1b', index + 2),
+        b' ' => (' ', index + 2),
+        b'"' => ('"', index + 2),
+        b'/' => ('/', index + 2),
+        b'\\' => ('\\', index + 2),
+        b'N' | b'L' | b'P' => ('\n', index + 2),
+        b'_' => (' ', index + 2),
+        b'x' => (hex_escape(bytes, index + 2, 2)?, index + 4),
+        b'u' => (hex_escape(bytes, index + 2, 4)?, index + 6),
+        b'U' => (hex_escape(bytes, index + 2, 8)?, index + 10),
+        _ => return None,
+    };
+    Some((decoded, next))
+}
+
+/// The character a `\xXX`, `\uXXXX` or `\UXXXXXXXX` escape's hex digits encode. An invalid code
+/// point becomes a newline, which can only split commands and so fails closed.
+fn hex_escape(bytes: &[u8], start: usize, width: usize) -> Option<char> {
+    let digits = bytes.get(start..start + width)?;
+    let value = digits.iter().try_fold(0u32, |value, &digit| {
+        char::from(digit)
+            .to_digit(16)
+            .map(|digit| value * 16 + digit)
+    })?;
+    Some(char::from_u32(value).unwrap_or('\n'))
+}
+
+/// The decoded scalar with shell comments removed: a `#` starts a comment at a word boundary
+/// outside shell quotes and runs to the end of its line. The map gives each kept byte's offset in
+/// `text`.
+fn strip_shell_comments(text: &str) -> (String, Vec<usize>) {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut map = Vec::new();
+    let mut index = 0;
+    let mut quote: Option<u8> = None;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if let Some(open) = quote {
+            if byte == open {
+                quote = None;
+            }
+            out.push(byte);
+            map.push(index);
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'\'' | b'"' => {
+                quote = Some(byte);
+                out.push(byte);
+                map.push(index);
+                index += 1;
+            }
+            b'#' if index == 0
+                || bytes[index - 1].is_ascii_whitespace()
+                || matches!(bytes[index - 1], b';' | b'&' | b'|' | b'(') =>
+            {
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+            }
+            _ => {
+                out.push(byte);
+                map.push(index);
+                index += 1;
+            }
+        }
+    }
+    (String::from_utf8_lossy(&out).into_owned(), map)
 }
 
 /// A workflow line with its YAML comment removed. A block scalar's content lines also have their
 /// shell comment removed, and `shell_comment` records that one started there: in a folded block
-/// the shell comment runs to the end of the folded line, which covers the following lines.
-/// `continuation` reads the shell-visible line: the comment-stripped text before trimming, so a
-/// marker inside a comment or followed by whitespace ends the command instead of joining the
-/// next line.
+/// the shell comment runs to the end of the folded line, which covers the following same-indent
+/// lines but not a more-indented one. `continuation` reads the shell-visible line: the
+/// comment-stripped text before trimming, so a marker inside a comment or followed by whitespace
+/// ends the command instead of joining the next line.
 struct WorkflowLine<'a> {
     text: &'a str,
     shell_comment: bool,
@@ -256,15 +389,28 @@ struct WorkflowLine<'a> {
 }
 
 /// Workflow lines with YAML comments removed. A `#` inside a block scalar's content is literal
-/// command text, not a comment, so those lines get only their shell comment stripped. A block's
-/// content must be indented past its `run:` key, not past a leading dash: a sibling key or comment
-/// at the key column ends the block in YAML.
+/// command text, not a comment, so those lines get only their shell comment stripped. A `#`
+/// inside an inline quoted scalar is literal too, and the scalar may span lines, so its
+/// continuation lines are kept verbatim until the closing quote.
 fn workflow_lines(text: &str) -> Vec<WorkflowLine<'_>> {
     let mut lines = Vec::new();
-    let mut block_indent: Option<usize> = None;
+    let mut block: Option<BlockState> = None;
+    let mut quoted: Option<u8> = None;
     for line in text.lines() {
-        if let Some(indent) = block_indent {
-            if line.trim().is_empty() || yaml_indent(line) > indent {
+        if let Some(quote) = quoted {
+            let end = closing_quote(line, quote);
+            lines.push(WorkflowLine {
+                text: end.map_or(line, |end| &line[..=end]),
+                shell_comment: false,
+                continuation: false,
+            });
+            if end.is_some() {
+                quoted = None;
+            }
+            continue;
+        }
+        if let Some(state) = &mut block {
+            if line.trim().is_empty() || block_line_continues(state, line) {
                 let stripped = strip_shell_comment(line);
                 lines.push(WorkflowLine {
                     text: stripped,
@@ -273,11 +419,16 @@ fn workflow_lines(text: &str) -> Vec<WorkflowLine<'_>> {
                 });
                 continue;
             }
-            block_indent = None;
+            block = None;
         }
         let stripped = strip_yaml_comment(line);
         if starts_block_scalar(stripped) {
-            block_indent = Some(key_column(line));
+            block = Some(BlockState {
+                key_column: key_column(line),
+                base: block_scalar_indent(stripped),
+            });
+        } else if let Some(quote) = unclosed_run_quote(stripped) {
+            quoted = Some(quote);
         }
         lines.push(WorkflowLine {
             text: stripped,
@@ -286,6 +437,64 @@ fn workflow_lines(text: &str) -> Vec<WorkflowLine<'_>> {
         });
     }
     lines
+}
+
+/// A block scalar's content base: the explicit indicator's indentation, or the first content
+/// line's indentation once one appears. Both are absolute columns.
+struct BlockState {
+    key_column: usize,
+    base: Option<usize>,
+}
+
+/// True when a line belongs to the current block scalar, recording the first content line's
+/// indentation as the block's base. A non-empty line at or past the base is content; a line
+/// before it ends the block.
+fn block_line_continues(state: &mut BlockState, line: &str) -> bool {
+    let indent = yaml_indent(line);
+    match state.base {
+        Some(base) => indent >= base,
+        None if indent > state.key_column => {
+            state.base = Some(indent);
+            true
+        }
+        None => false,
+    }
+}
+
+/// The byte index of the closing quote of a YAML flow scalar, scanning from inside the scalar. A
+/// doubled single quote escapes itself; a backslash escapes the next character in a double-quoted
+/// scalar.
+fn closing_quote(text: &str, quote: u8) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' && quote == b'"' {
+            index += 2;
+            continue;
+        }
+        if bytes[index] == quote {
+            if quote == b'\'' && bytes.get(index + 1) == Some(&b'\'') {
+                index += 2;
+                continue;
+            }
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// The quote character of a `run:` value that opens a flow scalar it does not close on the same
+/// line. The scalar's continuation lines are content, not YAML comments.
+fn unclosed_run_quote(line: &str) -> Option<u8> {
+    let run_at = run_key_at(line)?;
+    let value = strip_node_prefix(line[run_at + "run:".len()..].trim_start());
+    let quote = match value.as_bytes().first()? {
+        b'\'' => b'\'',
+        b'"' => b'"',
+        _ => return None,
+    };
+    closing_quote(&value[1..], quote).is_none().then_some(quote)
 }
 
 /// True when the shell-visible line ends in a continuation marker: a bash backslash or a
@@ -310,14 +519,31 @@ fn ends_with_continuation(line: &str) -> bool {
 /// chomping and indentation modifiers), as in `run: |`, `run: >-` or `- run: |2`. An anchor or tag
 /// may sit between the key and the indicator.
 fn starts_block_scalar(line: &str) -> bool {
+    block_scalar_value(line).is_some()
+}
+
+/// The value of a line that carries a block-scalar indicator, after any leading anchor or tag.
+fn block_scalar_value(line: &str) -> Option<&str> {
     let trimmed = line.trim_start();
     let rest = trimmed.strip_prefix("- ").map_or(trimmed, str::trim_start);
     let value = match rest.split_once(':') {
         Some((_, value)) => value.trim_start(),
         None if matches!(rest.chars().next(), Some('|' | '>')) => rest,
-        None => return false,
+        None => return None,
     };
-    matches!(strip_node_prefix(value).chars().next(), Some('|' | '>'))
+    let value = strip_node_prefix(value);
+    matches!(value.chars().next(), Some('|' | '>')).then_some(value)
+}
+
+/// The absolute content indentation an explicit block-scalar indicator declares (`|2`, `>2`,
+/// including after a chomping indicator), measured from the key column as YAML does.
+fn block_scalar_indent(line: &str) -> Option<usize> {
+    let indicator = &block_scalar_value(line)?[1..];
+    let digit = indicator
+        .chars()
+        .find_map(|ch| ch.to_digit(10))
+        .filter(|digit| (1..=9).contains(digit))?;
+    Some(key_column(line) + digit as usize)
 }
 
 /// The value after any leading YAML anchors (`&name`) and tags (`!tag`).
@@ -401,24 +627,16 @@ fn run_block(lines: &[WorkflowLine<'_>], index: usize) -> RunBlock {
     let Some(parent) = parent.or_else(|| run_key_at(lines[index].text).map(|_| index)) else {
         return RunBlock::single(index, lines[index].text);
     };
-    let key_column = key_column(lines[parent].text);
     let header = lines[parent].text;
     let Some(run_at) = run_key_at(header) else {
         return RunBlock::single(index, lines[index].text);
     };
     let inline = header[run_at + "run:".len()..].trim();
-    // A plain scalar folds its continuation lines into the same command, and a block scalar's
-    // content, both ending at the first line indented no further than the `run:` key. The dash
-    // column is too shallow: a sibling key sits at the key column.
-    let content_stop = key_column;
-    let end = lines[parent + 1..]
-        .iter()
-        .position(|line| !line.text.trim().is_empty() && yaml_indent(line.text) <= content_stop)
-        .map_or(lines.len(), |offset| parent + 1 + offset);
+    let after = strip_node_prefix(inline).trim();
+    let (base, end) = block_extent(lines, parent, after);
     if end <= index {
         return RunBlock::single(index, lines[index].text);
     }
-    let after = strip_node_prefix(inline).trim();
     let style = if after.starts_with('|') {
         RunStyle::Literal
     } else {
@@ -445,36 +663,92 @@ fn run_block(lines: &[WorkflowLine<'_>], index: usize) -> RunBlock {
     // an escaped quote is not modelled, so a `#` after one may be read as a comment start.
     // Accepted limitation.
     let mut commented = false;
+    let mut more_indented = false;
+    // In a folded block, YAML does not fold a line indented past the block's base into the
+    // previous line: the break before and after it stays a newline, so the shell sees a separate
+    // command. A plain or quoted scalar folds every continuation line, whatever its indent.
+    let preserve_more = block_scalar && style == RunStyle::Folded;
     for (offset, line) in lines[parent + 1..end].iter().enumerate() {
+        let indent = yaml_indent(line.text);
+        let more = preserve_more && indent > base;
         let text = line.text.trim();
         if text.is_empty() {
             continued = false;
-            if style == RunStyle::Literal || !line.shell_comment {
-                paragraph_break = style == RunStyle::Folded && !block.text.is_empty();
-                commented = false;
+            if style == RunStyle::Literal {
+                if !line.shell_comment {
+                    paragraph_break = !block.text.is_empty();
+                    commented = false;
+                }
+            } else if line.shell_comment {
+                if more {
+                    paragraph_break = !block.text.is_empty();
+                    commented = false;
+                    more_indented = true;
+                } else {
+                    commented = true;
+                    more_indented = false;
+                }
             } else {
-                commented = true;
+                paragraph_break = !block.text.is_empty();
+                commented = false;
+                more_indented = false;
             }
             continue;
         }
-        if commented {
+        // A comment on a base-indent folded line covers the same-indent lines folded after it,
+        // but the preserved break before a more-indented line ends that comment.
+        if commented && !more {
             continue;
         }
         if !block.text.is_empty() {
-            if paragraph_break || (style == RunStyle::Literal && !continued) {
-                block.text.push('\n');
-            } else {
-                block.text.push(' ');
-            }
+            let preserve = paragraph_break
+                || more_indented
+                || more
+                || (style == RunStyle::Literal && !continued);
+            block.text.push(if preserve { '\n' } else { ' ' });
         }
         paragraph_break = false;
         block.push_line(parent + 1 + offset, text);
         continued = line.continuation;
-        if style == RunStyle::Folded && line.shell_comment {
-            commented = true;
-        }
+        more_indented = more;
+        commented = style == RunStyle::Folded && line.shell_comment && !more;
     }
     block
+}
+
+/// The content base and exclusive end of the `run:` block under `parent`. A block scalar's base is
+/// its explicit indicator or its first content line's indentation; a plain or quoted scalar folds
+/// lines indented past the key, and its base is the first continuation line.
+fn block_extent(lines: &[WorkflowLine<'_>], parent: usize, after: &str) -> (usize, usize) {
+    let key_column = key_column(lines[parent].text);
+    let explicit = if after.starts_with(['|', '>']) {
+        block_scalar_indent(lines[parent].text)
+    } else {
+        None
+    };
+    let mut base = explicit;
+    let mut end = lines.len();
+    for (offset, line) in lines[parent + 1..].iter().enumerate() {
+        // A block scalar's `# note` line is content, not a blank line, even though its shell
+        // comment left no command text; it still fixes the block's base indentation.
+        if line.text.trim().is_empty() && !line.shell_comment {
+            continue;
+        }
+        let indent = yaml_indent(line.text);
+        match base {
+            Some(base) if indent >= base => {}
+            Some(_) => {
+                end = parent + 1 + offset;
+                break;
+            }
+            None if indent > key_column => base = Some(indent),
+            None => {
+                end = parent + 1 + offset;
+                break;
+            }
+        }
+    }
+    (base.unwrap_or(key_column + 1), end)
 }
 
 /// Byte offset of the `run:` key in a workflow line, if the line carries one, including the
@@ -676,13 +950,17 @@ fn run_ignored_is_filtered(tokens: &[ShellToken]) -> bool {
         })
 }
 
-/// Every `-E`/`--filterset` expression in a command, with shell quotes removed. `None` when an
-/// option is missing its value or the command carries no filter.
+/// Every `-E`/`--filterset` expression before a `--` in a command, with shell quotes removed.
+/// Nextest rejects filters after `--` (exit 96), so they cannot have selected tests. `None` when
+/// an option is missing its value or the command carries no filter.
 fn filter_expressions(tokens: &[ShellToken]) -> Option<Vec<&str>> {
     let mut filters = Vec::new();
     let mut index = 0;
     while index < tokens.len() {
         let token = tokens[index].value.as_str();
+        if token == "--" {
+            break;
+        }
         let expression = if token == "-E" || token == "--filterset" {
             index += 1;
             tokens.get(index)?.value.as_str()
@@ -3625,11 +3903,11 @@ jobs:
     }
 
     #[test]
-    fn a_quoted_dash_e_inside_another_argument_is_not_a_filter() {
-        let text = "      - run: cargo nextest run --workspace --run-ignored only --skip 'name -E other' -E 'test(/test_title/)'\n";
+    fn a_quoted_dash_e_inside_a_test_argument_is_not_a_filter() {
+        let text = "      - run: cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)' -- --skip 'name -E other'\n";
         assert!(
             unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
-            "only the standalone -E is a filter option"
+            "only a standalone -E before -- is a filter option"
         );
     }
 
@@ -3973,6 +4251,146 @@ jobs:
             unfiltered_findings(".github/workflows/gpu-amd.yml", sibling_key.as_bytes()),
             vec![2],
             "a sibling key at the key column does not continue the command"
+        );
+    }
+
+    #[test]
+    fn a_folded_block_preserves_the_break_before_a_more_indented_line() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only
+            -E 'test(/test_title/)'
+";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![2],
+            "YAML keeps the break before a more-indented line, so the filter is its own command"
+        );
+    }
+
+    #[test]
+    fn a_more_indented_command_is_a_separate_shell_line() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)'
+            cargo nextest run --workspace --run-ignored all
+";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![3],
+            "the more-indented line is a separate command, not folded into the filtered one"
+        );
+    }
+
+    #[test]
+    fn a_folded_base_indent_comment_does_not_cover_a_more_indented_command() {
+        let text = "\
+      - run: >-
+          # note
+            cargo nextest run --workspace --run-ignored all
+";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![3],
+            "the preserved break leaves the more-indented command on its own live line"
+        );
+    }
+
+    #[test]
+    fn a_more_indented_comment_does_not_cover_a_base_indent_command() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)'
+            # note
+          cargo nextest run --workspace --run-ignored all
+";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![4],
+            "the more-indented comment ends at its own preserved line"
+        );
+    }
+
+    #[test]
+    fn block_scalar_indent_reads_the_explicit_indicator() {
+        assert_eq!(block_scalar_indent("  - run: >2"), Some(6));
+        assert_eq!(block_scalar_indent("run: |1"), Some(1));
+        assert_eq!(block_scalar_indent("  - run: |-"), None);
+        assert_eq!(block_scalar_indent("  - run: >"), None);
+    }
+
+    #[test]
+    fn a_hash_inside_a_single_line_double_quoted_scalar_is_a_shell_comment() {
+        let text = r#"      - run: "cargo nextest run --workspace --run-ignored only # -E 'test(/test_title/)'"
+"#;
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![1],
+            "the YAML quotes are syntax, so the shell sees the # as a comment"
+        );
+    }
+
+    #[test]
+    fn a_hash_inside_a_single_line_single_quoted_scalar_is_a_shell_comment() {
+        let text = r#"      - run: 'cargo nextest run --workspace --run-ignored only # -E ''test(/test_title/)'''
+"#;
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![1],
+            "a doubled YAML quote is one shell quote, so the # still starts a comment"
+        );
+    }
+
+    #[test]
+    fn a_hash_inside_a_multi_line_quoted_scalar_is_a_shell_comment() {
+        let text = "\
+      - run: \"cargo nextest run --workspace --run-ignored only
+              # -E 'test(/test_title/)'\"
+";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![1],
+            "a quoted scalar spans lines, so its # is shell text, not a YAML comment"
+        );
+    }
+
+    #[test]
+    fn a_newline_escape_in_a_quoted_scalar_separates_shell_commands() {
+        let text = r#"      - run: "cargo nextest run --workspace -E 'test(/test_title/)' \ncargo nextest run --workspace --run-ignored only"
+"#;
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![1],
+            "the decoded newline makes the ignored command a separate, unfiltered command"
+        );
+    }
+
+    #[test]
+    fn a_filter_after_a_double_dash_does_not_filter_an_ignored_run() {
+        let text = "      - run: cargo nextest run --workspace --run-ignored only -- -E 'test(/test_title/)'\n";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![1],
+            "nextest rejects -E after --, so it cannot have filtered the ignored run"
+        );
+    }
+
+    #[test]
+    fn ignored_test_aliases_after_a_double_dash_are_still_read() {
+        let text = "      - run: cargo nextest run --workspace -E 'test(/test_title/)' -- --include-ignored\n";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![1],
+            "--include-ignored after -- still selects every ignored test"
+        );
+    }
+
+    #[test]
+    fn a_filtered_ignored_run_with_a_double_dash_tail_is_allowed() {
+        let text = "      - run: cargo nextest run --workspace --ignored -E 'test(/test_title/)' -- --skip slow\n";
+        assert!(
+            unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
+            "the filter and the only-mode alias both sit before --"
         );
     }
 
