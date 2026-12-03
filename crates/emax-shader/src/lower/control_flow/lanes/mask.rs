@@ -71,6 +71,8 @@ pub(super) struct Masks {
     apply_cache: HashMap<(Op, NodeId, NodeId), NodeId>,
     not_cache: HashMap<NodeId, NodeId>,
     leaves: HashMap<Value, NodeId>,
+    /// The SSA value each leaf variable names, in creation order.
+    vars: Vec<Value>,
     next_leaf: u32,
     cap: usize,
 }
@@ -94,6 +96,7 @@ impl Masks {
             apply_cache: HashMap::new(),
             not_cache: HashMap::new(),
             leaves: HashMap::new(),
+            vars: Vec::new(),
             next_leaf: 0,
             cap,
         }
@@ -117,7 +120,26 @@ impl Masks {
         let node = self.mk(var, 0, 1)?;
         self.next_leaf = var + 1;
         self.leaves.insert(value, node);
+        self.vars.push(value);
         Ok(MaskExpr(node))
+    }
+
+    /// The boolean an expression is, or `None` for an internal node.
+    pub(super) fn terminal(&self, expr: MaskExpr) -> Option<bool> {
+        match expr.0 {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
+    /// An internal node's decision leaf and its low/high children. The leaf is the SSA value
+    /// [`evaluate`] gave that variable: the entry EXEC or a compare result. `None` for a
+    /// terminal or a handle [`Masks`] did not create.
+    pub(super) fn node(&self, expr: MaskExpr) -> Option<(Value, MaskExpr, MaskExpr)> {
+        let node = self.nodes.get(expr.0 as usize)?;
+        let value = *self.vars.get(node.var as usize)?;
+        Some((value, MaskExpr(node.low), MaskExpr(node.high)))
     }
 
     pub(super) fn and(&mut self, a: MaskExpr, b: MaskExpr) -> Result<MaskExpr, MaskCapExceeded> {
@@ -141,6 +163,24 @@ impl Masks {
     pub(super) fn implies(&self, a: MaskExpr, b: MaskExpr) -> bool {
         let mut memo = HashMap::new();
         self.implies_node(a.0, b.0, &mut memo)
+    }
+
+    /// Whether `a` implies `b` for a live invocation, where the entry EXEC bit is true.
+    ///
+    /// The BDD orders the entry EXEC (variable 0) first, so fixing it true is one root
+    /// cofactor. The proof keeps the symbolic form so equal expressions stay canonical;
+    /// emission runs under the per-invocation fact.
+    pub(super) fn implies_live(&self, a: MaskExpr, b: MaskExpr) -> bool {
+        let mut memo = HashMap::new();
+        self.implies_node(self.live_root(a.0), self.live_root(b.0), &mut memo)
+    }
+
+    /// The root of `node` with the entry EXEC variable fixed true.
+    fn live_root(&self, mut node: NodeId) -> NodeId {
+        while node > 1 && self.nodes[node as usize].var == 0 {
+            node = self.nodes[node as usize].high;
+        }
+        node
     }
 
     fn implies_node(

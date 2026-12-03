@@ -5,8 +5,9 @@
 //! ordered BDD, the evaluator that turns a program's mask values into those expressions, and
 //! the single-bit query later proof rules use.
 //!
-//! Tasks 4 and 6 add `prove` and `build` here; until then the evaluator is exercised only by
-//! its own tests, so the whole module is allowed to be unreferenced in a non-test build.
+//! Tasks 4 and 6 add `prove` and `build` here; until task 7 routes programs to them they are
+//! tested directly and stay allowed to be unreferenced in a non-test build.
+mod build;
 #[allow(dead_code)]
 mod mask;
 mod prove;
