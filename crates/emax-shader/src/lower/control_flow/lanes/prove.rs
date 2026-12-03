@@ -72,7 +72,7 @@ pub(super) fn prove(
         function,
         iface,
         mask_map.entry_exec(),
-        &masks,
+        &mut masks,
         &conditions,
         &guards,
         &divergent,
@@ -870,14 +870,16 @@ fn first_join_reader(function: &ir::Function, value: Value) -> Option<&ir::Inst>
 /// instruction guarded only by the entry EXEC is unconditional, not guarded; without the
 /// cofactor a stage two program that reads EXEC first refuses every shared-address memory op.
 /// The window base is SADDR 125 (`null`, zero); the high address dword is a `v_mov_b32` of the
-/// window number (0 for loads, 1 for stores); the low address is `4 * v0 + constant`. Two proved
-/// lane-private stores may not name intersecting group ranges, as in the hand path's
-/// `prove_memory`.
+/// window number (0 for loads, 1 for stores); the low address is `4 * v0 + constant`. Every
+/// address producer must also have run for every lane the memory instruction runs for: the
+/// site's path condition and EXEC guard must imply the producer's, or a storing lane reads the
+/// producer's preserved value instead of the arithmetic result. Two proved lane-private stores
+/// may not name intersecting group ranges, as in the hand path's `prove_memory`.
 fn guarded_memory(
     function: &ir::Function,
     iface: &ComputeInterface,
     entry_exec: Option<Value>,
-    masks: &Masks,
+    masks: &mut Masks,
     conditions: &[MaskExpr],
     guards: &[Vec<MaskExpr>],
     divergent: &HashSet<usize>,
@@ -902,7 +904,17 @@ fn guarded_memory(
             if !guarded {
                 continue;
             }
-            let base = prove_memory_site(&defs, local_x, lanes, inst, window)?;
+            let execution = masks
+                .and(conditions[b], guards[b][index])
+                .map_err(|_| unsupported(inst))?;
+            let site = SiteGuards {
+                masks,
+                entry_exec,
+                conditions,
+                guards,
+                execution,
+            };
+            let base = prove_memory_site(&defs, &site, local_x, lanes, inst, window)?;
             if window == 1 {
                 stores.push((inst, base));
             }
@@ -924,23 +936,47 @@ fn guarded_memory(
     Ok(())
 }
 
-/// The value each SSA value is written by, with its block.
-fn definitions(function: &ir::Function) -> HashMap<Value, (usize, &ir::Inst)> {
+/// The value each SSA value is written by, with its block and instruction index.
+fn definitions(function: &ir::Function) -> HashMap<Value, (usize, usize, &ir::Inst)> {
     let mut defs = HashMap::new();
     for (block, body) in function.blocks.iter().enumerate() {
-        for inst in &body.insts {
+        for (index, inst) in body.insts.iter().enumerate() {
             for &(_, value) in &inst.writes {
-                defs.entry(value).or_insert((block, inst));
+                defs.entry(value).or_insert((block, index, inst));
             }
         }
     }
     defs
 }
 
+/// The execution condition of a memory instruction and the producer guards it must imply. The
+/// condition is the block's path condition and the instruction's EXEC guard: a lane runs the
+/// instruction only when it reaches the block and is active. A producer's value is its
+/// arithmetic result only on the lanes it ran for; elsewhere the reader sees the preserved value.
+struct SiteGuards<'a> {
+    masks: &'a Masks,
+    entry_exec: Option<Value>,
+    conditions: &'a [MaskExpr],
+    guards: &'a [Vec<MaskExpr>],
+    execution: MaskExpr,
+}
+
+impl SiteGuards<'_> {
+    /// Whether every invocation executing the memory instruction also executed `def`.
+    fn implies_producer(&self, block: usize, index: usize) -> bool {
+        self.masks
+            .implies_live(self.entry_exec, self.execution, self.conditions[block])
+            && self
+                .masks
+                .implies_live(self.entry_exec, self.execution, self.guards[block][index])
+    }
+}
+
 /// The canonical affine dword address `base_bytes + 4 * local_x`, with the instruction's
 /// non-negative 12-bit offset added and the whole group's range proved not to wrap.
 fn prove_memory_site(
-    defs: &HashMap<Value, (usize, &ir::Inst)>,
+    defs: &HashMap<Value, (usize, usize, &ir::Inst)>,
+    site: &SiteGuards<'_>,
     local_x: Option<Value>,
     lanes: u64,
     inst: &ir::Inst,
@@ -958,7 +994,7 @@ fn prove_memory_site(
         .read(Reg::V(high_reg))
         .ok_or_else(|| unsupported(inst))?;
 
-    let Some((_, window_inst)) = defs.get(&high) else {
+    let Some(&(block, index, window_inst)) = defs.get(&high) else {
         return Err(unsupported(inst));
     };
     if window_inst.name() != "v_mov_b32"
@@ -968,11 +1004,12 @@ fn prove_memory_site(
             .source("SRC0")
             .and_then(constant_bits)
             != Some(window)
+        || !site.implies_producer(block, index)
     {
         return Err(unsupported(inst));
     }
 
-    let Some(mut base) = affine(defs, local_x, low) else {
+    let Some(mut base) = affine(defs, site, local_x, low) else {
         return Err(unsupported(inst));
     };
     let offset = crate::lower::field(inst, "OFFSET")?;
@@ -988,14 +1025,19 @@ fn prove_memory_site(
     Ok(base)
 }
 
-/// The base byte offset of `value` when it is `4 * local_x` plus at most one constant add.
+/// The base byte offset of `value` when it is `4 * local_x` plus at most one constant add. Every
+/// producer on the chain must have run for the lanes executing the memory instruction.
 fn affine(
-    defs: &HashMap<Value, (usize, &ir::Inst)>,
+    defs: &HashMap<Value, (usize, usize, &ir::Inst)>,
+    site: &SiteGuards<'_>,
     local_x: Option<Value>,
     value: Value,
 ) -> Option<u64> {
     let local_x = local_x?;
-    let (_, def) = defs.get(&value)?;
+    let &(block, index, def) = defs.get(&value)?;
+    if !site.implies_producer(block, index) {
+        return None;
+    }
     match def.name() {
         "v_lshlrev_b32" => {
             if def.instr.fields.source("SRC0").and_then(constant_bits) != Some(2)
@@ -1021,11 +1063,11 @@ fn affine(
                 },
             };
             let shifted = def.read(Reg::V(register))?;
-            let (_, shift) = defs.get(&shifted)?;
+            let (_, _, shift) = defs.get(&shifted)?;
             if shift.name() != "v_lshlrev_b32" {
                 return None;
             }
-            Some(affine(defs, Some(local_x), shifted)? + u64::from(constant))
+            Some(affine(defs, site, Some(local_x), shifted)? + u64::from(constant))
         }
         _ => None,
     }
@@ -2340,6 +2382,93 @@ mod tests {
         assert!(
             prove(&function, &iface()).is_ok(),
             "a guarded v0-indexed store is lane-private"
+        );
+    }
+
+    #[test]
+    fn q10_a_store_through_an_address_producer_guarded_elsewhere_is_unsupported() {
+        // `v2 = 4 * v0` runs only under lane 0's mask; the store runs only under lane 1's.
+        // On lane 1 the store reads v2's preserved value, so the address proof may not use the
+        // arithmetic result. Q10 refuses at the store.
+        let items = vec![
+            Item::Inst(crate::lower::test_support::mov_v(2, 128)), // preserved v2 = 0
+            Item::Inst(crate::lower::test_support::mov_v(3, 129)), // window 1
+            Item::Inst(vopc_compare(Opcode::VCmpEqU32, 128, 1)),   // lane 0: v1 == 0
+            Item::Inst(saveexec(false, 5, 106)),
+            Item::Inst(vop2(Opcode::VLshlrevB32, 2, 130, 0)), // v2 = 4 * v0, lane 0
+            Item::Inst(restore(false, 5)),
+            Item::Inst(vopc_compare(Opcode::VCmpEqU32, 129, 1)), // lane 1: v1 == 1
+            Item::Inst(saveexec(false, 6, 106)),
+            Item::Inst(crate::lower::test_support::global(
+                Opcode::GlobalStoreDword,
+                2,
+                1,
+            )),
+            Item::Inst(restore(false, 6)),
+            Item::Inst(end()),
+        ];
+        let pc = item_pc(&items, 8);
+        assert_eq!(
+            refusal(&assemble(&items), &iface()),
+            ShaderError::Unsupported {
+                pc,
+                mnemonic: "global_store_dword",
+            }
+        );
+    }
+
+    #[test]
+    fn q10_a_store_through_a_window_producer_guarded_elsewhere_is_unsupported() {
+        // The low address runs under the store's mask, but the high window dword was written
+        // under lane 0's mask. On lane 1 the window read is the preserved value, so the site
+        // may not use it. Q10 refuses at the store.
+        let items = vec![
+            Item::Inst(vopc_compare(Opcode::VCmpEqU32, 128, 1)), // lane 0: v1 == 0
+            Item::Inst(saveexec(false, 5, 106)),
+            Item::Inst(crate::lower::test_support::mov_v(3, 129)), // window 1, lane 0
+            Item::Inst(restore(false, 5)),
+            Item::Inst(vopc_compare(Opcode::VCmpEqU32, 129, 1)), // lane 1: v1 == 1
+            Item::Inst(saveexec(false, 6, 106)),
+            Item::Inst(vop2(Opcode::VLshlrevB32, 2, 130, 0)), // v2 = 4 * v0
+            Item::Inst(crate::lower::test_support::global(
+                Opcode::GlobalStoreDword,
+                2,
+                1,
+            )),
+            Item::Inst(restore(false, 6)),
+            Item::Inst(end()),
+        ];
+        let pc = item_pc(&items, 7);
+        assert_eq!(
+            refusal(&assemble(&items), &iface()),
+            ShaderError::Unsupported {
+                pc,
+                mnemonic: "global_store_dword",
+            }
+        );
+    }
+
+    #[test]
+    fn q10_a_store_under_its_address_producer_guard_is_accepted() {
+        // The address producers run under the store's own `e & c` mask, so every storing lane
+        // sees the computed address rather than a preserved value.
+        let items = vec![
+            Item::Inst(vopc_compare(Opcode::VCmpEqU32, 129, 1)), // v1 == 1
+            Item::Inst(saveexec(false, 5, 106)),
+            Item::Inst(vop2(Opcode::VLshlrevB32, 2, 130, 0)), // v2 = 4 * v0
+            Item::Inst(crate::lower::test_support::mov_v(3, 129)), // window 1
+            Item::Inst(crate::lower::test_support::global(
+                Opcode::GlobalStoreDword,
+                2,
+                1,
+            )),
+            Item::Inst(restore(false, 5)),
+            Item::Inst(end()),
+        ];
+        let function = function(&assemble(&items), &iface());
+        assert!(
+            prove(&function, &iface()).is_ok(),
+            "an address computed under the store's guard is lane-private"
         );
     }
 
