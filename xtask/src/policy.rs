@@ -161,6 +161,12 @@ fn is_workflow_file(path: &Path) -> bool {
 /// `--run-ignored all`, `--include-ignored` and a missing filter are rejected. The filter is
 /// taken from the command that holds the ignored-test flag, never from another command in the
 /// same `run:` block.
+///
+/// A nested wrapper shell (`bash -c '...'`, `pwsh -Command '...'`) is not inspected: its whole
+/// command is one quoted word, and the rule accepts that trade-off. Both markers are accepted
+/// on either runner: a `game_data_` filter on hosted selects nothing (those tests skip without
+/// `EMAX_GAME_DIR`), and `check_game_data_test_names` keeps the `test_title` marker off every
+/// game-data test, so the hosted/self-hosted split needs no separate rule.
 fn check_run_ignored(path: &Path, bytes: &[u8]) -> Vec<Finding> {
     if !is_workflow_file(path) {
         return Vec::new();
@@ -179,7 +185,12 @@ fn check_run_ignored(path: &Path, bytes: &[u8]) -> Vec<Finding> {
         checked[block.covered.clone()].fill(true);
         for range in shell_commands(&block.text) {
             let raw = &block.text[range.clone()];
-            let (offset, command) = unquote_scalar(raw);
+            // Only an inline quoted YAML scalar loses its outer quotes before the shell sees the
+            // command; block-scalar content keeps every shell quote.
+            let (offset, command) = match block.scalar {
+                ScalarStyle::InlineQuoted => unquote_scalar(raw),
+                ScalarStyle::ShellText => (0, raw),
+            };
             // A quoted YAML scalar's semicolons and `&&` are shell separators, not YAML text.
             for inner in shell_commands(command) {
                 let tokens = shell_tokens(&command[inner.clone()]);
@@ -335,6 +346,15 @@ enum RunStyle {
     Folded,
 }
 
+/// How the quotes around a `run:` value are to be read. An inline quoted scalar's outer pair is
+/// YAML syntax and never reaches the shell; block-scalar content and plain scalars carry only
+/// shell quoting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScalarStyle {
+    InlineQuoted,
+    ShellText,
+}
+
 /// A `run:` scalar and the line spans that produced its text, so a `--run-ignored` maps back to
 /// the command that holds it. `covered` is every line the block consumed, including commented or
 /// blank lines that never produced text, so the caller does not scan them again as block starts.
@@ -342,6 +362,7 @@ struct RunBlock {
     text: String,
     lines: Vec<(usize, Range<usize>)>,
     covered: Range<usize>,
+    scalar: ScalarStyle,
 }
 
 impl RunBlock {
@@ -351,6 +372,7 @@ impl RunBlock {
             text: line.to_owned(),
             lines: vec![(index, 0..line.len())],
             covered: index..index + 1,
+            scalar: ScalarStyle::ShellText,
         }
     }
 
@@ -402,12 +424,18 @@ fn run_block(lines: &[WorkflowLine<'_>], index: usize) -> RunBlock {
     } else {
         RunStyle::Folded
     };
+    let block_scalar = after.starts_with('|') || after.starts_with('>');
+    let scalar = if !block_scalar && after.starts_with(['\'', '"']) {
+        ScalarStyle::InlineQuoted
+    } else {
+        ScalarStyle::ShellText
+    };
     let mut block = RunBlock {
         text: String::new(),
         lines: Vec::new(),
         covered: parent..end,
+        scalar,
     };
-    let block_scalar = after.starts_with('|') || after.starts_with('>');
     if !block_scalar && !after.is_empty() {
         block.push_line(parent, after);
     }
@@ -583,6 +611,10 @@ enum IgnoredMode {
 
 /// The ignored-test mode a command requests. `None` when the command names no ignored-test flag
 /// or when its flags are malformed, duplicated or contradictory, so the caller fails closed.
+/// `--ignored` and `--include-ignored` are nextest's documented libtest-style arguments,
+/// equivalent to `--run-ignored ignored-only` and `--run-ignored all`; 0.9.152's clap parser
+/// only accepts them after `--`, but the policy scans them wherever the shell would, so a later
+/// version cannot open a bypass.
 fn ignored_mode(tokens: &[ShellToken]) -> Option<IgnoredMode> {
     let mut mode: Option<IgnoredMode> = None;
     let mut index = 0;
@@ -1945,7 +1977,7 @@ impl fmt::Display for FindingKind {
             ),
             Self::UnfilteredRunIgnored => write!(
                 f,
-                "ignored-test run without an -E filter naming test_title or game_data_ (ignored tests leak commit or need game data)"
+                "ignored-test run whose filters do not all select only test_title or game_data_ (ignored tests leak commit or need game data)"
             ),
             Self::LocalA5Artifact(name) => write!(
                 f,
@@ -3126,6 +3158,19 @@ mod tests {
     }
 
     #[test]
+    fn flags_a_non_marker_filterset_or_attached_filter_alone() {
+        for option in ["--filterset 'all()'", "-Eall()"] {
+            let text =
+                format!("      - run: cargo nextest run --workspace --run-ignored only {option}\n");
+            assert_eq!(
+                unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+                vec![1],
+                "{option} alone selects tests outside the marker"
+            );
+        }
+    }
+
+    #[test]
     fn allows_run_ignored_filters_that_name_the_selected_tests() {
         for expression in [
             "'test(/test_title/)'",
@@ -3547,6 +3592,36 @@ jobs:
             vec![1],
             "the -E belongs to the command before the semicolon, not the ignored one"
         );
+    }
+
+    #[test]
+    fn a_literal_block_keeps_shell_quotes_on_its_command() {
+        for command in [
+            "'cargo.exe' nextest run --workspace --run-ignored only '--no-tests=fail'",
+            "'/opt/my tools/cargo' nextest run --workspace --run-ignored only -E 'all()'",
+        ] {
+            let text = format!("      - run: |\n          {command}\n");
+            assert_eq!(
+                unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+                vec![2],
+                "a literal block keeps its shell quotes, so {command:?} is an unfiltered run"
+            );
+        }
+    }
+
+    #[test]
+    fn a_folded_block_keeps_shell_quotes_on_its_command() {
+        for command in [
+            "'cargo.exe' nextest run --workspace --run-ignored only '--no-tests=fail'",
+            "'/opt/my tools/cargo' nextest run --workspace --run-ignored only -E 'all()'",
+        ] {
+            let text = format!("      - run: >-\n          {command}\n");
+            assert_eq!(
+                unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+                vec![2],
+                "a folded block keeps its shell quotes, so {command:?} is an unfiltered run"
+            );
+        }
     }
 
     #[test]
