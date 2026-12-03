@@ -72,6 +72,18 @@
     "CARGO_TERM_COLOR": "always"
   },
   "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v node >/dev/null 2>&1 || { echo 'edit-scope: node is not on PATH; edit blocked' >&2; exit 2; }; node \"$CLAUDE_PROJECT_DIR/.claude/hooks/edit-scope.mjs\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
     "PostToolUse": [
       {
         "matcher": "Edit|Write",

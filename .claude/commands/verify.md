@@ -19,10 +19,12 @@ Run the standard verification commands for **emax** and report results honestly.
 
 Run them sequentially — a typecheck failure invalidates the rest, so stop at step 1 if it fails. Report each one's exit status before moving on.
 
+7. **Workflow hook:** when `.claude/hooks/` changed in the diff and `node` is on PATH, also run `node --test .claude/hooks/edit-scope.test.mjs`.
+
 Optional, only when the flag is passed:
 
-7. `--hw`: `EMAX_TEST_ADAPTER=hw cargo nextest run --workspace` — the same suite on the real AMD card
-8. `--game`: only if `EMAX_GAME_DIR` is set in the environment — `cargo nextest run --workspace --run-ignored only`. Never print paths or file contents from the game directory into the report.
+8. `--hw`: `EMAX_TEST_ADAPTER=hw cargo nextest run --workspace` — the same suite on the real AMD card
+9. `--game`: only if `EMAX_GAME_DIR` is set in the environment — `cargo nextest run --workspace --run-ignored only`. Never print paths or file contents from the game directory into the report.
 
 ## Snapshots
 
