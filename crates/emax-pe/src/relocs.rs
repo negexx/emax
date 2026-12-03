@@ -474,6 +474,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
     fn reloc_block_count_over_cap_is_err() {
         let blocks = (1usize << 20) + 1;
         let mut data = vec![0u8; 8 * blocks];
@@ -514,6 +515,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
     fn relocation_limit_counts_padding_in_both_views() {
         let at_limit = padding_relocation_image(MAX_RELOCATION_ENTRIES);
         let image = PeImage::parse(&at_limit).expect("the at-limit fixture parses");

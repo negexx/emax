@@ -49,6 +49,7 @@ fn xor_desc(w: u32, h: u32, mips: u32, bpe: u32, swizzle: Swizzle) -> Desc {
 /// texture, and retiling then detiling gives the rows back. VIctory's cases,
 /// plus one of each XOR family with a nonzero pipe-bank XOR.
 #[test]
+#[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
 fn addresses_are_a_bijection_and_copies_round_trip() {
     let cases = [
         desc(64, 64, 7, 16, Swizzle::SW_64KB_D),
@@ -158,6 +159,7 @@ fn addresses_are_a_bijection_and_copies_round_trip() {
 /// both console pipe configurations: every copied byte matches the address
 /// the layout gives its element.
 #[test]
+#[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
 fn tiled_chunks_match_element_offsets_with_odd_row_pitches() {
     let mut cases = Vec::new();
     for mode in [1u32, 2, 5, 6, 9, 10] {
@@ -217,6 +219,7 @@ fn tiled_chunks_match_element_offsets_with_odd_row_pitches() {
 /// Review Focus 2: every XOR mode round-trips under both console
 /// configurations, with and without a pipe-bank XOR.
 #[test]
+#[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
 fn xor_modes_round_trip_with_both_configs() {
     for mode in [17u32, 18, 21, 22, 24, 25, 26, 27] {
         for pipe in [PipeConfig::SERIES_X, PipeConfig::SERIES_S] {
@@ -254,6 +257,7 @@ fn xor_modes_round_trip_with_both_configs() {
 /// Claim 4: retile writes only the subresource's element bytes. Every other
 /// byte of the tiled buffer is still its fill.
 #[test]
+#[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
 fn retile_writes_only_element_bytes() {
     let cases = [
         desc(64, 64, 7, 16, Swizzle::SW_64KB_D),
@@ -339,6 +343,7 @@ fn retile_writes_only_element_bytes() {
 /// Claim 3 / Review Focus 1: a tiled buffer that ends at the subresource's own
 /// range is enough, even for a small mip in a 64 KiB block-Compressed tail.
 #[test]
+#[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
 fn a_buffer_ending_at_the_subresource_is_enough() {
     let l = Layout::new(&Desc {
         block: 4,
@@ -669,6 +674,7 @@ fn missing_subresources_are_refused_everywhere() {
 /// Claim 5: a copy's only run table is at most one entry per column of the
 /// mip, for every mode, element size, configuration and dimension.
 #[test]
+#[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
 fn run_tables_are_bounded() {
     let mut checked = 0usize;
     for mode in [1u32, 2, 5, 6, 9, 10, 17, 18, 21, 22, 24, 25, 26, 27] {

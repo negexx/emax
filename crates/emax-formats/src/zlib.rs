@@ -263,6 +263,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
     fn round_trips_at_every_level_and_size() {
         for level in LEVELS {
             for size in SIZES {
@@ -291,6 +292,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
     fn a_truncated_stream_is_truncated() {
         let data = fixed_bytes(64 * 1024);
         let stream = zlib_stream(&data, 6);
@@ -402,6 +404,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
     fn byte_at_a_time_streaming_matches_one_shot() {
         let data = fixed_bytes(1 << 20);
         let stream = zlib_stream(&data, 6);
@@ -437,6 +440,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
     fn finished_is_reported_with_the_last_bytes_and_stays_set() {
         let data = fixed_bytes(64 * 1024);
         let stream = zlib_stream(&data, 6);
@@ -484,6 +488,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
     fn an_empty_output_buffer_can_still_finish() {
         let data = fixed_bytes(64 * 1024);
         let stream = zlib_stream(&data, 6);
@@ -526,6 +531,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
     fn an_empty_input_buffer_drains_buffered_output() {
         let data = repeated_motif(64 * 1024);
         let stream = zlib_stream(&data, 6);
@@ -557,6 +563,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
     fn random_damage_never_panics_or_hangs() {
         const SIZE: usize = 64 * 1024;
         const ITERATIONS: usize = 2000;
@@ -619,6 +626,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
     fn throughput_is_reported() {
         const SIZE: usize = 8 << 20;
         const ITERATIONS: usize = 10;

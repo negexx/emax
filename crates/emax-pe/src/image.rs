@@ -643,6 +643,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
     fn truncated_at_every_offset_never_panics() {
         let minimal = PeBuilder::new()
             .section(".text", 0x1000, &[0xC3; 0x10], 0x10)
@@ -658,6 +659,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
     fn hostile_header_fields_never_panic() {
         let bytes = two_section_image();
         for span in header_field_spans(2) {

@@ -115,6 +115,7 @@ fn spread(bits: &[u32]) -> Vec<u32> {
 /// at mip 0, the fresh address core must equal VIctory's hand-written
 /// per-axis pattern, summed per axis.
 #[test]
+#[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
 fn addresses_match_victorys_micro_patterns() {
     for &(swizzle, dimension) in &[
         (Swizzle::SW_256B_S, Dimension::Tex2d),
@@ -435,6 +436,7 @@ fn addrlib_layout(case: &AddrlibCase) -> Layout {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
 fn layouts_match_addrlib() {
     for case in &ADDRLIB_CASES {
         let (swizzle, dimension, element_bytes, block, extent, mips, expected) = *case;
@@ -501,6 +503,7 @@ fn deep_volumes_keep_their_chain_in_each_slabs_tail() {
 /// a 2x2 (x2 for 3D) grid of whole blocks fills exactly those blocks'
 /// bytes, one element per slot.
 #[test]
+#[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
 fn every_block_mapping_is_a_permutation() {
     for mode in [1u32, 2, 5, 6, 9, 10, 17, 18, 21, 22, 24, 25, 26, 27] {
         let swizzle = Swizzle(mode);
@@ -728,6 +731,7 @@ fn array_slices_and_volume_depth_reach_the_above_z_term() {
 /// `offset`, at both ends: a 2D XOR array, a thin 3D XOR volume and a thick
 /// XOR volume with more than one depth slab.
 #[test]
+#[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
 fn xor_slice_ranges_are_tight() {
     let array = Layout::new(&Desc {
         dimension: Dimension::Tex2d,
@@ -781,6 +785,7 @@ fn xor_slice_ranges_are_tight() {
 /// The pipe-bank XOR stays inside its block: for `SW_64KB_R_X` under Series
 /// X, no valid value moves an address across a 64 KiB block boundary.
 #[test]
+#[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
 fn pipe_bank_xor_stays_inside_the_block() {
     let mut plain = desc(300, 200, 4, 4, Swizzle::SW_64KB_R_X);
     plain.pipe = PipeConfig::SERIES_X;
@@ -987,6 +992,7 @@ fn thick_xor_volumes_match_addrlib_algorithm() {
 /// and ends at element addresses: for Belobug's addrlib cases and an XOR
 /// mode across mips.
 #[test]
+#[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
 fn subresource_range_bounds_every_element() {
     for case in &ADDRLIB_CASES {
         assert_ranges_are_tight(&addrlib_layout(case));
@@ -1117,6 +1123,7 @@ fn msaa_layouts_size_but_do_not_address() {
 /// Every shared table is bounded by one block: at most 256 entries, as are
 /// the blocks themselves (claim 2).
 #[test]
+#[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
 fn address_tables_are_bounded() {
     for mode in [1u32, 2, 5, 6, 9, 10, 17, 18, 21, 22, 24, 25, 26, 27] {
         for thick in [false, true] {

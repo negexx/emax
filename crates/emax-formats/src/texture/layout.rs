@@ -799,6 +799,7 @@ mod tests {
     /// Every swizzle mode, element size and dimension keeps a layout to at
     /// most 16 mips, so nothing sizes a layout by its input (claim 2).
     #[test]
+    #[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
     fn layout_tables_are_bounded() {
         const ALL_MODES: [Swizzle; 15] = [
             Swizzle::LINEAR,

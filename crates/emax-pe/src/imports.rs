@@ -562,6 +562,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
     fn aliased_thunk_tables_hit_the_total_entry_cap_quickly() {
         let data = aliased_tables(4096, 65_536);
         let bytes = image_with_data(&data, &[(DirectoryIndex::Import, 0, 40)]);
@@ -581,6 +582,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
     fn total_entries_exactly_at_the_cap_are_accepted() {
         let data = aliased_tables(4, 65_536);
         let bytes = image_with_data(&data, &[(DirectoryIndex::Import, 0, 40)]);
@@ -594,6 +596,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
     fn aliased_delay_thunk_tables_hit_the_total_entry_cap() {
         let modules = 5;
         let mut data = vec![0u8; 32 * (modules + 1) + 0x20 + 8 * 65_537];
@@ -621,6 +624,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
     fn imports_aliasing_one_long_name_hit_the_name_byte_budget() {
         let mut data = Vec::new();
         one_module(&mut data);
@@ -645,6 +649,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
     fn module_count_over_cap_is_err() {
         let modules = 4097;
         let mut data = vec![0u8; 20 * (modules + 1) + 0x20];
@@ -668,6 +673,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
     fn entry_count_over_cap_is_err() {
         let mut data = Vec::new();
         one_module(&mut data);
@@ -688,6 +694,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
     fn entry_count_at_cap_is_ok() {
         let mut data = Vec::new();
         one_module(&mut data);

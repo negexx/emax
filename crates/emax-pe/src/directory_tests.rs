@@ -60,6 +60,7 @@ fn full_fixture_parses_every_directory() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
 fn every_directory_parser_survives_bitflips() {
     let bytes = full_directory_fixture();
     for at in 0..bytes.len() {
@@ -74,6 +75,7 @@ fn every_directory_parser_survives_bitflips() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
 fn hostile_directory_fields_never_panic() {
     let bytes = full_directory_fixture();
     let data_raw =

@@ -236,6 +236,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
     fn export_names_aliasing_one_long_name_hit_the_name_byte_budget() {
         let names = 65_536usize;
         let functions_at = 0x40;

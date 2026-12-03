@@ -64,3 +64,30 @@ jobs:
 
       - name: Fuzz zlib_inflate (60 s)
         run: cargo fuzz run zlib_inflate fuzz/corpus/zlib_inflate -- -max_total_time=60
+
+  # The unit tests of the pure crates under Miri. Windows, because emax-formats' dev-dependencies
+  # include the `windows` crate, which does not build for a Linux target. Tests too slow to
+  # interpret are `#[cfg_attr(miri, ignore = "...")]` with the reason; integration tests are
+  # left out (the D3D12 test is FFI, the texture fuzz and throughput tests are too large).
+  miri:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: nightly
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # pinned action commit
+        with:
+          toolchain: nightly
+          components: miri, rust-src
+
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-nextest
+
+      - name: Miri (emax-core, emax-pe, emax-formats unit tests)
+        shell: pwsh
+        run: cargo miri nextest run -p emax-core -p emax-pe -p emax-formats --lib
