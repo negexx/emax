@@ -2624,7 +2624,7 @@ mod tests {
     fn a_scrubbed_host_diagnostic_stays_out_of_run_report_json_and_stderr() {
         let dir = ScratchDir::new("zzsecret-a2-report");
         let out = dir.path().join("run-report.json");
-        let raw = br"emax-host: cannot use C:\Users\zzsecret\AppData\Local\Temp\zzsecret-run\emax-boot.json: not found
+        let raw = br"emax-host: cannot use C:\Users\someone\AppData\Local\Temp\zzsecret-run\emax-boot.json: not found
 usage: emax-host --image <abs path> --scratch <abs dir> [--relocate]";
         let mut report = sample_report();
         report.host_diagnostic = Some(run::host_message(raw));

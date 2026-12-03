@@ -923,7 +923,7 @@ mod tests {
     #[test]
     fn a_host_diagnostic_carries_no_drive_or_unc_path() {
         let drive = host_diagnostic(
-            br"emax-host: cannot use C:\Users\zzsecret\AppData\Local\Temp\zzsecret-run\emax-boot.json: not found",
+            br"emax-host: cannot use C:\Users\someone\AppData\Local\Temp\zzsecret-run\emax-boot.json: not found",
         )
         .expect("the host wrote a line");
         assert!(!drive.contains("zzsecret"), "{drive}");
@@ -943,7 +943,7 @@ mod tests {
         // A panic inside a registry crate prints its absolute source location, which carries the account name. The
         // default hook writes that line to the host's stderr before the attached host terminates, so it reaches the
         // launcher's first-line diagnostic.
-        let stderr = br"thread 'main' (4242) panicked at C:\Users\zzsecret\.cargo\registry\src\index.crates.io-abc\windows-0.62.0\src\core\mod.rs:12:5:
+        let stderr = br"thread 'main' (4242) panicked at C:\Users\someone\.cargo\registry\src\zzsecret-index\windows-0.62.0\src\core\mod.rs:12:5:
 a registry crate panicked
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace";
         let message = host_diagnostic(stderr).expect("the hook wrote a line");
