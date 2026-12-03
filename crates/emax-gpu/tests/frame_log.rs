@@ -619,6 +619,56 @@ fn device_removed_writes_one_final_error_record() {
     );
 }
 
+/// A title may keep a failed spine alive, or exit without tearing it down: the error record must
+/// reach the file as soon as the failure is seen, not wait for `Spine::drop`. Unlike the other
+/// tests, this one reads the file while the spine is still alive.
+#[test]
+fn a_failed_spine_writes_its_error_record_before_it_is_dropped() {
+    let dev = device();
+    let (spine, path) = logged_spine(&dev, "failed-alive");
+
+    spine.inject_device_removed();
+    let _ = spine.wait_frames_ahead(0);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let contents = std::fs::read_to_string(&path).unwrap_or_default();
+        if contents.contains("\"error\":\"device_removed\"") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the failure's record must be on disk while the spine is still alive; got {contents:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(spine);
+
+    let records = read_records(&path);
+    let errors = records
+        .iter()
+        .filter(|record| record.error.is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(errors.len(), 1, "a failure writes exactly one error record");
+    let last = records
+        .last()
+        .expect("the error record must be the last line");
+    assert_eq!(last.error, Some(FrameError::DeviceRemoved));
+    assert_eq!(
+        last.frame, 1,
+        "the error belongs to the open frame, which no end_frame closed"
+    );
+    assert_eq!(
+        last.cpu.submit_ns, 0,
+        "the open frame's CPU totals stay zero"
+    );
+    assert_eq!(last.cpu.submits, 0, "the open frame's CPU totals stay zero");
+    assert_eq!(
+        last.cpu.wait_ahead_ns, 0,
+        "the open frame's CPU totals stay zero"
+    );
+}
+
 #[test]
 fn dropping_the_spine_with_frames_in_flight_flushes_a_complete_file() {
     let dev = device();

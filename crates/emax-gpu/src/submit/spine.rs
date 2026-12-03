@@ -1285,13 +1285,34 @@ fn run_complete(
     #[cfg(feature = "test-memory")]
     shared.completion_stopped.store(true, Ordering::SeqCst);
 
+    // A failed spine must leave its one diagnostic record before anything waits on the
+    // shutdown-only final-pass signal: a retained spine may never send it. The messages sent just
+    // before the loop ended still carry the frame that owns the record, so drain them first. No
+    // timer slot is read here: a failed spine's readback is no longer trustworthy.
+    if let Some(cause) = progress.error() {
+        take_messages(&messages, &mut issued, &mut pending, &mut frame_log);
+        if let Some(frame_log) = &mut frame_log {
+            frame_log.fail(
+                frame_error(&cause),
+                &issued,
+                pending.iter().flatten().map(unread),
+            );
+        }
+        // Fence registrations may still be outstanding for values the queue never reaches; the
+        // event handles must stay valid for them, so they are leaked with the spine.
+        std::mem::forget(events);
+        guard.disarm();
+        return;
+    }
+
     // `Spine::drop` stops this loop before it drains the queues, then signals the final pass.
     // Waiting for that signal is what makes the drain's completions visible only to the final
     // pass below, never to the loop that has already stopped.
     let _ = final_pass.recv();
 
-    // A failure's record and a normal shutdown's last records both need the messages sent just
-    // before the loop ended: drain them once, then take one of the paths below.
+    // A normal shutdown's last records need the messages sent just before the loop ended: drain
+    // them once, then take one of the paths below. A failure that surfaced only after the loop
+    // stopped still takes the post-recv match's failure path.
     take_messages(&messages, &mut issued, &mut pending, &mut frame_log);
     let completed = queues.completed();
     // A removal may surface only after the loop stopped: during the drain, or an injected removal

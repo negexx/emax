@@ -193,6 +193,11 @@ impl Writer {
         }
         serde_json::to_writer(&mut self.file, &record).map_err(io::Error::other)?;
         self.file.write_all(b"\n")?;
+        // A failure's record is the log's last line. Flush it at once so a retained, failed spine
+        // or an abrupt exit still leaves the diagnostic on disk instead of in the buffer.
+        if record.error.is_some() {
+            self.file.flush()?;
+        }
         #[cfg(test)]
         if let Some(written) = &self.config.hooks.written {
             let _ = written.send(());
@@ -210,7 +215,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::frame_log::{CpuTotals, QueueSet, QueueTotals, SCHEMA_VERSION};
+    use crate::frame_log::{CpuTotals, FrameError, QueueSet, QueueTotals, SCHEMA_VERSION};
 
     fn sample_record(frame: u64) -> FrameRecord {
         FrameRecord {
@@ -284,6 +289,43 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![0, 1, 2]
         );
+    }
+
+    #[test]
+    fn an_error_record_is_on_disk_before_the_sink_closes() {
+        let path = scratch_path("error-flush");
+        let (written, written_rx) = mpsc::channel();
+        let sink = FrameLog::create_with_hooks(
+            &path,
+            8,
+            WriterHooks {
+                release: None,
+                written: Some(written),
+                fail_on_write: None,
+            },
+        )
+        .expect("the frame log opens");
+        sink.send(sample_record(0));
+        let mut failed = sample_record(1);
+        failed.error = Some(FrameError::DeviceRemoved);
+        sink.send(failed);
+        for _ in 0..2 {
+            written_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the writer writes both records");
+        }
+
+        // Read while the sink is still open: a failure's record must survive an exit that never
+        // drops the sink.
+        let records = read_records(&path);
+        drop(sink);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            records.len(),
+            2,
+            "both records are on disk before the sink closes"
+        );
+        assert_eq!(records[1].error, Some(FrameError::DeviceRemoved));
     }
 
     #[test]
