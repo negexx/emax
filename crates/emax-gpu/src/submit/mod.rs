@@ -6,6 +6,7 @@
 //! record workers' pools only after every queue has passed the fence that covers them.
 
 mod completion;
+mod frame_log;
 mod frames;
 mod queues;
 mod record;
@@ -14,6 +15,8 @@ mod spine;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+use emax_diag::frame_log::FrameLogSink;
 
 use windows::Win32::Foundation::E_POINTER;
 use windows::Win32::Graphics::Direct3D12::{
@@ -33,6 +36,13 @@ pub use spine::{Item, Spine, SubmissionId, WATCHDOG};
 
 /// How many record workers a recorder starts when the profile does not say otherwise.
 const DEFAULT_RECORD_WORKERS: usize = 4;
+
+/// How many timestamp query slots each queue gets when the frame log is on.
+///
+/// A frame keeps up to the frames-ahead limit of frames in flight, and one `Lists` item takes
+/// one slot per queue: 64 slots cover frames ahead × batches per frame, with headroom.
+/// `SpineConfig::timer_slots` is a tuning and test knob; it sizes nothing when logging is off.
+pub const DEFAULT_TIMER_SLOTS: usize = 64;
 
 /// The G1 workload copies this many bytes per submission.
 const LATENCY_COPY_BYTES: u64 = 4 << 10;
@@ -340,16 +350,24 @@ fn latency_buffer(device: &ID3D12Device) -> Result<ID3D12Resource, GpuError> {
 }
 
 /// The spine's knobs. `Default` is the shipping profile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct SpineConfig {
     /// How many threads close command lists. A zero becomes one worker.
     pub record_workers: usize,
+    /// The frame log the spine fills. `None` disables logging: no timers, no counters and no
+    /// completion messages.
+    pub frame_log: Option<FrameLogSink>,
+    /// Timestamp query slots per queue, a tuning and test knob. It sizes nothing when logging
+    /// is off.
+    pub timer_slots: usize,
 }
 
 impl Default for SpineConfig {
     fn default() -> Self {
         Self {
             record_workers: DEFAULT_RECORD_WORKERS,
+            frame_log: None,
+            timer_slots: DEFAULT_TIMER_SLOTS,
         }
     }
 }

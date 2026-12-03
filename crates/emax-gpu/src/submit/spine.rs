@@ -21,7 +21,10 @@ use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 use windows::Win32::System::Threading::{WaitForMultipleObjects, WaitForSingleObject};
 use windows::core::Interface;
 
+use emax_diag::frame_log::{CpuTotals, FrameLogSink};
+
 use super::completion::{self, OutcomeSender, SubmissionTicket};
+use super::frame_log::{FrameAssembly, FrameLogHandle};
 use super::frames::Progress;
 use super::queues::{Queues, TitleFence};
 use super::record::{Allocator, Recorded, Recorder};
@@ -65,6 +68,9 @@ pub enum Item {
     /// Declare that the submission may write `[va, va + len)`, published under the same
     /// acceptance rule as [`Item::Touch`].
     Claim { va: u64, len: u64 },
+    /// Declare that the submission copies `bytes` bytes. It has no GPU effect; its value is
+    /// added to the frame that was open when the submission was accepted.
+    CopyBytes(u64),
     /// Run this on the completion thread once the queue has passed the submission's value.
     OnComplete(Box<dyn FnOnce() + Send>),
 }
@@ -81,6 +87,8 @@ struct Submission {
     queue: QueueKind,
     value: u64,
     items: Vec<Item>,
+    /// The bytes the submission declared through [`Item::CopyBytes`].
+    copy_bytes: u64,
     /// The submission's one-shot outcome slot; it travels on into its completion notice.
     outcome: OutcomeSender,
 }
@@ -89,10 +97,27 @@ struct Submission {
 struct Notice {
     queue: QueueKind,
     value: u64,
+    /// `Lists` items that reached `ExecuteCommandLists` in this submission.
+    batches: u64,
+    /// The bytes the submission declared through [`Item::CopyBytes`].
+    copy_bytes: u64,
     callbacks: Vec<Box<dyn FnOnce() + Send>>,
     waits: Vec<u64>,
     error: Option<GpuError>,
     outcome: OutcomeSender,
+}
+
+/// One message to the completion thread: a submission's notice, or a frame the title ended.
+///
+/// Both producers use one channel so the completion thread observes an ended frame and the
+/// notices up to its values without a second rendezvous.
+enum CompletionMessage {
+    Notice(Notice),
+    FrameEnded {
+        frame: u64,
+        values: Values,
+        cpu: CpuTotals,
+    },
 }
 
 /// One step of a submission with its recordings resolved.
@@ -197,6 +222,10 @@ pub struct Spine {
     shared: Arc<Shared>,
     next_value: Arc<[AtomicU64; QUEUES]>,
     jobs: Mutex<Option<Sender<Submission>>>,
+    /// The completion thread's inbox. `end_frame` sends its one message here when logging is on.
+    messages: Sender<CompletionMessage>,
+    /// The frame log's sink and open-frame CPU counters; `None` when logging is off.
+    frame_log: Option<FrameLogHandle>,
     /// Test hook: the real job sender while [`Spine::disconnect_jobs`] has the live slot holding
     /// one whose receiver is gone, so [`Spine::restore_jobs`] can put it back.
     #[cfg(feature = "test-memory")]
@@ -240,6 +269,9 @@ impl Spine {
         let shared = Arc::new(Shared::new(slice_ms));
         let next_value: Arc<[AtomicU64; QUEUES]> =
             Arc::new(std::array::from_fn(|_| AtomicU64::new(0)));
+        let sink = cfg.frame_log.map(Arc::new);
+        let frame_log = sink.map(FrameLogHandle::new);
+        let complete_sink = frame_log.as_ref().map(FrameLogHandle::sink);
         let events = [
             OwnedEvent::new().map_err(GpuError::Fence)?,
             OwnedEvent::new().map_err(GpuError::Fence)?,
@@ -247,17 +279,18 @@ impl Spine {
         ];
 
         let (jobs, job_rx) = mpsc::channel();
-        let (notice_tx, notice_rx) = mpsc::channel();
+        let (messages, message_rx) = mpsc::channel();
 
         let submit_thread = {
             let shared = Arc::clone(&shared);
             let progress = Arc::clone(&progress);
             let queues = Arc::clone(&queues);
             let retirement = Arc::clone(&retirement);
+            let messages = messages.clone();
             match thread::Builder::new()
                 .name(SUBMIT_THREAD.to_owned())
                 .spawn(move || {
-                    run_submit(job_rx, shared, progress, queues, retirement, notice_tx);
+                    run_submit(job_rx, shared, progress, queues, retirement, messages);
                 }) {
                 Ok(thread) => thread,
                 Err(_) => return Err(GpuError::SpineThread(SUBMIT_THREAD)),
@@ -274,7 +307,14 @@ impl Spine {
                 .name(COMPLETE_THREAD.to_owned())
                 .spawn(move || {
                     run_complete(
-                        shared, progress, queues, retirement, device, events, notice_rx,
+                        shared,
+                        progress,
+                        queues,
+                        retirement,
+                        device,
+                        events,
+                        message_rx,
+                        complete_sink,
                     );
                 }) {
                 Ok(thread) => thread,
@@ -298,6 +338,8 @@ impl Spine {
             shared,
             next_value,
             jobs: Mutex::new(Some(jobs)),
+            messages,
+            frame_log,
             #[cfg(feature = "test-memory")]
             detached_jobs: Mutex::new(None),
             #[cfg(feature = "test-memory")]
@@ -351,7 +393,21 @@ impl Spine {
     ///
     /// The returned [`SubmissionTicket`] resolves once the queue's private fence reaches the
     /// assigned value. Dropping it is ordinary lifecycle and changes nothing else.
+    ///
+    /// With the frame log on, the call's duration and count are added to the open frame before
+    /// the result is returned.
     pub fn submit(&self, queue: QueueKind, items: Vec<Item>) -> Result<SubmissionTicket, GpuError> {
+        let Some(frame_log) = &self.frame_log else {
+            return self.enqueue(queue, items);
+        };
+        let started = Instant::now();
+        let result = self.enqueue(queue, items);
+        frame_log.cpu.record_submit(started.elapsed());
+        result
+    }
+
+    /// [`Spine::submit`]'s body, without the frame log's measurement.
+    fn enqueue(&self, queue: QueueKind, items: Vec<Item>) -> Result<SubmissionTicket, GpuError> {
         if let Some(error) = self.progress.error() {
             return Err(error);
         }
@@ -393,10 +449,12 @@ impl Spine {
         }
         let mut touches: Vec<ResourceId> = Vec::new();
         let mut claims: Vec<(u64, u64)> = Vec::new();
+        let mut copy_bytes = 0_u64;
         for item in &items {
             match item {
                 Item::Touch(id) => touches.push(*id),
                 Item::Claim { va, len } => claims.push((*va, *len)),
+                Item::CopyBytes(bytes) => copy_bytes = copy_bytes.saturating_add(*bytes),
                 Item::Lists(_) | Item::Signal(..) | Item::Wait(..) | Item::OnComplete(_) => {}
             }
         }
@@ -429,6 +487,7 @@ impl Spine {
             queue,
             value: id.value,
             items,
+            copy_bytes,
             outcome,
         });
         match sent {
@@ -478,14 +537,42 @@ impl Spine {
     /// Records every queue's last submitted value as the end of a frame and returns its number.
     /// A frame recorded after its `submit` calls returned includes those submissions; one
     /// accepted concurrently on another thread may still be missing from the snapshot.
+    ///
+    /// With the frame log on, this swaps the open frame's CPU counters to zero and sends the
+    /// completion thread exactly one `FrameEnded` message; nothing else runs on the title's
+    /// thread.
     pub fn end_frame(&self) -> u64 {
-        self.progress.end_frame(self.last_submitted())
+        let values = self.last_submitted();
+        let frame = self.progress.end_frame(values);
+        if let Some(frame_log) = &self.frame_log {
+            let cpu = frame_log.cpu.take();
+            // The completion thread may already be gone only while the spine fails; a lost
+            // record is not a title-thread error.
+            let _ = self
+                .messages
+                .send(CompletionMessage::FrameEnded { frame, values, cpu });
+        }
+        frame
     }
 
     /// Blocks until at most `max` frames are unfinished. This is the only blocking call meant
-    /// for the title's thread; a spine failure is reported rather than passed silently.
+    /// for the title's thread; a spine failure is reported rather than passed silently. With
+    /// the frame log on, the time spent here is attributed to the frame ended next.
     pub fn wait_frames_ahead(&self, max: u64) -> Result<(), GpuError> {
-        self.progress.wait_ahead(max)
+        let Some(frame_log) = &self.frame_log else {
+            return self.progress.wait_ahead(max);
+        };
+        let started = Instant::now();
+        let result = self.progress.wait_ahead(max);
+        frame_log.cpu.record_wait_ahead(started.elapsed());
+        result
+    }
+
+    /// How many timestamp query heaps the spine created. The frame log's timers create them;
+    /// until then every batch is counted untimed and this is always zero.
+    #[doc(hidden)]
+    pub fn timer_heaps(&self) -> usize {
+        0
     }
 
     /// Test hook: makes the completion thread act as if a queue fence read `u64::MAX`.
@@ -775,7 +862,7 @@ fn run_submit(
     progress: Arc<Progress>,
     queues: Arc<Queues>,
     retirement: Arc<Retirement>,
-    notices: Sender<Notice>,
+    notices: Sender<CompletionMessage>,
 ) {
     let mut guard = FatalGuard::new(&shared, &progress, &retirement, SUBMIT_THREAD);
     loop {
@@ -808,18 +895,20 @@ fn execute(
     shared: &Shared,
     queues: &Queues,
     retirement: &Retirement,
-    notices: &Sender<Notice>,
+    notices: &Sender<CompletionMessage>,
 ) -> Result<(), GpuError> {
     let Submission {
         queue,
         value,
         items,
+        copy_bytes,
         outcome,
     } = submission;
     let mut steps = Vec::with_capacity(items.len());
     let mut allocators: Vec<Allocator> = Vec::new();
     let mut waits = Vec::new();
     let mut failed = None;
+    let mut batches = 0;
 
     // Step 1: wait every recording. A failed recording's lists are skipped, but the submission
     // still reaches the queue so later submissions keep their order.
@@ -852,7 +941,7 @@ fn execute(
                 waits.push(at);
                 steps.push(Step::Wait(fence, at));
             }
-            Item::Touch(_) | Item::Claim { .. } => {}
+            Item::Touch(_) | Item::Claim { .. } | Item::CopyBytes(_) => {}
             Item::OnComplete(callback) => steps.push(Step::OnComplete(callback)),
         }
     }
@@ -885,6 +974,7 @@ fn execute(
                 // owns one is already retired against `value`; the call only enqueues the lists
                 // and never waits on the GPU.
                 unsafe { queues.queue(queue).ExecuteCommandLists(&execute) };
+                batches += 1;
                 if shared.panic_after_dispatch() {
                     // A `test-memory` seam: the lists are dispatched, and everything they use
                     // must already be in retirement for the unwinding fatal path to leak it.
@@ -916,14 +1006,16 @@ fn execute(
     // signal can miss the wake that observation costs, and the callback then waits out the
     // completion thread's slice. Sent first, the notice is in the channel whenever the fence
     // can show the value.
-    let _ = notices.send(Notice {
+    let _ = notices.send(CompletionMessage::Notice(Notice {
         queue,
         value,
+        batches,
+        copy_bytes,
         callbacks,
         waits,
         error: failed,
         outcome,
-    });
+    }));
 
     // Step 7: signal the queue's own fence with the submission's value, after the notice.
     if queue_ops.is_ok() {
@@ -937,6 +1029,11 @@ fn execute(
     queue_ops
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the completion thread's entry point takes each shared handle plus its own events, \
+              inbox and sink; they have no smaller common owner"
+)]
 fn run_complete(
     shared: Arc<Shared>,
     progress: Arc<Progress>,
@@ -944,13 +1041,15 @@ fn run_complete(
     retirement: Arc<Retirement>,
     device: ID3D12Device,
     events: [OwnedEvent; QUEUES],
-    notices: Receiver<Notice>,
+    messages: Receiver<CompletionMessage>,
+    frame_sink: Option<Arc<FrameLogSink>>,
 ) {
     let mut guard = FatalGuard::new(&shared, &progress, &retirement, COMPLETE_THREAD);
     let mut armed: Values = [0; QUEUES];
     let mut issued: Values = [0; QUEUES];
     let mut previous: Values = [0; QUEUES];
     let mut pending: [VecDeque<Notice>; QUEUES] = std::array::from_fn(|_| VecDeque::new());
+    let mut frame_log = frame_sink.map(FrameAssembly::new);
     let mut stall_since: [Option<Instant>; QUEUES] = [None; QUEUES];
     let mut stall_logged = [false; QUEUES];
 
@@ -978,22 +1077,12 @@ fn run_complete(
             break;
         }
 
-        // Take every notice the submit thread has published. Notices for one queue arrive in
+        // Take every message the producers have published. Notices for one queue arrive in
         // submission order because one thread sends them in that order. A notice is always sent
         // before its fence value is signalled, so a wake caused by a value passing happens after
         // that value's notice is in the channel: the drain that follows the wake runs it, and
         // the arming below never leaves it for a slice with no later wake.
-        loop {
-            match notices.try_recv() {
-                Ok(notice) => {
-                    let index = notice.queue as usize;
-                    issued[index] = issued[index].max(notice.value);
-                    pending[index].push_back(notice);
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => break,
-            }
-        }
+        take_messages(&messages, &mut issued, &mut pending, &mut frame_log);
 
         let completed = queues.completed();
         if completed.contains(&u64::MAX) {
@@ -1028,6 +1117,9 @@ fn run_complete(
 
         progress.update(completed);
         retirement.collect(&completed);
+        if let Some(frame_log) = &mut frame_log {
+            frame_log.finish_ready(&completed, &issued);
+        }
         watchdog(
             &shared,
             &pending,
@@ -1095,10 +1187,57 @@ fn run_complete(
         }
     }
 
+    // A normal shutdown drains every queue before setting `stopping`, so finish every frame that
+    // is now complete before this thread exits: the tests read the file after the spine drops.
+    // A failed spine skips this; its one error record belongs to the failure handling.
+    if progress.error().is_none() && frame_log.is_some() {
+        take_messages(&messages, &mut issued, &mut pending, &mut frame_log);
+        let completed = queues.completed();
+        if !completed.contains(&u64::MAX)
+            && let Some(frame_log) = &mut frame_log
+        {
+            frame_log.finish_ready(&completed, &issued);
+        }
+    }
+
     // Fence registrations may still be outstanding for values the queue never reaches; the
     // event handles must stay valid for them, so they are leaked with the spine.
     std::mem::forget(events);
     guard.disarm();
+}
+
+/// Takes every published completion message. Notices keep their per-queue order, and each
+/// notice's frame-log contribution is handed to the assembly before the notice waits for its
+/// fence value.
+fn take_messages(
+    messages: &Receiver<CompletionMessage>,
+    issued: &mut Values,
+    pending: &mut [VecDeque<Notice>; QUEUES],
+    frame_log: &mut Option<FrameAssembly>,
+) {
+    loop {
+        match messages.try_recv() {
+            Ok(CompletionMessage::Notice(notice)) => {
+                let index = notice.queue as usize;
+                issued[index] = issued[index].max(notice.value);
+                if let Some(frame_log) = frame_log {
+                    frame_log.record_notice(
+                        notice.queue,
+                        notice.value,
+                        notice.batches,
+                        notice.copy_bytes,
+                    );
+                }
+                pending[index].push_back(notice);
+            }
+            Ok(CompletionMessage::FrameEnded { frame, values, cpu }) => {
+                if let Some(frame_log) = frame_log {
+                    frame_log.frame_ended(frame, values, cpu);
+                }
+            }
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+        }
+    }
 }
 
 fn run_notice(notice: Notice) {

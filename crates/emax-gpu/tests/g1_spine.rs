@@ -2333,7 +2333,14 @@ fn failed_submission_keeps_its_valid_allocator_until_its_fence() {
         .expect("the info queue must be available");
     // One record worker makes the pool traffic deterministic: the valid job runs first and
     // holds its pair, and the later failing job returns its own pair.
-    let spine = Spine::new(&dev, SpineConfig { record_workers: 1 }).expect("the spine must start");
+    let spine = Spine::new(
+        &dev,
+        SpineConfig {
+            record_workers: 1,
+            ..SpineConfig::default()
+        },
+    )
+    .expect("the spine must start");
     let gate = TitleFence::new(&dev).expect("the title fence must be created");
 
     let valid = spine
