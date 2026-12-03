@@ -174,9 +174,7 @@ fn check_run_ignored(path: &Path, bytes: &[u8]) -> Vec<Finding> {
             continue;
         }
         let block = run_block(&lines, index);
-        for (line_index, _) in &block.lines {
-            checked[*line_index] = true;
-        }
+        checked[block.covered.clone()].fill(true);
         let commands = shell_commands(&block.text);
         for (line_index, span) in &block.lines {
             for (offset, _) in block.text[span.clone()].match_indices("--run-ignored") {
@@ -201,9 +199,12 @@ fn check_run_ignored(path: &Path, bytes: &[u8]) -> Vec<Finding> {
 /// A workflow line with its YAML comment removed. A block scalar's content lines also have their
 /// shell comment removed, and `shell_comment` records that one started there: in a folded block
 /// the shell comment runs to the end of the folded line, which covers the following lines.
+/// `continuation` reads the raw line, before trimming or comment removal, because a shell
+/// continuation marker only continues the line when nothing follows it.
 struct WorkflowLine<'a> {
     text: &'a str,
     shell_comment: bool,
+    continuation: bool,
 }
 
 /// Workflow lines with YAML comments removed. A `#` inside a block scalar's content is literal
@@ -220,6 +221,7 @@ fn workflow_lines(text: &str) -> Vec<WorkflowLine<'_>> {
                 lines.push(WorkflowLine {
                     text: stripped,
                     shell_comment: stripped.len() != line.len(),
+                    continuation: ends_with_continuation(line),
                 });
                 continue;
             }
@@ -232,9 +234,17 @@ fn workflow_lines(text: &str) -> Vec<WorkflowLine<'_>> {
         lines.push(WorkflowLine {
             text: stripped,
             shell_comment: false,
+            continuation: false,
         });
     }
     lines
+}
+
+/// True when the raw line ends in a shell continuation marker: a bash backslash or a PowerShell
+/// backtick as its final byte. Whitespace or a comment after the marker means it escapes that
+/// character instead of the newline, so the command ends on this line.
+fn ends_with_continuation(line: &str) -> bool {
+    line.ends_with(['\\', '`'])
 }
 
 /// True when a YAML line's value starts with a block-scalar indicator (`|` or `>`, with optional
@@ -278,10 +288,12 @@ enum RunStyle {
 }
 
 /// A `run:` scalar and the line spans that produced its text, so a `--run-ignored` maps back to
-/// the command that holds it.
+/// the command that holds it. `covered` is every line the block consumed, including commented or
+/// blank lines that never produced text, so the caller does not scan them again as block starts.
 struct RunBlock {
     text: String,
     lines: Vec<(usize, Range<usize>)>,
+    covered: Range<usize>,
 }
 
 impl RunBlock {
@@ -290,6 +302,7 @@ impl RunBlock {
         Self {
             text: line.to_owned(),
             lines: vec![(index, 0..line.len())],
+            covered: index..index + 1,
         }
     }
 
@@ -344,6 +357,7 @@ fn run_block(lines: &[WorkflowLine<'_>], index: usize) -> RunBlock {
     let mut block = RunBlock {
         text: String::new(),
         lines: Vec::new(),
+        covered: parent..end,
     };
     let block_scalar = after.starts_with('|') || after.starts_with('>');
     if !block_scalar && !after.is_empty() {
@@ -351,6 +365,9 @@ fn run_block(lines: &[WorkflowLine<'_>], index: usize) -> RunBlock {
     }
     let mut continued = false;
     let mut paragraph_break = false;
+    // strip_shell_comment tracks quotes per physical line: a quote opened on one folded line or
+    // an escaped quote is not modelled, so a `#` after one may be read as a comment start.
+    // Accepted limitation.
     let mut commented = false;
     for (offset, line) in lines[parent + 1..end].iter().enumerate() {
         let text = line.text.trim();
@@ -376,7 +393,7 @@ fn run_block(lines: &[WorkflowLine<'_>], index: usize) -> RunBlock {
         }
         paragraph_break = false;
         block.push_line(parent + 1 + offset, text);
-        continued = text.ends_with('\\') || text.ends_with('`');
+        continued = line.continuation;
         if style == RunStyle::Folded && line.shell_comment {
             commented = true;
         }
@@ -3391,6 +3408,26 @@ jobs:
     }
 
     #[test]
+    fn a_continuation_marker_before_trailing_space_or_a_comment_ends_the_command() {
+        for marker in ['\\', '`'] {
+            for tail in [format!("{marker}   "), format!("{marker} # note")] {
+                let text = format!(
+                    "\
+      - run: |
+          cargo nextest run --workspace --run-ignored only {tail}
+            -E 'test(/test_title/)'
+"
+                );
+                assert_eq!(
+                    unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+                    vec![2],
+                    "{tail:?} is not a line continuation, so the -E is a new command"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_folded_shell_comment_comments_out_the_rest_of_the_shell_line() {
         let text = "\
       - run: >-
@@ -3429,6 +3466,23 @@ jobs:
             unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
             vec![5],
             "the blank line starts a new shell line, so the command after it is live"
+        );
+    }
+
+    #[test]
+    fn skipped_folded_lines_do_not_repeat_a_finding() {
+        let text = "\
+      - run: >-
+          echo start # note
+          cargo nextest run --workspace --run-ignored all
+          cargo nextest run --workspace --run-ignored all
+
+          cargo nextest run --workspace --run-ignored only
+";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![6],
+            "the two commented-out lines are consumed by the block, not re-scanned as block starts"
         );
     }
 
@@ -3476,6 +3530,29 @@ jobs:
             unfiltered_findings(".github/workflows/gpu-amd.yml", sibling_key.as_bytes()),
             vec![2],
             "a sibling key at the key column is not folded into the command"
+        );
+    }
+
+    #[test]
+    fn content_at_the_key_column_plus_one_is_folded_into_the_run_block() {
+        let included = concat!(
+            "  - run: >-\n",
+            "     cargo nextest run --workspace --run-ignored only\n",
+            "     -E 'test(/test_title/)'\n",
+        );
+        assert!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", included.as_bytes()).is_empty(),
+            "content one column past the key is block content"
+        );
+        let excluded = concat!(
+            "  - run: >-\n",
+            "     cargo nextest run --workspace --run-ignored only\n",
+            "    -E 'test(/test_title/)'\n",
+        );
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", excluded.as_bytes()),
+            vec![2],
+            "content at the key column ends the block, so its -E is a new command"
         );
     }
 
