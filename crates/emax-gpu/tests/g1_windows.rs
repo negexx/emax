@@ -510,8 +510,11 @@ fn gpu_copy_result(dev: &GpuDevice, dest: &ID3D12Resource, dest_offset: u64) -> 
     // SAFETY: `fence` and `event` are live.
     unsafe { fence.SetEventOnCompletion(1, event) }.expect("the fence must be armed");
     let command_list: ID3D12CommandList = list.cast().expect("a graphics list is a command list");
-    // SAFETY: the list is closed and its resources and allocator are live; the GPU finishes (the
-    // wait below) before this function returns.
+    // SAFETY: the list is closed and its resources and allocator are live; on the success path the
+    // wait below covers the GPU's use of them before this function returns. A failed signal or wait
+    // is a failing test: this helper returns the recorded outcome instead of asserting, and every
+    // object still drops when it returns, as it did in the old asserting `gpu_copy` (the copy may
+    // still be in flight).
     unsafe { queue.ExecuteCommandLists(&[Some(command_list)]) };
     // SAFETY: `queue` and `fence` are live.
     let signal = unsafe { queue.Signal(&fence, 1) };
@@ -749,9 +752,12 @@ fn part_and_section_windows_round_trip_or_report_device13() {
     assert!(errors.is_empty(), "validation errors: {errors:#?}");
 }
 
-/// A lease on a section window keeps the section handle and the range pinned after the window is
-/// gone. The window must not unmap G1's own view while that lease can still name the placed
-/// buffer: a recording through the lease would then write memory emax no longer maps.
+/// The guard for B-M2, stated as observed: a lease may outlive its window while the range stays
+/// pinned, and a copy recorded through the lease after the synchronous close must still round-trip
+/// to the title's view. B-M2 was not reproduced: the close unmaps G1's own section view before that
+/// copy is recorded, and the copy still lands in the title's view because it writes through the
+/// placed buffer's own GPU mapping, which the lease's COM reference keeps alive. If releasing the
+/// view ever invalidated the placed buffer, this test would fail.
 #[test]
 fn a_held_lease_keeps_the_section_view_mapped_past_close() {
     let dev = device();

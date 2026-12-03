@@ -203,9 +203,10 @@ impl InPlaceHeap {
         };
         // SAFETY: `view` is the address `MapViewOfFile3` returned in `Shared::open_window` for this
         // heap's section, and this `Option` took exclusive ownership of it only when the heap
-        // opened; `Window::drop` calls this after releasing that heap. The failed-open path never
-        // stores its mapping here and unmaps its own address directly, so this is the mapping's
-        // only unmap.
+        // opened; `Window::drop` and `InPlaceHeap::drop` call this after releasing that heap. The
+        // `OpenExistingHeapFromAddress1` failure never stores its mapping here and unmaps its own
+        // address directly; a later failure (`CreatePlacedResource`) drops an `InPlaceHeap` that
+        // holds the stored view and unmaps it here. Each mapping still has exactly one unmap.
         let _ = unsafe {
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
                 Value: view as *mut c_void,
