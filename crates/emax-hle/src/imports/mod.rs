@@ -1,0 +1,354 @@
+//! The A1 import rule table: `(dll, name-or-ordinal)` → how the loader resolves the import.
+//!
+//! One table searched linearly, kept as one file per census family (`platform`, `api_core`, `api_crt`,
+//! `msvc_runtime`, `ext_ms`) so work on different families never edits the same file. The resolver's order of
+//! precedence (config alias → own HLE → pass-through → title's own DLL → allowlisted system DLL → logging stub, from
+//! `.claude/rules/loader-hle.md`) is what [`RuleKind`] names; the table has one row per `(dll, key)` across all
+//! families, so no two rules can compete for the same import yet and the order the families are searched in does not
+//! matter. The table fills only the three kinds the test title needs (`Hle`, `SystemDll`, `Stub`); a missing row is
+//! [`None`], which the loader binds to a trap, so an import never silently does nothing. A new title needs rows here,
+//! not code.
+//!
+//! The table is Rust data, so `emax-hle` never calls into `emax-loader`: the dependency runs loader → hle.
+
+/// `E_NOTIMPL` (`winerror.h`): the function is not implemented.
+pub const E_NOTIMPL: u64 = 0x8000_4001;
+/// `E_FAIL` (`winerror.h`): a generic failure, used for a passthrough whose DLL or symbol is missing.
+pub const E_FAIL: u64 = 0x8000_4005;
+
+/// The function an import asks for: a name, or an ordinal on a DLL that exports by number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportKey<'a> {
+    Name(&'a str),
+    Ordinal(u16),
+}
+
+/// How one import is satisfied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rule {
+    /// The address of an `extern "system"` function in this process (a forward in [`crate::kernelx`] for A1).
+    Hle(*const ()),
+    /// Load `dll` from System32 and take `symbol` from it, stubbing an unavailable export with `E_FAIL`.
+    SystemDll {
+        dll: &'static str,
+        symbol: &'static str,
+    },
+    /// Load `dll` from System32 and take `symbol` from it, requiring the export: a missing DLL or symbol traps instead
+    /// of installing the optional `E_FAIL` stub, because the caller's ABI cannot read that value as a failure (the
+    /// startup runtime's functions return `void` or a pointer the caller would use).
+    RequiredSystemDll {
+        dll: &'static str,
+        symbol: &'static str,
+    },
+    /// A logging stub that reports the call and returns `ret`.
+    Stub { ret: u64 },
+}
+
+/// Which step of the resolver produced a rule, in the order `.claude/rules/loader-hle.md` defines. A1 fills only
+/// `Hle`, `SystemDll` and `Stub`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleKind {
+    Alias,
+    Hle,
+    PassThrough,
+    TitleDll,
+    SystemDll,
+    Stub,
+}
+
+/// A resolved import: the rule and the step that produced it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuleSource {
+    pub kind: RuleKind,
+    pub rule: Rule,
+}
+
+impl RuleSource {
+    /// Derives the kind from the rule, so the two can never disagree while A1 has one rule shape per kind.
+    fn of(rule: Rule) -> Self {
+        let kind = match rule {
+            Rule::Hle(_) => RuleKind::Hle,
+            // A required passthrough is the same resolver step as an optional one: only what a missing export does
+            // differs, which is the rule's business, not the kind's.
+            Rule::SystemDll { .. } | Rule::RequiredSystemDll { .. } => RuleKind::SystemDll,
+            Rule::Stub { .. } => RuleKind::Stub,
+        };
+        Self { kind, rule }
+    }
+}
+
+/// Table rows pair a DLL name with the name or ordinal it answers to.
+enum Key {
+    Name(&'static str),
+    Ordinal(u16),
+}
+
+struct ImportRule {
+    /// A DLL name as the import table spells it, without the `.dll` suffix.
+    dll: &'static str,
+    key: Key,
+    rule: Rule,
+}
+
+/// The table wrapped so it can be a `static`: a slice holding raw function pointers is not `Sync` on its own.
+struct RuleTable(&'static [ImportRule]);
+
+// SAFETY: every `Hle` rule holds the address of an `extern "system"` function in this process (a forward in
+// `kernelx`). Code addresses are immutable for the process's lifetime, and nothing writes the rows after they are
+// compiled, so concurrent reads of the table are sound.
+unsafe impl Sync for RuleTable {}
+
+mod api_core;
+mod api_crt;
+mod ext_ms;
+mod msvc_runtime;
+mod platform;
+
+/// Every family's rows. One file per census family, so slices that grow different families never edit the same
+/// file; `lookup` searches them all, and `no_two_rows_share_a_dll_and_key_pair` keeps that search order-free.
+static FAMILIES: [&RuleTable; 5] = [
+    &platform::ROWS,
+    &api_core::ROWS,
+    &api_crt::ROWS,
+    &msvc_runtime::ROWS,
+    &ext_ms::ROWS,
+];
+
+/// Every row of every family.
+fn rows() -> impl Iterator<Item = &'static ImportRule> {
+    FAMILIES.iter().flat_map(|family| family.0.iter())
+}
+
+/// Resolves an import: DLL names are compared case-insensitively and with or without the `.dll` suffix; names are
+/// compared exactly, as the import table spells them. `None` means no row matched, and the loader binds a trap.
+pub fn lookup(dll: &str, key: ImportKey<'_>) -> Option<RuleSource> {
+    rows()
+        .find(|rule| dll_matches(rule.dll, dll) && key_matches(&rule.key, key))
+        .map(|rule| RuleSource::of(rule.rule))
+}
+
+/// True when `queried` names `table`, ignoring ASCII case and a `.dll` suffix on either side.
+fn dll_matches(table: &str, queried: &str) -> bool {
+    strip_dll_suffix(table).eq_ignore_ascii_case(strip_dll_suffix(queried))
+}
+
+fn strip_dll_suffix(name: &str) -> &str {
+    let keep = name.len().saturating_sub(".dll".len());
+    match name.split_at_checked(keep) {
+        Some((stem, tail)) if tail.eq_ignore_ascii_case(".dll") => stem,
+        _ => name,
+    }
+}
+
+fn key_matches(table: &Key, queried: ImportKey<'_>) -> bool {
+    match (table, queried) {
+        (Key::Name(table), ImportKey::Name(queried)) => *table == queried,
+        (Key::Ordinal(table), ImportKey::Ordinal(queried)) => *table == queried,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernelx;
+
+    #[test]
+    fn lookup_matches_dll_names_case_insensitively_with_or_without_suffix() {
+        for (name, address) in [
+            ("VirtualAlloc", kernelx::VirtualAlloc as *const ()),
+            ("VirtualFree", kernelx::VirtualFree as *const ()),
+            ("VirtualProtect", kernelx::VirtualProtect as *const ()),
+            ("CreateThread", kernelx::CreateThread as *const ()),
+            (
+                "WaitForSingleObject",
+                kernelx::WaitForSingleObject as *const (),
+            ),
+        ] {
+            for dll in ["kernelx", "KERNELX", "kernelx.dll", "KernelX.DLL"] {
+                let source = lookup(dll, ImportKey::Name(name))
+                    .unwrap_or_else(|| panic!("{dll}!{name} is in the table"));
+                assert_eq!(source.kind, RuleKind::Hle, "{dll}!{name}");
+                assert_eq!(source.rule, Rule::Hle(address), "{dll}!{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_import_has_no_rule() {
+        assert_eq!(lookup("kernelx", ImportKey::Name("ExitProcess")), None);
+        // A known name under the wrong DLL, a known name at the ordinal DLL, and an unknown ordinal.
+        assert_eq!(
+            lookup("xgameruntime", ImportKey::Name("VirtualAlloc")),
+            None
+        );
+        assert_eq!(
+            lookup("emax_synthetic_ordinals", ImportKey::Name("VirtualAlloc")),
+            None
+        );
+        // #2 and #3 are the test title's deliberate trap rows: the generator's fixture calls them and the loader must
+        // report an unresolved import rather than silently binding something.
+        for ordinal in [2u16, 3] {
+            assert_eq!(
+                lookup("emax_synthetic_ordinals", ImportKey::Ordinal(ordinal)),
+                None,
+                "#{ordinal}"
+            );
+        }
+    }
+
+    /// The memory mutation entry points the invariant covers: the three the contract roster supports plus the
+    /// Ex/mapping spellings a title could import instead, none of which may reach a System32 passthrough.
+    const MEMORY_MUTATIONS: [&str; 10] = [
+        "VirtualAlloc",
+        "VirtualAllocEx",
+        "VirtualFree",
+        "VirtualFreeEx",
+        "VirtualProtect",
+        "VirtualProtectEx",
+        "MapViewOfFile",
+        "MapViewOfFileEx",
+        "UnmapViewOfFile",
+        "CreateFileMappingW",
+    ];
+
+    #[test]
+    fn core_contract_no_system_dll_row_reaches_a_memory_mutation() {
+        // Table-wide: under every contract in the table, no row naming a memory mutation may forward it through
+        // either System32 passthrough variant. Only the kernelx forwards may answer these names.
+        for row in rows() {
+            let Key::Name(symbol) = &row.key else {
+                continue;
+            };
+            if !MEMORY_MUTATIONS.contains(symbol) {
+                continue;
+            }
+            assert!(
+                !matches!(
+                    row.rule,
+                    Rule::SystemDll { .. } | Rule::RequiredSystemDll { .. }
+                ),
+                "{}!{symbol} must not pass a memory mutation through to System32: {:?}",
+                row.dll,
+                row.rule
+            );
+        }
+
+        // Direct kernel32/kernelbase aliases stay outside the roster: no row, so the unknown-import trap.
+        for dll in ["kernel32", "kernelbase"] {
+            for symbol in MEMORY_MUTATIONS {
+                assert_eq!(
+                    lookup(dll, ImportKey::Name(symbol)),
+                    None,
+                    "{dll}!{symbol} must keep the unknown-import trap"
+                );
+            }
+        }
+        // The forwarders do not re-export VirtualAlloc under the other memory contracts.
+        for dll in [
+            "api-ms-win-core-memory-l1-1-1",
+            "api-ms-win-core-memory-l1-1-2",
+        ] {
+            assert_eq!(
+                lookup(dll, ImportKey::Name("VirtualAlloc")),
+                None,
+                "{dll}!VirtualAlloc must keep the unknown-import trap"
+            );
+        }
+    }
+
+    #[test]
+    fn no_two_rows_share_a_dll_and_key_pair() {
+        // Across every family: a duplicate in two family files would make the answer depend on `FAMILIES` order.
+        let all: Vec<&ImportRule> = rows().collect();
+        for (later_index, later) in all.iter().enumerate() {
+            for (earlier_index, earlier) in all[..later_index].iter().enumerate() {
+                let duplicate = dll_matches(earlier.dll, later.dll)
+                    && key_matches(&earlier.key, as_import_key(&later.key));
+                assert!(
+                    !duplicate,
+                    "rows {earlier_index} and {later_index} both answer `{}!{}`, so `lookup` can never return the later one",
+                    strip_dll_suffix(later.dll),
+                    key_text(&later.key),
+                );
+            }
+        }
+    }
+
+    /// The census bucket prefixes (`emax-launcher` summary/census) of the C and C++ runtime family.
+    const MSVC_RUNTIME_PREFIXES: [&str; 4] = ["vcruntime", "msvcp", "ucrtbase", "concrt"];
+
+    /// A family file's name, its rows, and the predicate naming the DLLs it owns.
+    type Family = (&'static str, &'static RuleTable, fn(&str) -> bool);
+
+    fn is_api_set(dll: &str) -> bool {
+        let dll = dll.to_ascii_lowercase();
+        dll.starts_with("api-ms-") || dll.starts_with("ext-ms-")
+    }
+
+    fn is_msvc_runtime(dll: &str) -> bool {
+        let dll = dll.to_ascii_lowercase();
+        MSVC_RUNTIME_PREFIXES
+            .iter()
+            .any(|prefix| dll.starts_with(prefix))
+    }
+
+    #[test]
+    fn family_ownership_every_row_sits_in_its_census_family_file() {
+        // Each family file owns exactly the DLLs of its census bucket, so a row cannot be added to another slice's file.
+        let families: [Family; 5] = [
+            ("platform", &platform::ROWS, |dll| {
+                !is_api_set(dll) && !is_msvc_runtime(dll)
+            }),
+            ("api_core", &api_core::ROWS, |dll| {
+                dll.to_ascii_lowercase().starts_with("api-ms-win-core-")
+            }),
+            ("api_crt", &api_crt::ROWS, |dll| {
+                dll.to_ascii_lowercase().starts_with("api-ms-win-crt-")
+            }),
+            ("msvc_runtime", &msvc_runtime::ROWS, is_msvc_runtime),
+            ("ext_ms", &ext_ms::ROWS, |dll| {
+                dll.to_ascii_lowercase().starts_with("ext-ms-")
+            }),
+        ];
+        for (name, table, owns) in families {
+            for row in table.0 {
+                assert!(
+                    owns(row.dll),
+                    "`{}!{}` does not belong in the `{name}` family file",
+                    row.dll,
+                    key_text(&row.key),
+                );
+            }
+        }
+        // Every family the lookup searches is checked above.
+        assert_eq!(FAMILIES.len(), families.len());
+    }
+
+    #[test]
+    fn family_ownership_rejects_a_row_from_another_family() {
+        // The predicates themselves: each sample DLL is owned by exactly the family named next to it.
+        assert!(is_api_set("api-ms-win-core-synch-l1-1-0"));
+        assert!(is_api_set("EXT-MS-win-foo-l1-1-0"));
+        assert!(!is_api_set("kernelx"));
+        assert!(is_msvc_runtime("VCRUNTIME140"));
+        assert!(is_msvc_runtime("msvcp140_atomic_wait"));
+        assert!(is_msvc_runtime("ucrtbase"));
+        assert!(!is_msvc_runtime("xgameruntime"));
+        assert!(!is_msvc_runtime("api-ms-win-crt-heap-l1-1-0"));
+    }
+
+    fn as_import_key(key: &Key) -> ImportKey<'_> {
+        match key {
+            Key::Name(name) => ImportKey::Name(name),
+            Key::Ordinal(ordinal) => ImportKey::Ordinal(*ordinal),
+        }
+    }
+
+    fn key_text(key: &Key) -> String {
+        match key {
+            Key::Name(name) => (*name).to_owned(),
+            Key::Ordinal(ordinal) => format!("#{ordinal}"),
+        }
+    }
+}
