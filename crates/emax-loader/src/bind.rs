@@ -1939,7 +1939,10 @@ mod tests {
     #[test]
     fn an_unlisted_processthreads_symbol_still_traps() {
         let sink = sink();
-        let bytes = api_set_import_image("api-ms-win-core-processthreads-l1-1-0.dll", "OpenThread");
+        let bytes = api_set_import_image(
+            "api-ms-win-core-processthreads-l1-1-0.dll",
+            "TerminateProcess",
+        );
         let pe = PeImage::parse(&bytes).expect("the fixture parses");
         let image = map(&pe, true).expect("the fixture maps elsewhere");
 
@@ -1950,7 +1953,7 @@ mod tests {
             sink.events(),
             [Event::Bound {
                 dll: "api-ms-win-core-processthreads-l1-1-0.dll".to_owned(),
-                import: "OpenThread".to_owned(),
+                import: "TerminateProcess".to_owned(),
                 rule: "trap",
             }]
         );
@@ -3115,8 +3118,8 @@ mod tests {
             let (rule, _) = contract_binding(overlay, HANDLE, "CloseHandle");
             assert_eq!(
                 rule,
-                BindRule::Trap,
-                "CloseHandle stays trapped under the handle contract (overlay: {overlay})"
+                BindRule::SystemDll,
+                "CloseHandle forwards to Kernel32 under the handle contract (overlay: {overlay})"
             );
         }
     }

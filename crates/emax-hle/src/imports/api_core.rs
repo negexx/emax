@@ -179,12 +179,541 @@ pub(super) static ROWS: RuleTable = RuleTable(&[
         key: Key::Name("WaitForSingleObject"),
         rule: Rule::Hle(kernelx::WaitForSingleObject as *const ()),
     },
+    // Thread priority, suspension and stack queries from `2026-12-03-phase1-core-imports-design.md`: each forwards to
+    // its same-named Kernel32 export, while `TerminateProcess` below keeps the deliberate trap.
+    ImportRule {
+        dll: "api-ms-win-core-processthreads-l1-1-2",
+        key: Key::Name("SetProcessPriorityBoost"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "SetProcessPriorityBoost",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-processthreads-l1-1-0",
+        key: Key::Name("GetThreadPriority"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "GetThreadPriority",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-processthreads-l1-1-0",
+        key: Key::Name("OpenThread"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "OpenThread",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-processthreads-l1-1-0",
+        key: Key::Name("ResumeThread"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "ResumeThread",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-processthreads-l1-1-0",
+        key: Key::Name("SetThreadPriority"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "SetThreadPriority",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-processthreads-l1-1-0",
+        key: Key::Name("SuspendThread"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "SuspendThread",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-processthreads-l1-1-1",
+        key: Key::Name("GetCurrentThreadStackLimits"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "GetCurrentThreadStackLimits",
+        },
+    },
+    // Synchronisation primitives, lock ownership and event calls forward unchanged; `WaitForSingleObject` above is the
+    // only synch entry point the kernelx HLE answers.
+    ImportRule {
+        dll: "api-ms-win-core-synch-l1-1-0",
+        key: Key::Name("AcquireSRWLockExclusive"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "AcquireSRWLockExclusive",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-synch-l1-1-0",
+        key: Key::Name("CreateEventA"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "CreateEventA",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-synch-l1-1-0",
+        key: Key::Name("CreateEventW"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "CreateEventW",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-synch-l1-1-0",
+        key: Key::Name("CreateMutexA"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "CreateMutexA",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-synch-l1-1-0",
+        key: Key::Name("CreateSemaphoreExW"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "CreateSemaphoreExW",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-synch-l1-1-0",
+        key: Key::Name("DeleteCriticalSection"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "DeleteCriticalSection",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-synch-l1-1-0",
+        key: Key::Name("EnterCriticalSection"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "EnterCriticalSection",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-synch-l1-1-0",
+        key: Key::Name("InitializeCriticalSection"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "InitializeCriticalSection",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-synch-l1-1-0",
+        key: Key::Name("InitializeCriticalSectionAndSpinCount"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "InitializeCriticalSectionAndSpinCount",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-synch-l1-1-0",
+        key: Key::Name("LeaveCriticalSection"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "LeaveCriticalSection",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-synch-l1-1-0",
+        key: Key::Name("ReleaseMutex"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "ReleaseMutex",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-synch-l1-1-0",
+        key: Key::Name("ReleaseSRWLockExclusive"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "ReleaseSRWLockExclusive",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-synch-l1-1-0",
+        key: Key::Name("ReleaseSemaphore"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "ReleaseSemaphore",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-synch-l1-1-0",
+        key: Key::Name("ResetEvent"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "ResetEvent",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-synch-l1-1-0",
+        key: Key::Name("SetEvent"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "SetEvent",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-synch-l1-1-0",
+        key: Key::Name("WaitForSingleObjectEx"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "WaitForSingleObjectEx",
+        },
+    },
+    // `Sleep` reuses the kernelx forward, the same address as the kernelx import.
+    ImportRule {
+        dll: "api-ms-win-core-synch-l1-2-0",
+        key: Key::Name("Sleep"),
+        rule: Rule::Hle(kernelx::Sleep as *const ()),
+    },
+    // The newer synchronisation contract's semaphore and multi-wait calls forward unchanged.
+    ImportRule {
+        dll: "api-ms-win-core-synch-l1-2-1",
+        key: Key::Name("CreateSemaphoreW"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "CreateSemaphoreW",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-synch-l1-2-1",
+        key: Key::Name("WaitForMultipleObjects"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "WaitForMultipleObjects",
+        },
+    },
+    // The singly-linked-list primitive forwards to its same-named Kernel32 export.
+    ImportRule {
+        dll: "api-ms-win-core-interlocked-l1-1-0",
+        key: Key::Name("InitializeSListHead"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "InitializeSListHead",
+        },
+    },
+    // Encoding conversions forward to their same-named Kernel32 exports.
+    ImportRule {
+        dll: "api-ms-win-core-string-l1-1-0",
+        key: Key::Name("MultiByteToWideChar"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "MultiByteToWideChar",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-string-l1-1-0",
+        key: Key::Name("WideCharToMultiByte"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "WideCharToMultiByte",
+        },
+    },
+    // The legacy string comparison forwards unchanged.
+    ImportRule {
+        dll: "api-ms-win-core-string-obsolete-l1-1-0",
+        key: Key::Name("lstrcmpW"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "lstrcmpW",
+        },
+    },
+    // The two SYSTEMTIME conversions forward to their same-named Kernel32 exports.
+    ImportRule {
+        dll: "api-ms-win-core-timezone-l1-1-0",
+        key: Key::Name("FileTimeToSystemTime"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "FileTimeToSystemTime",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-timezone-l1-1-0",
+        key: Key::Name("SystemTimeToFileTime"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "SystemTimeToFileTime",
+        },
+    },
+    // Date and time formatting queries forward unchanged.
+    ImportRule {
+        dll: "api-ms-win-core-datetime-l1-1-1",
+        key: Key::Name("GetDateFormatEx"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "GetDateFormatEx",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-datetime-l1-1-1",
+        key: Key::Name("GetTimeFormatEx"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "GetTimeFormatEx",
+        },
+    },
+    // Locale lookup and message formatting forward unchanged.
+    ImportRule {
+        dll: "api-ms-win-core-localization-l1-2-0",
+        key: Key::Name("FormatMessageA"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "FormatMessageA",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-localization-l1-2-0",
+        key: Key::Name("GetUserDefaultLocaleName"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "GetUserDefaultLocaleName",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-localization-l1-2-0",
+        key: Key::Name("LocaleNameToLCID"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "LocaleNameToLCID",
+        },
+    },
+    // The geography query forwards unchanged.
+    ImportRule {
+        dll: "api-ms-win-core-localization-l1-2-3",
+        key: Key::Name("GetUserDefaultGeoName"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "GetUserDefaultGeoName",
+        },
+    },
+    // `LocalFree` forwards; allocation stays with the title's own heap.
+    ImportRule {
+        dll: "api-ms-win-core-heap-l2-1-0",
+        key: Key::Name("LocalFree"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "LocalFree",
+        },
+    },
+    // Debugger presence and debug output forward unchanged.
+    ImportRule {
+        dll: "api-ms-win-core-debug-l1-1-0",
+        key: Key::Name("IsDebuggerPresent"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "IsDebuggerPresent",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-debug-l1-1-0",
+        key: Key::Name("OutputDebugStringA"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "OutputDebugStringA",
+        },
+    },
+    // The unwind metadata queries forward to their same-named Kernel32 exports.
+    ImportRule {
+        dll: "api-ms-win-core-rtlsupport-l1-1-0",
+        key: Key::Name("RtlCaptureContext"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "RtlCaptureContext",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-rtlsupport-l1-1-0",
+        key: Key::Name("RtlLookupFunctionEntry"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "RtlLookupFunctionEntry",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-rtlsupport-l1-1-0",
+        key: Key::Name("RtlVirtualUnwind"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "RtlVirtualUnwind",
+        },
+    },
+    // Processor and memory topology queries forward unchanged.
+    ImportRule {
+        dll: "api-ms-win-core-sysinfo-l1-1-0",
+        key: Key::Name("GetLogicalProcessorInformation"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "GetLogicalProcessorInformation",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-sysinfo-l1-1-0",
+        key: Key::Name("GlobalMemoryStatusEx"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "GlobalMemoryStatusEx",
+        },
+    },
+    // Thread-group affinity queries and updates forward unchanged.
+    ImportRule {
+        dll: "api-ms-win-core-processtopology-l1-1-0",
+        key: Key::Name("GetThreadGroupAffinity"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "GetThreadGroupAffinity",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-processtopology-l1-1-0",
+        key: Key::Name("SetThreadGroupAffinity"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "SetThreadGroupAffinity",
+        },
+    },
+    // These two pure time conversions under the file contract forward; every other listed file call keeps the trap for
+    // slice F.
+    ImportRule {
+        dll: "api-ms-win-core-file-l1-1-0",
+        key: Key::Name("FileTimeToLocalFileTime"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "FileTimeToLocalFileTime",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-file-l1-1-0",
+        key: Key::Name("LocalFileTimeToFileTime"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "LocalFileTimeToFileTime",
+        },
+    },
+    // `VirtualQueryEx` is a query, not a mutation, so it forwards; the memory mutations stay kernelx HLE rows above or
+    // keep the unknown-import trap.
+    ImportRule {
+        dll: "api-ms-win-core-memory-l1-1-0",
+        key: Key::Name("VirtualQueryEx"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "VirtualQueryEx",
+        },
+    },
+    // Named-pipe state and wait forward unchanged.
+    ImportRule {
+        dll: "api-ms-win-core-namedpipe-l1-1-0",
+        key: Key::Name("SetNamedPipeHandleState"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "SetNamedPipeHandleState",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-namedpipe-l1-1-0",
+        key: Key::Name("WaitNamedPipeW"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "WaitNamedPipeW",
+        },
+    },
+    // The ANSI command line forwards unchanged.
+    ImportRule {
+        dll: "api-ms-win-core-processenvironment-l1-1-0",
+        key: Key::Name("GetCommandLineA"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "GetCommandLineA",
+        },
+    },
+    // Under `--overlay` this forward can close an overlay-registry handle; slice F routes it through the hooks before
+    // any overlay observation.
+    ImportRule {
+        dll: "api-ms-win-core-handle-l1-1-0",
+        key: Key::Name("CloseHandle"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "CloseHandle",
+        },
+    },
+    // A child host must not attach title-chosen files to a Windows Error Reporting report, so registration is a
+    // counted stub returning zero.
+    ImportRule {
+        dll: "api-ms-win-core-windowserrorreporting-l1-1-0",
+        key: Key::Name("WerRegisterFile"),
+        rule: Rule::Stub { ret: 0 },
+    },
+    // The COM lifetime, memory and GUID calls forward to `combase.dll`.
+    ImportRule {
+        dll: "api-ms-win-core-com-l1-1-0",
+        key: Key::Name("CoCreateGuid"),
+        rule: Rule::RequiredSystemDll {
+            dll: "combase.dll",
+            symbol: "CoCreateGuid",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-com-l1-1-0",
+        key: Key::Name("CoCreateInstance"),
+        rule: Rule::RequiredSystemDll {
+            dll: "combase.dll",
+            symbol: "CoCreateInstance",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-com-l1-1-0",
+        key: Key::Name("CoInitializeEx"),
+        rule: Rule::RequiredSystemDll {
+            dll: "combase.dll",
+            symbol: "CoInitializeEx",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-com-l1-1-0",
+        key: Key::Name("CoTaskMemFree"),
+        rule: Rule::RequiredSystemDll {
+            dll: "combase.dll",
+            symbol: "CoTaskMemFree",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-com-l1-1-0",
+        key: Key::Name("CoUninitialize"),
+        rule: Rule::RequiredSystemDll {
+            dll: "combase.dll",
+            symbol: "CoUninitialize",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-com-l1-1-0",
+        key: Key::Name("PropVariantClear"),
+        rule: Rule::RequiredSystemDll {
+            dll: "combase.dll",
+            symbol: "PropVariantClear",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-com-l1-1-0",
+        key: Key::Name("StringFromGUID2"),
+        rule: Rule::RequiredSystemDll {
+            dll: "combase.dll",
+            symbol: "StringFromGUID2",
+        },
+    },
 ]);
 
 #[cfg(test)]
 mod tests {
     use super::ROWS;
-    use crate::imports::{ImportKey, Rule, RuleKind, key_matches, lookup};
+    use crate::imports::{
+        ImportKey, Rule, RuleKind, key_matches, lookup, test_support::system_export,
+    };
     use crate::kernelx;
 
     /// The reviewed first-boot roster: API-set contract, exact symbol, and the Kernel32 export it resolves to.
@@ -347,7 +876,6 @@ mod tests {
             // Unlisted names under a contract that is otherwise in the table. The last-error pair is the only
             // errorhandling row the startup block binds; the exception, error-mode and thread-ending entry points keep
             // the trap.
-            ("api-ms-win-core-processthreads-l1-1-0", "OpenThread"),
             ("api-ms-win-core-processthreads-l1-1-0", "ExitProcess"),
             ("api-ms-win-core-processthreads-l1-1-0", "TerminateProcess"),
             ("api-ms-win-core-errorhandling-l1-1-0", "RaiseException"),
@@ -391,6 +919,631 @@ mod tests {
                 .unwrap_or_else(|| panic!("{variant}!{SYMBOL} resolves"));
             assert_eq!(source.kind, RuleKind::Stub, "{variant}!{SYMBOL}");
             assert_eq!(source.rule, Rule::Stub { ret: 0 }, "{variant}!{SYMBOL}");
+        }
+    }
+
+    /// The reviewed core forward roster: API-set contract, exact symbol, and the System32 DLL export the row names, in
+    /// table order with the HLE and stub rows omitted. 54 rows target `kernel32.dll`; 7 target `combase.dll`.
+    const CORE_FORWARDS: [(&str, &str, &str); 61] = [
+        (
+            "api-ms-win-core-processthreads-l1-1-2",
+            "SetProcessPriorityBoost",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-processthreads-l1-1-0",
+            "GetThreadPriority",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-processthreads-l1-1-0",
+            "OpenThread",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-processthreads-l1-1-0",
+            "ResumeThread",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-processthreads-l1-1-0",
+            "SetThreadPriority",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-processthreads-l1-1-0",
+            "SuspendThread",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-processthreads-l1-1-1",
+            "GetCurrentThreadStackLimits",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-synch-l1-1-0",
+            "AcquireSRWLockExclusive",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-synch-l1-1-0",
+            "CreateEventA",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-synch-l1-1-0",
+            "CreateEventW",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-synch-l1-1-0",
+            "CreateMutexA",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-synch-l1-1-0",
+            "CreateSemaphoreExW",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-synch-l1-1-0",
+            "DeleteCriticalSection",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-synch-l1-1-0",
+            "EnterCriticalSection",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-synch-l1-1-0",
+            "InitializeCriticalSection",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-synch-l1-1-0",
+            "InitializeCriticalSectionAndSpinCount",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-synch-l1-1-0",
+            "LeaveCriticalSection",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-synch-l1-1-0",
+            "ReleaseMutex",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-synch-l1-1-0",
+            "ReleaseSRWLockExclusive",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-synch-l1-1-0",
+            "ReleaseSemaphore",
+            "kernel32.dll",
+        ),
+        ("api-ms-win-core-synch-l1-1-0", "ResetEvent", "kernel32.dll"),
+        ("api-ms-win-core-synch-l1-1-0", "SetEvent", "kernel32.dll"),
+        (
+            "api-ms-win-core-synch-l1-1-0",
+            "WaitForSingleObjectEx",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-synch-l1-2-1",
+            "CreateSemaphoreW",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-synch-l1-2-1",
+            "WaitForMultipleObjects",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-interlocked-l1-1-0",
+            "InitializeSListHead",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-string-l1-1-0",
+            "MultiByteToWideChar",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-string-l1-1-0",
+            "WideCharToMultiByte",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-string-obsolete-l1-1-0",
+            "lstrcmpW",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-timezone-l1-1-0",
+            "FileTimeToSystemTime",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-timezone-l1-1-0",
+            "SystemTimeToFileTime",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-datetime-l1-1-1",
+            "GetDateFormatEx",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-datetime-l1-1-1",
+            "GetTimeFormatEx",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-localization-l1-2-0",
+            "FormatMessageA",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-localization-l1-2-0",
+            "GetUserDefaultLocaleName",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-localization-l1-2-0",
+            "LocaleNameToLCID",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-localization-l1-2-3",
+            "GetUserDefaultGeoName",
+            "kernel32.dll",
+        ),
+        ("api-ms-win-core-heap-l2-1-0", "LocalFree", "kernel32.dll"),
+        (
+            "api-ms-win-core-debug-l1-1-0",
+            "IsDebuggerPresent",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-debug-l1-1-0",
+            "OutputDebugStringA",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-rtlsupport-l1-1-0",
+            "RtlCaptureContext",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-rtlsupport-l1-1-0",
+            "RtlLookupFunctionEntry",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-rtlsupport-l1-1-0",
+            "RtlVirtualUnwind",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-sysinfo-l1-1-0",
+            "GetLogicalProcessorInformation",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-sysinfo-l1-1-0",
+            "GlobalMemoryStatusEx",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-processtopology-l1-1-0",
+            "GetThreadGroupAffinity",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-processtopology-l1-1-0",
+            "SetThreadGroupAffinity",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-file-l1-1-0",
+            "FileTimeToLocalFileTime",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-file-l1-1-0",
+            "LocalFileTimeToFileTime",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-memory-l1-1-0",
+            "VirtualQueryEx",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-namedpipe-l1-1-0",
+            "SetNamedPipeHandleState",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-namedpipe-l1-1-0",
+            "WaitNamedPipeW",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-processenvironment-l1-1-0",
+            "GetCommandLineA",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-handle-l1-1-0",
+            "CloseHandle",
+            "kernel32.dll",
+        ),
+        ("api-ms-win-core-com-l1-1-0", "CoCreateGuid", "combase.dll"),
+        (
+            "api-ms-win-core-com-l1-1-0",
+            "CoCreateInstance",
+            "combase.dll",
+        ),
+        (
+            "api-ms-win-core-com-l1-1-0",
+            "CoInitializeEx",
+            "combase.dll",
+        ),
+        ("api-ms-win-core-com-l1-1-0", "CoTaskMemFree", "combase.dll"),
+        (
+            "api-ms-win-core-com-l1-1-0",
+            "CoUninitialize",
+            "combase.dll",
+        ),
+        (
+            "api-ms-win-core-com-l1-1-0",
+            "PropVariantClear",
+            "combase.dll",
+        ),
+        (
+            "api-ms-win-core-com-l1-1-0",
+            "StringFromGUID2",
+            "combase.dll",
+        ),
+    ];
+
+    /// The traps this slice deliberately keeps: the two console stop calls, plus the file calls slice F owns.
+    const KEPT_AND_FILE_TRAPS: [(&str, &str); 23] = [
+        ("api-ms-win-core-processthreads-l1-1-0", "TerminateProcess"),
+        (
+            "api-ms-win-core-errorhandling-l1-1-0",
+            "UnhandledExceptionFilter",
+        ),
+        ("api-ms-win-core-file-l1-1-0", "CreateDirectoryW"),
+        ("api-ms-win-core-file-l1-1-0", "CreateFileW"),
+        ("api-ms-win-core-file-l1-1-0", "DeleteFileW"),
+        ("api-ms-win-core-file-l1-1-0", "FindClose"),
+        ("api-ms-win-core-file-l1-1-0", "FindFirstFileW"),
+        ("api-ms-win-core-file-l1-1-0", "FindNextFileW"),
+        ("api-ms-win-core-file-l1-1-0", "FlushFileBuffers"),
+        ("api-ms-win-core-file-l1-1-0", "GetDiskFreeSpaceExW"),
+        ("api-ms-win-core-file-l1-1-0", "GetFileAttributesA"),
+        ("api-ms-win-core-file-l1-1-0", "GetFileAttributesExW"),
+        ("api-ms-win-core-file-l1-1-0", "GetFileAttributesW"),
+        ("api-ms-win-core-file-l1-1-0", "GetFileSizeEx"),
+        ("api-ms-win-core-file-l1-1-0", "GetFileTime"),
+        ("api-ms-win-core-file-l1-1-0", "ReadFile"),
+        ("api-ms-win-core-file-l1-1-0", "RemoveDirectoryW"),
+        ("api-ms-win-core-file-l1-1-0", "SetEndOfFile"),
+        ("api-ms-win-core-file-l1-1-0", "SetFileAttributesW"),
+        ("api-ms-win-core-file-l1-1-0", "SetFilePointerEx"),
+        ("api-ms-win-core-file-l1-1-0", "SetFileTime"),
+        ("api-ms-win-core-file-l1-1-0", "WriteFile"),
+        ("api-ms-win-core-file-l2-1-0", "MoveFileExW"),
+    ];
+
+    #[test]
+    fn core_forwards_are_required_rows_that_exist() {
+        let mut kernel32 = 0;
+        let mut combase = 0;
+        for (contract, symbol, target) in CORE_FORWARDS {
+            match target {
+                "kernel32.dll" => kernel32 += 1,
+                "combase.dll" => combase += 1,
+                other => panic!("{contract}!{symbol} names an unreviewed target {other}"),
+            }
+            let expected = Rule::RequiredSystemDll {
+                dll: target,
+                symbol,
+            };
+            // The row must answer the exact contract spelling plus the suffix and case variants the loader accepts,
+            // so the title's import-table spelling cannot select a different rule.
+            for variant in [
+                contract.to_owned(),
+                format!("{contract}.dll"),
+                contract.to_ascii_uppercase(),
+                format!("{}.DLL", contract.to_ascii_uppercase()),
+            ] {
+                let source = lookup(&variant, ImportKey::Name(symbol))
+                    .unwrap_or_else(|| panic!("{variant}!{symbol} resolves"));
+                assert_eq!(source.kind, RuleKind::SystemDll, "{variant}!{symbol}");
+                assert_eq!(source.rule, expected, "{variant}!{symbol}");
+            }
+            assert!(
+                system_export(target, symbol).is_some(),
+                "{target}!{symbol} is a documented export"
+            );
+        }
+        assert_eq!((kernel32, combase), (54, 7));
+    }
+
+    #[test]
+    fn core_sleep_contract_binds_the_kernelx_forward() {
+        let source = lookup("api-ms-win-core-synch-l1-2-0", ImportKey::Name("Sleep"))
+            .expect("the synch-l1-2-0 Sleep row resolves");
+        assert_eq!(source.kind, RuleKind::Hle, "Sleep binds an HLE rule");
+        assert_eq!(source.rule, Rule::Hle(kernelx::Sleep as *const ()));
+    }
+
+    #[test]
+    fn core_wer_registration_is_a_counted_stub() {
+        const WER: &str = "api-ms-win-core-windowserrorreporting-l1-1-0";
+        const SYMBOL: &str = "WerRegisterFile";
+
+        let row = ROWS
+            .0
+            .iter()
+            .find(|row| row.dll == WER && key_matches(&row.key, ImportKey::Name(SYMBOL)))
+            .unwrap_or_else(|| panic!("{WER}!{SYMBOL} has a row"));
+        assert_eq!(row.rule, Rule::Stub { ret: 0 }, "{WER}!{SYMBOL}");
+
+        for variant in [
+            WER.to_owned(),
+            format!("{WER}.dll"),
+            WER.to_ascii_uppercase(),
+            format!("{}.DLL", WER.to_ascii_uppercase()),
+        ] {
+            let source = lookup(&variant, ImportKey::Name(SYMBOL))
+                .unwrap_or_else(|| panic!("{variant}!{SYMBOL} resolves"));
+            assert_eq!(source.kind, RuleKind::Stub, "{variant}!{SYMBOL}");
+            assert_eq!(source.rule, Rule::Stub { ret: 0 }, "{variant}!{SYMBOL}");
+        }
+    }
+
+    #[test]
+    fn core_kept_and_file_traps_have_no_rule() {
+        for (contract, symbol) in KEPT_AND_FILE_TRAPS {
+            assert_eq!(
+                lookup(contract, ImportKey::Name(symbol)),
+                None,
+                "{contract}!{symbol} must keep the unknown-import trap"
+            );
+        }
+    }
+
+    #[test]
+    fn core_rows_are_exactly_the_reviewed_roster() {
+        type ExpectedRow = (&'static str, ImportKey<'static>, Rule);
+
+        fn row(contract: &'static str, symbol: &'static str, rule: Rule) -> ExpectedRow {
+            (contract, ImportKey::Name(symbol), rule)
+        }
+        fn sys(contract: &'static str, symbol: &'static str) -> ExpectedRow {
+            row(
+                contract,
+                symbol,
+                Rule::SystemDll {
+                    dll: "kernel32.dll",
+                    symbol,
+                },
+            )
+        }
+        fn k32(contract: &'static str, symbol: &'static str) -> ExpectedRow {
+            row(
+                contract,
+                symbol,
+                Rule::RequiredSystemDll {
+                    dll: "kernel32.dll",
+                    symbol,
+                },
+            )
+        }
+        fn combase(contract: &'static str, symbol: &'static str) -> ExpectedRow {
+            row(
+                contract,
+                symbol,
+                Rule::RequiredSystemDll {
+                    dll: "combase.dll",
+                    symbol,
+                },
+            )
+        }
+
+        let expected = vec![
+            // The startup rows that predate this slice, in table order.
+            sys("api-ms-win-core-sysinfo-l1-1-0", "GetSystemTimeAsFileTime"),
+            sys(
+                "api-ms-win-core-processthreads-l1-1-0",
+                "GetCurrentThreadId",
+            ),
+            sys(
+                "api-ms-win-core-processthreads-l1-1-0",
+                "GetCurrentProcessId",
+            ),
+            sys("api-ms-win-core-processthreads-l1-1-0", "GetCurrentProcess"),
+            sys("api-ms-win-core-processthreads-l1-1-0", "GetProcessId"),
+            sys("api-ms-win-core-sysinfo-l1-1-0", "GetSystemTime"),
+            sys("api-ms-win-core-sysinfo-l1-1-0", "GetLocalTime"),
+            sys("api-ms-win-core-sysinfo-l1-1-0", "GetTickCount64"),
+            sys(
+                "api-ms-win-core-sysinfo-l1-2-0",
+                "GetSystemTimePreciseAsFileTime",
+            ),
+            sys("api-ms-win-core-profile-l1-1-0", "QueryPerformanceCounter"),
+            sys(
+                "api-ms-win-core-profile-l1-1-0",
+                "QueryPerformanceFrequency",
+            ),
+            sys(
+                "api-ms-win-core-processthreads-l1-1-1",
+                "IsProcessorFeaturePresent",
+            ),
+            row(
+                "api-ms-win-core-errorhandling-l1-1-0",
+                "SetUnhandledExceptionFilter",
+                Rule::Stub { ret: 0 },
+            ),
+            k32("api-ms-win-core-processthreads-l1-1-0", "GetStartupInfoW"),
+            k32("api-ms-win-core-errorhandling-l1-1-0", "GetLastError"),
+            k32("api-ms-win-core-errorhandling-l1-1-0", "SetLastError"),
+            k32("api-ms-win-core-memory-l1-1-0", "VirtualQuery"),
+            row(
+                "api-ms-win-core-memory-l1-1-0",
+                "VirtualAlloc",
+                Rule::Hle(kernelx::VirtualAlloc as *const ()),
+            ),
+            row(
+                "api-ms-win-core-memory-l1-1-0",
+                "VirtualFree",
+                Rule::Hle(kernelx::VirtualFree as *const ()),
+            ),
+            row(
+                "api-ms-win-core-memory-l1-1-0",
+                "VirtualProtect",
+                Rule::Hle(kernelx::VirtualProtect as *const ()),
+            ),
+            row(
+                "api-ms-win-core-processthreads-l1-1-0",
+                "CreateThread",
+                Rule::Hle(kernelx::CreateThread as *const ()),
+            ),
+            row(
+                "api-ms-win-core-synch-l1-1-0",
+                "WaitForSingleObject",
+                Rule::Hle(kernelx::WaitForSingleObject as *const ()),
+            ),
+            // This slice's rows, in table order.
+            k32(
+                "api-ms-win-core-processthreads-l1-1-2",
+                "SetProcessPriorityBoost",
+            ),
+            k32("api-ms-win-core-processthreads-l1-1-0", "GetThreadPriority"),
+            k32("api-ms-win-core-processthreads-l1-1-0", "OpenThread"),
+            k32("api-ms-win-core-processthreads-l1-1-0", "ResumeThread"),
+            k32("api-ms-win-core-processthreads-l1-1-0", "SetThreadPriority"),
+            k32("api-ms-win-core-processthreads-l1-1-0", "SuspendThread"),
+            k32(
+                "api-ms-win-core-processthreads-l1-1-1",
+                "GetCurrentThreadStackLimits",
+            ),
+            k32("api-ms-win-core-synch-l1-1-0", "AcquireSRWLockExclusive"),
+            k32("api-ms-win-core-synch-l1-1-0", "CreateEventA"),
+            k32("api-ms-win-core-synch-l1-1-0", "CreateEventW"),
+            k32("api-ms-win-core-synch-l1-1-0", "CreateMutexA"),
+            k32("api-ms-win-core-synch-l1-1-0", "CreateSemaphoreExW"),
+            k32("api-ms-win-core-synch-l1-1-0", "DeleteCriticalSection"),
+            k32("api-ms-win-core-synch-l1-1-0", "EnterCriticalSection"),
+            k32("api-ms-win-core-synch-l1-1-0", "InitializeCriticalSection"),
+            k32(
+                "api-ms-win-core-synch-l1-1-0",
+                "InitializeCriticalSectionAndSpinCount",
+            ),
+            k32("api-ms-win-core-synch-l1-1-0", "LeaveCriticalSection"),
+            k32("api-ms-win-core-synch-l1-1-0", "ReleaseMutex"),
+            k32("api-ms-win-core-synch-l1-1-0", "ReleaseSRWLockExclusive"),
+            k32("api-ms-win-core-synch-l1-1-0", "ReleaseSemaphore"),
+            k32("api-ms-win-core-synch-l1-1-0", "ResetEvent"),
+            k32("api-ms-win-core-synch-l1-1-0", "SetEvent"),
+            k32("api-ms-win-core-synch-l1-1-0", "WaitForSingleObjectEx"),
+            row(
+                "api-ms-win-core-synch-l1-2-0",
+                "Sleep",
+                Rule::Hle(kernelx::Sleep as *const ()),
+            ),
+            k32("api-ms-win-core-synch-l1-2-1", "CreateSemaphoreW"),
+            k32("api-ms-win-core-synch-l1-2-1", "WaitForMultipleObjects"),
+            k32("api-ms-win-core-interlocked-l1-1-0", "InitializeSListHead"),
+            k32("api-ms-win-core-string-l1-1-0", "MultiByteToWideChar"),
+            k32("api-ms-win-core-string-l1-1-0", "WideCharToMultiByte"),
+            k32("api-ms-win-core-string-obsolete-l1-1-0", "lstrcmpW"),
+            k32("api-ms-win-core-timezone-l1-1-0", "FileTimeToSystemTime"),
+            k32("api-ms-win-core-timezone-l1-1-0", "SystemTimeToFileTime"),
+            k32("api-ms-win-core-datetime-l1-1-1", "GetDateFormatEx"),
+            k32("api-ms-win-core-datetime-l1-1-1", "GetTimeFormatEx"),
+            k32("api-ms-win-core-localization-l1-2-0", "FormatMessageA"),
+            k32(
+                "api-ms-win-core-localization-l1-2-0",
+                "GetUserDefaultLocaleName",
+            ),
+            k32("api-ms-win-core-localization-l1-2-0", "LocaleNameToLCID"),
+            k32(
+                "api-ms-win-core-localization-l1-2-3",
+                "GetUserDefaultGeoName",
+            ),
+            k32("api-ms-win-core-heap-l2-1-0", "LocalFree"),
+            k32("api-ms-win-core-debug-l1-1-0", "IsDebuggerPresent"),
+            k32("api-ms-win-core-debug-l1-1-0", "OutputDebugStringA"),
+            k32("api-ms-win-core-rtlsupport-l1-1-0", "RtlCaptureContext"),
+            k32(
+                "api-ms-win-core-rtlsupport-l1-1-0",
+                "RtlLookupFunctionEntry",
+            ),
+            k32("api-ms-win-core-rtlsupport-l1-1-0", "RtlVirtualUnwind"),
+            k32(
+                "api-ms-win-core-sysinfo-l1-1-0",
+                "GetLogicalProcessorInformation",
+            ),
+            k32("api-ms-win-core-sysinfo-l1-1-0", "GlobalMemoryStatusEx"),
+            k32(
+                "api-ms-win-core-processtopology-l1-1-0",
+                "GetThreadGroupAffinity",
+            ),
+            k32(
+                "api-ms-win-core-processtopology-l1-1-0",
+                "SetThreadGroupAffinity",
+            ),
+            k32("api-ms-win-core-file-l1-1-0", "FileTimeToLocalFileTime"),
+            k32("api-ms-win-core-file-l1-1-0", "LocalFileTimeToFileTime"),
+            k32("api-ms-win-core-memory-l1-1-0", "VirtualQueryEx"),
+            k32(
+                "api-ms-win-core-namedpipe-l1-1-0",
+                "SetNamedPipeHandleState",
+            ),
+            k32("api-ms-win-core-namedpipe-l1-1-0", "WaitNamedPipeW"),
+            k32(
+                "api-ms-win-core-processenvironment-l1-1-0",
+                "GetCommandLineA",
+            ),
+            k32("api-ms-win-core-handle-l1-1-0", "CloseHandle"),
+            row(
+                "api-ms-win-core-windowserrorreporting-l1-1-0",
+                "WerRegisterFile",
+                Rule::Stub { ret: 0 },
+            ),
+            combase("api-ms-win-core-com-l1-1-0", "CoCreateGuid"),
+            combase("api-ms-win-core-com-l1-1-0", "CoCreateInstance"),
+            combase("api-ms-win-core-com-l1-1-0", "CoInitializeEx"),
+            combase("api-ms-win-core-com-l1-1-0", "CoTaskMemFree"),
+            combase("api-ms-win-core-com-l1-1-0", "CoUninitialize"),
+            combase("api-ms-win-core-com-l1-1-0", "PropVariantClear"),
+            combase("api-ms-win-core-com-l1-1-0", "StringFromGUID2"),
+        ];
+
+        assert_eq!(
+            ROWS.0.len(),
+            expected.len(),
+            "the roster lists every row and no more"
+        );
+        for (index, (row, (contract, key, rule))) in ROWS.0.iter().zip(expected).enumerate() {
+            assert_eq!(row.dll, contract, "row {index} keeps its contract");
+            assert!(
+                key_matches(&row.key, key),
+                "row {index} under {contract} answers a different import"
+            );
+            assert_eq!(
+                row.rule, rule,
+                "row {index} under {contract} keeps its rule"
+            );
         }
     }
 }
