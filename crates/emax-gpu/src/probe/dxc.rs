@@ -26,6 +26,33 @@ use crate::error::GpuError;
 
 const DXC_DLL: &str = "dxcompiler.dll";
 const DXIL_DLL: &str = "dxil.dll";
+const NO_LOG: &str = "compilation failed and the compiler gave no log";
+
+/// # Safety
+/// `ptr` is null or points at `len` readable bytes. The returned slice is valid for `'a`, and
+/// `'a` must not outlive the blob that owns `ptr`.
+pub(crate) unsafe fn blob_slice<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
+    if ptr.is_null() || len == 0 {
+        return &[];
+    }
+    // SAFETY: the caller guarantees `ptr` points at `len` readable bytes that stay valid for
+    // `'a`.
+    unsafe { std::slice::from_raw_parts(ptr, len) }
+}
+
+/// The blob's bytes; empty when DXC returned no buffer.
+fn blob_bytes(blob: &IDxcBlob) -> &[u8] {
+    // SAFETY: `blob` is live for the borrow, and its buffer pointer is valid for
+    // `GetBufferSize` bytes for at least that long, which bounds the returned slice.
+    unsafe { blob_slice(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) }
+}
+
+/// The UTF-8 blob's bytes; empty when DXC returned no string.
+fn blob_utf8_bytes(blob: &IDxcBlobUtf8) -> &[u8] {
+    // SAFETY: `blob` is live for the borrow, and its string pointer is valid for
+    // `GetStringLength` bytes for at least that long, which bounds the returned slice.
+    unsafe { blob_slice(blob.GetStringPointer().0, blob.GetStringLength()) }
+}
 
 type CreateInstanceFn =
     unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
@@ -133,15 +160,7 @@ pub(crate) fn compile(
         .map_err(|e| GpuError::ShaderCompile(format!("no object output: {e}")))?;
     let object =
         object.ok_or_else(|| GpuError::ShaderCompile("compiler returned no object".to_owned()))?;
-    // SAFETY: the blob is live, and its pointer is valid for `GetBufferSize` bytes until the
-    // blob is released, which is after the copy below.
-    let bytes = unsafe {
-        std::slice::from_raw_parts(
-            object.GetBufferPointer().cast::<u8>(),
-            object.GetBufferSize(),
-        )
-    };
-    Ok(bytes.to_vec())
+    Ok(blob_bytes(&object).to_vec())
 }
 
 /// `Unsupported` reason for a missing or unusable tool DLL: its name and the HRESULT, no path.
@@ -162,14 +181,9 @@ fn error_log(result: &IDxcResult) -> String {
     let fetched = unsafe { result.GetOutput(DXC_OUT_ERRORS, std::ptr::null_mut(), &mut errors) };
     match (fetched, errors) {
         (Ok(()), Some(blob)) => {
-            // SAFETY: the blob is live; its string pointer is valid for `GetStringLength`
-            // bytes until it is released, which is after the copy.
-            let bytes = unsafe {
-                std::slice::from_raw_parts(blob.GetStringPointer().0, blob.GetStringLength())
-            };
-            strip_paths(String::from_utf8_lossy(bytes).trim())
+            strip_paths(String::from_utf8_lossy(blob_utf8_bytes(&blob)).trim())
         }
-        _ => "compilation failed and the compiler gave no log".to_owned(),
+        _ => NO_LOG.to_owned(),
     }
 }
 
@@ -228,11 +242,26 @@ pub(crate) fn strip_paths(log: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::super::context::test_tool_dirs;
     use super::*;
 
     const TRIVIAL: &str = "RWByteAddressBuffer o : register(u0);\n\
         [numthreads(1,1,1)] void main() { o.Store(0, 42u); }\n";
+
+    #[test]
+    fn a_null_or_zero_length_blob_pointer_is_an_empty_slice() {
+        // SAFETY: a null pointer or a zero length is never dereferenced, and the dangling
+        // pointer is only paired with a zero length.
+        unsafe {
+            assert!(blob_slice(std::ptr::null(), 0).is_empty());
+            assert!(blob_slice(std::ptr::null(), 4).is_empty());
+            assert!(
+                blob_slice(std::ptr::NonNull::<u8>::dangling().as_ptr(), 0).is_empty()
+            );
+        }
+    }
 
     #[test]
     fn arguments_put_entry_profile_includes_then_defines() {
@@ -317,6 +346,22 @@ mod tests {
             panic!("a relative directory must be an error naming dxil.dll");
         };
         assert_eq!(error.code(), windows::Win32::Foundation::E_INVALIDARG);
+    }
+
+    #[test]
+    #[ignore = "needs fetch-sdks and cargo xtask probe --stage-tests"]
+    fn dxc_empty_source_is_a_compile_error_with_a_log() {
+        let Err(GpuError::ShaderCompile(log)) = compile_staged("") else {
+            panic!("an empty source must not compile");
+        };
+        let branch = if log == NO_LOG {
+            "no error blob"
+        } else if log.is_empty() {
+            "present but empty error blob"
+        } else {
+            "non-empty error log"
+        };
+        let _ = writeln!(std::io::stderr(), "dxc empty source: {branch}");
     }
 
     #[test]

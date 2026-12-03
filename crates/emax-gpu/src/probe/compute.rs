@@ -11,6 +11,7 @@
 use std::mem::ManuallyDrop;
 
 use windows::Win32::Foundation::{E_POINTER, WAIT_OBJECT_0};
+use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::{
     D3D_ROOT_SIGNATURE_VERSION_1_0, D3D12_BUFFER_UAV, D3D12_BUFFER_UAV_FLAG_RAW,
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_COMPUTE_PIPELINE_STATE_DESC,
@@ -36,6 +37,7 @@ use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::Interface;
 
 use super::context::{Halt, alive, step};
+use super::dxc;
 use super::heap_common::buffer_desc;
 use crate::device::{GpuDevice, OwnedEvent};
 
@@ -193,14 +195,20 @@ fn root_signature(dev: &GpuDevice, job: &Job<'_>) -> Result<ID3D12RootSignature,
         stage: "serialize_root_signature",
         hresult: E_POINTER.0,
     })?;
-    // SAFETY: the blob is live and its pointer is valid for `GetBufferSize` bytes while it is.
-    let bytes = unsafe {
-        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
-    };
+    let bytes = serialized_bytes(&blob);
     // SAFETY: `bytes` is a serialized root signature produced above; the device is live.
     step(dev, "create_root_signature", unsafe {
         dev.device.CreateRootSignature(0, bytes)
     })
+}
+
+/// The serialized root signature; empty when the runtime returned no buffer.
+/// `D3D12SerializeRootSignature` hands back an `ID3DBlob`, a different interface from DXC's
+/// `IDxcBlob`.
+fn serialized_bytes(blob: &ID3DBlob) -> &[u8] {
+    // SAFETY: `blob` is live for the borrow, and its pointer is valid for `GetBufferSize` bytes
+    // for at least that long, which bounds the returned slice.
+    unsafe { dxc::blob_slice(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) }
 }
 
 fn pipeline(
