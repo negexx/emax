@@ -1,4 +1,4 @@
-//! The C4 stage two proof: rules Q1–Q8 before anything is emitted.
+//! The C4 stage two proof: rules Q1–Q13 before anything is emitted.
 //!
 //! Stage two lowers acyclic per-lane control flow. A DXIL invocation is one RDNA lane, so it
 //! only needs its own bit of every mask; [`super::mask`] evaluates those bits symbolically.
@@ -35,10 +35,10 @@ pub(super) struct Proof {
     pub(super) post_dominators: Vec<Option<usize>>,
 }
 
-/// Proves Q1–Q8 of the design, in order, before anything is emitted.
+/// Proves Q1–Q13 of the design, in order, before anything is emitted.
 pub(super) fn prove(
     function: &ir::Function,
-    _iface: &ComputeInterface,
+    iface: &ComputeInterface,
 ) -> Result<Proof, ShaderError> {
     // Q1: P1–P7, shared with stage one.
     uniform::prove_structure(function)?;
@@ -59,10 +59,29 @@ pub(super) fn prove(
     let post_dominators = post_dominators(function);
     let divergent = divergent_blocks(function, &post_dominators);
     divergent_scalars(function, &divergent, &mask_map)?;
+    // Q9: mask joins.
+    mask_joins(function, &mask_map)?;
 
     let execz = execz_bits(function, &mask_map)?;
     let conditions = path_conditions(function, &mut masks, &execz)?;
     let guards = guards(function, &mask_map, &masks)?;
+
+    // Q10: memory under a guard.
+    guarded_memory(function, iface, &masks, &conditions, &guards, &divergent)?;
+    // Q11: P11 with more than one invocation.
+    memory_in_cycles(function, iface)?;
+    // Q12: P12, shared with stage one.
+    uniform::prove_ends(function)?;
+    // Q13: execz skips.
+    execz_skips(
+        function,
+        &mask_map,
+        &masks,
+        &guards,
+        &execz,
+        &post_dominators,
+    )?;
+
     Ok(Proof {
         masks,
         mask_map,
@@ -805,6 +824,346 @@ fn guards(
     Ok(rows)
 }
 
+/// The C4 stage two phi liveness: a phi is live when an instruction reads it through `reads`,
+/// `exec_mask` or `preserved`, or as the reaching definition of a guarded destination (the
+/// preserved value or the operand a destination also reads). Arguments of live phis are live.
+/// Stage one's [`uniform`] liveness counts only operands, by design; an implicit mask read or a
+/// masked-lane merge keeps a phi alive here.
+pub(super) fn live_lane_phis(function: &ir::Function) -> HashSet<ir::Value> {
+    let mut live: HashSet<ir::Value> = function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.insts)
+        .flat_map(|inst| {
+            inst.reads
+                .iter()
+                .chain(&inst.exec_mask)
+                .chain(&inst.preserved)
+                .map(|&(_, value)| value)
+        })
+        .collect();
+    loop {
+        let mut changed = false;
+        for phi in function.blocks.iter().flat_map(|block| &block.phis) {
+            if live.contains(&phi.value) {
+                for &arg in &phi.args {
+                    changed |= live.insert(arg);
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    live
+}
+
+/// Q9: every live phi over a mask value has canonically equal incoming expressions. A mask has
+/// one bit per invocation only when all its edges agree; the standard EXEC restore is accepted
+/// because the phi edges agree and the following `s_or` absorbs the narrowed mask into the entry
+/// one. A split phi is refused at its first reader.
+fn mask_joins(function: &ir::Function, map: &MaskMap) -> Result<(), ShaderError> {
+    let live = live_lane_phis(function);
+    for block in &function.blocks {
+        for phi in &block.phis {
+            if !live.contains(&phi.value) || !is_mask_phi(phi, map) {
+                continue;
+            }
+            let mut expected: Option<MaskExpr> = None;
+            let mut equal = true;
+            for &arg in &phi.args {
+                let Some(expr) = bit(map, arg) else {
+                    equal = false;
+                    break;
+                };
+                match expected {
+                    None => expected = Some(expr),
+                    Some(first) if first != expr => {
+                        equal = false;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if !equal {
+                let reader = first_join_reader(function, phi.value)
+                    .ok_or_else(|| ShaderError::internal("a live phi without a reader"))?;
+                return Err(unsupported(reader));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A phi over a mask value: a mask register (VCC/EXEC), a value the evaluator called a mask, or
+/// a phi with at least one mask-valued argument (a split phi whose edges do not agree).
+fn is_mask_phi(phi: &ir::Phi, map: &MaskMap) -> bool {
+    is_mask_register(phi.reg)
+        || bit(map, phi.value).is_some()
+        || phi.args.iter().any(|&arg| bit(map, arg).is_some())
+}
+
+/// The first instruction that reads `value`, following phi arguments: a mask merge may be read
+/// only through another phi.
+fn first_join_reader(function: &ir::Function, value: Value) -> Option<&ir::Inst> {
+    let mut dependent: HashSet<Value> = HashSet::from([value]);
+    loop {
+        let mut changed = false;
+        for block in &function.blocks {
+            for phi in &block.phis {
+                if phi.args.iter().any(|arg| dependent.contains(arg)) {
+                    changed |= dependent.insert(phi.value);
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for block in &function.blocks {
+        for inst in &block.insts {
+            if inst
+                .reads
+                .iter()
+                .chain(&inst.exec_mask)
+                .chain(&inst.preserved)
+                .any(|&(_, reader)| dependent.contains(&reader))
+            {
+                return Some(inst);
+            }
+        }
+    }
+    None
+}
+
+/// Q10: a global load or store whose guard its block's path condition does not imply, or that
+/// sits in a divergent block, must name a lane-private static range. The window base is SADDR
+/// 125 (`null`, zero); the high address dword is a `v_mov_b32` of the window number (0 for
+/// loads, 1 for stores); the low address is `4 * v0 + constant`.
+fn guarded_memory(
+    function: &ir::Function,
+    iface: &ComputeInterface,
+    masks: &Masks,
+    conditions: &[MaskExpr],
+    guards: &[Vec<MaskExpr>],
+    divergent: &HashSet<usize>,
+) -> Result<(), ShaderError> {
+    let defs = definitions(function);
+    let local_x = function
+        .inputs
+        .iter()
+        .find(|&&(reg, _)| reg == Reg::V(0))
+        .map(|&(_, value)| value);
+    let lanes = u64::from(iface.threads[0]);
+    for (b, block) in function.blocks.iter().enumerate() {
+        for (index, inst) in block.insts.iter().enumerate() {
+            let window = match inst.name() {
+                "global_load_dword" => 0,
+                "global_store_dword" => 1,
+                _ => continue,
+            };
+            let guarded = divergent.contains(&b) || !masks.implies(conditions[b], guards[b][index]);
+            if guarded {
+                prove_memory_site(&defs, local_x, lanes, inst, window)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The value each SSA value is written by, with its block.
+fn definitions(function: &ir::Function) -> HashMap<Value, (usize, &ir::Inst)> {
+    let mut defs = HashMap::new();
+    for (block, body) in function.blocks.iter().enumerate() {
+        for inst in &body.insts {
+            for &(_, value) in &inst.writes {
+                defs.entry(value).or_insert((block, inst));
+            }
+        }
+    }
+    defs
+}
+
+/// The canonical affine dword address `base_bytes + 4 * local_x`, with the instruction's
+/// non-negative 12-bit offset added and the whole group's range proved not to wrap.
+fn prove_memory_site(
+    defs: &HashMap<Value, (usize, &ir::Inst)>,
+    local_x: Option<Value>,
+    lanes: u64,
+    inst: &ir::Inst,
+    window: u32,
+) -> Result<u64, ShaderError> {
+    if crate::lower::field(inst, "SADDR")? != 125 {
+        return Err(unsupported(inst));
+    }
+    let addr = crate::lower::field(inst, "ADDR")? as u8;
+    let Some(high_reg) = addr.checked_add(1) else {
+        return Err(unsupported(inst));
+    };
+    let low = inst.read(Reg::V(addr)).ok_or_else(|| unsupported(inst))?;
+    let high = inst
+        .read(Reg::V(high_reg))
+        .ok_or_else(|| unsupported(inst))?;
+
+    let Some((_, window_inst)) = defs.get(&high) else {
+        return Err(unsupported(inst));
+    };
+    if window_inst.name() != "v_mov_b32"
+        || window_inst
+            .instr
+            .fields
+            .source("SRC0")
+            .and_then(constant_bits)
+            != Some(window)
+    {
+        return Err(unsupported(inst));
+    }
+
+    let Some(mut base) = affine(defs, local_x, low) else {
+        return Err(unsupported(inst));
+    };
+    let offset = crate::lower::field(inst, "OFFSET")?;
+    if offset > 0x7ff {
+        return Err(unsupported(inst));
+    }
+    base = base
+        .checked_add(u64::from(offset))
+        .ok_or_else(|| unsupported(inst))?;
+    if base % 4 != 0 || base + 4 * (lanes - 1) > u64::from(u32::MAX) {
+        return Err(unsupported(inst));
+    }
+    Ok(base)
+}
+
+/// The base byte offset of `value` when it is `4 * local_x` plus at most one constant add.
+fn affine(
+    defs: &HashMap<Value, (usize, &ir::Inst)>,
+    local_x: Option<Value>,
+    value: Value,
+) -> Option<u64> {
+    let local_x = local_x?;
+    let (_, def) = defs.get(&value)?;
+    match def.name() {
+        "v_lshlrev_b32" => {
+            if def.instr.fields.source("SRC0").and_then(constant_bits) != Some(2)
+                || def.instr.fields.get("VSRC1")? != 0
+                || def.read(Reg::V(0)) != Some(local_x)
+            {
+                return None;
+            }
+            Some(0)
+        }
+        "v_add_nc_u32" => {
+            let second = match def.instr.encoding {
+                Encoding::Vop2 | Encoding::Vop2InstLiteral => def.instr.fields.vector("VSRC1")?,
+                Encoding::Vop3 | Encoding::Vop3InstLiteral => def.instr.fields.source("SRC1")?,
+                _ => return None,
+            };
+            let first = def.instr.fields.source("SRC0")?;
+            let (constant, register) = match (first, constant_bits(second)) {
+                (Operand::Vgpr(reg), Some(constant)) => (constant, reg),
+                (_, _) => match (constant_bits(first), second) {
+                    (Some(constant), Operand::Vgpr(reg)) => (constant, reg),
+                    _ => return None,
+                },
+            };
+            let shifted = def.read(Reg::V(register))?;
+            let (_, shift) = defs.get(&shifted)?;
+            if shift.name() != "v_lshlrev_b32" {
+                return None;
+            }
+            Some(affine(defs, Some(local_x), shifted)? + u64::from(constant))
+        }
+        _ => None,
+    }
+}
+
+/// The 32-bit value a VALU source operand carries, when it is a constant.
+fn constant_bits(operand: Operand) -> Option<u32> {
+    match operand {
+        Operand::Inline(value) => Some(value as u32),
+        Operand::InlineF32(value) => Some(value.to_bits()),
+        Operand::Literal(value) => Some(value),
+        Operand::Null => Some(0),
+        _ => None,
+    }
+}
+
+/// Q11: with more than one invocation, no global load or store sits in a block on a cycle.
+fn memory_in_cycles(function: &ir::Function, iface: &ComputeInterface) -> Result<(), ShaderError> {
+    if iface.threads == [1, 1, 1] {
+        return Ok(());
+    }
+    for (b, block) in function.blocks.iter().enumerate() {
+        if !on_cycle(function, b) {
+            continue;
+        }
+        for inst in &block.insts {
+            if matches!(inst.name(), "global_load_dword" | "global_store_dword") {
+                return Err(unsupported(inst));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Q13: an execz skips only to its block's immediate post-dominator, and every instruction on
+/// the skipped path carries a guard that implies the branch's EXEC bit. EXEC is not widened
+/// before the target: a written EXEC mask that does not imply the branch bit is refused at the
+/// branch. The restore that widens EXEC belongs in the target or after it.
+fn execz_skips(
+    function: &ir::Function,
+    map: &MaskMap,
+    masks: &Masks,
+    guards: &[Vec<MaskExpr>],
+    execz: &HashMap<usize, MaskExpr>,
+    post_dominators: &[Option<usize>],
+) -> Result<(), ShaderError> {
+    for (b, block) in function.blocks.iter().enumerate() {
+        let Some(&branch_bit) = execz.get(&b) else {
+            continue;
+        };
+        let Exit::Branch { taken, not_taken } = block.exit else {
+            continue;
+        };
+        let Some(branch) = block.insts.last() else {
+            continue;
+        };
+        if post_dominators[b] != Some(taken) {
+            return Err(unsupported(branch));
+        }
+        let mut seen = HashSet::new();
+        let mut stack = vec![not_taken];
+        while let Some(x) = stack.pop() {
+            if x == taken || !seen.insert(x) {
+                continue;
+            }
+            for (index, inst) in function.blocks[x].insts.iter().enumerate() {
+                // Mask operations are per-lane functions of the mask algebra: they need no
+                // execution guard, which is also why Q8 exempts them. Ordinary scalar work has
+                // no per-lane guard, so it cannot be walked by a skipped lane. An EXEC write is
+                // always checked: widening EXEC before the target re-enables skipped lanes.
+                if !is_mask_operation(inst, map) && !masks.implies(guards[x][index], branch_bit) {
+                    return Err(unsupported(branch));
+                }
+                for &(reg, value) in &inst.writes {
+                    if !is_exec_dword(reg) {
+                        continue;
+                    }
+                    let Some(written) = bit(map, value) else {
+                        return Err(unsupported(branch));
+                    };
+                    if !masks.implies(written, branch_bit) {
+                        return Err(unsupported(branch));
+                    }
+                }
+            }
+            stack.extend(function.blocks[x].exit.successors());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -812,7 +1171,7 @@ mod tests {
     use crate::generated::Encoding;
     use crate::generated::Opcode;
     use crate::isa::Instr;
-    use crate::lower::test_support::{function, iface, mov_s, sop2, with};
+    use crate::lower::test_support::{function, iface, mov_s, sop2, vop2, with};
 
     fn end() -> Instr {
         Instr::canonical(Opcode::SEndpgm)
@@ -1467,21 +1826,339 @@ mod tests {
     }
 
     #[test]
+    fn q9_a_join_with_unequal_mask_edges_is_unsupported() {
+        // The join merges a VCC-sourced mask with a scalar zero. Its first reader is a vector
+        // move that reads the mask as data, which Q5's mask test cannot see: the value has no
+        // single bit. Q9 owns the join.
+        let items = vec![
+            Item::Inst(vopc_compare(Opcode::VCmpEqU32, 128, 1)),
+            Item::Inst(cmp_eq(0, 1)),
+            Item::Branch(Opcode::SCbranchScc1, "T"),
+            Item::Inst(with(Opcode::SMovB32, &[("SDST", 5), ("SSRC0", 106)])),
+            Item::Branch(Opcode::SBranch, "J"),
+            Item::Label("T"),
+            Item::Inst(mov_s(5, 128)),
+            Item::Label("J"),
+            Item::Inst(crate::lower::test_support::mov_v(1, 5)),
+            Item::Inst(end()),
+        ];
+        let pc = item_pc(&items, 8);
+        assert_eq!(
+            refusal(&assemble(&items), &iface()),
+            ShaderError::Unsupported {
+                pc,
+                mnemonic: "v_mov_b32",
+            }
+        );
+    }
+
+    #[test]
+    fn q9_absorbed_restore_is_accepted() {
+        // The LLVM if shape: `s_and_saveexec` narrows EXEC, `s_xor` computes the complement in
+        // the saved register, and the join restores with `s_or exec, exec, saved`. Both join
+        // phis carry the same expression on both edges; the OR absorbs the narrowed mask into
+        // the entry one: (e & c) | (e & ~c) = e.
+        let items = vec![
+            Item::Inst(vopc_compare(Opcode::VCmpEqU32, 128, 1)),
+            Item::Inst(with(
+                Opcode::SAndSaveexecB32,
+                &[("SDST", 5), ("SSRC0", 106)],
+            )),
+            Item::Inst(with(
+                Opcode::SXorB32,
+                &[("SDST", 5), ("SSRC0", 126), ("SSRC1", 5)],
+            )),
+            Item::Branch(Opcode::SCbranchExecz, "END"),
+            Item::Inst(crate::lower::test_support::mov_v(1, 133)),
+            Item::Label("END"),
+            Item::Inst(with(
+                Opcode::SOrB32,
+                &[("SDST", 126), ("SSRC0", 126), ("SSRC1", 5)],
+            )),
+            Item::Inst(crate::lower::test_support::mov_v(2, 128)),
+            Item::Inst(end()),
+        ];
+        let function = function(&assemble(&items), &iface());
+        assert!(
+            prove(&function, &iface()).is_ok(),
+            "the absorbed EXEC restore is a canonical mask join"
+        );
+    }
+
+    #[test]
+    fn q9_an_exec_phi_read_only_by_exec_mask_is_checked() {
+        // The join's EXEC phi is read only as the next instruction's implicit mask. Stage one's
+        // `live_phis` would call it dead; `live_lane_phis` must keep it, and Q4 refuses the
+        // split mask at the reader.
+        let items = vec![
+            Item::Inst(vopc_compare(Opcode::VCmpEqU32, 128, 1)),
+            Item::Inst(with(
+                Opcode::SAndSaveexecB32,
+                &[("SDST", 5), ("SSRC0", 106)],
+            )),
+            Item::Inst(cmp_eq(0, 1)),
+            Item::Branch(Opcode::SCbranchScc1, "T"),
+            Item::Branch(Opcode::SBranch, "J"),
+            Item::Label("T"),
+            Item::Inst(with(Opcode::SMovB32, &[("SDST", 126), ("SSRC0", 5)])),
+            Item::Label("J"),
+            Item::Inst(crate::lower::test_support::mov_v(1, 128)),
+            Item::Inst(end()),
+        ];
+        let function = function(&assemble(&items), &iface());
+        let join = labelled(&function, &items, "J");
+        let phi = function.blocks[join]
+            .phis
+            .iter()
+            .find(|phi| phi.reg == Reg::S(126))
+            .expect("the join merges EXEC");
+        assert!(
+            live_lane_phis(&function).contains(&phi.value),
+            "an EXEC phi read only through exec_mask is live"
+        );
+        let pc = item_pc(&items, 8);
+        assert_eq!(
+            refusal(&assemble(&items), &iface()),
+            ShaderError::Unsupported {
+                pc,
+                mnemonic: "v_mov_b32",
+            }
+        );
+    }
+
+    #[test]
+    fn q10_a_shared_store_address_under_a_guard_is_unsupported() {
+        let items = vec![
+            Item::Inst(vopc_compare(Opcode::VCmpEqU32, 128, 1)),
+            Item::Inst(with(
+                Opcode::SAndSaveexecB32,
+                &[("SDST", 5), ("SSRC0", 106)],
+            )),
+            Item::Branch(Opcode::SCbranchExecz, "END"),
+            Item::Inst(crate::lower::test_support::mov_v(1, 128)),
+            Item::Inst(crate::lower::test_support::mov_v(2, 128)),
+            Item::Inst(crate::lower::test_support::mov_v(3, 128)),
+            Item::Inst(with(
+                Opcode::GlobalStoreDword,
+                &[("ADDR", 2), ("DATA", 1), ("SADDR", 0), ("OFFSET", 0)],
+            )),
+            Item::Label("END"),
+            Item::Inst(with(
+                Opcode::SOrB32,
+                &[("SDST", 126), ("SSRC0", 126), ("SSRC1", 5)],
+            )),
+            Item::Inst(end()),
+        ];
+        let pc = item_pc(&items, 6);
+        assert_eq!(
+            refusal(&assemble(&items), &iface()),
+            ShaderError::Unsupported {
+                pc,
+                mnemonic: "global_store_dword",
+            }
+        );
+    }
+
+    #[test]
+    fn q10_a_v0_indexed_guarded_store_is_accepted() {
+        // The store sits in the execz's skipped region under `e & c`, so Q10 applies: its
+        // address is the lane-private `4 * v0 + 64` in window 1, the high dword a window move.
+        let items = vec![
+            Item::Inst(vop2(Opcode::VLshlrevB32, 2, 130, 0)),
+            Item::Inst(vop2(Opcode::VAddNcU32, 3, 192, 2)),
+            Item::Inst(crate::lower::test_support::mov_v(4, 129)),
+            Item::Inst(crate::lower::test_support::mov_v(1, 128)),
+            Item::Inst(vopc_compare(Opcode::VCmpEqU32, 128, 1)),
+            Item::Inst(with(
+                Opcode::SAndSaveexecB32,
+                &[("SDST", 5), ("SSRC0", 106)],
+            )),
+            Item::Branch(Opcode::SCbranchExecz, "END"),
+            Item::Inst(crate::lower::test_support::global(
+                Opcode::GlobalStoreDword,
+                3,
+                1,
+            )),
+            Item::Label("END"),
+            Item::Inst(with(
+                Opcode::SOrB32,
+                &[("SDST", 126), ("SSRC0", 126), ("SSRC1", 5)],
+            )),
+            Item::Inst(end()),
+        ];
+        let function = function(&assemble(&items), &iface());
+        assert!(
+            prove(&function, &iface()).is_ok(),
+            "a guarded v0-indexed store is lane-private"
+        );
+    }
+
+    #[test]
+    fn q11_memory_in_a_loop_with_eight_invocations_is_unsupported() {
+        let items = vec![
+            Item::Inst(vop2(Opcode::VLshlrevB32, 2, 130, 0)),
+            Item::Inst(vop2(Opcode::VAddNcU32, 3, 192, 2)),
+            Item::Inst(crate::lower::test_support::mov_v(4, 128)),
+            Item::Inst(mov_s(6, 128)),
+            Item::Label("header"),
+            Item::Inst(cmp_eq(6, 1)),
+            Item::Branch(Opcode::SCbranchScc1, "exit"),
+            Item::Inst(crate::lower::test_support::global(
+                Opcode::GlobalLoadDword,
+                3,
+                1,
+            )),
+            Item::Inst(sop2(Opcode::SAddU32, 6, 6, 129)),
+            Item::Branch(Opcode::SBranch, "header"),
+            Item::Label("exit"),
+            Item::Inst(end()),
+        ];
+        let iface = ComputeInterface {
+            threads: [8, 1, 1],
+            ..iface()
+        };
+        let pc = item_pc(&items, 7);
+        assert_eq!(
+            refusal(&assemble(&items), &iface),
+            ShaderError::Unsupported {
+                pc,
+                mnemonic: "global_load_dword",
+            }
+        );
+    }
+
+    #[test]
+    fn q12_a_spin_beside_an_end_is_refused() {
+        let items = vec![
+            Item::Inst(cmp_eq(0, 1)),
+            Item::Branch(Opcode::SCbranchScc1, "spin"),
+            Item::Inst(end()),
+            Item::Label("spin"),
+            Item::Inst(sop2(Opcode::SAddU32, 6, 0, 1)),
+            Item::Branch(Opcode::SBranch, "spin"),
+        ];
+        let pc = item_pc(&items, 5);
+        assert_eq!(
+            refusal(&assemble(&items), &iface()),
+            ShaderError::Unsupported {
+                pc,
+                mnemonic: "s_branch",
+            }
+        );
+    }
+
+    #[test]
+    fn q13_execz_target_not_the_post_dominator_is_unsupported() {
+        let items = vec![
+            Item::Inst(vopc_compare(Opcode::VCmpEqU32, 128, 1)),
+            Item::Inst(with(
+                Opcode::SAndSaveexecB32,
+                &[("SDST", 5), ("SSRC0", 106)],
+            )),
+            Item::Branch(Opcode::SCbranchExecz, "ELSE"),
+            Item::Inst(crate::lower::test_support::mov_v(1, 133)),
+            Item::Branch(Opcode::SBranch, "ENDIF"),
+            Item::Label("ELSE"),
+            Item::Inst(crate::lower::test_support::mov_v(1, 130)),
+            Item::Label("ENDIF"),
+            Item::Inst(with(
+                Opcode::SOrB32,
+                &[("SDST", 126), ("SSRC0", 126), ("SSRC1", 5)],
+            )),
+            Item::Inst(end()),
+        ];
+        let pc = item_pc(&items, branch_index(&items, Opcode::SCbranchExecz));
+        assert_eq!(
+            refusal(&assemble(&items), &iface()),
+            ShaderError::Unsupported {
+                pc,
+                mnemonic: "s_cbranch_execz",
+            }
+        );
+    }
+
+    #[test]
+    fn q13_exec_widened_before_the_target_is_unsupported() {
+        let items = vec![
+            Item::Inst(vopc_compare(Opcode::VCmpEqU32, 128, 1)),
+            Item::Inst(with(
+                Opcode::SAndSaveexecB32,
+                &[("SDST", 5), ("SSRC0", 106)],
+            )),
+            Item::Branch(Opcode::SCbranchExecz, "END"),
+            Item::Inst(crate::lower::test_support::mov_v(1, 133)),
+            Item::Inst(with(Opcode::SMovB32, &[("SDST", 126), ("SSRC0", 5)])),
+            Item::Label("END"),
+            Item::Inst(end()),
+        ];
+        let pc = item_pc(&items, branch_index(&items, Opcode::SCbranchExecz));
+        assert_eq!(
+            refusal(&assemble(&items), &iface()),
+            ShaderError::Unsupported {
+                pc,
+                mnemonic: "s_cbranch_execz",
+            }
+        );
+    }
+
+    #[test]
+    fn q13_an_unguarded_instruction_in_the_skipped_region_is_unsupported() {
+        let items = vec![
+            Item::Inst(vopc_compare(Opcode::VCmpEqU32, 128, 1)),
+            Item::Inst(with(
+                Opcode::SAndSaveexecB32,
+                &[("SDST", 5), ("SSRC0", 106)],
+            )),
+            Item::Branch(Opcode::SCbranchExecz, "END"),
+            Item::Inst(crate::lower::test_support::mov_v(1, 133)),
+            Item::Inst(sop2(Opcode::SAddU32, 7, 0, 1)),
+            Item::Label("END"),
+            Item::Inst(end()),
+        ];
+        let pc = item_pc(&items, branch_index(&items, Opcode::SCbranchExecz));
+        assert_eq!(
+            refusal(&assemble(&items), &iface()),
+            ShaderError::Unsupported {
+                pc,
+                mnemonic: "s_cbranch_execz",
+            }
+        );
+    }
+
+    #[test]
+    fn q13_early_out_to_an_end_only_block_is_accepted() {
+        let items = vec![
+            Item::Inst(vopc_compare(Opcode::VCmpEqU32, 128, 1)),
+            Item::Inst(with(
+                Opcode::SAndSaveexecB32,
+                &[("SDST", 5), ("SSRC0", 106)],
+            )),
+            Item::Branch(Opcode::SCbranchExecz, "END"),
+            Item::Inst(crate::lower::test_support::mov_v(1, 133)),
+            Item::Inst(crate::lower::test_support::mov_v(2, 130)),
+            Item::Label("END"),
+            Item::Inst(end()),
+        ];
+        let function = function(&assemble(&items), &iface());
+        assert!(
+            prove(&function, &iface()).is_ok(),
+            "an early-out execz to the end-only post-dominator is a skip"
+        );
+    }
+
+    #[test]
     fn q8_a_mask_op_in_a_divergent_block_is_exempt() {
         // The `s_and_b32` writes a mask value the join reads, but it is a mask operation, not
         // whole-wave scalar work. Both arms leave `s8` as the same canonical mask, so the join
-        // is valid.
+        // is valid. The execz target is the join itself, as Q13 requires.
         let items = vec![
             Item::Inst(vopc_compare(Opcode::VCmpEqU32, 128, 1)),
             Item::Inst(with(Opcode::SMovB32, &[("SDST", 8), ("SSRC0", 106)])),
-            Item::Branch(Opcode::SCbranchExecz, "T"),
+            Item::Branch(Opcode::SCbranchExecz, "J"),
             Item::Inst(with(
                 Opcode::SAndB32,
                 &[("SDST", 8), ("SSRC0", 106), ("SSRC1", 106)],
             )),
-            Item::Branch(Opcode::SBranch, "J"),
-            Item::Label("T"),
-            Item::Branch(Opcode::SBranch, "J"),
             Item::Label("J"),
             Item::Inst(with(Opcode::SAndSaveexecB32, &[("SDST", 9), ("SSRC0", 8)])),
             Item::Inst(end()),
