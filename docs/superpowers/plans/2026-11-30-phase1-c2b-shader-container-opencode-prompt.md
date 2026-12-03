@@ -11,7 +11,7 @@ opencode run --model 'opencode-go/deepseek-v4.1-flash#max' --file 'docs/superpow
 ```text
 Coordinate Phase 1 C2b, the packed native compute shader container slice for emax. This handoff is the owner's instruction to execute the linked design and plan.
 
-Planning checkout: C:\Users\dagda\Downloads\nex\emax
+Planning checkout: <checkout>
 Read these files and .opencode/workflow.md before dispatching work:
 - docs/superpowers/specs/2026-11-30-phase1-c2b-shader-container-design.md
 - docs/superpowers/plans/2026-11-30-phase1-c2b-shader-container.md

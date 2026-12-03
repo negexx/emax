@@ -60,6 +60,7 @@ pub enum FindingKind {
     ShaderTestsPublishEnabled,
     UnfilteredRunIgnored,
     LocalA5Artifact(String),
+    UserPath,
 }
 
 /// A hex literal that may sit in a table: `0x`/`0X` with 1-16 digits, `\x` with 2,
@@ -275,10 +276,74 @@ pub fn check_content(path: &Path, bytes: &[u8]) -> Vec<Finding> {
     claimed.sort_by_key(|span| span.start);
     let mut offset = 0;
     for (index, line) in text.split('\n').enumerate() {
-        scan_line(path, index + 1, offset, line, &claimed, &mut findings);
+        let number = index + 1;
+        scan_line(path, number, offset, line, &claimed, &mut findings);
+        if line_has_user_path(line) {
+            findings.push(finding(path, Some(number), FindingKind::UserPath));
+        }
         offset += line.len() + 1;
     }
     findings
+}
+
+/// Account segments that stand for a person rather than naming one, so they may appear in
+/// examples. A real account name is never allowed.
+const PLACEHOLDER_ACCOUNTS: &[&str] = &[
+    "someone",
+    "example-user",
+    "runneradmin",
+    "runner",
+    "public",
+    "<user>",
+    "<name>",
+    "<account>",
+    "<username>",
+];
+
+fn line_has_user_path(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    (0..bytes.len()).any(|at| {
+        if is_users_at(bytes, at) {
+            let drive = at >= 3
+                && matches!(bytes[at - 1], b'\\' | b'/')
+                && bytes[at - 2] == b':'
+                && bytes[at - 3].is_ascii_alphabetic()
+                && (at < 4 || !bytes[at - 4].is_ascii_alphanumeric());
+            return drive
+                && matches!(bytes.get(at + 5), Some(b'\\' | b'/'))
+                && account_at(bytes, at + 6).is_some_and(|name| !is_placeholder(name));
+        }
+        if bytes[at..].starts_with(b"/home/") {
+            return account_at(bytes, at + 6).is_some_and(|name| !is_placeholder(name));
+        }
+        false
+    })
+}
+
+fn is_users_at(bytes: &[u8], at: usize) -> bool {
+    bytes
+        .get(at..at + 5)
+        .is_some_and(|window| window.eq_ignore_ascii_case(b"users"))
+}
+
+fn account_at(bytes: &[u8], start: usize) -> Option<&[u8]> {
+    let rest = bytes.get(start..)?;
+    let end = rest
+        .iter()
+        .position(|byte| !is_account_byte(*byte))
+        .unwrap_or(rest.len());
+    (end > 0).then_some(&rest[..end])
+}
+
+fn is_account_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(byte, b'_' | b'-' | b'.' | b'%' | b'$' | b'*' | b'<' | b'>')
+}
+
+fn is_placeholder(name: &[u8]) -> bool {
+    PLACEHOLDER_ACCOUNTS
+        .iter()
+        .any(|account| account.as_bytes().eq_ignore_ascii_case(name))
 }
 
 pub fn scan(root: &Path) -> io::Result<Vec<Finding>> {
@@ -891,6 +956,10 @@ impl fmt::Display for FindingKind {
             Self::LocalA5Artifact(name) => write!(
                 f,
                 "local A5 evidence artifact {name} (reports and the boot descriptor stay outside the repository)"
+            ),
+            Self::UserPath => write!(
+                f,
+                "absolute user path (a real account name; use a placeholder or <checkout>)"
             ),
         }
     }
@@ -1900,6 +1969,99 @@ mod tests {
     fn emax_shader_tests_name_outside_manifests_is_not_flagged() {
         assert!(kinds("Cargo.lock", b"name = \"emax-shader-tests\"\n").is_empty());
         assert!(kinds("docs/notes.md", b"emax-shader-tests holds the oracle\n").is_empty());
+    }
+
+    #[test]
+    fn flags_a_real_account_name_in_a_windows_path() {
+        for separator in ['\\', '/'] {
+            let text = windows_user_path("mallory", separator);
+            assert_eq!(
+                kinds("notes/setup.md", text.as_bytes()),
+                vec![FindingKind::UserPath],
+                "the {separator:?} separator"
+            );
+        }
+    }
+
+    #[test]
+    fn flags_a_real_account_name_in_a_linux_home_path() {
+        let text = unix_user_path("mallory");
+        assert_eq!(
+            kinds("notes/setup.md", text.as_bytes()),
+            vec![FindingKind::UserPath]
+        );
+    }
+
+    #[test]
+    fn flags_a_user_path_on_its_own_line() {
+        let text = format!("first line\n{}\n", windows_user_path("mallory", '\\'));
+        assert_eq!(
+            check_file(Path::new("notes/setup.md"), text.as_bytes()),
+            vec![Finding {
+                path: PathBuf::from("notes/setup.md"),
+                line: Some(2),
+                kind: FindingKind::UserPath,
+            }]
+        );
+    }
+
+    #[test]
+    fn flags_a_real_account_name_after_an_uppercase_drive_and_users() {
+        let text = format!("C:{sep}USERS{sep}mallory{sep}proj", sep = '\\');
+        assert_eq!(
+            kinds("notes/setup.md", text.as_bytes()),
+            vec![FindingKind::UserPath]
+        );
+    }
+
+    #[test]
+    fn allows_placeholder_account_names() {
+        for account in [
+            "someone",
+            "example-user",
+            "runneradmin",
+            "runner",
+            "public",
+            "<user>",
+            "<name>",
+            "<account>",
+            "<username>",
+        ] {
+            for text in [
+                windows_user_path(account, '\\'),
+                windows_user_path(account, '/'),
+                unix_user_path(account),
+            ] {
+                assert!(
+                    kinds("notes/setup.md", text.as_bytes()).is_empty(),
+                    "{account} is a placeholder"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn allows_users_mentions_without_a_drive_or_a_name() {
+        for text in [
+            "the Users folder\n",
+            "Users\\someone\\proj\n",
+            "C:\\Users\n",
+            "C:\\Users\\\n",
+            "see /home/ for details\n",
+        ] {
+            assert!(
+                kinds("notes/setup.md", text.as_bytes()).is_empty(),
+                "{text:?} is not a user path"
+            );
+        }
+    }
+
+    fn windows_user_path(account: &str, separator: char) -> String {
+        format!("C:{separator}Users{separator}{account}{separator}proj{separator}notes.md")
+    }
+
+    fn unix_user_path(account: &str) -> String {
+        format!("/home/{account}/proj/notes.md")
     }
 
     #[test]

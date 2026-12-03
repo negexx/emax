@@ -15,7 +15,7 @@ Read .claude/CLAUDE.md, .opencode/workflow.md if present, applicable path-scoped
 - docs/superpowers/plans/2026-11-29-phase1-a2-g1-memory-lifetime.md
 - docs/superpowers/plans/2026-11-29-phase1-a2-g1-memory-lifetime-opencode-prompt.md
 
-The documents were prepared in C:\Users\dagda\.codex\worktrees\g1-memory-evidence\emax. If the implementation worktree does not have them yet, transfer those three files from that checkout and commit only those files before dispatching implementation. The measurement commit and the proposed ADR are separate work. Use the same reviewed copy of the documents for every task and the final review.
+The documents were prepared in an earlier planning checkout (<checkout>). If the implementation worktree does not have them yet, transfer those three files from that checkout and commit only those files before dispatching implementation. The measurement commit and the proposed ADR are separate work. Use the same reviewed copy of the documents for every task and the final review.
 
 Use this model routing:
 

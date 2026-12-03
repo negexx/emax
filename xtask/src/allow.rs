@@ -125,6 +125,7 @@ fn rule_name(kind: &FindingKind) -> &'static str {
         FindingKind::ShaderTestsPublishEnabled => "shader-tests-publish",
         FindingKind::UnfilteredRunIgnored => "run-ignored",
         FindingKind::LocalA5Artifact(_) => "a5-artifact",
+        FindingKind::UserPath => "user-path",
     }
 }
 
