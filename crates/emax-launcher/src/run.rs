@@ -269,15 +269,17 @@ pub enum RunError {
 impl fmt::Display for RunError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io { path, source } => write!(f, "cannot use {}: {source}", path.display()),
-            Self::Image { dir, message } => write!(f, "{}: {message}", dir.display()),
+            Self::Io { path, source } => {
+                write!(f, "cannot use {}: {source}", file_name_only(path))
+            }
+            Self::Image { dir, message } => write!(f, "{}: {message}", file_name_only(dir)),
             Self::Environment { name } => write!(f, "the environment has no {name}"),
             Self::Boot(error) => write!(f, "{error}"),
             Self::Spawn(error) => write!(f, "{error}"),
             Self::ScratchInsideTitle { path } => write!(
                 f,
                 "refusing to use {} as the run's scratch directory: it is inside the title folder",
-                path.display()
+                file_name_only(path)
             ),
         }
     }
@@ -416,7 +418,10 @@ pub(crate) fn resolve_image(title_dir: &Path, exe: Option<&str>) -> Result<PathB
         if !is_bare_file_name(exe) || !is_exe || !path.is_file() {
             return Err(RunError::Image {
                 dir: title_dir.to_path_buf(),
-                message: format!("{exe} is not an .exe file in it"),
+                message: format!(
+                    "{} is not an .exe file in it",
+                    file_name_only(Path::new(exe))
+                ),
             });
         }
         return Ok(path);
@@ -448,22 +453,10 @@ pub(crate) fn resolve_image(title_dir: &Path, exe: Option<&str>) -> Result<PathB
             dir: title_dir.to_path_buf(),
             message: "it holds no .exe to run".to_owned(),
         }),
-        _ => {
-            let names: Vec<String> = images
-                .iter()
-                .filter_map(|path| {
-                    path.file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                })
-                .collect();
-            Err(RunError::Image {
-                dir: title_dir.to_path_buf(),
-                message: format!(
-                    "it holds more than one .exe ({}); name one with --exe",
-                    names.join(", ")
-                ),
-            })
-        }
+        _ => Err(RunError::Image {
+            dir: title_dir.to_path_buf(),
+            message: format!("it holds {} .exe files; name one with --exe", images.len()),
+        }),
     }
 }
 
@@ -1000,11 +993,12 @@ note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace";
             resolve_image(&dir.path().join("title"), None).expect_err("two exes need a name");
         match error {
             RunError::Image { message, .. } => {
-                assert!(
-                    message.contains("a.exe") && message.contains("b.exe"),
-                    "{message}"
-                );
+                assert!(message.contains('2'), "{message}");
                 assert!(message.contains("--exe"), "{message}");
+                assert!(
+                    !message.contains("a.exe") && !message.contains("b.exe"),
+                    "the refusal lists the title's image names: {message}"
+                );
             }
             other => panic!("expected an image error, got {other:?}"),
         }

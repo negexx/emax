@@ -19,7 +19,7 @@ use crate::census::{
     self, CENSUS_DETAIL_FILE_NAME, CENSUS_SCHEMA_VERSION, CensusDetail, CensusError,
 };
 use crate::inspect::{self, InspectError};
-use crate::run::{self, DEFAULT_TIMEOUT, RunError, RunReport};
+use crate::run::{self, DEFAULT_TIMEOUT, RunError, RunReport, file_name_only};
 use crate::summary::{self, ModuleBucket, SummaryError};
 
 const USAGE: &str = "usage: emax-launcher inspect <title-dir> [--out <path>]\n       \
@@ -75,7 +75,9 @@ impl fmt::Display for CliError {
             Self::Run(err) => write!(f, "{err}"),
             Self::Census(err) => write!(f, "{err}"),
             Self::Summarize(err) => write!(f, "{err}"),
-            Self::Write { path, source } => write!(f, "cannot write {}: {source}", path.display()),
+            Self::Write { path, source } => {
+                write!(f, "cannot write {}: {source}", file_name_only(path))
+            }
             Self::Stdout(source) => write!(f, "cannot write output: {source}"),
             Self::Serialize(err) => write!(f, "cannot serialise report: {err}"),
         }
@@ -222,7 +224,7 @@ fn check_summary_alias(input: &Path, out: &Path) -> Result<(), CliError> {
 fn summary_alias_error(out: &Path) -> CliError {
     CliError::Usage(format!(
         "refusing to overwrite the input report: {}",
-        out.display()
+        file_name_only(out)
     ))
 }
 
@@ -299,7 +301,7 @@ fn inspect_title<W: Write>(title_dir: &Path, out: &Path, stdout: &mut W) -> Resu
     if !title_dir.is_dir() {
         return Err(CliError::Usage(format!(
             "not a title folder: {}",
-            title_dir.display()
+            file_name_only(title_dir)
         )));
     }
     check_out(title_dir, out)?;
@@ -327,7 +329,7 @@ fn census_title<W: Write>(
     if !title_dir.is_dir() {
         return Err(CliError::Usage(format!(
             "not a title folder: {}",
-            title_dir.display()
+            file_name_only(title_dir)
         )));
     }
     check_out(title_dir, out)?;
@@ -342,7 +344,7 @@ fn census_title<W: Write>(
     if is_link_or_reparse(&metadata) {
         return Err(CliError::Usage(format!(
             "refusing to census a symbolic link or reparse point image: {}",
-            image.display()
+            file_name_only(&image)
         )));
     }
     let census = census::census_image(&image).map_err(CliError::Census)?;
@@ -392,7 +394,7 @@ fn check_census_alias(out: &Path, detail: &Path) -> Result<(), CliError> {
     }
     Err(CliError::Usage(format!(
         "refusing to write the census summary and the detail listing to the same file: {}",
-        detail.display()
+        file_name_only(detail)
     )))
 }
 
@@ -430,13 +432,13 @@ fn resolve_overlay_root(root: &Path) -> Result<PathBuf, CliError> {
     if !root.is_absolute() {
         return Err(CliError::Usage(format!(
             "--overlay must be absolute: {}",
-            root.display()
+            file_name_only(root)
         )));
     }
     if !root.is_dir() {
         return Err(CliError::Usage(format!(
             "--overlay is not an existing directory: {}",
-            root.display()
+            file_name_only(root)
         )));
     }
     Ok(root.to_path_buf())
@@ -459,23 +461,23 @@ fn check_overlay_paths(out: &Path, overlay: &Path, scratch: &Path) -> Result<(),
     if path_is_within(&out_path, &root) {
         return Err(CliError::Usage(format!(
             "refusing to write the run report {} inside the overlay {}",
-            out.display(),
-            overlay.display()
+            file_name_only(out),
+            file_name_only(overlay)
         )));
     }
     let scratch_path = run::canonicalize_allow_missing(scratch).map_err(CliError::Run)?;
     if path_is_within(&scratch_path, &root) {
         return Err(CliError::Usage(format!(
             "refusing to use the run scratch directory {} inside the overlay {}",
-            scratch.display(),
-            overlay.display()
+            file_name_only(scratch),
+            file_name_only(overlay)
         )));
     }
     if path_is_within(&root, &scratch_path) {
         return Err(CliError::Usage(format!(
             "refusing to use the overlay {} inside the run scratch directory {}",
-            overlay.display(),
-            scratch.display()
+            file_name_only(overlay),
+            file_name_only(scratch)
         )));
     }
     Ok(())
@@ -1120,7 +1122,7 @@ fn check_out(title_dir: &Path, out: &Path) -> Result<(), CliError> {
     if fs::symlink_metadata(out).is_ok_and(|meta| is_link_or_reparse(&meta)) {
         return Err(CliError::Usage(format!(
             "refusing to write through a symbolic link or reparse point: {}",
-            out.display()
+            file_name_only(out)
         )));
     }
     let root = fs::canonicalize(title_dir).map_err(|source| {
@@ -1141,7 +1143,7 @@ fn check_out(title_dir: &Path, out: &Path) -> Result<(), CliError> {
     if parent.starts_with(&root) || existing.is_some_and(|target| target.starts_with(&root)) {
         return Err(CliError::Usage(format!(
             "refusing to write {} inside the title folder",
-            out.display()
+            file_name_only(out)
         )));
     }
     Ok(())
@@ -2348,6 +2350,180 @@ mod tests {
         assert_eq!(
             String::from_utf8(stderr).expect("stderr is UTF-8"),
             "emax-host: cannot parse the image\n"
+        );
+    }
+
+    /// Walks an error and every source, asserting none of their rendered messages carries `marker`.
+    fn assert_chain_without(error: &dyn std::error::Error, marker: &str, what: &str) {
+        let mut current = Some(error);
+        while let Some(error) = current {
+            let shown = error.to_string();
+            assert!(!shown.contains(marker), "{what} leaked the marker: {shown}");
+            current = error.source();
+        }
+    }
+
+    #[test]
+    fn launcher_errors_show_operator_paths_by_file_name_only() {
+        use crate::boot::BootError;
+        use crate::inspect::InspectError;
+
+        const MARKER: &str = "zzsecret";
+        let dir = ScratchDir::new("zzsecret-paths");
+        let title = dir.path().join("title");
+        dir.write("title/a.exe", b"MZ");
+        dir.write("title/b.exe", b"MZ");
+        let missing = dir.path().join("missing");
+        let secret_file = dir.path().join("reports").join("run-report.json");
+        let not_found = || std::io::Error::from(std::io::ErrorKind::NotFound);
+
+        let variants: Vec<(&str, CliError)> = vec![
+            (
+                "write",
+                CliError::Write {
+                    path: secret_file.clone(),
+                    source: not_found(),
+                },
+            ),
+            (
+                "run io",
+                CliError::Run(RunError::Io {
+                    path: secret_file.clone(),
+                    source: not_found(),
+                }),
+            ),
+            (
+                "scratch inside title",
+                CliError::Run(RunError::ScratchInsideTitle {
+                    path: title.join("scratch"),
+                }),
+            ),
+            (
+                "image",
+                CliError::Run(RunError::Image {
+                    dir: title.clone(),
+                    message: "it holds no .exe to run".to_owned(),
+                }),
+            ),
+            (
+                "inspect io",
+                CliError::Inspect(InspectError::Io {
+                    path: secret_file.clone(),
+                    source: not_found(),
+                }),
+            ),
+            (
+                "boot io",
+                CliError::Run(RunError::Boot(BootError::Io {
+                    path: secret_file.clone(),
+                    source: not_found(),
+                })),
+            ),
+            (
+                "boot relative",
+                CliError::Run(RunError::Boot(BootError::Relative {
+                    what: "image",
+                    path: secret_file.clone(),
+                })),
+            ),
+        ];
+        for (what, error) in &variants {
+            assert_chain_without(error, MARKER, what);
+        }
+
+        let overlay = dir.path().join("overlay");
+        std::fs::create_dir_all(&overlay).expect("create the overlay root");
+        let mut generated: Vec<(&str, Box<dyn std::error::Error>)> = vec![
+            (
+                "inspect title",
+                Box::new(
+                    inspect_title(&missing, Path::new("report.json"), &mut Vec::new())
+                        .expect_err("a missing title folder is refused"),
+                ),
+            ),
+            (
+                "census title",
+                Box::new(
+                    census_title(
+                        &missing,
+                        None,
+                        Path::new("census.json"),
+                        None,
+                        &mut Vec::new(),
+                    )
+                    .expect_err("a missing title folder is refused"),
+                ),
+            ),
+            (
+                "overlay root",
+                Box::new(
+                    resolve_overlay_root(&missing).expect_err("a missing overlay root is refused"),
+                ),
+            ),
+            (
+                "out inside title",
+                Box::new(
+                    check_out(&title, &title.join("report.json"))
+                        .expect_err("an --out inside the title folder is refused"),
+                ),
+            ),
+            (
+                "out inside overlay",
+                Box::new(
+                    check_overlay_paths(
+                        &overlay.join("report.json"),
+                        &overlay,
+                        &dir.path().join("run"),
+                    )
+                    .expect_err("a report inside the overlay is refused"),
+                ),
+            ),
+            (
+                "census alias",
+                Box::new(
+                    check_census_alias(
+                        &dir.path().join("census-detail.json"),
+                        &dir.path().join("census-detail.json"),
+                    )
+                    .expect_err("one path for both outputs is refused"),
+                ),
+            ),
+            ("summary alias", Box::new(summary_alias_error(&secret_file))),
+            (
+                "run at the site",
+                Box::new(
+                    run::run_title(
+                        &title,
+                        None,
+                        Path::new("emax-host.exe"),
+                        &title.join("scratch"),
+                        run::RunOptions::default(),
+                    )
+                    .expect_err("a scratch inside the title folder is refused"),
+                ),
+            ),
+            (
+                "inspect io at the site",
+                Box::new(
+                    crate::inspect::inspect_dir(&missing).expect_err("a missing root is fatal"),
+                ),
+            ),
+        ];
+        let named = run::resolve_image(&title, Some("zzsecret\\outside\\a.exe"))
+            .expect_err("an --exe with a directory part is refused");
+        generated.push(("named image", Box::new(named)));
+        for (what, error) in &generated {
+            assert_chain_without(&**error, MARKER, what);
+        }
+
+        // The several-exe refusal names the count, not every image in the title folder.
+        let several = run::resolve_image(&title, None).expect_err("two exes need a name");
+        assert_chain_without(&several, MARKER, "several exes");
+        let shown = several.to_string();
+        assert!(shown.contains("2"), "{shown}");
+        assert!(
+            !shown.contains("a.exe") && !shown.contains("b.exe"),
+            "the refusal lists the title's image names: {shown}"
         );
     }
 

@@ -12,6 +12,7 @@ pub use emax_pe::MAX_IMAGE_BYTES;
 use emax_pe::PeImage;
 
 use crate::report::{self, ImageError, ImageReport, Report, SCHEMA_VERSION};
+use crate::run::file_name_only;
 
 const MAX_DEPTH: usize = 64;
 const OVERSIZE_MESSAGE: &str = "file larger than 2 GiB";
@@ -25,7 +26,9 @@ pub enum InspectError {
 impl fmt::Display for InspectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io { path, source } => write!(f, "cannot read {}: {source}", path.display()),
+            Self::Io { path, source } => {
+                write!(f, "cannot read {}: {source}", file_name_only(path))
+            }
             Self::TooDeep { rel } => write!(f, "{rel} nests deeper than {MAX_DEPTH} levels"),
         }
     }
