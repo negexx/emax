@@ -9,3 +9,4 @@
 //! its own tests, so the whole module is allowed to be unreferenced in a non-test build.
 #[allow(dead_code)]
 mod mask;
+mod prove;

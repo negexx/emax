@@ -36,11 +36,11 @@ pub(super) struct Proof {
     pub(super) ends: Vec<usize>,
 }
 
-/// Proves P1–P12 of the design, in order, before anything is emitted.
-pub(super) fn prove(
-    function: &ir::Function,
-    iface: &ComputeInterface,
-) -> Result<Proof, ShaderError> {
+/// P1–P7 of the design, the structural checks both C4 proofs run in this order: every exit
+/// target is inside the function, no indirect or two-way exit, no exit to the entry,
+/// predecessors that match the exits, every block reachable, a reducible CFG and phis with one
+/// argument per predecessor.
+pub(super) fn prove_structure(function: &ir::Function) -> Result<(), ShaderError> {
     let n = function.blocks.len();
 
     // P1: every exit target is inside the function.
@@ -147,6 +147,48 @@ pub(super) fn prove(
             }
         }
     }
+    Ok(())
+}
+
+/// P12 of the design: every block reaches an end. A block that does not sits on a cycle with no
+/// way out; the emitter would leave the module without a `br` to that loop's exit, which the
+/// pinned validator rejects ("Loop must have break"). Returns the end blocks.
+pub(super) fn prove_ends(function: &ir::Function) -> Result<Vec<usize>, ShaderError> {
+    let n = function.blocks.len();
+    let ends: Vec<usize> = function
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, block)| matches!(block.exit, Exit::End))
+        .map(|(b, _)| b)
+        .collect();
+
+    let mut reaches_end = vec![false; n];
+    for &b in &ends {
+        reaches_end[b] = true;
+    }
+    let mut stack = ends.clone();
+    while let Some(b) = stack.pop() {
+        for &pred in &function.blocks[b].preds {
+            if !reaches_end[pred] {
+                reaches_end[pred] = true;
+                stack.push(pred);
+            }
+        }
+    }
+    let order = ir::block_order(function);
+    if let Some(b) = order.iter().copied().find(|&b| !reaches_end[b]) {
+        return Err(unsupported_at(&function.blocks[b]));
+    }
+    Ok(ends)
+}
+
+/// Proves P1–P12 of the design, in order, before anything is emitted.
+pub(super) fn prove(
+    function: &ir::Function,
+    iface: &ComputeInterface,
+) -> Result<Proof, ShaderError> {
+    prove_structure(function)?;
 
     // P8: no instruction reads or writes VCC, a trap temporary, M0 or EXEC. The implicit EXEC
     // mask is P9's, and a preserved lane value is bookkeeping the emitter never carries.
@@ -222,34 +264,8 @@ pub(super) fn prove(
         }
     }
 
-    let ends: Vec<usize> = function
-        .blocks
-        .iter()
-        .enumerate()
-        .filter(|(_, block)| matches!(block.exit, Exit::End))
-        .map(|(b, _)| b)
-        .collect();
-
-    // P12: every block reaches an end. A block that does not sits on a cycle with no way out;
-    // the emitter would leave the module without a `br` to that loop's exit, which the pinned
-    // validator rejects ("Loop must have break").
-    let mut reaches_end = vec![false; n];
-    for &b in &ends {
-        reaches_end[b] = true;
-    }
-    let mut stack = ends.clone();
-    while let Some(b) = stack.pop() {
-        for &pred in &function.blocks[b].preds {
-            if !reaches_end[pred] {
-                reaches_end[pred] = true;
-                stack.push(pred);
-            }
-        }
-    }
     let order = ir::block_order(function);
-    if let Some(b) = order.iter().copied().find(|&b| !reaches_end[b]) {
-        return Err(unsupported_at(&function.blocks[b]));
-    }
+    let ends = prove_ends(function)?;
 
     Ok(Proof {
         order,
