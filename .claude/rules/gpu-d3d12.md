@@ -12,7 +12,7 @@ paths:
 - Never map tiles into a heap opened from an address — it removes the device.
 - Do not use `OpenExistingHeapFromFileMapping` for title memory: on the probed Windows build it leaks the section's commit until reboot (ADR 0003). The `file_mapping_commit_leak` probe is the re-check gate.
 - GPU upload heaps are for descriptor records, constants and upload arenas only — never for memory the CPU reads back.
-- Indirect execution: native `ExecuteIndirect`, plus a cheap batched bound on arguments in release builds. A full argument validator exists only behind a debug profile.
+- Indirect execution: native `ExecuteIndirect`, plus a cheap batched bound on arguments in release builds. A full argument validator exists only behind a debug profile. The first `ExecuteIndirect` or `CreateCommandSignature` call must land together with that release-build bound and its test.
 - Recording and submission run on their own threads; the title's render thread never blocks inside submit.
 - Pipelines: first-use compile in a background worker with a disk cache; a stand-in pipeline is bound on a miss instead of stalling.
 - AGS intrinsics (`LoadDwordAtAddr`) only behind AMD vendor detection, with a non-AGS path that WARP tests exercise.
