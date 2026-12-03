@@ -1206,11 +1206,48 @@ pub(super) static ROWS: RuleTable = RuleTable(&[
             symbol: "srand",
         },
     },
+    // The title-owned argv (`crt.rs`): the process's own startup state describes the host, so these entry points
+    // rebuild `argc`/`argv` from the published title path and the launcher's `--` suffix. The addresses are the `crt`
+    // module's, never ucrtbase's.
+    ImportRule {
+        dll: "api-ms-win-crt-runtime-l1-1-0",
+        key: Key::Name("_configure_narrow_argv"),
+        rule: Rule::Hle(crate::crt::configure_narrow_argv as *const ()),
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-runtime-l1-1-0",
+        key: Key::Name("__p___argc"),
+        rule: Rule::Hle(crate::crt::p_argc as *const ()),
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-runtime-l1-1-0",
+        key: Key::Name("__p___argv"),
+        rule: Rule::Hle(crate::crt::p_argv as *const ()),
+    },
+    // Shared-state registrations this slice counts instead of forwarding (`2026-12-02-phase1-boot-startup-imports-design.md`):
+    // the narrow environment initializer would expose the host's environment, and both handler registrations would
+    // install a guest callback in shared CRT state. Each returns zero.
+    ImportRule {
+        dll: "api-ms-win-crt-runtime-l1-1-0",
+        key: Key::Name("_initialize_narrow_environment"),
+        rule: Rule::Stub { ret: 0 },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-math-l1-1-0",
+        key: Key::Name("__setusermatherr"),
+        rule: Rule::Stub { ret: 0 },
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-runtime-l1-1-0",
+        key: Key::Name("_set_invalid_parameter_handler"),
+        rule: Rule::Stub { ret: 0 },
+    },
 ]);
 
 #[cfg(test)]
 mod tests {
     use super::ROWS;
+    use crate::crt;
     use crate::imports::test_support;
     use crate::imports::{ImportKey, Rule, RuleKind, key_matches, lookup};
     use crate::imports::{Key, RuleSource};
@@ -1404,6 +1441,26 @@ mod tests {
         ("api-ms-win-crt-utility-l1-1-0", "srand"),
     ];
 
+    /// The title-owned argv entry points this slice binds as HLE, in the order the rows appear in `ROWS`.
+    const CRT_HLE_ARGV: [(&str, &str); 3] = [
+        ("api-ms-win-crt-runtime-l1-1-0", "_configure_narrow_argv"),
+        ("api-ms-win-crt-runtime-l1-1-0", "__p___argc"),
+        ("api-ms-win-crt-runtime-l1-1-0", "__p___argv"),
+    ];
+
+    /// The shared-state registrations this slice counts, in the order the rows appear in `ROWS`.
+    const CRT_SHARED_STUBS: [(&str, &str); 3] = [
+        (
+            "api-ms-win-crt-runtime-l1-1-0",
+            "_initialize_narrow_environment",
+        ),
+        ("api-ms-win-crt-math-l1-1-0", "__setusermatherr"),
+        (
+            "api-ms-win-crt-runtime-l1-1-0",
+            "_set_invalid_parameter_handler",
+        ),
+    ];
+
     #[test]
     fn crt_passthrough_rows_resolve_to_the_same_ucrtbase_export() {
         for (contract, symbol) in CRT_PASSTHROUGH {
@@ -1491,6 +1548,13 @@ mod tests {
         for (contract, symbol) in CRT_FORWARDS {
             expected.push((contract, symbol, RuleKind::SystemDll));
         }
+        // The title-owned argv and the shared-state stubs follow the forwards in `ROWS`.
+        for (contract, symbol) in CRT_HLE_ARGV {
+            expected.push((contract, symbol, RuleKind::Hle));
+        }
+        for (contract, symbol) in CRT_SHARED_STUBS {
+            expected.push((contract, symbol, RuleKind::Stub));
+        }
 
         let rows: Vec<(&str, &str, RuleKind)> = ROWS
             .0
@@ -1533,6 +1597,96 @@ mod tests {
                 Rule::Stub { ret: 0 },
                 "{contract}!{symbol} is a counted stub returning zero"
             );
+        }
+        for (contract, symbol) in CRT_HLE_ARGV {
+            let row = ROWS
+                .0
+                .iter()
+                .find(|row| row.dll == contract && key_matches(&row.key, ImportKey::Name(symbol)))
+                .unwrap_or_else(|| panic!("{contract}!{symbol} has a row"));
+            assert!(
+                matches!(row.rule, Rule::Hle(_)),
+                "{contract}!{symbol} binds a title-owned entry point"
+            );
+        }
+        for (contract, symbol) in CRT_SHARED_STUBS {
+            let row = ROWS
+                .0
+                .iter()
+                .find(|row| row.dll == contract && key_matches(&row.key, ImportKey::Name(symbol)))
+                .unwrap_or_else(|| panic!("{contract}!{symbol} has a row"));
+            assert_eq!(
+                row.rule,
+                Rule::Stub { ret: 0 },
+                "{contract}!{symbol} is a counted stub returning zero"
+            );
+        }
+    }
+
+    #[test]
+    fn crt_argv_rows_bind_the_title_owned_entry_points() {
+        const RUNTIME: &str = "api-ms-win-crt-runtime-l1-1-0";
+
+        for (symbol, address) in [
+            (
+                "_configure_narrow_argv",
+                crt::configure_narrow_argv as *const (),
+            ),
+            ("__p___argc", crt::p_argc as *const ()),
+            ("__p___argv", crt::p_argv as *const ()),
+        ] {
+            let row = ROWS
+                .0
+                .iter()
+                .find(|row| row.dll == RUNTIME && key_matches(&row.key, ImportKey::Name(symbol)))
+                .unwrap_or_else(|| panic!("{RUNTIME}!{symbol} has a row"));
+            assert_eq!(row.rule, Rule::Hle(address), "{RUNTIME}!{symbol}");
+
+            for variant in [
+                RUNTIME.to_owned(),
+                format!("{RUNTIME}.dll"),
+                RUNTIME.to_ascii_uppercase(),
+                format!("{}.DLL", RUNTIME.to_ascii_uppercase()),
+            ] {
+                let source = lookup(&variant, ImportKey::Name(symbol))
+                    .unwrap_or_else(|| panic!("{variant}!{symbol} resolves"));
+                assert_eq!(source.kind, RuleKind::Hle, "{variant}!{symbol}");
+                assert_eq!(source.rule, Rule::Hle(address), "{variant}!{symbol}");
+            }
+        }
+    }
+
+    #[test]
+    fn crt_shared_state_registrations_are_counted_stubs() {
+        for (contract, symbol) in [
+            (
+                "api-ms-win-crt-runtime-l1-1-0",
+                "_initialize_narrow_environment",
+            ),
+            ("api-ms-win-crt-math-l1-1-0", "__setusermatherr"),
+            (
+                "api-ms-win-crt-runtime-l1-1-0",
+                "_set_invalid_parameter_handler",
+            ),
+        ] {
+            let row = ROWS
+                .0
+                .iter()
+                .find(|row| row.dll == contract && key_matches(&row.key, ImportKey::Name(symbol)))
+                .unwrap_or_else(|| panic!("{contract}!{symbol} has a row"));
+            assert_eq!(row.rule, Rule::Stub { ret: 0 }, "{contract}!{symbol}");
+
+            for variant in [
+                contract.to_owned(),
+                format!("{contract}.dll"),
+                contract.to_ascii_uppercase(),
+                format!("{}.DLL", contract.to_ascii_uppercase()),
+            ] {
+                let source = lookup(&variant, ImportKey::Name(symbol))
+                    .unwrap_or_else(|| panic!("{variant}!{symbol} resolves"));
+                assert_eq!(source.kind, RuleKind::Stub, "{variant}!{symbol}");
+                assert_eq!(source.rule, Rule::Stub { ret: 0 }, "{variant}!{symbol}");
+            }
         }
     }
 
