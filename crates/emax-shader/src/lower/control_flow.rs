@@ -29,7 +29,10 @@
 //! additionally proves the saved-mask dataflow, the arm contents and every memory address with a
 //! lane-private static range before anything is emitted.
 
+mod lanes;
 mod uniform;
+
+use self::lanes::{constant_bits, is_mask_register};
 
 use std::collections::{HashMap, HashSet};
 
@@ -41,14 +44,15 @@ use crate::isa::Operand;
 
 use super::{Built, ComputeInterface, Kind, Lowerer, Typed, unsupported};
 
-/// Lowers a multi-block program: the canonical EXEC `if/else` with its own proof, or any
-/// uniform CFG through the generic path. Returns `None` for the C3 single-block `End` program
-/// that [`super::build`] handles itself.
+/// Lowers a multi-block program: the canonical EXEC `if/else` with its own proof, a proved
+/// per-lane program through C4 stage two, or any uniform CFG through the generic path. Returns
+/// `None` for the C3 single-block `End` program that [`super::build`] handles itself.
 pub(super) fn try_build(
     function: &ir::Function,
     iface: &ComputeInterface,
 ) -> Result<Option<Built>, ShaderError> {
-    if function.blocks.len() == 1 && matches!(function.blocks[0].exit, Exit::End) {
+    let stage_two = needs_stage_two(function);
+    if function.blocks.len() == 1 && matches!(function.blocks[0].exit, Exit::End) && !stage_two {
         return Ok(None);
     }
     if function.blocks.is_empty() {
@@ -88,22 +92,101 @@ pub(super) fn try_build(
             });
         }
     }
-    // The canonical region saves EXEC and predicates with `v_cmpx_eq_u32`; every other
-    // multi-block program is uniform and goes through the generic lowering, whose `build` runs
-    // the P1–P12 proof itself.
-    let exec = function.blocks[0]
-        .insts
-        .last()
-        .is_some_and(|inst| inst.name() == "s_cbranch_execz");
-    if exec {
-        let diamond = recognize_exec(function, iface)?;
-        return build_exec(function, iface, &diamond)
+    if stage_two {
+        // The canonical EXEC region keeps its own proof: stage two's per-invocation lowering
+        // needs three more instructions for this shape (a negated execz condition and the
+        // transition select/xor), and none of the four pre-approved clean-up passes removes them.
+        // `stage_two_instruction_counts_are_pinned` records the gap. Any other first-block
+        // `s_cbranch_execz` is not the hand shape: recognition falls through to the general
+        // proof instead of returning the recognizer's error. A recognized shape whose hand
+        // emitter fails is offered to stage two too, so a hand-path limitation never refuses a
+        // program the general proof can lower. Only `Unsupported` means the hand path declined
+        // the shape; every other error returns at once.
+        let exec = function.blocks[0]
+            .insts
+            .last()
+            .is_some_and(|inst| inst.name() == "s_cbranch_execz");
+        if exec {
+            let recognized = recognize_exec(function, iface);
+            #[cfg(test)]
+            let recognized = match test_hand_error() {
+                Some(error) => Err(error),
+                None => recognized,
+            };
+            match recognized {
+                Ok(diamond) => {
+                    match build_exec(function, iface, &diamond).and_then(Lowerer::finish) {
+                        Ok(built) => return Ok(Some(built)),
+                        Err(ShaderError::Unsupported { .. }) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                Err(ShaderError::Unsupported { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        return lanes::lower(function, iface)
             .and_then(Lowerer::finish)
             .map(Some);
     }
+    // A program with no mask activity and no `v0` read is uniform; the generic lowering's
+    // `build` runs the P1–P12 proof itself.
     uniform::build(function, iface)
         .and_then(Lowerer::finish)
         .map(Some)
+}
+
+// A test-only seam that replaces the hand recognizer's result, so the fallback can be shown to
+// propagate an `Internal`/`Malformed` error instead of swallowing it. It is compiled only for
+// tests and removed with them.
+#[cfg(test)]
+thread_local! {
+    static TEST_HAND_ERROR: std::cell::RefCell<Option<ShaderError>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn set_test_hand_error(error: Option<ShaderError>) {
+    TEST_HAND_ERROR.with(|slot| *slot.borrow_mut() = error);
+}
+
+#[cfg(test)]
+fn test_hand_error() -> Option<ShaderError> {
+    TEST_HAND_ERROR.with(|slot| slot.borrow_mut().take())
+}
+
+/// Whether a program needs C4 stage two: it reads or writes a mask beyond the entry EXEC input,
+/// branches on EXEC, or reads `v0`.
+///
+/// The entry EXEC input is the implicit `exec_mask` of every VALU instruction and so is not
+/// activity on its own. A mask-derived SGPR is activity too, but its producer is always one of
+/// the forms below: a compare, a `saveexec`/`wrexec`, an EXEC/VCC access, or a bitwise
+/// operation of one, so the producer alone decides.
+fn needs_stage_two(function: &ir::Function) -> bool {
+    // `v0` is stage one's unhandled input only when a program reads the *entry* X. A program
+    // that writes `v0` first and reads its own value is ordinary C3 vector work.
+    let entry_x = function
+        .inputs
+        .iter()
+        .find(|&&(reg, _)| reg == Reg::V(0))
+        .map(|&(_, value)| value);
+    let reads_entry_x = |value: ir::Value| entry_x == Some(value);
+    function.blocks.iter().any(|block| {
+        block
+            .phis
+            .iter()
+            .any(|phi| phi.args.iter().any(|&arg| reads_entry_x(arg)))
+            || block.insts.iter().any(|inst| {
+                let name = inst.name();
+                name.starts_with("v_cmp")
+                    || name.contains("saveexec")
+                    || name.contains("wrexec")
+                    || matches!(name, "s_cbranch_execz" | "s_cbranch_execnz")
+                    || inst.reads.iter().any(|&(reg, _)| is_mask_register(reg))
+                    || inst.writes.iter().any(|&(reg, _)| is_mask_register(reg))
+                    || inst.reads.iter().any(|&(_, value)| reads_entry_x(value))
+            })
+    })
 }
 
 /// The values a program reads through phis: every instruction's operands, plus the arguments of
@@ -133,10 +216,13 @@ pub(super) fn live_phis(function: &ir::Function) -> HashSet<ir::Value> {
 }
 
 /// Materializes every entry SGPR the function reads in the entry block, so the root CBV handle
-/// and its dwords dominate both arms and the join. On the EXEC path the group-local invocation
-/// X (`v0`) becomes `dx.op.threadIdInGroup`, also in the entry block. With `live`, the arguments
-/// of a phi outside the set are skipped: the uniform path never emits those phis, so their
-/// arguments are not live-ins. Without it every phi's arguments count, as the EXEC path needs.
+/// and its dwords dominate both arms and the join. On the per-lane paths (the hand EXEC diamond
+/// and stage two) the group-local invocation X (`v0`) becomes `dx.op.threadIdInGroup`, also in
+/// the entry block, and any other VGPR live-in becomes `undef`: it has no value at shader start
+/// and DXIL has no VGPR input. With `live`, the
+/// arguments of a phi outside the set are skipped: the uniform path never emits those phis, so
+/// their arguments are not live-ins. Without it every phi's arguments count, as the EXEC path
+/// needs.
 fn dominate_inputs(
     lowerer: &mut Lowerer,
     function: &ir::Function,
@@ -144,6 +230,7 @@ fn dominate_inputs(
     live: Option<&HashSet<ir::Value>>,
 ) -> Result<(), ShaderError> {
     let mut used: HashSet<ir::Value> = HashSet::new();
+    let mut operands: HashSet<ir::Value> = HashSet::new();
     for block in &function.blocks {
         for phi in &block.phis {
             if live.is_some_and(|live| !live.contains(&phi.value)) {
@@ -155,6 +242,8 @@ fn dominate_inputs(
             used.extend(inst.reads.iter().map(|&(_, value)| value));
             used.extend(inst.exec_mask.iter().map(|&(_, value)| value));
             used.extend(inst.preserved.iter().map(|&(_, value)| value));
+            operands.extend(inst.reads.iter().map(|&(_, value)| value));
+            operands.extend(inst.exec_mask.iter().map(|&(_, value)| value));
         }
     }
     for &(reg, value) in &function.inputs {
@@ -178,6 +267,15 @@ fn dominate_inputs(
                     95,
                     &[zero],
                 )?;
+                lowerer.values.insert(value, Typed { v, kind: Kind::I32 });
+            }
+            // A per-lane form reads only `v0`; any other VGPR has no value at shader start, and
+            // DXIL has no VGPR input. A `preserved` read can still make its masked-lane
+            // background live at a join, where the register's undefined value is `undef`. An
+            // operand read stays unmaterialized and fails in `Lowerer::value`.
+            Reg::V(code) if local && code != 0 && !operands.contains(&value) => {
+                let ty = lowerer.types.i32;
+                let v = lowerer.m.undef(ty);
                 lowerer.values.insert(value, Typed { v, kind: Kind::I32 });
             }
             _ => {}
@@ -505,9 +603,34 @@ fn prove_bookkeeping(
     Ok(())
 }
 
-/// The compare's two encoded operands: one lane VGPR and one integer constant, in either order,
-/// with no NEG/ABS/OMOD/CLAMP/OP_SEL modifier and no SDWA/DPP encoding.
+/// The compare encoding and modifier check shared by every compare site: VOPC or VOP3 form with
+/// no ABS/CLAMP/NEG/OMOD/OP_SEL modifier and no SDWA/DPP encoding. The canonical EXEC shape,
+/// stage two's Q6 and stage two's mask emitter all lower a compare to an unmodified `icmp`, so a
+/// form this check refuses would be a silent miscompile. Operand shape is each site's own: the
+/// hand path below requires a lane VGPR and an integer constant, while stage two lowers whatever
+/// `Lowerer::operand` accepts.
+fn plain_compare(compare: &ir::Inst) -> Result<(), ShaderError> {
+    if !matches!(
+        compare.instr.encoding,
+        Encoding::Vopc | Encoding::VopcInstLiteral | Encoding::Vop3 | Encoding::Vop3InstLiteral
+    ) {
+        return Err(unsupported(compare));
+    }
+    for name in ["ABS", "CLAMP", "NEG", "OMOD", "OP_SEL"] {
+        if compare.instr.fields.get(name).unwrap_or(0) != 0 {
+            return Err(unsupported(compare));
+        }
+    }
+    Ok(())
+}
+
+/// The hand path's compare operands: one lane VGPR and one integer constant, in either order, in
+/// the encoding [`plain_compare`] accepts. Shared by the canonical EXEC shape's recognizer and
+/// emitter, which project the compare to a per-lane `icmp` between an invocation value and a
+/// uniform constant. Stage two calls [`plain_compare`] directly because its `Lowerer::operand`
+/// reads VGPR, SGPR and constant sources alike.
 fn compare_operands(compare: &ir::Inst) -> Result<(Operand, Operand), ShaderError> {
+    plain_compare(compare)?;
     let fields = &compare.instr.fields;
     let (a, b) = match compare.instr.encoding {
         Encoding::Vopc | Encoding::VopcInstLiteral => (
@@ -520,28 +643,12 @@ fn compare_operands(compare: &ir::Inst) -> Result<(Operand, Operand), ShaderErro
         ),
         _ => return Err(unsupported(compare)),
     };
-    for name in ["ABS", "CLAMP", "NEG", "OMOD", "OP_SEL"] {
-        if compare.instr.fields.get(name).unwrap_or(0) != 0 {
-            return Err(unsupported(compare));
-        }
-    }
     let lane_a = matches!(a, Operand::Vgpr(_)) && constant_bits(b).is_some();
     let lane_b = constant_bits(a).is_some() && matches!(b, Operand::Vgpr(_));
     if !lane_a && !lane_b {
         return Err(unsupported(compare));
     }
     Ok((a, b))
-}
-
-/// The 32-bit value a VALU source operand carries, when it is a constant.
-fn constant_bits(operand: Operand) -> Option<u32> {
-    match operand {
-        Operand::Inline(value) => Some(value as u32),
-        Operand::InlineF32(value) => Some(value.to_bits()),
-        Operand::Literal(value) => Some(value),
-        Operand::Null => Some(0),
-        _ => None,
-    }
 }
 
 /// The instructions of an arm before its closing `s_branch`, proved to be C3 vector ALU and
@@ -1252,7 +1359,7 @@ fn unsupported_at(block: &ir::Block) -> ShaderError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dxil::bitcode::{Bin, Cast, Module, Op, TypeDef};
+    use crate::dxil::bitcode::{Bin, Cast, Const, Module, Op, TypeDef};
     use crate::generated::Opcode;
     use crate::isa::Instr;
     use crate::lower::test_support::*;
@@ -1732,6 +1839,28 @@ mod tests {
         }
     }
 
+    /// The refusal the canonical EXEC recognizer and emitter give. A first-block
+    /// `s_cbranch_execz` that is not the hand shape now falls through to stage two in
+    /// `try_build`, so the hand path's controls call its proof directly; the hand path stays for
+    /// the smaller canonical shape (spec, "Instruction counts").
+    fn recognition_refusal(function: &ir::Function, iface: &ComputeInterface) -> ShaderError {
+        let recognized = super::recognize_exec(function, iface)
+            .and_then(|diamond| super::build_exec(function, iface, &diamond).map(|_| ()));
+        match recognized {
+            Err(error) => error,
+            Ok(()) => panic!("the EXEC shape lowered, expected a refusal"),
+        }
+    }
+
+    /// The refusal `uniform::build` gives for a mask-carrying program the routing sends to stage
+    /// two; the uniform proof's P8 stays a safety net and keeps its controls.
+    fn uniform_refusal(function: &ir::Function, iface: &ComputeInterface) -> ShaderError {
+        match super::uniform::build(function, iface) {
+            Err(error) => error,
+            Ok(_) => panic!("the uniform program lowered, expected a refusal"),
+        }
+    }
+
     /// The uniform diamond with a computed entry prefix: `s4 = 5` before the compare.
     fn prefixed_diamond() -> Vec<Instr> {
         vec![
@@ -1764,7 +1893,7 @@ mod tests {
             let mut arm = diamond(Opcode::SCbranchScc1);
             arm[2] = mask.clone();
             assert_eq!(
-                refusal(&function(&arm, &iface())),
+                uniform_refusal(&function(&arm, &iface()), &iface()),
                 ShaderError::Unsupported {
                     pc: 2,
                     mnemonic: name
@@ -1775,7 +1904,7 @@ mod tests {
             let mut prefix = prefixed_diamond();
             prefix[0] = mask;
             assert_eq!(
-                refusal(&function(&prefix, &iface())),
+                uniform_refusal(&function(&prefix, &iface()), &iface()),
                 ShaderError::Unsupported {
                     pc: 0,
                     mnemonic: name
@@ -1847,17 +1976,9 @@ mod tests {
 
     // --- the canonical EXEC diamond ---
 
-    use std::collections::HashMap;
-
     use crate::generated::Encoding;
 
-    /// One item of the canonical EXEC fixture: an instruction, a branch to a label, or the
-    /// label itself. Branch offsets are patched from the assembled dword positions.
-    enum Item {
-        Inst(Instr),
-        Branch(Opcode, &'static str),
-        Label(&'static str),
-    }
+    use super::lanes::test_support::{Item, assemble};
 
     fn exec_compare(vop3: bool, lane: u8) -> Instr {
         if vop3 {
@@ -1931,38 +2052,6 @@ mod tests {
             Item::Inst(with_offset(Opcode::GlobalStoreDword, 2, 1, 64)),
             Item::Inst(Instr::canonical(Opcode::SEndpgm)),
         ]
-    }
-
-    /// Assembles the items, patching every branch from the dword positions of the labels.
-    fn assemble(items: &[Item]) -> Vec<Instr> {
-        let mut pc_of = Vec::with_capacity(items.len());
-        let mut labels = HashMap::new();
-        let mut pc = 0usize;
-        for item in items {
-            pc_of.push(pc);
-            match item {
-                Item::Inst(inst) => pc += usize::from(inst.len),
-                Item::Branch(..) => pc += 1,
-                Item::Label(name) => {
-                    labels.insert(*name, pc);
-                }
-            }
-        }
-        let mut instrs = Vec::new();
-        for (index, item) in items.iter().enumerate() {
-            match item {
-                Item::Inst(inst) => instrs.push(inst.clone()),
-                Item::Branch(opcode, label) => {
-                    let target = *labels.get(label).expect("a defined branch label");
-                    let delta = target as i64 - (pc_of[index] as i64 + 1);
-                    let mut inst = Instr::canonical(*opcode);
-                    assert!(inst.fields.set("SIMM16", delta as i16 as u16 as u32));
-                    instrs.push(inst);
-                }
-                Item::Label(_) => {}
-            }
-        }
-        instrs
     }
 
     /// The dword PC of the item at `index`: the sum of the widths before it.
@@ -2201,7 +2290,7 @@ mod tests {
         let mut wave64 = exec_iface();
         wave64.wave64 = true;
         assert_eq!(
-            refusal_with(
+            recognition_refusal(
                 &function(&assemble(&exec_items(false, false)), &wave64),
                 &wave64
             ),
@@ -2212,10 +2301,10 @@ mod tests {
         );
         // b64 bookkeeping in a wave32 program.
         assert_eq!(
-            exec_refusal(&function(
-                &assemble(&exec_items(true, false)),
+            recognition_refusal(
+                &function(&assemble(&exec_items(true, false)), &exec_iface()),
                 &exec_iface()
-            )),
+            ),
             ShaderError::Unsupported {
                 pc: 2,
                 mnemonic: "s_mov_b64",
@@ -2245,7 +2334,7 @@ mod tests {
         items.insert(at, Item::Inst(mov_v(4, 8)));
         let pc = item_pc(&items, at);
         assert_eq!(
-            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            recognition_refusal(&function(&assemble(&items), &exec_iface()), &exec_iface()),
             ShaderError::Unsupported {
                 pc,
                 mnemonic: "v_mov_b32",
@@ -2260,7 +2349,7 @@ mod tests {
         items.insert(at, Item::Inst(mov_s(8, 128)));
         let pc = item_pc(&items, at);
         assert_eq!(
-            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            recognition_refusal(&function(&assemble(&items), &exec_iface()), &exec_iface()),
             ShaderError::Unsupported {
                 pc,
                 mnemonic: "s_mov_b32",
@@ -2275,7 +2364,7 @@ mod tests {
         let at = item_index(&items, "v_cmpx_eq_u32", 0);
         set_field(&mut items, at, "NEG", 1);
         assert_eq!(
-            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            recognition_refusal(&function(&assemble(&items), &exec_iface()), &exec_iface()),
             ShaderError::Unsupported {
                 pc: 6,
                 mnemonic: "v_cmpx_eq_u32",
@@ -2361,7 +2450,7 @@ mod tests {
         let at = label_index(&items, "B");
         items.insert(at + 1, Item::Inst(mov_s(4, 128)));
         assert_eq!(
-            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            recognition_refusal(&function(&assemble(&items), &exec_iface()), &exec_iface()),
             ShaderError::Unsupported {
                 pc: 8,
                 mnemonic: "s_mov_b32",
@@ -2374,7 +2463,7 @@ mod tests {
         let mut function = function(&assemble(&exec_items(false, false)), &exec_iface());
         function.blocks[2].preds.push(4);
         assert_eq!(
-            refusal(&function),
+            recognition_refusal(&function, &iface()),
             ShaderError::Unsupported {
                 pc: 15,
                 mnemonic: "s_cbranch_execz",
@@ -2388,7 +2477,7 @@ mod tests {
         let at = item_index(&items, "global_store_dword", 2);
         set_field(&mut items, at, "DATA", 7);
         assert_eq!(
-            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            recognition_refusal(&function(&assemble(&items), &exec_iface()), &exec_iface()),
             ShaderError::Unsupported {
                 pc: 22,
                 mnemonic: "global_store_dword",
@@ -2556,7 +2645,7 @@ mod tests {
             Item::Inst(Instr::canonical(Opcode::SEndpgm)),
         ];
         assert_eq!(
-            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            recognition_refusal(&function(&assemble(&items), &exec_iface()), &exec_iface()),
             ShaderError::Unsupported {
                 pc: 0,
                 mnemonic: "s_cbranch_execz",
@@ -2572,7 +2661,7 @@ mod tests {
         items.insert(at, Item::Inst(mov_s(9, 126)));
         let pc = item_pc(&items, at);
         assert_eq!(
-            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            recognition_refusal(&function(&assemble(&items), &exec_iface()), &exec_iface()),
             ShaderError::Unsupported {
                 pc,
                 mnemonic: "s_mov_b32",
@@ -2590,7 +2679,7 @@ mod tests {
         let compare = item_index(&items, "v_cmpx_eq_u32", 0);
         let pc = item_pc(&items, compare);
         assert_eq!(
-            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            recognition_refusal(&function(&assemble(&items), &exec_iface()), &exec_iface()),
             ShaderError::Unsupported {
                 pc,
                 mnemonic: "v_cmpx_eq_u32",
@@ -2607,7 +2696,7 @@ mod tests {
         items.remove(at);
         let pc = item_pc(&items, at);
         assert_eq!(
-            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            recognition_refusal(&function(&assemble(&items), &exec_iface()), &exec_iface()),
             ShaderError::Unsupported {
                 pc,
                 mnemonic: "s_cbranch_execz",
@@ -2624,7 +2713,7 @@ mod tests {
         items.remove(at);
         let pc = item_pc(&items, at);
         assert_eq!(
-            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            recognition_refusal(&function(&assemble(&items), &exec_iface()), &exec_iface()),
             ShaderError::Unsupported {
                 pc,
                 mnemonic: "v_mov_b32",
@@ -2637,7 +2726,7 @@ mod tests {
         let at = label_index(&items, "E");
         items.drain(at + 1..at + 4);
         assert_eq!(
-            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            recognition_refusal(&function(&assemble(&items), &exec_iface()), &exec_iface()),
             ShaderError::Unsupported {
                 pc: item_pc(&items, at),
                 mnemonic: "s_endpgm",
@@ -2650,7 +2739,7 @@ mod tests {
         let mut function = function(&assemble(&exec_items(false, false)), &exec_iface());
         function.blocks[4].insts.clear();
         assert_eq!(
-            refusal(&function),
+            recognition_refusal(&function, &exec_iface()),
             ShaderError::Malformed {
                 pc: function.blocks[4].pc,
                 what: "a join without instructions",
@@ -2664,7 +2753,7 @@ mod tests {
         let at = label_index(&items, "B");
         items.insert(at + 1, Item::Inst(mov_s(126, 128)));
         assert_eq!(
-            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            recognition_refusal(&function(&assemble(&items), &exec_iface()), &exec_iface()),
             ShaderError::Unsupported {
                 pc: 8,
                 mnemonic: "s_mov_b32",
@@ -2674,7 +2763,7 @@ mod tests {
         let mut items = exec_items(false, false);
         items.insert(2, Item::Inst(sop2(Opcode::SAndB32, 126, 0, 1)));
         assert_eq!(
-            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            recognition_refusal(&function(&assemble(&items), &exec_iface()), &exec_iface()),
             ShaderError::Unsupported {
                 pc: 2,
                 mnemonic: "s_and_b32",
@@ -2687,7 +2776,7 @@ mod tests {
         let at = label_index(&items, "D");
         items.insert(at + 1, Item::Inst(global(Opcode::GlobalLoadDword, 2, 7)));
         assert_eq!(
-            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            recognition_refusal(&function(&assemble(&items), &exec_iface()), &exec_iface()),
             ShaderError::Unsupported {
                 pc: 16,
                 mnemonic: "global_load_dword",
@@ -2788,6 +2877,255 @@ mod tests {
             calls(&built.module, "dx.op.tertiary.f32").len(),
             1,
             "the modifier-free VOP3 FMA reaches DXIL"
+        );
+    }
+
+    /// The shader-compiler rule tracks one count per program so a lowering or optimiser
+    /// regression shows up in review. The canonical EXEC `if/else` keeps the hand path: stage
+    /// two's per-invocation lowering needs three more instructions for this shape (the negated
+    /// execz condition and the transition select/xor), and none of the four pre-approved
+    /// clean-up passes removes them. Both columns are pinned exactly, so a change to either
+    /// fails; the spec's "Instruction counts" section records the gap as a follow-up.
+    #[test]
+    fn stage_two_instruction_counts_are_pinned() {
+        let iface = exec_iface();
+        let wave32_function = function(&assemble(&exec_items(false, false)), &iface);
+        let hand_wave32 = super::recognize_exec(&wave32_function, &iface)
+            .and_then(|diamond| super::build_exec(&wave32_function, &iface, &diamond))
+            .and_then(Lowerer::finish)
+            .expect("the wave32 EXEC diamond lowers on the hand path")
+            .instruction_count;
+        let generic_wave32 = super::lanes::lower(&wave32_function, &iface)
+            .and_then(Lowerer::finish)
+            .expect("the wave32 EXEC diamond lowers on stage two")
+            .instruction_count;
+
+        let mut iface = exec_iface();
+        iface.wave64 = true;
+        let wave64_function = function(&assemble(&exec_items(true, false)), &iface);
+        let hand_wave64 = super::recognize_exec(&wave64_function, &iface)
+            .and_then(|diamond| super::build_exec(&wave64_function, &iface, &diamond))
+            .and_then(Lowerer::finish)
+            .expect("the wave64 EXEC diamond lowers on the hand path")
+            .instruction_count;
+        let generic_wave64 = super::lanes::lower(&wave64_function, &iface)
+            .and_then(Lowerer::finish)
+            .expect("the wave64 EXEC diamond lowers on stage two")
+            .instruction_count;
+
+        assert_eq!(
+            [hand_wave32, hand_wave64],
+            [22, 22],
+            "the hand EXEC path's emitted instruction counts (wave32, wave64)"
+        );
+        assert_eq!(
+            [generic_wave32, generic_wave64],
+            [25, 25],
+            "stage two's emitted instruction counts (wave32, wave64)"
+        );
+    }
+
+    /// The canonical EXEC `if/else` must keep the hand path through routing, not just through a
+    /// direct call: a regression that sends it to stage two would emit 25 instructions instead of
+    /// the hand path's 22 and lose the shape's smaller code.
+    #[test]
+    fn the_canonical_exec_diamond_routes_to_the_hand_path() {
+        let iface = exec_iface();
+        let wave32 = super::try_build(
+            &function(&assemble(&exec_items(false, false)), &iface),
+            &iface,
+        )
+        .expect("the wave32 EXEC diamond routes")
+        .expect("the wave32 EXEC diamond is not the C3 path");
+        let mut wave64_iface = exec_iface();
+        wave64_iface.wave64 = true;
+        let wave64 = super::try_build(
+            &function(&assemble(&exec_items(true, false)), &wave64_iface),
+            &wave64_iface,
+        )
+        .expect("the wave64 EXEC diamond routes")
+        .expect("the wave64 EXEC diamond is not the C3 path");
+        assert_eq!(
+            [wave32.instruction_count, wave64.instruction_count],
+            [22, 22],
+            "the routed canonical EXEC diamond keeps the hand path's count (wave32, wave64)"
+        );
+    }
+
+    /// The next unused SSA value of `function`.
+    fn next_value(function: &ir::Function) -> ir::Value {
+        let mut max = 0u32;
+        let mut see = |value: ir::Value| {
+            if value.0 != u32::MAX {
+                max = max.max(value.0);
+            }
+        };
+        for &(_, value) in &function.inputs {
+            see(value);
+        }
+        for block in &function.blocks {
+            for phi in &block.phis {
+                see(phi.value);
+                for &arg in &phi.args {
+                    see(arg);
+                }
+            }
+            for inst in &block.insts {
+                let values = inst
+                    .reads
+                    .iter()
+                    .chain(&inst.writes)
+                    .chain(&inst.exec_mask)
+                    .chain(&inst.preserved);
+                for &(_, value) in values {
+                    see(value);
+                }
+            }
+        }
+        ir::Value(max + 1)
+    }
+
+    /// A recognized EXEC shape whose hand emission fails must be offered to stage two. The hand
+    /// emitter materializes every scalar operand as an integer, so an EXEC mask value read
+    /// through an ordinary register cannot be lowered; stage two recognizes the mask operation
+    /// and emits no integer for it. This IR-level fixture supplies that value flow, which the
+    /// decoder never produces, because no decodable shape reaches the hand emitter's limit.
+    #[test]
+    fn a_recognized_exec_shape_the_hand_emitter_refuses_routes_to_stage_two() {
+        let iface = exec_iface();
+        let mut function = function(&assemble(&exec_items(false, false)), &iface);
+        let hand = super::recognize_exec(&function, &iface)
+            .and_then(|diamond| super::build_exec(&function, &iface, &diamond))
+            .and_then(Lowerer::finish)
+            .expect("the untouched fixture lowers on the hand path");
+        assert_eq!(hand.instruction_count, 22, "the hand path's count");
+
+        let exec = function
+            .inputs
+            .iter()
+            .find(|&&(reg, _)| reg == Reg::S(126))
+            .expect("the save reads the entry EXEC")
+            .1;
+        let value = next_value(&function);
+        let pc = function.blocks[0].insts[1].pc;
+        function.blocks[0].insts.insert(
+            1,
+            ir::Inst {
+                pc,
+                instr: sop2(Opcode::SAndB32, 9, 0, 0),
+                reads: vec![(Reg::S(0), exec)],
+                writes: vec![(Reg::S(9), value)],
+                exec_mask: Vec::new(),
+                preserved: Vec::new(),
+            },
+        );
+
+        assert!(
+            super::recognize_exec(&function, &iface).is_ok(),
+            "the recognizer accepts the shape: its entry allowlist is name-only"
+        );
+        assert!(
+            super::recognize_exec(&function, &iface)
+                .and_then(|diamond| super::build_exec(&function, &iface, &diamond))
+                .is_err(),
+            "the hand emitter cannot materialize the EXEC mask value as an integer"
+        );
+        let built = super::try_build(&function, &iface)
+            .expect("the fallback lowers the shape")
+            .expect("the shape is not the C3 path");
+        assert_eq!(
+            built.instruction_count, 25,
+            "the fallback routes to stage two's generic lowering, not the hand path's 22"
+        );
+    }
+
+    /// The fallback must only absorb `Unsupported` (the hand path declining a shape). An
+    /// `Internal` or `Malformed` error is a compiler/IR failure and must propagate unchanged.
+    #[test]
+    fn a_non_unsupported_hand_error_is_not_swallowed_by_the_fallback() {
+        let iface = exec_iface();
+        let function = function(&assemble(&exec_items(false, false)), &iface);
+        for error in [
+            ShaderError::internal("a test hand-path internal error"),
+            ShaderError::Malformed {
+                pc: 3,
+                what: "a test hand-path malformed error",
+            },
+        ] {
+            super::set_test_hand_error(Some(error));
+            let result = super::try_build(&function, &iface);
+            super::set_test_hand_error(None);
+            match result {
+                Err(actual) => assert_eq!(
+                    actual, error,
+                    "the fallback must return a non-Unsupported hand error"
+                ),
+                Ok(_) => panic!("the fallback swallowed the hand error {error:?}"),
+            }
+        }
+    }
+
+    /// A VGPR live-in that no operand reads is materialized as `undef` on the hand path too.
+    /// The hand path's 22-instruction count is unchanged.
+    #[test]
+    fn a_preserved_only_vgpr_live_in_is_undef_on_the_hand_path() {
+        let iface = exec_iface();
+        let function = function(&assemble(&exec_items(false, false)), &iface);
+        let diamond = super::recognize_exec(&function, &iface).expect("the EXEC diamond");
+        let lowerer =
+            super::build_exec(&function, &iface, &diamond).expect("the EXEC diamond lowers");
+        let (_, value) = function
+            .inputs
+            .iter()
+            .find(|(reg, _)| *reg == Reg::V(5))
+            .expect("v5 is a preserved-only live-in");
+        let typed = lowerer.values.get(value).expect("v5 is materialized");
+        let V::Const(index) = typed.v else {
+            panic!("v5 is an undefined constant");
+        };
+        assert!(
+            matches!(lowerer.m.consts[index as usize].1, Const::Undef),
+            "a preserved-only VGPR live-in is undef on the hand path"
+        );
+    }
+
+    #[test]
+    fn uniform_programs_still_take_stage_one() {
+        let function = function(&diamond(Opcode::SCbranchScc1), &iface());
+        let routed = super::try_build(&function, &iface())
+            .expect("the uniform diamond lowers")
+            .expect("the uniform diamond is not the C3 path");
+        let stage_one = super::uniform::build(&function, &iface())
+            .and_then(Lowerer::finish)
+            .expect("stage one lowers the uniform diamond");
+        assert_eq!(
+            crate::dxil::write_bitcode(&routed.module).expect("the routed module writes"),
+            crate::dxil::write_bitcode(&stage_one.module).expect("the stage one module writes"),
+            "a uniform program with no mask activity keeps stage one's lowering"
+        );
+        assert_eq!(
+            routed.instruction_count, stage_one.instruction_count,
+            "the routed count is stage one's"
+        );
+    }
+
+    #[test]
+    fn a_v0_program_without_masks_routes_to_stage_two() {
+        let instrs = vec![
+            vop2(Opcode::VLshlrevB32, 2, 130, 0), // v2 = 4 * v0
+            mov_v(3, 129),                        // window 1
+            mov_v(1, 133),                        // v1 = 5
+            global(Opcode::GlobalStoreDword, 2, 1),
+            Instr::canonical(Opcode::SEndpgm),
+        ];
+        let function = function(&instrs, &iface());
+        let built = super::try_build(&function, &iface())
+            .expect("the v0 program lowers")
+            .expect("the v0 program is not the C3 path");
+        assert_eq!(
+            calls(&built.module, "dx.op.threadIdInGroup.i32").len(),
+            1,
+            "stage two materializes v0 as the group-local invocation X"
         );
     }
 }

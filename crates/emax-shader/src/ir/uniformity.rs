@@ -1,10 +1,13 @@
 //! Which SSA values hold the same content on every lane.
 //!
-//! A value written to a scalar register (an SGPR, a trap temporary, M0, SCC) is uniform. So is a
-//! value computed only from uniform values: an instruction whose operand reads are all uniform
-//! produces the same result in every lane, whatever lanes EXEC masks off, because the lanes it
-//! leaves alone keep a value that was uniform too. Two things are deliberately not operand
-//! reads: the EXEC mask the instruction is executed under ([`Inst::exec_mask`]) and the
+//! A value written to a scalar register (an SGPR, a trap temporary, M0, SCC) is uniform, unless
+//! it is derived from a lane mask: the SGPR pair a `v_cmp*` writes, the old EXEC a
+//! `*_saveexec*` leaves in its destination, a bitwise operation over either, the SCC a mask
+//! operation writes, and anything computed from any of them are per-lane. Otherwise a value
+//! computed only from uniform values is uniform: an instruction whose operand reads are all
+//! uniform produces the same result in every lane, whatever lanes EXEC masks off, because the
+//! lanes it leaves alone keep a value that was uniform too. Two things are deliberately not
+//! operand reads: the EXEC mask the instruction is executed under ([`Inst::exec_mask`]) and the
 //! destination dwords masked lanes keep ([`Inst::preserved`]) — neither changes the result.
 //!
 //! A `writes` value is the instruction's result **among the lanes that participated**; the merge
@@ -17,8 +20,8 @@
 //! [`lane_dependent`] names them.
 //!
 //! VCC and EXEC are lane masks, not scalars: a value computed from one is per-lane (a compare's
-//! mask, a lane index). The analysis is conservative: it may call a uniform value per-lane, never
-//! the reverse.
+//! mask, a lane index), and a `v_cmp*` result written to an SGPR is that same mask. The analysis
+//! is conservative: it may call a uniform value per-lane, never the reverse.
 
 use crate::generated::Encoding;
 
@@ -98,14 +101,7 @@ pub fn uniformity(f: &Function) -> Uniformity {
             let now = match &defs[value] {
                 None => false,
                 Some(Definition::Input(reg)) => reg_is_uniform(*reg),
-                Some(Definition::Phi(phi)) => {
-                    reg_is_uniform(phi.reg)
-                        || !phi.args.is_empty()
-                            && phi
-                                .args
-                                .iter()
-                                .all(|&arg| arg == phi.value || uniform[arg.0 as usize])
-                }
+                Some(Definition::Phi(phi)) => phi_is_uniform(phi, &uniform),
                 Some(Definition::Inst(inst, reg)) => inst_is_uniform(inst, *reg, &uniform),
             };
             if now {
@@ -117,13 +113,23 @@ pub fn uniformity(f: &Function) -> Uniformity {
     Uniformity { uniform }
 }
 
-/// A value written into a VGPR is uniform when the instruction computes a wave-wide result from
-/// uniform operands; a write to a lane mask (VCC, EXEC) is not uniform whatever its inputs.
+/// A phi is uniform when every argument that is not the phi itself is; VCC and EXEC are lane
+/// masks whatever their arguments are. A self-argument is a loop-carried value the phi already
+/// describes, so it does not make the phi per-lane on its own.
+fn phi_is_uniform(phi: &Phi, uniform: &[bool]) -> bool {
+    !is_lane_mask(phi.reg)
+        && !phi.args.is_empty()
+        && phi
+            .args
+            .iter()
+            .all(|&arg| arg == phi.value || uniform[arg.0 as usize])
+}
+
+/// A result is uniform when every operand read is, unless the instruction produces a lane mask:
+/// a write to VCC or EXEC, a mask written to an SGPR, or a mask operation's SCC is per-lane
+/// whatever its inputs.
 fn inst_is_uniform(inst: &Inst, reg: Reg, uniform: &[bool]) -> bool {
-    if reg_is_uniform(reg) {
-        return true;
-    }
-    if !matches!(reg, Reg::V(_)) || lane_dependent(inst) {
+    if is_lane_mask(reg) || writes_lane_mask(inst, reg) || lane_dependent(inst) {
         return false;
     }
     inst.reads
@@ -155,8 +161,9 @@ fn lane_dependent(inst: &Inst) -> bool {
     ) || inst.name().starts_with("v_interp_")
 }
 
-/// Scalar registers are wave-wide; VCC and EXEC are lane masks, and a VGPR is per-lane until
-/// something makes it uniform.
+/// An entry value in a scalar register is wave-wide; VCC and EXEC are lane masks, and an entry
+/// VGPR is per-lane until something makes it uniform. A value the program computes is judged by
+/// [`inst_is_uniform`] instead.
 fn reg_is_uniform(reg: Reg) -> bool {
     match reg {
         Reg::S(code) => matches!(code, 0..=105 | 108..=124),
@@ -165,10 +172,26 @@ fn reg_is_uniform(reg: Reg) -> bool {
     }
 }
 
+/// VCC (106/107) and EXEC (126/127) are lane masks: every dword of them is per-lane.
+fn is_lane_mask(reg: Reg) -> bool {
+    matches!(reg, Reg::S(106 | 107 | 126 | 127))
+}
+
+/// Whether the instruction writes a lane mask into `reg`: the SGPR pair a `v_cmp*` forms, the
+/// old EXEC a `*_saveexec*` leaves in its SDST, and the SCC such a saveexec writes. Their
+/// readers observe more than one lane, so the analysis calls them per-lane.
+fn writes_lane_mask(inst: &Inst, reg: Reg) -> bool {
+    match reg {
+        Reg::S(_) => inst.name().starts_with("v_cmp") || inst.name().contains("saveexec"),
+        Reg::Scc => inst.name().contains("saveexec"),
+        Reg::V(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::generated::Opcode;
+    use crate::generated::{Encoding, Opcode};
     use crate::ir;
     use crate::isa::{Instr, decode_program, encode};
 
@@ -278,5 +301,96 @@ mod tests {
         ]);
         let u = uniformity(&interp);
         assert!(!u.is_uniform(interp.blocks[0].insts[0].write(Reg::V(0)).expect("v0")));
+    }
+
+    #[test]
+    fn a_saveexec_destination_is_per_lane() {
+        // `s_and_saveexec_b32 s8, s16` leaves the old EXEC in s8: a lane mask, not a scalar,
+        // even though s16 is a uniform root constant.
+        let f = function(&[
+            built(Opcode::SAndSaveexecB32, &[("SDST", 8), ("SSRC0", 16)]),
+            Instr::canonical(Opcode::SEndpgm),
+        ]);
+        let u = uniformity(&f);
+        let saved = f.blocks[0].insts[0].write(Reg::S(8)).expect("s8");
+        assert!(
+            !u.is_uniform(saved),
+            "a saveexec destination is a lane mask"
+        );
+    }
+
+    #[test]
+    fn a_vop3_compare_sgpr_result_is_per_lane() {
+        // The VOP3 form writes the compare's mask to an SGPR pair (s8 and s9 in wave64),
+        // whatever its operands are.
+        let mut compare = Instr::new(Opcode::VCmpEqU32, Encoding::Vop3);
+        for (name, value) in [("VDST", 8), ("SRC0", 0), ("SRC1", 1)] {
+            assert!(compare.fields.set(name, value), "no field {name}");
+        }
+        let f = function(&[compare, Instr::canonical(Opcode::SEndpgm)]);
+        let u = uniformity(&f);
+        let inst = &f.blocks[0].insts[0];
+        assert!(
+            !u.is_uniform(inst.write(Reg::S(8)).expect("s8")),
+            "a VOP3 compare's low mask dword is per-lane"
+        );
+        assert!(
+            !u.is_uniform(inst.write(Reg::S(9)).expect("s9")),
+            "a VOP3 compare's high mask dword is per-lane"
+        );
+    }
+
+    #[test]
+    fn scc_from_a_mask_op_is_per_lane() {
+        // The SCC of a saveexec is the operation's "any lane set", a whole-wave observation.
+        let f = function(&[
+            built(Opcode::SAndSaveexecB32, &[("SDST", 8), ("SSRC0", 16)]),
+            Instr::canonical(Opcode::SEndpgm),
+        ]);
+        let u = uniformity(&f);
+        let scc = f.blocks[0].insts[0].write(Reg::Scc).expect("scc");
+        assert!(!u.is_uniform(scc), "a saveexec's SCC is a lane mask");
+    }
+
+    #[test]
+    fn an_add_of_a_saveexec_destination_is_per_lane() {
+        // Anything computed from the saved mask is per-lane too, its SCC included.
+        let f = function(&[
+            built(Opcode::SAndSaveexecB32, &[("SDST", 8), ("SSRC0", 16)]),
+            built(
+                Opcode::SAddU32,
+                &[("SDST", 10), ("SSRC0", 8), ("SSRC1", 16)],
+            ),
+            Instr::canonical(Opcode::SEndpgm),
+        ]);
+        let u = uniformity(&f);
+        let inst = &f.blocks[0].insts[1];
+        assert!(
+            !u.is_uniform(inst.write(Reg::S(10)).expect("s10")),
+            "an add of a saved mask is per-lane"
+        );
+        assert!(
+            !u.is_uniform(inst.write(Reg::Scc).expect("scc")),
+            "the add's SCC, computed from a saved mask, is per-lane"
+        );
+    }
+
+    #[test]
+    fn a_plain_root_constant_add_stays_uniform() {
+        // Stage one's case: a scalar add of two root constants, with no mask in sight.
+        let f = function(&[
+            built(Opcode::SAddU32, &[("SDST", 0), ("SSRC0", 1), ("SSRC1", 2)]),
+            Instr::canonical(Opcode::SEndpgm),
+        ]);
+        let u = uniformity(&f);
+        let inst = &f.blocks[0].insts[0];
+        assert!(
+            u.is_uniform(inst.write(Reg::S(0)).expect("s0")),
+            "a root-constant add is uniform"
+        );
+        assert!(
+            u.is_uniform(inst.write(Reg::Scc).expect("scc")),
+            "the add's SCC is uniform"
+        );
     }
 }
