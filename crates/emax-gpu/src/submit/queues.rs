@@ -121,7 +121,7 @@ fn create(dev: &GpuDevice, kind: QueueKind) -> Result<(ID3D12CommandQueue, ID3D1
     Ok((queue, fence))
 }
 
-fn list_type(kind: QueueKind) -> D3D12_COMMAND_LIST_TYPE {
+pub(crate) fn list_type(kind: QueueKind) -> D3D12_COMMAND_LIST_TYPE {
     match kind {
         QueueKind::Direct => D3D12_COMMAND_LIST_TYPE_DIRECT,
         QueueKind::Compute => D3D12_COMMAND_LIST_TYPE_COMPUTE,

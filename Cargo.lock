@@ -52,6 +52,9 @@ version = "0.0.0"
 name = "emax-diag"
 version = "0.0.0"
 dependencies = [
+ "insta",
+ "serde",
+ "serde_json",
  "tracing",
  "tracing-subscriber",
  "tracing-tracy",
@@ -71,6 +74,7 @@ name = "emax-gpu"
 version = "0.0.0"
 dependencies = [
  "emax-core",
+ "emax-diag",
  "emax-gpu",
  "emax-pe",
  "serde_json",

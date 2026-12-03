@@ -45,6 +45,7 @@ fn error_stage(error: &GpuError) -> &'static str {
         | GpuError::SubmissionTimedOut { .. }
         | GpuError::SubmissionAbandoned { .. } => "submission",
         GpuError::Busy => "busy",
+        GpuError::TimerSetup { .. } => "timers",
     }
 }
 

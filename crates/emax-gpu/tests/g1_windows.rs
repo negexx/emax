@@ -1921,7 +1921,14 @@ fn managed_window_retains_pin_on_mixed_failure() {
     let table = WindowTable::new(&dev, memory.clone(), WindowPolicy::SHIPPING);
     // One record worker makes the pool traffic deterministic, so the unwound submission's pair
     // can be told apart from the pairs earlier recordings returned.
-    let spine = Spine::new(&dev, SpineConfig { record_workers: 1 }).expect("the spine must start");
+    let spine = Spine::new(
+        &dev,
+        SpineConfig {
+            record_workers: 1,
+            ..SpineConfig::default()
+        },
+    )
+    .expect("the spine must start");
     let gate = TitleFence::new(&dev).expect("the title fence must be created");
     let title = TitleFence::new(&dev).expect("the title signal fence must be created");
     let upload = upload_of(&dev, &pattern());
