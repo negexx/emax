@@ -1225,6 +1225,8 @@ fn block_mapping_triggers(
     (!triggers.is_empty()).then_some(triggers)
 }
 
+/// The supported form is the inline mapping on the item (`- push: {branches: [main]}`); a
+/// nested `branches:` block under a sequence-item `push:` is fail-closed (not main-only).
 fn block_sequence_triggers(children: &[(usize, &str)]) -> Option<Vec<(TriggerEntry, usize)>> {
     let mut triggers = Vec::new();
     for &(index, text) in children {
@@ -1556,6 +1558,9 @@ fn check_self_hosted_job_guards(path: &Path, lines: &[&str]) -> Vec<Finding> {
     findings
 }
 
+/// Presence-only, not semantic: any `if:` that names both expressions passes, even one with the
+/// opposite meaning. The independent trigger check (only `push` to `main`, `schedule` and
+/// `workflow_dispatch`) is the real guard.
 fn line_has_repository_guard(line: &str) -> bool {
     let Some(value) = line.trim_start().strip_prefix("if:") else {
         return false;
@@ -3841,6 +3846,23 @@ mod tests {
     }
 
     #[test]
+    fn flags_run_ignored_filters_in_nextest_exact_and_substring_forms() {
+        for expression in [
+            "'test(=test_title)'",
+            "'test(test_title)'",
+            "'test(~test_title)'",
+        ] {
+            let text =
+                format!("      - run: cargo nextest run --run-ignored only -E {expression}\n");
+            assert_eq!(
+                kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+                vec![FindingKind::UnfilteredRunIgnored],
+                "{expression} is nextest's exact or substring form, not the accepted regex form"
+            );
+        }
+    }
+
+    #[test]
     fn flags_a_non_marker_filterset_or_attached_filter_alone() {
         for option in ["--filterset 'all()'", "-Eall()"] {
             let text =
@@ -4684,6 +4706,21 @@ jobs:
             unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
             Vec::<usize>::new(),
             "the unescaped backslash joins the preserved break, so the filter belongs to the command"
+        );
+    }
+
+    #[test]
+    fn a_folded_backslash_before_a_comment_does_not_join_a_more_indented_filter() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only \\
+          # note
+            -E 'test(/test_title/)'
+";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![2],
+            "the backslash escapes the folded space, so the comment ends the command and the -E is its own"
         );
     }
 
