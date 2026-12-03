@@ -95,7 +95,8 @@ mod tests {
     use super::Exports;
     use crate::test_builder::{
         EXPORT_ALPHA, EXPORT_BETA, EXPORT_DIR, EXPORT_DLL, EXPORT_FUNCS, EXPORT_NAMES, EXPORT_ORDS,
-        data_rva, full_directory_fixture, image_with_data, patch, put_bytes, put_u32,
+        PeBuilder, data_rva, full_directory_fixture, image_with_data, patch, put_bytes, put_u16,
+        put_u32,
     };
     use crate::{DirectoryIndex, PeError, PeImage};
 
@@ -233,6 +234,98 @@ mod tests {
         let exports = image.exports().expect("exports parse").expect("present");
         assert_eq!(exports.functions, 2);
         assert_eq!(exports.names, ["Alpha", "Beta"]);
+    }
+
+    #[test]
+    fn export_function_cap_is_inclusive() {
+        let functions = 65_536u32;
+        let mut data = vec![0u8; 40 + functions as usize * 4];
+        put_u32(&mut data, 20, functions);
+        put_u32(&mut data, 28, data_rva(40));
+        let bytes = image_with_data(&data, &[(DirectoryIndex::Export, 0, 40)]);
+        let image = PeImage::parse(&bytes).expect("fixture parses");
+        assert_eq!(
+            image.exports().expect("exactly the cap is accepted"),
+            Some(Exports {
+                dll_name: String::new(),
+                ordinal_base: 0,
+                functions,
+                names: Vec::new(),
+            })
+        );
+
+        put_u32(&mut data, 20, functions + 1);
+        let bytes = image_with_data(&data, &[(DirectoryIndex::Export, 0, 40)]);
+        let image = PeImage::parse(&bytes).expect("fixture parses");
+        assert_eq!(
+            image.exports().err(),
+            Some(PeError::TooManyEntries {
+                what: "exported functions",
+                limit: 65_536,
+            })
+        );
+    }
+
+    #[test]
+    fn export_tables_are_sized_by_their_element_width() {
+        // Two four-byte function entries with only seven bytes left: the
+        // function-table read must use `functions * 4`, not a smaller range.
+        let mut data = vec![0u8; 47];
+        put_u32(&mut data, 20, 2);
+        put_u32(&mut data, 28, data_rva(40));
+        let bytes = image_with_data(&data, &[(DirectoryIndex::Export, 0, 40)]);
+        let image = PeImage::parse(&bytes).expect("fixture parses");
+        assert!(matches!(
+            image.exports(),
+            Err(PeError::RvaOutOfBounds { .. })
+        ));
+
+        // One name with exactly two bytes of ordinal table at the end of its
+        // section: the read must use `names * 2`, and the name must still be
+        // decoded. The name string lives in a second section so no byte after
+        // the ordinal table can mask the over-read.
+        let mut data = vec![0u8; 50];
+        put_u32(&mut data, 20, 1);
+        put_u32(&mut data, 24, 1);
+        put_u32(&mut data, 28, data_rva(40));
+        put_u32(&mut data, 32, data_rva(44));
+        put_u32(&mut data, 36, data_rva(48));
+        put_u32(&mut data, 44, 0x3000);
+        put_u16(&mut data, 48, 0);
+        let bytes = PeBuilder::new()
+            .section(".rdata", crate::test_builder::DATA_RVA, &data, 50)
+            .section(".rodata", 0x3000, b"X\0", 2)
+            .directory(
+                DirectoryIndex::Export as usize,
+                crate::test_builder::DATA_RVA,
+                40,
+            )
+            .build();
+        let image = PeImage::parse(&bytes).expect("fixture parses");
+        assert_eq!(
+            image.exports().expect("one name fits the ordinal table"),
+            Some(Exports {
+                dll_name: String::new(),
+                ordinal_base: 0,
+                functions: 1,
+                names: vec!["X".to_owned()],
+            })
+        );
+    }
+
+    #[test]
+    fn export_name_ordinal_error_names_the_exact_entry() {
+        let bytes = fixture_with(EXPORT_ORDS + 2, &2u16.to_le_bytes());
+        let raw = PeImage::parse(&bytes).expect("fixture parses").sections()[1].raw_offset as usize;
+        let image = PeImage::parse(&bytes).expect("fixture parses");
+
+        assert_eq!(
+            image.exports().err(),
+            Some(PeError::Malformed {
+                what: "export name ordinal",
+                offset: raw + EXPORT_ORDS + 2,
+            })
+        );
     }
 
     #[test]

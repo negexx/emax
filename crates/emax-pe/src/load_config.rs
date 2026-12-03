@@ -502,7 +502,7 @@ impl PeImage<'_> {
 #[cfg(test)]
 mod tests {
     use super::{LoadConfig, UnsupportedLoadConfig};
-    use crate::test_builder::{IMAGE_BASE, PeBuilder, put_u32, put_u64};
+    use crate::test_builder::{IMAGE_BASE, PeBuilder, put_u16, put_u32, put_u64};
     use crate::{DirectoryIndex, PeError, PeImage, TitleVa};
 
     const CONFIG_RVA: u32 = 0x2040;
@@ -678,6 +678,33 @@ mod tests {
                 va: IMAGE_BASE + 0x9000
             })
         );
+    }
+
+    #[test]
+    fn every_field_width_is_decoded_at_its_exact_size() {
+        let mut table = config(0xE6);
+        put_u64(&mut table, 0x68, 0x11);
+        put_u32(&mut table, 0x90, 0x22);
+        put_u32(&mut table, 0xE0, 0x33);
+        put_u16(&mut table, 0xE4, 0x44);
+        let bytes = image_with_config(&table, 0xE6);
+        let parsed = load(&bytes)
+            .expect("the table parses")
+            .expect("the table is present");
+        assert_eq!(parsed.se_handler_count, Some(0x11));
+        assert_eq!(parsed.guard_flags, Some(0x22));
+        assert_eq!(parsed.dynamic_value_reloc_table_offset, Some(0x33));
+        assert_eq!(parsed.dynamic_value_reloc_table_section, Some(0x44));
+
+        // One byte short of the u16 field: the offset still parses, the section does not.
+        let mut table = config(0xE5);
+        put_u32(&mut table, 0xE0, 0x33);
+        let bytes = image_with_config(&table, 0xE5);
+        let parsed = load(&bytes)
+            .expect("the table parses")
+            .expect("the table is present");
+        assert_eq!(parsed.dynamic_value_reloc_table_offset, Some(0x33));
+        assert_eq!(parsed.dynamic_value_reloc_table_section, None);
     }
 
     /// The verified zero-table profile: the same backed check/dispatch, XFG and CastGuard metadata with the CF table

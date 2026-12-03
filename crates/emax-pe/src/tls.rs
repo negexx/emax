@@ -312,6 +312,81 @@ mod tests {
     }
 
     #[test]
+    fn tls_callback_cap_is_inclusive() {
+        let callbacks = 0x100;
+        let count = 1024;
+        let mut data = vec![0u8; callbacks + 8 * (count + 1)];
+        for index in 0..count {
+            patch_u64(&mut data, callbacks + 8 * index, IMAGE_BASE + 0x1000);
+        }
+        patch_u64(&mut data, 0x18, data_va(callbacks));
+        let bytes =
+            crate::test_builder::image_with_data(&data, &[(crate::DirectoryIndex::Tls, 0, 40)]);
+        let image = PeImage::parse(&bytes).expect("fixture parses");
+
+        let tls = image.tls().expect("TLS parses").expect("present");
+        assert_eq!(tls.callbacks.len(), count);
+    }
+
+    #[test]
+    fn tls_callback_at_image_base_is_valid() {
+        let bytes = fixture_with(TLS_CALLBACKS, &IMAGE_BASE.to_le_bytes());
+        let image = PeImage::parse(&bytes).expect("fixture parses");
+
+        let tls = image.tls().expect("TLS parses").expect("present");
+        assert_eq!(tls.callbacks[0], TitleVa::new(IMAGE_BASE));
+    }
+
+    #[test]
+    fn one_zero_template_end_is_malformed() {
+        for (offset, value, what) in [
+            (TLS_DIR, 0u64, "TLS template address"),
+            (TLS_DIR + 8, 0, "TLS template range"),
+        ] {
+            let bytes = fixture_with(offset, &value.to_le_bytes());
+            let image = PeImage::parse(&bytes).expect("fixture parses");
+
+            assert!(
+                matches!(
+                    image.tls(),
+                    Err(PeError::Malformed { what: actual, .. }) if actual == what
+                ),
+                "one zero end at offset {offset:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn tls_callback_errors_name_the_exact_entry() {
+        let bytes = fixture_with(TLS_CALLBACKS + 8, &0x1000u64.to_le_bytes());
+        let raw = PeImage::parse(&bytes).expect("fixture parses").sections()[1].raw_offset as usize;
+        let image = PeImage::parse(&bytes).expect("fixture parses");
+        assert_eq!(
+            image.tls().err(),
+            Some(PeError::Malformed {
+                what: "TLS callback address",
+                offset: raw + TLS_CALLBACKS + 8,
+            })
+        );
+
+        let mut bytes = full_directory_fixture();
+        let raw = PeImage::parse(&bytes).expect("fixture parses").sections()[1].raw_offset as usize;
+        let mut at = TLS_CALLBACKS;
+        while at + 8 <= 0x3A0 {
+            patch(&mut bytes, raw + at, &(IMAGE_BASE + 0x1000).to_le_bytes());
+            at += 8;
+        }
+        let image = PeImage::parse(&bytes).expect("fixture parses");
+        assert_eq!(
+            image.tls().err(),
+            Some(PeError::Truncated {
+                what: "TLS callbacks",
+                offset: raw + 0x3A0,
+            })
+        );
+    }
+
+    #[test]
     fn tls_alignment_decodes_characteristics_bits_20_to_23() {
         for (characteristics, expected) in [
             (0u32, 0u32),

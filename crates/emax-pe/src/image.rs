@@ -469,7 +469,8 @@ fn section_maps(section: &Section, start: u64, end: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{PageSpan, PeImage, PePrefix};
+    use super::{MAX_NAME_LEN, PageSpan, PeImage, PePrefix};
+    use crate::read::NameBudget;
     use crate::test_builder::{
         HEAP_COMMIT_AT, HEAP_RESERVE_AT, NT_OFFSET, PeBuilder, SECTION_TABLE_OFFSET,
         SIZE_OF_HEADERS_AT, SIZE_OF_IMAGE_AT, STACK_COMMIT_AT, STACK_RESERVE_AT,
@@ -899,6 +900,60 @@ mod tests {
         assert_eq!(image.rva_to_offset(Rva(0x1100), 1), None);
         let (_, tail) = image.mapped_tail(Rva(0x1000)).expect("A is mapped");
         assert_eq!(tail.len(), 0x100);
+    }
+
+    #[test]
+    fn mapped_tail_starts_at_a_section_at_the_header_end() {
+        let bytes = PeBuilder::new().section(".hdr", 0x200, b"abc\0", 4).build();
+        let image = PeImage::parse(&bytes).expect("fixture parses");
+        let raw = image.sections()[0].raw_offset as usize;
+
+        assert_eq!(image.mapped_tail(Rva(0x200)), Some((raw, &b"abc\0"[..])));
+    }
+
+    #[test]
+    fn names_start_at_the_header_end_and_not_one_byte_below() {
+        let bytes = PeBuilder::new().section(".hdr", 0x200, b"abc\0", 4).build();
+        let image = PeImage::parse(&bytes).expect("fixture parses");
+
+        assert_eq!(
+            image.name_at(Rva(0x200), "name", &mut NameBudget::new()),
+            Ok("abc".to_owned())
+        );
+        assert_eq!(
+            image.name_at(Rva(0x1FF), "name", &mut NameBudget::new()),
+            Err(PeError::Malformed {
+                what: "name",
+                offset: 0x1FF,
+            })
+        );
+    }
+
+    #[test]
+    fn name_length_cap_is_inclusive() {
+        for (length, expected) in [
+            (MAX_NAME_LEN, Ok("a".repeat(MAX_NAME_LEN))),
+            (
+                MAX_NAME_LEN + 1,
+                Err(PeError::Malformed {
+                    what: "name",
+                    offset: 0x200,
+                }),
+            ),
+        ] {
+            let mut raw = vec![b'a'; length];
+            raw.push(0);
+            let bytes = PeBuilder::new()
+                .section(".names", 0x200, &raw, raw.len() as u32)
+                .build();
+            let image = PeImage::parse(&bytes).expect("fixture parses");
+
+            assert_eq!(
+                image.name_at(Rva(0x200), "name", &mut NameBudget::new()),
+                expected,
+                "name length {length}"
+            );
+        }
     }
 
     #[test]

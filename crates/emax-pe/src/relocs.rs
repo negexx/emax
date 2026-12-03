@@ -369,6 +369,50 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_relocation_block_is_valid() {
+        let mut data = Vec::new();
+        put_u32(&mut data, 0, 0x1000);
+        put_u32(&mut data, 4, 8);
+        let bytes = image(&data);
+        let image = PeImage::parse(&bytes).expect("fixture parses");
+
+        assert_eq!(
+            image.relocations().expect("an empty block is valid"),
+            RelocSummary {
+                blocks: 1,
+                entries: 0,
+                dir64: 0,
+            }
+        );
+        assert!(
+            image
+                .relocation_entries()
+                .expect("listing is empty")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn relocation_entry_errors_name_the_exact_entry() {
+        let mut data = Vec::new();
+        put_u32(&mut data, 0, 0xFFFF_FFF0);
+        put_u32(&mut data, 4, 8 + 2 * 2);
+        put_u16(&mut data, 8, 0);
+        put_u16(&mut data, 10, 0x20);
+        let bytes = image(&data);
+        let raw = PeImage::parse(&bytes).expect("fixture parses").sections()[1].raw_offset as usize;
+        let image = PeImage::parse(&bytes).expect("fixture parses");
+
+        assert_eq!(
+            image.relocations().err(),
+            Some(PeError::Malformed {
+                what: "relocation entry RVA",
+                offset: raw + 10,
+            })
+        );
+    }
+
+    #[test]
     fn reloc_entry_rva_at_the_top_of_the_space_is_accepted() {
         let mut data = Vec::new();
         put_u32(&mut data, 0, 0xFFFF_F000);
