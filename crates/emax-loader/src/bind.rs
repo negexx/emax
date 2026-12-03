@@ -1474,8 +1474,9 @@ mod tests {
     fn crt_shared_environment_and_argv_setup_remain_unbound() {
         const RUNTIME: &str = "api-ms-win-crt-runtime-l1-1-0.dll";
         for symbol in [
-            // The wide environment initializer/getter pairs and the wide argv configurators would expose the host's
-            // inherited environment and expand wildcards through the host's filesystem path.
+            // The wide environment initializer and the narrow/wide environment getters would expose the host's
+            // inherited environment; the wide argv configurators would expand wildcards through the host's
+            // filesystem path.
             "_initialize_wide_environment",
             "_get_initial_narrow_environment",
             "_get_initial_wide_environment",

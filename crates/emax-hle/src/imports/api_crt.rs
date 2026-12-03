@@ -7,8 +7,8 @@ pub(super) static ROWS: RuleTable = RuleTable(&[
     // The MSVC startup runtime (`2026-12-02-phase1-boot-startup-imports-design.md`): `mainCRTStartup` →
     // `pre_c_initialization` → `_initterm_e`/`_initterm` passes through to the process's own UCRT. Every row is
     // required because these functions return `void` or a pointer the caller dereferences, so the optional `E_FAIL`
-    // stub would read as success. Terminating paths, the shared environment and argv setup, and the rest of the CRT
-    // stay out of the table (their tests are the negative controls).
+    // stub would read as success. The terminating paths and the slice-F file names stay out of the table (their tests
+    // are the negative controls).
     ImportRule {
         dll: "api-ms-win-crt-runtime-l1-1-0",
         key: Key::Name("_initterm_e"),
@@ -1246,6 +1246,8 @@ pub(super) static ROWS: RuleTable = RuleTable(&[
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::ROWS;
     use crate::crt;
     use crate::imports::test_support;
@@ -1530,6 +1532,18 @@ mod tests {
             "api-ms-win-crt-time-l1-1-0",
             "api-ms-win-crt-utility-l1-1-0",
         ];
+
+        let row_contracts: BTreeSet<&str> = ROWS
+            .0
+            .iter()
+            .map(|row| row.dll)
+            .filter(|dll| dll.starts_with("api-ms-win-crt-"))
+            .collect();
+        let reviewed_contracts: BTreeSet<&str> = CONTRACTS.into_iter().collect();
+        assert_eq!(
+            row_contracts, reviewed_contracts,
+            "every api-ms-win-crt-* contract in ROWS is a reviewed contract"
+        );
 
         let mut expected: Vec<(&str, &str, RuleKind)> = Vec::new();
         for contract in CONTRACTS {

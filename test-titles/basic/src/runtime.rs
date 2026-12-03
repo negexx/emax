@@ -57,6 +57,7 @@ fn argv_run() -> u32 {
     // SAFETY: `argc == 2`, so both array slots are live; each is a NUL-terminated string the HLE module owns for the
     // process's lifetime.
     let argv_zero = unsafe { *argv };
+    // SAFETY: as above: `argv[1]` is the other live slot.
     let argv_one = unsafe { *argv.add(1) };
     // SAFETY: as above: `argv[0]` is a live NUL-terminated string for the process's lifetime.
     if !unsafe { ends_with(argv_zero, TITLE_EXE_SUFFIX) } {
