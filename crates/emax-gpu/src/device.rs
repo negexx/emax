@@ -211,30 +211,32 @@ impl GpuDevice {
             .map_err(GpuError::Fence)?;
         let event = OwnedEvent::new().map_err(GpuError::Fence)?;
 
-        // SAFETY: `fence`, `queue` and `event.0` are live for both calls; the guard closes the
-        // handle on every path after this block.
-        unsafe {
-            fence
-                .SetEventOnCompletion(1, event.0)
-                .map_err(GpuError::Fence)?;
-            queue.Signal(&fence, 1).map_err(GpuError::Fence)?;
-        }
+        // SAFETY: `queue` and `fence` are live. The signal is submitted first, so a failure here
+        // has registered nothing and the event guard may close the handle.
+        unsafe { queue.Signal(&fence, 1) }.map_err(GpuError::Fence)?;
+        // SAFETY: `fence` and `event.0` are live. Registration is the last fallible step before
+        // the wait, so a failure here has registered nothing either.
+        unsafe { fence.SetEventOnCompletion(1, event.0) }.map_err(GpuError::Fence)?;
 
-        // SAFETY: `event.0` is a valid event handle owned by the guard above.
+        // SAFETY: `event.0` is a valid event handle owned by the guard, and a registration for
+        // it is outstanding.
         let wait = unsafe { WaitForSingleObject(event.0, FENCE_WAIT_MS) };
         if wait == WAIT_OBJECT_0 {
-            Ok(())
-        } else if wait == WAIT_FAILED {
-            Err(GpuError::Fence(windows::core::Error::from_thread()))
+            return Ok(());
+        }
+        let error = if wait == WAIT_FAILED {
+            windows::core::Error::from_thread()
         } else {
             debug_assert_eq!(wait, WAIT_TIMEOUT);
-            // Deliberate leak: the GPU may still signal this event, so it must not be closed.
-            std::mem::forget(event);
-            Err(GpuError::Fence(windows::core::Error::new(
+            windows::core::Error::new(
                 HRESULT::from_win32(WAIT_TIMEOUT.0),
                 "timed out waiting for the fence",
-            )))
-        }
+            )
+        };
+        // Deliberate leak: a successful registration is still outstanding when the wait fails,
+        // so the runtime may signal this handle later; closing it could signal a reused handle.
+        std::mem::forget(event);
+        Err(GpuError::Fence(error))
     }
 
     pub fn removed_reason(&self) -> HRESULT {

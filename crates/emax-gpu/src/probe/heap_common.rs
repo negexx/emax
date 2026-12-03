@@ -806,12 +806,13 @@ fn copy_and_verify(
         dev.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)
     })?;
     let event = step(dev, "create_event", OwnedEvent::new())?;
-    // SAFETY: `fence` and `event.0` are live; the guard closes the handle on every path except
-    // the timeout path, which leaks it on purpose (the GPU may still signal it).
+    let command_list = step(dev, "cast_list", list.cast::<ID3D12CommandList>())?;
+    // SAFETY: `fence` and `event.0` are live. This is the last fallible step before submission,
+    // so if it fails nothing was submitted and the guard may close the handle; every failure
+    // after submission leaks the event because the runtime may still signal it.
     step(dev, "set_event", unsafe {
         fence.SetEventOnCompletion(1, event.0)
     })?;
-    let command_list = step(dev, "cast_list", list.cast::<ID3D12CommandList>())?;
 
     // When the GPU may still be using what was submitted, nothing it touches may be released:
     // forget every object (the event too, since the GPU may still signal it).

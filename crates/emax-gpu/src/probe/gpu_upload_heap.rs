@@ -138,11 +138,13 @@ fn copy_and_wait(
         dev.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)
     })?;
     let event = step(dev, "create_event", OwnedEvent::new())?;
-    // SAFETY: `fence` and `event.0` are live.
+    let command_list = step(dev, "cast_list", list.cast::<ID3D12CommandList>())?;
+    // SAFETY: `fence` and `event.0` are live. Registration happens before submission, so a
+    // failure here leaves nothing submitted and the event guard may close the handle; after
+    // submission the event is leaked on every failure because the runtime may still signal it.
     step(dev, "set_event", unsafe {
         fence.SetEventOnCompletion(1, event.0)
     })?;
-    let command_list = step(dev, "cast_list", list.cast::<ID3D12CommandList>())?;
 
     let start = Instant::now();
     // SAFETY: the list is closed and its resources and allocator are live. Once submitted, any

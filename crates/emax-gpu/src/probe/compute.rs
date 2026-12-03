@@ -441,12 +441,14 @@ fn execute(dev: &GpuDevice, work: &Work, job: &Job<'_>) -> Result<(), (RunError,
     }
     // SAFETY: the list is in the recording state.
     step(dev, "close_list", unsafe { work.list.Close() }).map_err(idle)?;
-    // SAFETY: `fence` and `event.0` are live.
+    let list = step(dev, "cast_list", work.list.cast::<ID3D12CommandList>()).map_err(idle)?;
+    // SAFETY: `fence` and `event.0` are live. This is the last fallible step before submission,
+    // so if it fails nothing was submitted and the whole `Work` (including the event guard) may
+    // be dropped; every failure after submission reports `gpu_busy` and leaks it instead.
     step(dev, "set_event", unsafe {
         work.fence.SetEventOnCompletion(1, work.event.0)
     })
     .map_err(idle)?;
-    let list = step(dev, "cast_list", work.list.cast::<ID3D12CommandList>()).map_err(idle)?;
 
     // SAFETY: the list is closed and everything it references is live. After this point a
     // failure reports `gpu_busy`, and the caller leaks the whole `Work`.
