@@ -1375,6 +1375,25 @@ fn stage_two_unequal_wave64_halves_are_refused() {
 }
 
 #[test]
+fn stage_two_a_wave32_b64_mask_op_is_refused() {
+    // A mask-touching `_b64` op is only a wave64 pair. In wave32 its high dword is not a mask,
+    // so the evaluator marks it invalid and Q4 refuses it through lanes::lower.
+    let mut asm = Asm::default();
+    asm.push(vcc_compare(Opcode::VCmpEqU32, 128, 0));
+    asm.push(instr(Opcode::SMovB64, &[("SDST", 8), ("SSRC0", 106)]));
+    asm.push(instr(Opcode::SAndSaveexecB32, &[("SDST", 4), ("SSRC0", 9)]));
+    asm.push(end());
+    let instrs = asm.finish(&HashMap::new());
+    assert_eq!(
+        refuses_stage_two(&instrs, false, "wave32 mask-touching _b64"),
+        ShaderError::Unsupported {
+            pc: pc_at(&instrs, index_of(&instrs, "s_mov_b64", 0)),
+            mnemonic: "s_mov_b64",
+        }
+    );
+}
+
+#[test]
 fn stage_two_a_shared_store_address_is_refused() {
     for wave64 in [false, true] {
         let what = width_name(wave64);
