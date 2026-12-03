@@ -93,18 +93,22 @@ pub(super) fn try_build(
     if stage_two {
         // The canonical EXEC region keeps its own proof: stage two's per-invocation lowering
         // needs three more instructions for this shape (a negated execz condition and the
-        // transition's two mask instructions), and none of the pre-approved clean-up passes
-        // removes them. `stage_two_instruction_counts_are_pinned` records the gap. Any other
-        // first-block `s_cbranch_execz` is not the hand shape: recognition falls through to the
-        // general proof instead of returning the recognizer's error.
+        // transition select/xor), and none of the four pre-approved clean-up passes removes them.
+        // `stage_two_instruction_counts_are_pinned` records the gap. Any other first-block
+        // `s_cbranch_execz` is not the hand shape: recognition falls through to the general
+        // proof instead of returning the recognizer's error. A recognized shape whose hand
+        // emitter fails is offered to stage two too, so a hand-path limitation never refuses a
+        // program the general proof can lower.
         let exec = function.blocks[0]
             .insts
             .last()
             .is_some_and(|inst| inst.name() == "s_cbranch_execz");
-        if exec && let Ok(diamond) = recognize_exec(function, iface) {
-            return build_exec(function, iface, &diamond)
-                .and_then(Lowerer::finish)
-                .map(Some);
+        if exec
+            && let Ok(diamond) = recognize_exec(function, iface)
+            && let Ok(lowerer) = build_exec(function, iface, &diamond)
+            && let Ok(built) = lowerer.finish()
+        {
+            return Ok(Some(built));
         }
         return lanes::lower(function, iface)
             .and_then(Lowerer::finish)
@@ -183,9 +187,10 @@ pub(super) fn live_phis(function: &ir::Function) -> HashSet<ir::Value> {
 }
 
 /// Materializes every entry SGPR the function reads in the entry block, so the root CBV handle
-/// and its dwords dominate both arms and the join. On the EXEC path the group-local invocation
-/// X (`v0`) becomes `dx.op.threadIdInGroup`, also in the entry block, and any other VGPR live-in
-/// becomes `undef`: it has no value at shader start and DXIL has no VGPR input. With `live`, the
+/// and its dwords dominate both arms and the join. On the per-lane paths (the hand EXEC diamond
+/// and stage two) the group-local invocation X (`v0`) becomes `dx.op.threadIdInGroup`, also in
+/// the entry block, and any other VGPR live-in becomes `undef`: it has no value at shader start
+/// and DXIL has no VGPR input. With `live`, the
 /// arguments of a phi outside the set are skipped: the uniform path never emits those phis, so
 /// their arguments are not live-ins. Without it every phi's arguments count, as the EXEC path
 /// needs.
@@ -2879,9 +2884,9 @@ mod tests {
     /// The shader-compiler rule tracks one count per program so a lowering or optimiser
     /// regression shows up in review. The canonical EXEC `if/else` keeps the hand path: stage
     /// two's per-invocation lowering needs three more instructions for this shape (the negated
-    /// execz condition and the transition's two mask instructions), and none of the four
-    /// pre-approved clean-up passes removes them. The generic column may only shrink; the
-    /// spec's "Instruction counts" section records the gap as a follow-up.
+    /// execz condition and the transition select/xor), and none of the four pre-approved
+    /// clean-up passes removes them. Both columns are pinned exactly, so a change to either
+    /// fails; the spec's "Instruction counts" section records the gap as a follow-up.
     #[test]
     fn stage_two_instruction_counts_are_pinned() {
         let iface = exec_iface();
@@ -2918,6 +2923,33 @@ mod tests {
             [generic_wave32, generic_wave64],
             [25, 25],
             "stage two's emitted instruction counts (wave32, wave64)"
+        );
+    }
+
+    /// The canonical EXEC `if/else` must keep the hand path through routing, not just through a
+    /// direct call: a regression that sends it to stage two would emit 25 instructions instead of
+    /// the hand path's 22 and lose the shape's smaller code.
+    #[test]
+    fn the_canonical_exec_diamond_routes_to_the_hand_path() {
+        let iface = exec_iface();
+        let wave32 = super::try_build(
+            &function(&assemble(&exec_items(false, false)), &iface),
+            &iface,
+        )
+        .expect("the wave32 EXEC diamond routes")
+        .expect("the wave32 EXEC diamond is not the C3 path");
+        let mut wave64_iface = exec_iface();
+        wave64_iface.wave64 = true;
+        let wave64 = super::try_build(
+            &function(&assemble(&exec_items(true, false)), &wave64_iface),
+            &wave64_iface,
+        )
+        .expect("the wave64 EXEC diamond routes")
+        .expect("the wave64 EXEC diamond is not the C3 path");
+        assert_eq!(
+            [wave32.instruction_count, wave64.instruction_count],
+            [22, 22],
+            "the routed canonical EXEC diamond keeps the hand path's count (wave32, wave64)"
         );
     }
 
