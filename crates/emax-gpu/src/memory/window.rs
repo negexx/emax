@@ -199,8 +199,11 @@ impl InPlaceHeap {
         let Some(view) = self.view.take() else {
             return;
         };
-        // SAFETY: `view` was mapped by `WindowTable::open` and is unmapped only here, after
-        // the heap over it is released.
+        // SAFETY: `view` is the address `MapViewOfFile3` returned in `Shared::open_window` for this
+        // heap's section, and this `Option` took exclusive ownership of it only when the heap
+        // opened; `Window::drop` calls this after releasing that heap. The failed-open path never
+        // stores its mapping here and unmaps its own address directly, so this is the mapping's
+        // only unmap.
         let _ = unsafe {
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
                 Value: view as *mut c_void,

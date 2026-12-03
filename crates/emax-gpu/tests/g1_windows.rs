@@ -17,7 +17,7 @@ use emax_gpu::memory::{
 use emax_gpu::ownership::QueueKind;
 use emax_gpu::submit::{Item, Spine, SpineConfig, TitleFence};
 use emax_gpu::{GpuDevice, GpuError, create_device};
-use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, S_OK, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE,
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_READBACK,
@@ -401,10 +401,33 @@ fn transition(
     }
 }
 
+/// What the `gpu_copy` recording did, returned without asserting: the queue's signal result, the
+/// wait result, and the readback bytes only when both succeeded.
+struct GpuCopyResult {
+    signal: Result<(), windows::core::Error>,
+    wait: windows::Win32::Foundation::WAIT_EVENT,
+    readback: Option<Vec<u8>>,
+}
+
 /// Copies the pattern into `dest` at `dest_offset` and back out through a readback buffer,
 /// waiting for a fence, and returns what the readback buffer holds. `dest` must be in the
 /// `COMMON` state, as a window's buffer is created.
 fn gpu_copy(dev: &GpuDevice, dest: &ID3D12Resource, dest_offset: u64) -> Vec<u8> {
+    let result = gpu_copy_result(dev, dest, dest_offset);
+    assert!(
+        result.signal.is_ok(),
+        "the copy must signal: {:?}",
+        result.signal
+    );
+    assert_eq!(result.wait, WAIT_OBJECT_0, "the copy must finish");
+    result
+        .readback
+        .expect("a successful copy must produce a readback")
+}
+
+/// The body of [`gpu_copy`], without its assertions: a test reporting a removed device or a
+/// failed copy can read every outcome instead of panicking inside the helper.
+fn gpu_copy_result(dev: &GpuDevice, dest: &ID3D12Resource, dest_offset: u64) -> GpuCopyResult {
     let bytes = COPY_BYTES as u64;
     let expected = pattern();
 
@@ -491,22 +514,30 @@ fn gpu_copy(dev: &GpuDevice, dest: &ID3D12Resource, dest_offset: u64) -> Vec<u8>
     // wait below) before this function returns.
     unsafe { queue.ExecuteCommandLists(&[Some(command_list)]) };
     // SAFETY: `queue` and `fence` are live.
-    unsafe { queue.Signal(&fence, 1) }.expect("the queue must signal");
+    let signal = unsafe { queue.Signal(&fence, 1) };
     // SAFETY: `event` is a valid event handle owned here.
     let wait = unsafe { WaitForSingleObject(event, FENCE_WAIT_MS) };
     // SAFETY: `event` is the handle created above and is closed only here.
     let _ = unsafe { CloseHandle(event) };
-    assert_eq!(wait, WAIT_OBJECT_0, "the copy must finish");
 
-    let mut mapped = std::ptr::null_mut();
-    // SAFETY: `mapped` is a valid out slot; subresource 0 of a buffer is its only one.
-    unsafe { readback.Map(0, None, Some(&mut mapped)) }.expect("a readback buffer must map");
-    // SAFETY: Map succeeded, so `mapped` points at `bytes` readable bytes that stay mapped until
-    // the Unmap below.
-    let out = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), COPY_BYTES) }.to_vec();
-    // SAFETY: the buffer is mapped (above) and the slice is not used past this point.
-    unsafe { readback.Unmap(0, None) };
-    out
+    let readback = if signal.is_ok() && wait == WAIT_OBJECT_0 {
+        let mut mapped = std::ptr::null_mut();
+        // SAFETY: `mapped` is a valid out slot; subresource 0 of a buffer is its only one.
+        unsafe { readback.Map(0, None, Some(&mut mapped)) }.expect("a readback buffer must map");
+        // SAFETY: Map succeeded, so `mapped` points at `bytes` readable bytes that stay mapped
+        // until the Unmap below.
+        let out = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), COPY_BYTES) }.to_vec();
+        // SAFETY: the buffer is mapped (above) and the slice is not used past this point.
+        unsafe { readback.Unmap(0, None) };
+        Some(out)
+    } else {
+        None
+    };
+    GpuCopyResult {
+        signal,
+        wait,
+        readback,
+    }
 }
 
 #[test]
@@ -695,6 +726,76 @@ fn part_and_section_windows_round_trip_or_report_device13() {
         .validation_errors()
         .expect("the info queue must be available");
     assert!(errors.is_empty(), "validation errors: {errors:#?}");
+}
+
+/// A lease on a section window keeps the section handle and the range pinned after the window is
+/// gone. The window must not unmap G1's own view while that lease can still name the placed
+/// buffer: a recording through the lease would then write memory emax no longer maps.
+#[test]
+fn a_held_lease_keeps_the_section_view_mapped_past_close() {
+    let dev = device();
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+    let memory = Arc::new(TestTitleMemory::new());
+    let table = WindowTable::new(&dev, memory.clone(), WindowPolicy::measuring());
+
+    let section = memory.alloc_section(2 * MIB, true).expect("a section view");
+    let id = match table.open(section, 2 * MIB) {
+        Ok(id) => id,
+        Err(GpuError::Unsupported("ID3D12Device13")) => {
+            eprintln!("section window: Unsupported(ID3D12Device13); B-M2 cannot be confirmed here");
+            return;
+        }
+        Err(err) => panic!("section window: unexpected error {err:?}"),
+    };
+    let lease = table
+        .buffer(id)
+        .expect("the open window must have a buffer");
+
+    // No queue work names the window yet: the only recording is the one below, made through the
+    // lease after the synchronous close. The lease does not violate the close helper's
+    // precondition.
+    table.close_without_spine_for_test(id);
+
+    let result = with_buffer(&lease, |resource| {
+        gpu_copy_result(&dev, resource, COPY_OFFSET)
+    });
+    let removed = dev.removed_reason();
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    eprintln!(
+        "removed_reason = {removed:?}; signal = {:?}; wait = {:#x}; readback_bytes = {}; \
+         validation = {errors:#?}",
+        result.signal,
+        result.wait.0,
+        result.readback.as_ref().map_or(0, Vec::len),
+    );
+
+    assert_eq!(
+        removed, S_OK,
+        "a lease must not leave the device reading a released section heap (signal {:?}, wait \
+         {:#x}, validation {errors:#?})",
+        result.signal, result.wait.0,
+    );
+    assert_eq!(
+        result.readback,
+        Some(pattern()),
+        "the copy through the lease must round-trip (signal {:?}, wait {:#x}, validation \
+         {errors:#?})",
+        result.signal,
+        result.wait.0,
+    );
+    assert_eq!(
+        title_bytes(TitleVa::new(section.get() + COPY_OFFSET), COPY_BYTES),
+        pattern(),
+        "the title's own view must hold the pattern (removed {removed:?}, validation \
+         {errors:#?})"
+    );
+    assert!(errors.is_empty(), "validation errors: {errors:#?}");
+
+    drop(lease);
+    drop(table);
 }
 
 #[test]
