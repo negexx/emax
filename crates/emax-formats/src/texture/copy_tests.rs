@@ -737,3 +737,124 @@ fn run_tables_are_bounded() {
         })
     );
 }
+
+mod properties {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::texture::strategies::small_desc;
+
+    fn config() -> ProptestConfig {
+        ProptestConfig {
+            cases: 96,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        }
+    }
+
+    /// A byte that differs between nearby offsets, so a copy from the wrong place shows.
+    fn marker(at: usize) -> u8 {
+        (at.wrapping_mul(0x9E37_79B1) >> 7) as u8 ^ (at as u8)
+    }
+
+    /// Every subresource of `layout`, as `(mip, slice)`.
+    fn subresources(layout: &Layout) -> Vec<(u32, u32)> {
+        let slices = if layout.desc.dimension == Dimension::Tex3d {
+            1
+        } else {
+            layout.slices
+        };
+        (0..layout.mips.len() as u32)
+            .flat_map(|mip| (0..slices).map(move |slice| (mip, slice)))
+            .collect()
+    }
+
+    /// Linear rows for one mip with `pad` spare bytes after each row.
+    fn rows_for(layout: &Layout, mip: u32, pad: usize) -> (LinearRows, usize) {
+        let m = layout.mips[mip as usize];
+        let row_pitch = m.width as usize * layout.desc.element_bytes as usize + pad;
+        let depth_pitch = row_pitch * m.height as usize;
+        let rows = LinearRows {
+            row_pitch,
+            depth_pitch,
+        };
+        (rows, depth_pitch * m.depth as usize)
+    }
+
+    /// The z coordinates of `slice`'s elements as `Layout::offset` takes them.
+    fn depths(layout: &Layout, mip: u32, slice: u32) -> Vec<(u32, usize)> {
+        if layout.desc.dimension == Dimension::Tex3d {
+            (0..layout.mips[mip as usize].depth)
+                .map(|z| (z, z as usize))
+                .collect()
+        } else {
+            vec![(slice, 0)]
+        }
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        #[cfg_attr(miri, ignore = "proptest case loops are too slow under Miri")]
+        fn detile_reads_every_element_from_its_offset(desc in small_desc(), pad in 0usize..40) {
+            let layout = Layout::new(&desc);
+            prop_assume!(layout.is_ok());
+            let Ok(layout) = layout else { return Ok(()) };
+            let element = layout.desc.element_bytes as usize;
+            let tiled: Vec<u8> = (0..layout.size as usize).map(marker).collect();
+            for (mip, slice) in subresources(&layout) {
+                let (rows, linear_len) = rows_for(&layout, mip, pad);
+                let mut linear = vec![0u8; linear_len];
+                prop_assert_eq!(layout.detile(&tiled, mip, slice, &mut linear, rows), Ok(()));
+                let m = layout.mips[mip as usize];
+                for (z, depth) in depths(&layout, mip, slice) {
+                    for y in 0..m.height {
+                        for x in 0..m.width {
+                            let at = layout.offset(mip, x, y, z).unwrap_or(u64::MAX) as usize;
+                            let to = depth * rows.depth_pitch
+                                + y as usize * rows.row_pitch
+                                + x as usize * element;
+                            prop_assert_eq!(
+                                &linear[to..to + element],
+                                &tiled[at..at + element],
+                                "mip {} slice {} element ({}, {}, {})", mip, slice, x, y, z
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        #[cfg_attr(miri, ignore = "proptest case loops are too slow under Miri")]
+        fn retile_writes_every_element_to_its_offset(desc in small_desc(), pad in 0usize..40) {
+            let layout = Layout::new(&desc);
+            prop_assume!(layout.is_ok());
+            let Ok(layout) = layout else { return Ok(()) };
+            let element = layout.desc.element_bytes as usize;
+            for (mip, slice) in subresources(&layout) {
+                let (rows, linear_len) = rows_for(&layout, mip, pad);
+                let linear: Vec<u8> = (0..linear_len).map(marker).collect();
+                let mut tiled = vec![0u8; layout.size as usize];
+                prop_assert_eq!(layout.retile(&mut tiled, mip, slice, &linear, rows), Ok(()));
+                let m = layout.mips[mip as usize];
+                for (z, depth) in depths(&layout, mip, slice) {
+                    for y in 0..m.height {
+                        for x in 0..m.width {
+                            let at = layout.offset(mip, x, y, z).unwrap_or(u64::MAX) as usize;
+                            let from = depth * rows.depth_pitch
+                                + y as usize * rows.row_pitch
+                                + x as usize * element;
+                            prop_assert_eq!(
+                                &tiled[at..at + element],
+                                &linear[from..from + element],
+                                "mip {} slice {} element ({}, {}, {})", mip, slice, x, y, z
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
