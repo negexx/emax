@@ -137,3 +137,9 @@ Revisit file-mapping heaps in any of these cases:
 - A title needs to reprotect memory that the GPU reads in place.
 
 Revisit the stride layout if the phase 1 aligned-base check fails. Revisit the window size if an adapter's `max_bytes` differs, or a runtime accepts 4,096 MiB.
+
+## Addendum (2026-12-03) — how the committed probe runs were built
+
+`cargo xtask probe` builds the probe examples with `--release --features probe-shaders` (`xtask/src/probe.rs`). The committed JSON files record no profile, so the evidence above is *inferred* to come from optimised builds; it is not a recorded fact.
+
+The probe's copy checks used to hold a `&[u8]` over memory the GPU writes while that borrow was live. That is undefined behaviour, and an optimised build could have kept stale bytes. The copy and stress values above are self-consistent (verification passed), but the code that produced them is not offered as sound evidence until the fix in `probe::memory::MappedView`, which builds each slice only after its fence wait. The measured values themselves are unchanged in meaning.

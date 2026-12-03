@@ -4,7 +4,7 @@ use windows::Win32::Graphics::Direct3D12::{ID3D12Device3, ID3D12Heap};
 
 use super::context::ProbeContext;
 use super::heap_common::{HeapSource, MIB, run_heap_probe};
-use super::memory::VirtualRegion;
+use super::memory::{MappedView, VirtualRegion};
 use super::outcome::{ProbeName, ProbeOutcome, conclude};
 use crate::error::GpuError;
 
@@ -29,8 +29,8 @@ impl HeapSource for AddressSource {
         unsafe { device.OpenExistingHeapFromAddress::<ID3D12Heap>(backing.address()) }
     }
 
-    fn view(backing: &VirtualRegion) -> &[u8] {
-        backing.as_slice()
+    fn view(backing: &VirtualRegion) -> MappedView<'_> {
+        backing.mapped_view()
     }
 }
 
