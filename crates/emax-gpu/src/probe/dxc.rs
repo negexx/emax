@@ -180,9 +180,7 @@ fn error_log(result: &IDxcResult) -> String {
     // SAFETY: `errors` is a valid out slot for IDxcBlobUtf8; a null name pointer is allowed.
     let fetched = unsafe { result.GetOutput(DXC_OUT_ERRORS, std::ptr::null_mut(), &mut errors) };
     match (fetched, errors) {
-        (Ok(()), Some(blob)) => {
-            strip_paths(String::from_utf8_lossy(blob_utf8_bytes(&blob)).trim())
-        }
+        (Ok(()), Some(blob)) => strip_paths(String::from_utf8_lossy(blob_utf8_bytes(&blob)).trim()),
         _ => NO_LOG.to_owned(),
     }
 }
@@ -257,9 +255,7 @@ mod tests {
         unsafe {
             assert!(blob_slice(std::ptr::null(), 0).is_empty());
             assert!(blob_slice(std::ptr::null(), 4).is_empty());
-            assert!(
-                blob_slice(std::ptr::NonNull::<u8>::dangling().as_ptr(), 0).is_empty()
-            );
+            assert!(blob_slice(std::ptr::NonNull::<u8>::dangling().as_ptr(), 0).is_empty());
         }
     }
 

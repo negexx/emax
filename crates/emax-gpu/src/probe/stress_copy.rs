@@ -581,7 +581,10 @@ mod tests {
         assert_eq!(report.chunks_planned, 2);
         assert_eq!(report.chunks_done, 2);
         assert_eq!(report.verified_chunks, 2, "each chunk's own readback");
-        assert_eq!(report.view_verified_chunks, 2, "each chunk right after its fence");
+        assert_eq!(
+            report.view_verified_chunks, 2,
+            "each chunk right after its fence"
+        );
         assert_eq!(
             report.final_view_verified_chunks, 1,
             "the overlapping chunk must fail the final pass"
