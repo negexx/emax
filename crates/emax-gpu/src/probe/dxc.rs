@@ -366,6 +366,10 @@ mod tests {
             "non-empty error log"
         };
         let _ = writeln!(std::io::stderr(), "dxc empty source: {branch}");
+        assert!(
+            !log.is_empty(),
+            "DXC returned a live error blob with an empty buffer: the compile error carries no log"
+        );
     }
 
     #[test]
