@@ -150,6 +150,62 @@ fn key_matches(table: &Key, queried: ImportKey<'_>) -> bool {
     }
 }
 
+/// Test support shared by the family files: whether a System32 DLL exports a name, so a forwarding row can be checked
+/// against the machine the tests run on without depending on `emax-loader`.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::ffi::{CString, c_void};
+
+    mod kernel32 {
+        use std::ffi::c_void;
+
+        windows::core::link!("kernel32.dll" "system" fn LoadLibraryExW(
+            lplibfilename: windows::core::PCWSTR,
+            hfile: *mut c_void,
+            dwflags: u32,
+        ) -> *mut c_void);
+        windows::core::link!("kernel32.dll" "system" fn GetProcAddress(
+            hmodule: *mut c_void,
+            lpprocname: windows::core::PCSTR,
+        ) -> *mut c_void);
+    }
+
+    /// `LOAD_LIBRARY_SEARCH_SYSTEM32` (`libloaderapi.h`): resolve the name only in System32, as the binder does.
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
+    /// The address `dll` (a System32 file name such as `ucrtbase.dll`) exports under `symbol`, or `None` when the DLL is
+    /// absent or lacks the export. The module stays loaded for the rest of the test process.
+    pub(crate) fn system_export(dll: &str, symbol: &str) -> Option<usize> {
+        let wide: Vec<u16> = dll.encode_utf16().chain(Some(0)).collect();
+        let name = CString::new(symbol).ok()?;
+        // SAFETY: `wide` is a NUL-terminated UTF-16 string that outlives the call; a null file handle and the
+        // System32-only flag are a documented combination.
+        let module = unsafe {
+            kernel32::LoadLibraryExW(
+                windows::core::PCWSTR(wide.as_ptr()),
+                std::ptr::null_mut::<c_void>(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if module.is_null() {
+            return None;
+        }
+        // SAFETY: `module` is the live handle returned above (never freed), and `name` is a NUL-terminated ANSI string
+        // that outlives the call.
+        let address =
+            unsafe { kernel32::GetProcAddress(module, windows::core::PCSTR(name.as_ptr().cast())) };
+        (!address.is_null()).then_some(address as usize)
+    }
+
+    #[test]
+    fn system_export_finds_a_known_export_and_rejects_a_missing_one() {
+        assert!(system_export("kernel32.dll", "GetCurrentProcessId").is_some());
+        assert!(system_export("ucrtbase.dll", "malloc").is_some());
+        assert_eq!(system_export("kernel32.dll", "EmaxNoSuchExport"), None);
+        assert_eq!(system_export("emax-no-such-module.dll", "malloc"), None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
