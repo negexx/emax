@@ -45,6 +45,13 @@
 - One behaviour per test; names describe behaviour (`overlay_never_writes_title_folder`)
 - Use real D3D12 on WARP rather than mocks for GPU behaviour; mock only at the process/OS boundary
 
+## Git hooks
+
+- `tools/hooks/pre-push` runs `cargo xtask policy` before every push. Install it once per checkout:
+  - Git Bash: `cp tools/hooks/pre-push .git/hooks/pre-push`
+  - PowerShell: `Copy-Item tools/hooks/pre-push .git/hooks/pre-push`
+- The hook is versioned so the check travels with the repository; `.git/hooks` is never committed.
+
 ## Commits
 
 Conventional Commits:

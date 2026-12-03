@@ -2821,6 +2821,34 @@ jobs:
     }
 
     #[test]
+    fn the_versioned_pre_push_hook_runs_the_policy() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let hook = fs::read_to_string(root.join("tools").join("hooks").join("pre-push"))
+            .expect("tools/hooks/pre-push must exist");
+        assert!(
+            hook.starts_with("#!/bin/sh\n"),
+            "the hook needs a POSIX shebang for Git on Windows"
+        );
+        assert!(
+            hook.contains("cargo xtask policy"),
+            "the hook must run the policy: {hook}"
+        );
+    }
+
+    #[test]
+    fn hosted_ci_runs_the_policy_before_the_build_gates() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let ci = fs::read_to_string(root.join(".github").join("workflows").join("ci.yml"))
+            .expect("ci.yml");
+        let policy = ci.find("name: Policy").expect("a Policy step");
+        let check = ci.find("name: Check").expect("a Check step");
+        assert!(
+            policy < check,
+            "the policy gate must run before the build and test gates"
+        );
+    }
+
+    #[test]
     fn repo_has_no_findings() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let findings = scan(&root).expect("scan the repository");
