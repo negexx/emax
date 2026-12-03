@@ -796,9 +796,9 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        ExceptionSummary, MAX_CHAIN_LINKS, MAX_RUNTIME_FUNCTIONS, MAX_UNWIND_WORK, RECORD_NODE_WORK,
-        RECORD_PARSE_WORK, RECORD_SHARE_WORK, RUNTIME_FUNCTION_LEN, RuntimeFunction, SpanSet, WorkBudget,
-        parse_work,
+        ExceptionSummary, MAX_CHAIN_LINKS, MAX_RUNTIME_FUNCTIONS, MAX_UNWIND_WORK,
+        RECORD_NODE_WORK, RECORD_PARSE_WORK, RECORD_SHARE_WORK, RUNTIME_FUNCTION_LEN,
+        RuntimeFunction, SpanSet, WorkBudget, parse_work,
     };
     use crate::test_builder::{PeBuilder, full_directory_fixture, image_with_data, put_u32};
     use crate::{DirectoryIndex, PeError, PeImage, Rva};
@@ -1592,7 +1592,10 @@ mod tests {
                 limit: 2,
             })
         );
-        assert_eq!(below.spent, 0, "the row cap is checked before the rows are charged");
+        assert_eq!(
+            below.spent, 0,
+            "the row cap is checked before the rows are charged"
+        );
     }
 
     /// Work one row of a full table costs: its twelve table bytes and its entry.

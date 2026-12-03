@@ -723,10 +723,7 @@ mod tests {
     /// only observable part of the thin dimension rule.
     #[test]
     fn msaa_block_dimensions_match_addrlib() {
-        for (block, swizzle) in [
-            (12u32, Swizzle::SW_4KB_S),
-            (16u32, Swizzle::SW_64KB_S_X),
-        ] {
+        for (block, swizzle) in [(12u32, Swizzle::SW_4KB_S), (16u32, Swizzle::SW_64KB_S_X)] {
             // Elements with an odd log2 make the half-width rounding visible:
             // with an even count of elements the `+ widthPrecedent` step never
             // changes integer division by two.
@@ -789,10 +786,7 @@ mod tests {
             (3, 1_441_792)
         );
         assert_eq!(
-            (
-                sixty_four_kib.mips[3].pitch,
-                sixty_four_kib.mips[3].rows
-            ),
+            (sixty_four_kib.mips[3].pitch, sixty_four_kib.mips[3].rows),
             (16, 32)
         );
     }
