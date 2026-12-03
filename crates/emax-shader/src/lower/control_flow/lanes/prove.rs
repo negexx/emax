@@ -6,9 +6,9 @@
 //! with a typed [`ShaderError`] at the instruction that breaks the rule. The rule table is
 //! `docs/superpowers/specs/2026-12-02-phase1-c4-stage-two-design.md`.
 //!
-//! The proof also produces the data the later stages consume: the mask map, each block's path
-//! condition, each instruction's guard, the divergent blocks and each block's immediate
-//! post-dominator. They are real values here, not recomputed by the emitter.
+//! The proof produces the mask map, each block's path condition, each instruction's guard and
+//! the execz branch bits for the emitter. The divergent blocks and each block's immediate
+//! post-dominator are computed here for Q8 and Q13; they are not proof outputs.
 
 use std::collections::{HashMap, HashSet};
 
@@ -26,20 +26,14 @@ use super::common::{
 };
 use super::mask::{MASK_NODE_CAP, MaskExpr, MaskMap, Masks, bit, evaluate, first_invalid_read};
 
-/// What a proved stage two program hands its later stages.
+/// What a proved stage two program hands its later stages: the mask map, the path conditions,
+/// the instruction guards and the execz branch bits.
 pub(super) struct Proof {
     pub(super) masks: Masks,
     pub(super) mask_map: MaskMap,
     pub(super) conditions: Vec<MaskExpr>,
     pub(super) guards: Vec<Vec<MaskExpr>>,
     pub(super) execz: HashMap<usize, MaskExpr>,
-    /// Q8's divergent set and each block's immediate post-dominator are part of the proof's
-    /// documented output (the design names them in the rule table), not inputs `build` consumes;
-    /// the emitter recomputes neither and nothing reads them yet.
-    #[allow(dead_code)]
-    pub(super) divergent: HashSet<usize>,
-    #[allow(dead_code)]
-    pub(super) post_dominators: Vec<Option<usize>>,
 }
 
 /// Proves Q1–Q13 of the design, in order, before anything is emitted.
@@ -103,8 +97,6 @@ pub(super) fn prove(
         conditions,
         guards,
         execz,
-        divergent,
-        post_dominators,
     })
 }
 
