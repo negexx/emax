@@ -21,7 +21,7 @@
 - Every `unsafe` block has a `// SAFETY:` comment. None are expected here.
 - Never accept `insta` snapshots. Leave `.snap.new` files for the owner.
 - The existing `c4_*` tests, `uniform_instruction_counts_are_pinned` and `a_phi_read_only_as_a_preserved_value_is_not_materialized` stay unchanged and green.
-- Every rule's negative control is named `q<n>_…`, and every rule has at least one control exclusive to it. The task report records that disabling the rule makes that control fail, and lists the few controls another rule also refuses (`q4_unequal` by Q9; `q5_s_bcnt1` and `q5_a_mask_as_store_data` by Q2; `q9_an_exec` by Q4; `q8_salu_in_a_divergent_block_read_after_the_join` by Q13 when Q8 is disabled). The controls themselves are not weakened.
+- Every rule's negative control is named `q<n>_…`, and every rule has at least one control exclusive to it. The task report records that disabling the rule makes that control fail, and lists the few controls another rule also refuses (`q4_unequal` by Q9; `q5_s_bcnt1` and `q5_a_mask_as_store_data` by Q2; `q2_vcc_as_data_is_unsupported` by Q5; `q9_an_exec` by Q4; `q7_a_data_write_to_exec_on_a_cycle_is_unsupported` by Q4; `q8_salu_in_a_divergent_block_read_after_the_join` by Q13 when Q8 is disabled). The controls themselves are not weakened.
 - Use conventional commits.
 
 ## Review Focus
