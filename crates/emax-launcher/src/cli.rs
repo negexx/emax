@@ -20,7 +20,7 @@ use crate::census::{
 };
 use crate::inspect::{self, InspectError};
 use crate::run::{self, DEFAULT_TIMEOUT, RunError, RunReport};
-use crate::summary::{self, SummaryError};
+use crate::summary::{self, ModuleBucket, SummaryError};
 
 const USAGE: &str = "usage: emax-launcher inspect <title-dir> [--out <path>]\n       \
 emax-launcher run <title-dir> [--exe <file>] [--out <path>] [--require-preferred] [--timeout <seconds>] [--relocate] [--overlay <absolute-dir>] [-- <title args...>]\n       \
@@ -525,18 +525,19 @@ fn finish_run_with_budget<W: Write, E: Write>(
     budget: u64,
 ) -> Result<u32, CliError> {
     let persisted = write_run_report_with_budget(out, &report, budget)?;
+    // The title's identity, its import names and the trap text stay in `run-report.json`; the terminal line carries
+    // only fixed tokens, counts and the fixed module bucket, like the census line. Audit A-3, decision D3(a).
     if let Some(limit) = persisted.over_budget {
         writeln!(
             stdout,
-            "{}: {} exit {:#04x}, report over its {limit} byte budget; wrote the incomplete report",
-            report.title_exe, report.outcome, persisted.code,
+            "run: {} exit {:#04x}, report over its {limit} byte budget; wrote the incomplete report",
+            report.outcome, persisted.code,
         )
         .map_err(CliError::Stdout)?;
     } else {
         writeln!(
             stdout,
-            "{}: {} exit {:#04x}, {} imports, {} stub imports called, {} traps",
-            report.title_exe,
+            "run: {} exit {:#04x}, {} imports, {} stub imports called, {} traps",
             report.outcome,
             persisted.code,
             report.imports.len(),
@@ -545,8 +546,14 @@ fn finish_run_with_budget<W: Write, E: Write>(
         )
         .map_err(CliError::Stdout)?;
     }
-    for trap in &report.traps {
-        writeln!(stdout, "trap: {trap}").map_err(CliError::Stdout)?;
+    if let Some(trap) = &report.first_trap {
+        writeln!(
+            stdout,
+            "trap: {} in {}",
+            trap.kind,
+            ModuleBucket::classify(&trap.dll).as_str()
+        )
+        .map_err(CliError::Stdout)?;
     }
     // The host's one-line diagnostic is repeated on the launcher's stderr, including for a run that was not
     // confirmed; the report keeps the same bounded line.
@@ -2341,6 +2348,56 @@ mod tests {
         assert_eq!(
             String::from_utf8(stderr).expect("stderr is UTF-8"),
             "emax-host: cannot parse the image\n"
+        );
+    }
+
+    #[test]
+    fn run_stdout_keeps_title_names_out_of_the_terminal() {
+        let dir = ScratchDir::new("run-names");
+        let out = dir.path().join("run-report.json");
+        let mut report = sample_report();
+        report.title_exe = "zzsecret-title.exe".to_owned();
+        report.imports = vec![run::ImportRow {
+            id: 0,
+            dll: "kernelx.dll".to_owned(),
+            import: "ZzSecretImp".to_owned(),
+            rule: "trap".to_owned(),
+            calls: 0,
+        }];
+        report.first_trap = Some(run::TrapRow {
+            kind: "unresolved_import".to_owned(),
+            import: 0,
+            dll: "kernelx.dll".to_owned(),
+            name: "ZzSecretImp".to_owned(),
+        });
+        report.traps = vec!["kernelx.dll!ZzSecretImp (unresolved_import)".to_owned()];
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        finish_run(report, &out, &mut stdout, &mut stderr).expect("the report is written");
+
+        let printed = String::from_utf8(stdout).expect("stdout is UTF-8");
+        for marker in ["zzsecret", "ZzSecretImp"] {
+            assert!(
+                !printed.contains(marker),
+                "{marker} leaked into stdout: {printed}"
+            );
+        }
+        assert!(printed.contains("run: returned exit 0x45"), "{printed}");
+        assert!(printed.contains("1 imports"), "{printed}");
+        assert!(printed.contains("1 traps"), "{printed}");
+        assert!(
+            printed.contains("trap: unresolved_import in kernelx.dll"),
+            "{printed}"
+        );
+        let persisted = std::fs::read_to_string(&out).expect("the report is written");
+        assert!(
+            persisted.contains("zzsecret-title.exe"),
+            "the report keeps the title's identity"
+        );
+        assert!(
+            persisted.contains("ZzSecretImp"),
+            "the report keeps the import names"
         );
     }
 
