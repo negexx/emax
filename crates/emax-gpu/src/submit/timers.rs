@@ -5,16 +5,23 @@
 //! The submit thread puts `[begin, ...lists, end]` in one `ExecuteCommandLists` call, without
 //! waiting; the completion thread reads the two ticks once the queue's fence has passed the
 //! submission they belong to, then releases the slot.
+//!
+//! The copy queue has timers only when the adapter reports
+//! `CopyQueueTimestampQueriesSupported` and its frequency is readable; otherwise its batches run
+//! untimed and the frame log reports unknown durations for them.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
-    D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RANGE, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST,
-    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue,
-    ID3D12Device, ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12QueryHeap, ID3D12Resource,
+    D3D12_FEATURE_D3D12_OPTIONS3, D3D12_FEATURE_DATA_D3D12_OPTIONS3, D3D12_HEAP_FLAG_NONE,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE,
+    D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP, D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+    D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RANGE, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12CommandAllocator,
+    ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, ID3D12GraphicsCommandList,
+    ID3D12PipelineState, ID3D12QueryHeap, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use windows::core::Interface;
@@ -23,25 +30,37 @@ use super::queues::{Queues, list_type};
 use crate::error::GpuError;
 use crate::ownership::{QUEUES, QueueKind};
 
-/// One queue's timers, indexed by [`QueueKind`]. Copy stays `None` in this task.
+/// One queue's timers, indexed by [`QueueKind`]. Copy stays `None` when the adapter cannot
+/// timestamp its queues.
 pub(crate) type QueueTimerSet = [Option<Arc<QueueTimers>>; QUEUES];
 
-/// Creates the timestamp timers for the queues this task supports: direct and compute. With
-/// `slots` zero the frame log still assembles records, but without timers.
+/// Creates the timestamp timers for the logged queues: direct and compute always, copy only when
+/// the adapter reports support. With `slots` zero the frame log still assembles records, but
+/// without timers. The returned flag is true only when the copy timers exist and are usable.
 pub(crate) fn create(
     dev: &ID3D12Device,
     queues: &Queues,
     slots: usize,
-) -> Result<QueueTimerSet, GpuError> {
+) -> Result<(QueueTimerSet, bool), GpuError> {
     let mut timers: QueueTimerSet = std::array::from_fn(|_| None);
     if slots == 0 {
-        return Ok(timers);
+        return Ok((timers, false));
     }
     for kind in [QueueKind::Direct, QueueKind::Compute] {
         let queue_timers = QueueTimers::new(dev, queues.queue(kind), kind, slots)?;
         timers[kind as usize] = Some(Arc::new(queue_timers));
     }
-    Ok(timers)
+    if !copy_timestamp_queries_supported(dev) {
+        return Ok((timers, false));
+    }
+    let copy = QueueTimers::new_copy(dev, queues.queue(QueueKind::Copy), QueueKind::Copy, slots)?;
+    match copy {
+        Some(queue_timers) => {
+            timers[QueueKind::Copy as usize] = Some(Arc::new(queue_timers));
+            Ok((timers, true))
+        }
+        None => Ok((timers, false)),
+    }
 }
 
 /// The two ticks one timed batch's slot resolved, in the queue's timestamp units.
@@ -91,19 +110,41 @@ impl QueueTimers {
         kind: QueueKind,
         slots: usize,
     ) -> Result<Self, GpuError> {
+        let frequency = read_frequency(queue, kind)?;
+        Self::with_frequency(dev, kind, slots, frequency)
+    }
+
+    /// The copy queue's timers, or `None` when the adapter cannot timestamp it. An unsupported
+    /// copy queue fails `GetTimestampFrequency` with `E_FAIL`, and a zero frequency is no
+    /// support either; both mean copy batches run untimed rather than failing the spine.
+    fn new_copy(
+        dev: &ID3D12Device,
+        queue: &ID3D12CommandQueue,
+        kind: QueueKind,
+        slots: usize,
+    ) -> Result<Option<Self>, GpuError> {
         // SAFETY: the queue is live and the call only reads its timestamp frequency.
-        let frequency = unsafe { queue.GetTimestampFrequency() }.map_err(|cause| {
-            timer_error(
-                kind,
-                format!("reading the timestamp frequency failed: {cause}"),
-            )
-        })?;
-        if frequency == 0 {
-            return Err(timer_error(
-                kind,
-                "the queue reported a zero timestamp frequency",
-            ));
-        }
+        let frequency = match unsafe { queue.GetTimestampFrequency() } {
+            Ok(0) => return Ok(None),
+            Ok(frequency) => frequency,
+            Err(cause) if cause.code() == E_FAIL => return Ok(None),
+            Err(cause) => {
+                return Err(timer_error(
+                    kind,
+                    format!("reading the timestamp frequency failed: {cause}"),
+                ));
+            }
+        };
+        Self::with_frequency(dev, kind, slots, frequency).map(Some)
+    }
+
+    /// Builds the timers around an already-read frequency.
+    fn with_frequency(
+        dev: &ID3D12Device,
+        kind: QueueKind,
+        slots: usize,
+        frequency: u64,
+    ) -> Result<Self, GpuError> {
         let query_count = slots
             .checked_mul(2)
             .and_then(|count| u32::try_from(count).ok())
@@ -115,7 +156,7 @@ impl QueueTimers {
             .map_err(|_| timer_error(kind, "the readback buffer is too large"))?;
 
         let heap_desc = D3D12_QUERY_HEAP_DESC {
-            Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+            Type: heap_type(kind),
             Count: query_count,
             NodeMask: 0,
         };
@@ -388,6 +429,48 @@ fn bracket_list(
         .cast::<ID3D12CommandList>()
         .map_err(|cause| timer_error(kind, format!("casting a timer list failed: {cause}")))?;
     Ok((execute, allocator))
+}
+
+/// Reads a queue's timestamp frequency, rejecting the zero a queue without timestamps reports.
+fn read_frequency(queue: &ID3D12CommandQueue, kind: QueueKind) -> Result<u64, GpuError> {
+    // SAFETY: the queue is live and the call only reads its timestamp frequency.
+    let frequency = unsafe { queue.GetTimestampFrequency() }.map_err(|cause| {
+        timer_error(
+            kind,
+            format!("reading the timestamp frequency failed: {cause}"),
+        )
+    })?;
+    if frequency == 0 {
+        return Err(timer_error(
+            kind,
+            "the queue reported a zero timestamp frequency",
+        ));
+    }
+    Ok(frequency)
+}
+
+/// The query heap type a queue's timestamps need: copy queues have their own heap type.
+fn heap_type(kind: QueueKind) -> D3D12_QUERY_HEAP_TYPE {
+    match kind {
+        QueueKind::Copy => D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP,
+        QueueKind::Direct | QueueKind::Compute => D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+    }
+}
+
+/// Whether the adapter reports copy queue timestamp support. A failed query means no support.
+fn copy_timestamp_queries_supported(dev: &ID3D12Device) -> bool {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+    // SAFETY: `options` is a writable structure of exactly the size passed, the device is live,
+    // and the call only fills the structure.
+    let checked = unsafe {
+        dev.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS3,
+            (&raw mut options).cast(),
+            std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS3>() as u32,
+        )
+    }
+    .is_ok();
+    checked && options.CopyQueueTimestampQueriesSupported.as_bool()
 }
 
 fn timer_error(kind: QueueKind, reason: impl Into<String>) -> GpuError {

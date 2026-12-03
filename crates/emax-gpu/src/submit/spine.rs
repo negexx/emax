@@ -231,8 +231,11 @@ pub struct Spine {
     /// The frame log's sink and open-frame CPU counters; `None` when logging is off.
     frame_log: Option<FrameLogHandle>,
     /// Each queue's timestamp timers, created with the frame log. `None` per queue when logging
-    /// is off or the slot count is zero.
+    /// is off, the slot count is zero, or the adapter cannot timestamp that queue.
     timers: QueueTimerSet,
+    /// Whether the copy queue's timers exist: the adapter reported copy timestamp support and
+    /// its frequency was usable. False means copy batches run untimed.
+    copy_timers: bool,
     /// Test hook: the real job sender while [`Spine::disconnect_jobs`] has the live slot holding
     /// one whose receiver is gone, so [`Spine::restore_jobs`] can put it back.
     #[cfg(feature = "test-memory")]
@@ -279,10 +282,10 @@ impl Spine {
         let sink = cfg.frame_log.map(Arc::new);
         let frame_log = sink.map(FrameLogHandle::new);
         let complete_sink = frame_log.as_ref().map(FrameLogHandle::sink);
-        let timers = if frame_log.is_some() {
+        let (timers, copy_timers) = if frame_log.is_some() {
             super::timers::create(&dev.device, &queues, cfg.timer_slots)?
         } else {
-            std::array::from_fn(|_| None)
+            (std::array::from_fn(|_| None), false)
         };
         let events = [
             OwnedEvent::new().map_err(GpuError::Fence)?,
@@ -358,6 +361,7 @@ impl Spine {
             messages,
             frame_log,
             timers,
+            copy_timers,
             #[cfg(feature = "test-memory")]
             detached_jobs: Mutex::new(None),
             #[cfg(feature = "test-memory")]
@@ -586,12 +590,20 @@ impl Spine {
         result
     }
 
-    /// How many timestamp query heaps the spine created: one for each logged queue with timer
-    /// slots. Direct and compute have one each; the copy queue gets none until its support path
-    /// exists.
+    /// How many timestamp query heaps the spine created: direct and compute each have one when
+    /// timer slots exist, and the copy queue has one when the adapter supports copy timestamps.
     #[doc(hidden)]
     pub fn timer_heaps(&self) -> usize {
         self.timers.iter().filter(|timers| timers.is_some()).count()
+    }
+
+    /// Whether the spine created the copy queue's timestamp timers: the adapter reported
+    /// `CopyQueueTimestampQueriesSupported` and the queue's frequency was usable. When false,
+    /// copy batches run untimed and the frame log reports unknown durations for work the copy
+    /// queue ran.
+    #[doc(hidden)]
+    pub fn copy_timestamps_supported(&self) -> bool {
+        self.copy_timers
     }
 
     /// Test hook: makes the completion thread act as if a queue fence read `u64::MAX`.

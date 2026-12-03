@@ -271,6 +271,66 @@ fn direct_and_compute_batches_are_timed() {
 }
 
 #[test]
+fn copy_queue_reports_numbers_or_null_matching_support() {
+    let dev = device();
+    let (spine, path) = logged_spine(&dev, "copy-timing");
+    let supported = spine.copy_timestamps_supported();
+
+    // The workload round-robins Direct, Compute, Copy, so three submissions are one batch on
+    // each queue, including exactly one on the copy queue.
+    submit_latency_workload(&spine, 3).expect("a direct, compute and copy copy must complete");
+    spine.end_frame();
+    drop(spine);
+
+    let records = read_records(&path);
+    assert_eq!(records.len(), 1);
+    let copy = &records[0].queues.copy;
+    assert_eq!(
+        copy.submissions, 1,
+        "the workload's third submission runs one copy batch"
+    );
+    if supported {
+        assert!(
+            copy.timed >= 1,
+            "a supported copy queue must time its batch: {copy:?}"
+        );
+        assert_eq!(
+            copy.untimed, 0,
+            "the only copy batch must take a slot: {copy:?}"
+        );
+        let busy = copy
+            .busy_ns
+            .expect("a timed copy batch reports its busy time");
+        assert!(
+            busy > 0,
+            "a real copy must take a measurable time, got {busy} ns"
+        );
+        let span = copy.span_ns.expect("a timed copy batch reports its span");
+        assert!(
+            span >= busy,
+            "one copy batch's span must cover its busy time: span {span}, busy {busy}"
+        );
+    } else {
+        assert_eq!(
+            copy.timed, 0,
+            "an unsupported copy queue must time no batch: {copy:?}"
+        );
+        assert!(
+            copy.untimed >= 1,
+            "the copy batch must count untimed: {copy:?}"
+        );
+        assert_eq!(
+            copy.busy_ns, None,
+            "an unsupported copy queue must not guess its busy time: {copy:?}"
+        );
+        assert_eq!(
+            copy.span_ns, None,
+            "an unsupported copy queue must not guess its span: {copy:?}"
+        );
+    }
+}
+
+#[test]
 fn a_lists_item_whose_recordings_all_failed_takes_no_slot() {
     let dev = device();
     let (spine, path) = logged_spine_with_slots(&dev, "failed-recording", 1);
@@ -436,19 +496,23 @@ fn submissions_equal_timed_plus_untimed() {
 }
 
 #[test]
-fn query_heaps_are_created_only_for_logged_direct_and_compute_queues() {
+fn query_heaps_count_the_logged_queues_with_timers() {
     let dev = device();
     let (spine, path) = logged_spine(&dev, "heap-count");
     assert_eq!(
         spine.timer_heaps(),
-        2,
-        "direct and compute each get a timestamp heap; copy has none yet"
+        2 + usize::from(spine.copy_timestamps_supported()),
+        "direct and compute always get a heap; copy only when it can be timed"
     );
     drop(spine);
     let _ = std::fs::remove_file(path);
 
     let (spine, path) = logged_spine_with_slots(&dev, "heap-count-zero", 0);
     assert_eq!(spine.timer_heaps(), 0, "zero slots creates no heaps");
+    assert!(
+        !spine.copy_timestamps_supported(),
+        "zero slots means no timers at all, copy included"
+    );
     drop(spine);
     let _ = std::fs::remove_file(path);
 }
