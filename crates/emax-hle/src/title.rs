@@ -14,24 +14,39 @@ use std::sync::OnceLock;
 /// Re-exported so the loader can build a [`TitleModule`] without depending on `emax-core` itself.
 pub use emax_core::TitleVa;
 
-/// The title's mapped image base and the absolute path of its EXE.
+/// The title's mapped image range and the absolute path of its EXE.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TitleModule {
     base: TitleVa,
+    size: u64,
     path: PathBuf,
 }
 
 impl TitleModule {
-    /// The module identity for an image mapped at `base` from `path`. A relative path is made absolute against the
-    /// current directory without touching the file system; if that fails, the path is kept as given.
-    pub fn new(base: TitleVa, path: &Path) -> Self {
+    /// The module identity for an image of `size` bytes mapped at `base` from `path`. A relative path is made absolute
+    /// against the current directory without touching the file system; if that fails, the path is kept as given.
+    pub fn new(base: TitleVa, size: u64, path: &Path) -> Self {
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-        Self { base, path }
+        Self { base, size, path }
     }
 
     /// The address the title image is mapped at: the title's `HMODULE`.
     pub fn base(&self) -> TitleVa {
         self.base
+    }
+
+    /// The mapped image's size in bytes (`SizeOfImage`).
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Whether `address` lies inside the mapped image. Windows' own module lookups (`RtlPcToFileHeader`, which
+    /// `_CxxThrowException` uses) do not know the hand-mapped title, so HLE code that needs "which image holds this
+    /// address" asks here.
+    pub fn contains(&self, address: u64) -> bool {
+        address
+            .checked_sub(self.base.get())
+            .is_some_and(|offset| offset < self.size)
     }
 
     /// The absolute path of the title EXE.
@@ -82,6 +97,7 @@ mod tests {
 
         let first = TitleModule::new(
             TitleVa::new(0x1_4000_0000),
+            0x20_0000,
             Path::new(r"C:\titles\a\game.exe"),
         );
         assert!(slot.publish(first.clone()));
@@ -89,6 +105,7 @@ mod tests {
 
         let second = TitleModule::new(
             TitleVa::new(0x2_0000_0000),
+            0x1000,
             Path::new(r"C:\titles\b\other.exe"),
         );
         assert!(!slot.publish(second));
@@ -101,12 +118,34 @@ mod tests {
 
     #[test]
     fn a_relative_path_is_made_absolute_and_an_absolute_one_is_kept() {
-        let absolute = TitleModule::new(TitleVa::new(0x1000), Path::new(r"C:\titles\a\game.exe"));
+        let absolute = TitleModule::new(
+            TitleVa::new(0x1000),
+            0x2000,
+            Path::new(r"C:\titles\a\game.exe"),
+        );
         assert_eq!(absolute.path(), Path::new(r"C:\titles\a\game.exe"));
         assert_eq!(absolute.base(), TitleVa::new(0x1000));
 
-        let relative = TitleModule::new(TitleVa::new(0x1000), Path::new(r"game.exe"));
+        let relative = TitleModule::new(TitleVa::new(0x1000), 0x2000, Path::new(r"game.exe"));
         assert!(relative.path().is_absolute(), "{:?}", relative.path());
         assert!(relative.path().ends_with("game.exe"));
+    }
+
+    #[test]
+    fn contains_covers_exactly_the_mapped_range() {
+        let module = TitleModule::new(
+            TitleVa::new(0x1_4000_0000),
+            0x2000,
+            Path::new(r"C:\t\game.exe"),
+        );
+        assert_eq!(module.size(), 0x2000);
+        assert!(!module.contains(0x1_3FFF_FFFF));
+        assert!(module.contains(0x1_4000_0000));
+        assert!(module.contains(0x1_4000_1FFF));
+        assert!(!module.contains(0x1_4000_2000));
+        assert!(!module.contains(0));
+        assert!(
+            !TitleModule::new(TitleVa::new(u64::MAX - 1), 0x10, Path::new("a.exe")).contains(0)
+        );
     }
 }
