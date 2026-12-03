@@ -16,7 +16,7 @@ use std::fmt;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-/// The one registered bootstrap switch: the path to this run's descriptor. The host deletes it before native code.
+/// The one registered launch-protocol variable: the path to this run's descriptor. The host deletes it before native code.
 pub const BOOTSTRAP_VARIABLE: &str = emax_core::switches::BOOT;
 /// The descriptor's file name inside the run's private scratch directory.
 pub const DESCRIPTOR_FILE_NAME: &str = "emax-boot.json";

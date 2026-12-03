@@ -10,6 +10,8 @@ report.json
 run-report.json
 a5-summary.json
 emax-boot.json
+census.json
+census-detail.json
 
 # Python research scripts
 __pycache__/

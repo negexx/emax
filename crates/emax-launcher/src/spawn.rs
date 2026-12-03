@@ -45,7 +45,7 @@ use windows::core::{BOOL, PCWSTR, PWSTR};
 
 use crate::protocol::{ChildStatus, ManifestDecode, TIMEOUT_EXIT_CODE};
 
-/// The one registered bootstrap switch. It names the private descriptor and is scrubbed before native code.
+/// The one registered launch-protocol variable: it names the private descriptor and is scrubbed before native code.
 pub const BOOTSTRAP_VARIABLE: &str = crate::boot::BOOTSTRAP_VARIABLE;
 /// How much of a diagnostic stream a run retains: the first 4 KiB, the same bound [`crate::run`]'s `host_message`
 /// scans when it builds the one-line diagnostic for the report and the launcher's stderr.

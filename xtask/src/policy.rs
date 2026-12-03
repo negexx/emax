@@ -21,13 +21,18 @@ const HEX_GROUPS_MIN_DIGITS: usize = 32;
 const GUID_GROUPS: [usize; 5] = [8, 4, 4, 4, 12];
 const BASE64_RUN_MIN: usize = 64;
 const MAX_READ_BYTES: u64 = 2 * 1024 * 1024;
-/// Inspect and run reports, summaries and the A5a boot descriptor carry private title details.
-/// The names are the launcher's defaults, matched case-insensitively by file name at any depth.
-const A5_ARTIFACT_NAMES: &[&str] = &[
+/// The inspect and run reports and the A5a boot descriptor carry private title details, and
+/// `census-detail.json` carries row-level DLL and import names and is local only. `census.json` and
+/// `a5-summary.json` hold only fixed labels and numbers and are shareable at the operator's discretion,
+/// but every name here is still rejected so evidence stays out of the tree. The names are the
+/// launcher's defaults, matched case-insensitively by file name at any depth.
+const PRIVATE_ARTIFACT_NAMES: &[&str] = &[
     "report.json",
     "run-report.json",
     "a5-summary.json",
     "emax-boot.json",
+    "census.json",
+    "census-detail.json",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,7 +255,7 @@ fn check_name(path: &Path) -> Vec<Finding> {
 
 fn a5_artifact_name(path: &Path) -> Option<&'static str> {
     let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
-    A5_ARTIFACT_NAMES
+    PRIVATE_ARTIFACT_NAMES
         .iter()
         .copied()
         .find(|artifact| *artifact == name)
@@ -1526,6 +1531,8 @@ mod tests {
             "run-report.json",
             "a5-summary.json",
             "emax-boot.json",
+            "census.json",
+            "census-detail.json",
         ];
         for name in artifacts {
             assert_eq!(
@@ -1552,6 +1559,9 @@ mod tests {
             "a5-summary.jsonl",
             "emax-boot.json.txt",
             "notes/report.json.md",
+            "census.json.md",
+            "my-census.json",
+            "census-detail.jsonl",
         ] {
             assert!(
                 kinds(benign, b"{}").is_empty(),

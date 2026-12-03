@@ -1,4 +1,8 @@
-//! Every `EMAX_*` switch is listed in [`SWITCHES`] with an owner and an expiry.
+//! Every `EMAX_*` switch is listed in [`SWITCHES`] with an owner and an expiry. Switches are
+//! operator configuration: they change behaviour and must not outlive their expiry.
+//!
+//! [`PROTOCOL_VARIABLES`] lists the launcher↔host plumbing instead: those are set only by the
+//! launcher, scrubbed by the host before title code, and never read as configuration.
 
 use std::env::{self, VarError};
 use std::error::Error;
@@ -36,13 +40,23 @@ pub const SWITCHES: &[Switch] = &[
         expires: "phase 1 gate review",
         purpose: "set by `cargo xtask probe` on probe children: suppresses the duplicate destructive warning and lets xtask's own gates stand in for the example's confirmation flags",
     },
-    Switch {
-        name: BOOT,
-        owner: "emax-launcher",
-        expires: "D6 review",
-        purpose: "path to the private emax-boot.json the launcher hands emax-host; the host scrubs it before title code",
-    },
 ];
+
+/// Gates already passed; a switch may not name one as its expiry.
+pub const PASSED_GATES: &[&str] = &[]; // add confirmed gates in their publication task
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProtocolVariable {
+    pub name: &'static str,
+    pub owner: &'static str,
+    pub purpose: &'static str,
+}
+
+pub const PROTOCOL_VARIABLES: &[ProtocolVariable] = &[ProtocolVariable {
+    name: BOOT,
+    owner: "emax-launcher",
+    purpose: "path to the private emax-boot.json the launcher hands emax-host; the host scrubs it before title code",
+}];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TestAdapter {
@@ -125,15 +139,49 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_bootstrap_switch_is_registered_with_its_d6_expiry() {
-        let entry = SWITCHES
+    fn first_expiry_at_passed_gate(
+        switches: &[Switch],
+        passed_gates: &[&str],
+    ) -> Option<&'static str> {
+        switches
             .iter()
-            .find(|switch| switch.name == BOOT)
-            .expect("EMAX_BOOT is in the registry");
-        assert_eq!(entry.owner, "emax-launcher");
-        assert_eq!(entry.expires, "D6 review");
-        assert!(!entry.purpose.is_empty());
+            .find(|switch| passed_gates.contains(&switch.expires))
+            .map(|switch| switch.name)
+    }
+
+    #[test]
+    fn no_switch_expires_at_a_passed_gate() {
+        let injected = ["phase 1 gate review"];
+        assert!(
+            first_expiry_at_passed_gate(SWITCHES, &injected).is_some(),
+            "the expiry check must detect an existing expiry"
+        );
+        assert_eq!(first_expiry_at_passed_gate(SWITCHES, PASSED_GATES), None);
+    }
+
+    #[test]
+    fn the_bootstrap_variable_is_a_launch_protocol_variable() {
+        let variable = PROTOCOL_VARIABLES
+            .iter()
+            .find(|variable| variable.name == BOOT)
+            .expect("EMAX_BOOT is a launch-protocol variable");
+        assert_eq!(variable.owner, "emax-launcher");
+        assert!(!variable.purpose.is_empty());
+        assert!(!SWITCHES.iter().any(|switch| switch.name == BOOT));
+    }
+
+    #[test]
+    fn protocol_variables_and_switches_share_one_namespace() {
+        let mut names: Vec<&str> = SWITCHES
+            .iter()
+            .map(|switch| switch.name)
+            .chain(PROTOCOL_VARIABLES.iter().map(|variable| variable.name))
+            .collect();
+        assert!(names.iter().all(|name| name.starts_with("EMAX_")));
+        names.sort_unstable();
+        let total = names.len();
+        names.dedup();
+        assert_eq!(names.len(), total);
     }
 
     #[test]
