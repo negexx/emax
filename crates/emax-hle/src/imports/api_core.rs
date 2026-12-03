@@ -706,6 +706,54 @@ pub(super) static ROWS: RuleTable = RuleTable(&[
             symbol: "StringFromGUID2",
         },
     },
+    // Module identity and loading (`2026-12-03-phase1-core-imports-design.md`): GetModuleHandle and GetModuleFileName
+    // answer for the title's published identity, GetProcAddress refuses the title's base, and LoadLibrary* resolves
+    // only in System32. `LoadLibraryW` sits under the newer contract the title imports.
+    ImportRule {
+        dll: "api-ms-win-core-libraryloader-l1-2-0",
+        key: Key::Name("GetModuleHandleA"),
+        rule: Rule::Hle(kernelx::module::GetModuleHandleA as *const ()),
+    },
+    ImportRule {
+        dll: "api-ms-win-core-libraryloader-l1-2-0",
+        key: Key::Name("GetModuleHandleW"),
+        rule: Rule::Hle(kernelx::module::GetModuleHandleW as *const ()),
+    },
+    ImportRule {
+        dll: "api-ms-win-core-libraryloader-l1-2-0",
+        key: Key::Name("GetModuleFileNameA"),
+        rule: Rule::Hle(kernelx::module::GetModuleFileNameA as *const ()),
+    },
+    ImportRule {
+        dll: "api-ms-win-core-libraryloader-l1-2-0",
+        key: Key::Name("GetModuleFileNameW"),
+        rule: Rule::Hle(kernelx::module::GetModuleFileNameW as *const ()),
+    },
+    ImportRule {
+        dll: "api-ms-win-core-libraryloader-l1-2-0",
+        key: Key::Name("LoadLibraryExA"),
+        rule: Rule::Hle(kernelx::module::LoadLibraryExA as *const ()),
+    },
+    ImportRule {
+        dll: "api-ms-win-core-libraryloader-l1-2-0",
+        key: Key::Name("LoadLibraryExW"),
+        rule: Rule::Hle(kernelx::module::LoadLibraryExW as *const ()),
+    },
+    ImportRule {
+        dll: "api-ms-win-core-libraryloader-l1-2-0",
+        key: Key::Name("GetProcAddress"),
+        rule: Rule::Hle(kernelx::module::GetProcAddress as *const ()),
+    },
+    ImportRule {
+        dll: "api-ms-win-core-libraryloader-l1-2-0",
+        key: Key::Name("FreeLibrary"),
+        rule: Rule::Hle(kernelx::module::FreeLibrary as *const ()),
+    },
+    ImportRule {
+        dll: "api-ms-win-core-libraryloader-l1-2-1",
+        key: Key::Name("LoadLibraryW"),
+        rule: Rule::Hle(kernelx::module::LoadLibraryW as *const ()),
+    },
 ]);
 
 #[cfg(test)]
@@ -1278,6 +1326,49 @@ mod tests {
     }
 
     #[test]
+    fn core_module_rows_bind_the_title_aware_entry_points() {
+        const CORE_MODULE: [(&str, &str); 9] = [
+            ("api-ms-win-core-libraryloader-l1-2-0", "GetModuleHandleA"),
+            ("api-ms-win-core-libraryloader-l1-2-0", "GetModuleHandleW"),
+            ("api-ms-win-core-libraryloader-l1-2-0", "GetModuleFileNameA"),
+            ("api-ms-win-core-libraryloader-l1-2-0", "GetModuleFileNameW"),
+            ("api-ms-win-core-libraryloader-l1-2-0", "LoadLibraryExA"),
+            ("api-ms-win-core-libraryloader-l1-2-0", "LoadLibraryExW"),
+            ("api-ms-win-core-libraryloader-l1-2-0", "GetProcAddress"),
+            ("api-ms-win-core-libraryloader-l1-2-0", "FreeLibrary"),
+            ("api-ms-win-core-libraryloader-l1-2-1", "LoadLibraryW"),
+        ];
+
+        for (contract, symbol) in CORE_MODULE {
+            let expected = match symbol {
+                "GetModuleHandleA" => kernelx::module::GetModuleHandleA as *const (),
+                "GetModuleHandleW" => kernelx::module::GetModuleHandleW as *const (),
+                "GetModuleFileNameA" => kernelx::module::GetModuleFileNameA as *const (),
+                "GetModuleFileNameW" => kernelx::module::GetModuleFileNameW as *const (),
+                "LoadLibraryExA" => kernelx::module::LoadLibraryExA as *const (),
+                "LoadLibraryExW" => kernelx::module::LoadLibraryExW as *const (),
+                "GetProcAddress" => kernelx::module::GetProcAddress as *const (),
+                "FreeLibrary" => kernelx::module::FreeLibrary as *const (),
+                "LoadLibraryW" => kernelx::module::LoadLibraryW as *const (),
+                other => panic!("{other} has no module entry point"),
+            };
+            // The row must answer the exact contract spelling, and the suffix/case variants the loader accepts for
+            // every row, so the title's import table spelling cannot select a different rule.
+            for variant in [
+                contract.to_owned(),
+                format!("{contract}.dll"),
+                contract.to_ascii_uppercase(),
+                format!("{}.DLL", contract.to_ascii_uppercase()),
+            ] {
+                let source = lookup(&variant, ImportKey::Name(symbol))
+                    .unwrap_or_else(|| panic!("{variant}!{symbol} resolves"));
+                assert_eq!(source.kind, RuleKind::Hle, "{variant}!{symbol}");
+                assert_eq!(source.rule, Rule::Hle(expected), "{variant}!{symbol}");
+            }
+        }
+    }
+
+    #[test]
     fn core_sleep_contract_binds_the_kernelx_forward() {
         let source = lookup("api-ms-win-core-synch-l1-2-0", ImportKey::Name("Sleep"))
             .expect("the synch-l1-2-0 Sleep row resolves");
@@ -1527,6 +1618,52 @@ mod tests {
             combase("api-ms-win-core-com-l1-1-0", "CoUninitialize"),
             combase("api-ms-win-core-com-l1-1-0", "PropVariantClear"),
             combase("api-ms-win-core-com-l1-1-0", "StringFromGUID2"),
+            // The module identity and loading rows, in table order.
+            row(
+                "api-ms-win-core-libraryloader-l1-2-0",
+                "GetModuleHandleA",
+                Rule::Hle(kernelx::module::GetModuleHandleA as *const ()),
+            ),
+            row(
+                "api-ms-win-core-libraryloader-l1-2-0",
+                "GetModuleHandleW",
+                Rule::Hle(kernelx::module::GetModuleHandleW as *const ()),
+            ),
+            row(
+                "api-ms-win-core-libraryloader-l1-2-0",
+                "GetModuleFileNameA",
+                Rule::Hle(kernelx::module::GetModuleFileNameA as *const ()),
+            ),
+            row(
+                "api-ms-win-core-libraryloader-l1-2-0",
+                "GetModuleFileNameW",
+                Rule::Hle(kernelx::module::GetModuleFileNameW as *const ()),
+            ),
+            row(
+                "api-ms-win-core-libraryloader-l1-2-0",
+                "LoadLibraryExA",
+                Rule::Hle(kernelx::module::LoadLibraryExA as *const ()),
+            ),
+            row(
+                "api-ms-win-core-libraryloader-l1-2-0",
+                "LoadLibraryExW",
+                Rule::Hle(kernelx::module::LoadLibraryExW as *const ()),
+            ),
+            row(
+                "api-ms-win-core-libraryloader-l1-2-0",
+                "GetProcAddress",
+                Rule::Hle(kernelx::module::GetProcAddress as *const ()),
+            ),
+            row(
+                "api-ms-win-core-libraryloader-l1-2-0",
+                "FreeLibrary",
+                Rule::Hle(kernelx::module::FreeLibrary as *const ()),
+            ),
+            row(
+                "api-ms-win-core-libraryloader-l1-2-1",
+                "LoadLibraryW",
+                Rule::Hle(kernelx::module::LoadLibraryW as *const ()),
+            ),
         ];
 
         assert_eq!(

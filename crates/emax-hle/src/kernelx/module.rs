@@ -1,0 +1,932 @@
+//! Module identity and library loading for the title.
+//!
+//! The loader maps the title itself, so Windows' own module queries describe the host executable. These entry points
+//! answer for the title's published identity (`crate::title::module`) and forward every other query to `kernel32`.
+//!
+//! Loading is restricted to System32: a name with a path separator is refused, the `LoadLibraryEx` search flags are
+//! rewritten to `LOAD_LIBRARY_SEARCH_SYSTEM32`, and a file handle is refused. `FreeLibrary` forwards only for handles
+//! this module issued; every other handle returns `TRUE` without dropping a host reference.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
+use std::ptr;
+use std::sync::{Mutex, MutexGuard, OnceLock};
+
+use crate::title::TitleModule;
+
+use super::kernel32;
+
+/// `ERROR_MOD_NOT_FOUND` (`winerror.h`): the module or one of its dependencies could not be found.
+const ERROR_MOD_NOT_FOUND: u32 = 126;
+/// `ERROR_PROC_NOT_FOUND` (`winerror.h`): the named procedure is not exported by the module.
+const ERROR_PROC_NOT_FOUND: u32 = 127;
+/// `ERROR_INVALID_PARAMETER` (`winerror.h`): one argument is not valid for the call.
+const ERROR_INVALID_PARAMETER: u32 = 87;
+/// `ERROR_INSUFFICIENT_BUFFER` (`winerror.h`): the buffer is too small for the result.
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+/// `CP_ACP` (`winnls.h`): the system's ANSI code page.
+const CP_ACP: u32 = 0;
+/// `LOAD_LIBRARY_SEARCH_SYSTEM32` (`libloaderapi.h`): resolve the name only in System32.
+const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+/// Every `LoadLibraryEx` search flag, including `LOAD_WITH_ALTERED_SEARCH_PATH`, that title input may set and the HLE
+/// clears before adding the System32-only flag.
+const REWRITTEN_LOAD_FLAGS: u32 = 0x0000_0008
+    | 0x0000_0100
+    | 0x0000_0200
+    | 0x0000_0400
+    | 0x0000_0800
+    | 0x0000_1000
+    | 0x0000_2000
+    | 0x0000_4000;
+
+/// The longest module name accepted before the search for its NUL gives up.
+const MAX_MODULE_NAME_UNITS: usize = 32 * 1024;
+
+/// The replacement for a wide character the ANSI code page cannot represent.
+const DEFAULT_ANSI_CHAR: &[u8] = b"?\0";
+
+/// Whether `name` names `title`: its file name with or without `.exe`, or its absolute path, ASCII-case-insensitively.
+/// A trailing NUL on either string is ignored, so a caller may pass the win32 string directly.
+pub fn names_title(name: &[u16], title: &TitleModule) -> bool {
+    let name = before_nul(name);
+    if name.is_empty() {
+        return false;
+    }
+    let path: Vec<u16> = title.path().as_os_str().encode_wide().collect();
+    if ascii_eq_ignore_case(name, &path) {
+        return true;
+    }
+    let Some(file_name) = title.path().file_name() else {
+        return false;
+    };
+    let file_name: Vec<u16> = file_name.encode_wide().collect();
+    ascii_eq_ignore_case(name, &file_name) || ascii_eq_ignore_case(name, exe_stem(&file_name))
+}
+
+/// Whether `name` contains `\`, `/` or `:`, any of which can select a directory outside System32.
+pub fn has_path_separator(name: &[u16]) -> bool {
+    name.iter()
+        .any(|&unit| unit == u16::from(b'\\') || unit == u16::from(b'/') || unit == u16::from(b':'))
+}
+
+/// The flags the HLE passes to `LoadLibraryExW`: every search flag is cleared and `LOAD_LIBRARY_SEARCH_SYSTEM32` is
+/// set, while the data and resource flags are kept because they still resolve only in System32.
+pub fn rewrite_load_flags(flags: u32) -> u32 {
+    (flags & !REWRITTEN_LOAD_FLAGS) | LOAD_LIBRARY_SEARCH_SYSTEM32
+}
+
+/// `text` up to its first NUL, so a caller may pass a win32 string with its terminator.
+fn before_nul(text: &[u16]) -> &[u16] {
+    match text.iter().position(|&unit| unit == 0) {
+        Some(end) => &text[..end],
+        None => text,
+    }
+}
+
+/// ASCII-case-insensitive comparison of two UTF-16 strings. Units outside ASCII must match exactly.
+fn ascii_eq_ignore_case(left: &[u16], right: &[u16]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(&a, &b)| ascii_lower(a) == ascii_lower(b))
+}
+
+/// `unit` folded to ASCII lower case. A unit outside ASCII is returned unchanged.
+fn ascii_lower(unit: u16) -> u16 {
+    if unit < 0x80 {
+        u16::from((unit as u8).to_ascii_lowercase())
+    } else {
+        unit
+    }
+}
+
+/// `file_name` without a trailing `.exe` in any ASCII case, or `file_name` when it has no such suffix.
+fn exe_stem(file_name: &[u16]) -> &[u16] {
+    const EXE: [u16; 4] = [b'.' as u16, b'e' as u16, b'x' as u16, b'e' as u16];
+    match file_name.len().checked_sub(EXE.len()) {
+        Some(stem_length) if ascii_eq_ignore_case(&file_name[stem_length..], &EXE) => {
+            &file_name[..stem_length]
+        }
+        _ => file_name,
+    }
+}
+
+/// Copies `path` into `buffer` with `GetModuleFileNameW`'s truncation rule: a large enough buffer gets the whole path
+/// plus a NUL and no error; a buffer with `buffer.len() == path.len()` gets `path.len() - 1` units plus a NUL and
+/// returns the buffer size with `ERROR_INSUFFICIENT_BUFFER`; an empty buffer returns 0 with the same error.
+pub fn copy_path_w(path: &[u16], buffer: &mut [u16]) -> (u32, Option<u32>) {
+    if buffer.is_empty() {
+        return (0, Some(ERROR_INSUFFICIENT_BUFFER));
+    }
+    let copy = path.len().min(buffer.len() - 1);
+    buffer[..copy].copy_from_slice(&path[..copy]);
+    buffer[copy] = 0;
+    if copy == path.len() {
+        (path.len() as u32, None)
+    } else {
+        (buffer.len() as u32, Some(ERROR_INSUFFICIENT_BUFFER))
+    }
+}
+
+/// Copies `path` into `buffer` with `GetModuleFileNameA`'s truncation rule, applied to bytes.
+fn copy_path_a(path: &[u8], buffer: &mut [u8]) -> (u32, Option<u32>) {
+    if buffer.is_empty() {
+        return (0, Some(ERROR_INSUFFICIENT_BUFFER));
+    }
+    let copy = path.len().min(buffer.len() - 1);
+    buffer[..copy].copy_from_slice(&path[..copy]);
+    buffer[copy] = 0;
+    if copy == path.len() {
+        (path.len() as u32, None)
+    } else {
+        (buffer.len() as u32, Some(ERROR_INSUFFICIENT_BUFFER))
+    }
+}
+
+/// The module handles a `LoadLibrary*` HLE call issued, with how many live references each holds.
+#[derive(Debug, Default)]
+pub struct LoadedModules {
+    counts: HashMap<usize, u32>,
+}
+
+impl LoadedModules {
+    /// Records one reference to `handle`, which a successful `LoadLibrary*` call returned.
+    pub fn issued(&mut self, handle: usize) {
+        *self.counts.entry(handle).or_insert(0) += 1;
+    }
+
+    /// Drops one reference to `handle` and reports whether it was counted. The last reference removes the handle.
+    pub fn release(&mut self, handle: usize) -> bool {
+        let Some(count) = self.counts.get_mut(&handle) else {
+            return false;
+        };
+        *count -= 1;
+        if *count == 0 {
+            self.counts.remove(&handle);
+        }
+        true
+    }
+}
+
+/// The process-wide issued handles. One host process loads one title, so the set lives as long as the process does.
+static LOADED: OnceLock<Mutex<LoadedModules>> = OnceLock::new();
+
+fn loaded() -> &'static Mutex<LoadedModules> {
+    LOADED.get_or_init(|| Mutex::new(LoadedModules::default()))
+}
+
+/// The issued-handle set. A panic cannot leave it inconsistent beyond a missing allocation, so poisoning is ignored.
+fn lock_loaded() -> MutexGuard<'static, LoadedModules> {
+    match loaded().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// The title's base as the `HMODULE` a title call compares against, or `None` before publication.
+fn title_base(title: Option<&TitleModule>) -> Option<usize> {
+    title.map(|title| title.base().get() as usize)
+}
+
+/// The title's mapped base in the pointer width of a module handle.
+fn module_handle(title: &TitleModule) -> *mut c_void {
+    title.base().get() as usize as *mut c_void
+}
+
+/// `name` as a NUL-terminated UTF-16 vector, or `None` when no NUL appears within the accepted module-name length.
+///
+/// # Safety
+/// `name` is non-null and points to a readable NUL-terminated UTF-16 string.
+unsafe fn wide_name(name: *const u16) -> Option<Vec<u16>> {
+    let mut units = Vec::new();
+    for index in 0..MAX_MODULE_NAME_UNITS {
+        // SAFETY: the caller contract guarantees a NUL-terminated string, so unit `index` is readable until the NUL.
+        let unit = unsafe { *name.add(index) };
+        units.push(unit);
+        if unit == 0 {
+            return Some(units);
+        }
+    }
+    None
+}
+
+/// `name` converted from the ANSI code page to a NUL-terminated UTF-16 vector.
+///
+/// # Safety
+/// `name` is non-null and points to a readable NUL-terminated ANSI string.
+unsafe fn ansi_name(name: *const u8) -> Option<Vec<u16>> {
+    // SAFETY: the caller contract guarantees a NUL-terminated ANSI string; a null output with length 0 is a size query.
+    let required =
+        unsafe { kernel32::MultiByteToWideChar(CP_ACP, 0, name, -1, ptr::null_mut(), 0) };
+    if required <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; required as usize];
+    // SAFETY: `wide` is writable for its whole length, which the call is told.
+    let written = unsafe {
+        kernel32::MultiByteToWideChar(CP_ACP, 0, name, -1, wide.as_mut_ptr(), wide.len() as i32)
+    };
+    if written <= 0 {
+        return None;
+    }
+    wide.truncate(written as usize);
+    Some(wide)
+}
+
+/// `path` converted to the ANSI code page, without its terminator.
+fn narrow_path(path: &[u16]) -> Vec<u8> {
+    let mut wide = Vec::with_capacity(path.len() + 1);
+    wide.extend_from_slice(path);
+    wide.push(0);
+    // SAFETY: `wide` is NUL-terminated and outlives the call; a null output with length 0 is a size query.
+    let required = unsafe {
+        kernel32::WideCharToMultiByte(
+            CP_ACP,
+            0,
+            wide.as_ptr(),
+            -1,
+            ptr::null_mut(),
+            0,
+            DEFAULT_ANSI_CHAR.as_ptr(),
+            ptr::null_mut(),
+        )
+    };
+    if required <= 0 {
+        return Vec::new();
+    }
+    let mut narrow = vec![0u8; required as usize];
+    // SAFETY: `narrow` is writable for its whole length, which the call is told.
+    let written = unsafe {
+        kernel32::WideCharToMultiByte(
+            CP_ACP,
+            0,
+            wide.as_ptr(),
+            -1,
+            narrow.as_mut_ptr(),
+            narrow.len() as i32,
+            DEFAULT_ANSI_CHAR.as_ptr(),
+            ptr::null_mut(),
+        )
+    };
+    if written <= 0 {
+        return Vec::new();
+    }
+    narrow.truncate(written as usize);
+    if narrow.last() == Some(&0) {
+        narrow.pop();
+    }
+    narrow
+}
+
+/// `GetModuleHandleW`'s decision for a known or absent title.
+///
+/// # Safety
+/// As `GetModuleHandleW`: `name` is null or a NUL-terminated UTF-16 string that stays valid for the call.
+unsafe fn get_module_handle_w_for(title: Option<&TitleModule>, name: *const u16) -> *mut c_void {
+    if name.is_null() {
+        return match title {
+            Some(title) => module_handle(title),
+            // SAFETY: a null name is `GetModuleHandleW`'s own-process query.
+            None => unsafe { kernel32::GetModuleHandleW(ptr::null()) },
+        };
+    }
+    let Some(name) = (unsafe { wide_name(name) }) else {
+        // SAFETY: `SetLastError` only writes the calling thread's error slot.
+        unsafe { kernel32::SetLastError(ERROR_MOD_NOT_FOUND) };
+        return ptr::null_mut();
+    };
+    if let Some(title) = title
+        && names_title(&name, title)
+    {
+        return module_handle(title);
+    }
+    // SAFETY: `name` is NUL-terminated and outlives the call.
+    unsafe { kernel32::GetModuleHandleW(name.as_ptr()) }
+}
+
+/// `GetModuleHandleA`'s decision for a known or absent title.
+///
+/// # Safety
+/// As `GetModuleHandleA`: `name` is null or a NUL-terminated ANSI string that stays valid for the call.
+unsafe fn get_module_handle_a_for(title: Option<&TitleModule>, name: *const u8) -> *mut c_void {
+    if name.is_null() {
+        // SAFETY: a null name is the own-process query in either form.
+        return unsafe { get_module_handle_w_for(title, ptr::null()) };
+    }
+    let Some(name) = (unsafe { ansi_name(name) }) else {
+        // SAFETY: `SetLastError` only writes the calling thread's error slot.
+        unsafe { kernel32::SetLastError(ERROR_MOD_NOT_FOUND) };
+        return ptr::null_mut();
+    };
+    // SAFETY: the converted name is NUL-terminated and outlives the call.
+    unsafe { get_module_handle_w_for(title, name.as_ptr()) }
+}
+
+/// `GetModuleFileNameW`'s decision for a known or absent title.
+///
+/// # Safety
+/// As `GetModuleFileNameW`: `buffer` is null or writable for `size` UTF-16 units, and `size` is its length.
+unsafe fn get_module_file_name_w_for(
+    title: Option<&TitleModule>,
+    module: *mut c_void,
+    buffer: *mut u16,
+    size: u32,
+) -> u32 {
+    if let Some(title) = title
+        && (module.is_null() || module as usize == title.base().get() as usize)
+    {
+        let path: Vec<u16> = title.path().as_os_str().encode_wide().collect();
+        let buffer = if buffer.is_null() || size == 0 {
+            &mut []
+        } else {
+            // SAFETY: the caller guarantees `buffer` is writable for `size` units.
+            unsafe { std::slice::from_raw_parts_mut(buffer, size as usize) }
+        };
+        let (written, error) = copy_path_w(&path, buffer);
+        if let Some(error) = error {
+            // SAFETY: `SetLastError` only writes the calling thread's error slot.
+            unsafe { kernel32::SetLastError(error) };
+        }
+        return written;
+    }
+    // SAFETY: the caller upholds `GetModuleFileNameW`'s contract.
+    unsafe { kernel32::GetModuleFileNameW(module, buffer, size) }
+}
+
+/// `GetModuleFileNameA`'s decision for a known or absent title.
+///
+/// # Safety
+/// As `GetModuleFileNameA`: `buffer` is null or writable for `size` bytes, and `size` is its length.
+unsafe fn get_module_file_name_a_for(
+    title: Option<&TitleModule>,
+    module: *mut c_void,
+    buffer: *mut u8,
+    size: u32,
+) -> u32 {
+    if let Some(title) = title
+        && (module.is_null() || module as usize == title.base().get() as usize)
+    {
+        let path: Vec<u16> = title.path().as_os_str().encode_wide().collect();
+        let path = narrow_path(&path);
+        let buffer = if buffer.is_null() || size == 0 {
+            &mut []
+        } else {
+            // SAFETY: the caller guarantees `buffer` is writable for `size` bytes.
+            unsafe { std::slice::from_raw_parts_mut(buffer, size as usize) }
+        };
+        let (written, error) = copy_path_a(&path, buffer);
+        if let Some(error) = error {
+            // SAFETY: `SetLastError` only writes the calling thread's error slot.
+            unsafe { kernel32::SetLastError(error) };
+        }
+        return written;
+    }
+    // SAFETY: the caller upholds `GetModuleFileNameA`'s contract.
+    unsafe { kernel32::GetModuleFileNameA(module, buffer, size) }
+}
+
+/// `LoadLibraryExW`'s decision for a known or absent title.
+///
+/// # Safety
+/// As `LoadLibraryExW`: `name` is null or a NUL-terminated UTF-16 string that stays valid for the call.
+unsafe fn load_library_ex_w_for(
+    _title: Option<&TitleModule>,
+    name: *const u16,
+    file: *mut c_void,
+    flags: u32,
+) -> *mut c_void {
+    if !file.is_null() {
+        tracing::debug!("module load refused: invalid file handle");
+        // SAFETY: `SetLastError` only writes the calling thread's error slot.
+        unsafe { kernel32::SetLastError(ERROR_INVALID_PARAMETER) };
+        return ptr::null_mut();
+    }
+
+    let owned;
+    let name = if name.is_null() {
+        ptr::null()
+    } else {
+        let Some(units) = (unsafe { wide_name(name) }) else {
+            tracing::debug!("module load refused: outside System32");
+            // SAFETY: `SetLastError` only writes the calling thread's error slot.
+            unsafe { kernel32::SetLastError(ERROR_MOD_NOT_FOUND) };
+            return ptr::null_mut();
+        };
+        if has_path_separator(&units) {
+            tracing::debug!("module load refused: outside System32");
+            // SAFETY: `SetLastError` only writes the calling thread's error slot.
+            unsafe { kernel32::SetLastError(ERROR_MOD_NOT_FOUND) };
+            return ptr::null_mut();
+        }
+        owned = units;
+        owned.as_ptr()
+    };
+
+    // SAFETY: `name` is null or NUL-terminated and outlives the call; the rewritten flags keep the search in System32.
+    let loaded =
+        unsafe { kernel32::LoadLibraryExW(name, ptr::null_mut(), rewrite_load_flags(flags)) };
+    if !loaded.is_null() {
+        lock_loaded().issued(loaded as usize);
+    }
+    loaded
+}
+
+/// `LoadLibraryExA`'s decision for a known or absent title.
+///
+/// # Safety
+/// As `LoadLibraryExA`: `name` is null or a NUL-terminated ANSI string that stays valid for the call.
+unsafe fn load_library_ex_a_for(
+    title: Option<&TitleModule>,
+    name: *const u8,
+    file: *mut c_void,
+    flags: u32,
+) -> *mut c_void {
+    if file.is_null() && !name.is_null() {
+        let Some(units) = (unsafe { ansi_name(name) }) else {
+            tracing::debug!("module load refused: outside System32");
+            // SAFETY: `SetLastError` only writes the calling thread's error slot.
+            unsafe { kernel32::SetLastError(ERROR_MOD_NOT_FOUND) };
+            return ptr::null_mut();
+        };
+        // SAFETY: the converted name is NUL-terminated and outlives the call; the handle is null here.
+        return unsafe { load_library_ex_w_for(title, units.as_ptr(), file, flags) };
+    }
+    // SAFETY: a null name or a non-null file handle is refused by the W decision.
+    unsafe { load_library_ex_w_for(title, ptr::null(), file, flags) }
+}
+
+/// `LoadLibraryW`'s decision for a known or absent title.
+///
+/// # Safety
+/// As `LoadLibraryW`: `name` is null or a NUL-terminated UTF-16 string that stays valid for the call.
+unsafe fn load_library_w_for(title: Option<&TitleModule>, name: *const u16) -> *mut c_void {
+    // SAFETY: `LoadLibraryW` is `LoadLibraryExW` with no file handle and no flags.
+    unsafe { load_library_ex_w_for(title, name, ptr::null_mut(), 0) }
+}
+
+/// `GetProcAddress`'s decision for a known or absent title.
+///
+/// # Safety
+/// As `GetProcAddress`: `module` is a module handle, and `name` is null or a NUL-terminated ANSI name whose low word
+/// is zero, or a low-word ordinal.
+unsafe fn get_proc_address_for(
+    title: Option<&TitleModule>,
+    module: *mut c_void,
+    name: *const u8,
+) -> *mut c_void {
+    if title_base(title) == Some(module as usize) {
+        // SAFETY: `SetLastError` only writes the calling thread's error slot; the name pointer is never read.
+        unsafe { kernel32::SetLastError(ERROR_PROC_NOT_FOUND) };
+        return ptr::null_mut();
+    }
+    // SAFETY: the caller upholds `GetProcAddress`'s contract.
+    unsafe { kernel32::GetProcAddress(module, name) }
+}
+
+/// `FreeLibrary`'s decision for a known or absent title.
+///
+/// # Safety
+/// As `FreeLibrary`: `module` is a module handle.
+unsafe fn free_library_for(title: Option<&TitleModule>, module: *mut c_void) -> i32 {
+    if title_base(title) == Some(module as usize) {
+        return 1;
+    }
+    if module.is_null() || !lock_loaded().release(module as usize) {
+        return 1;
+    }
+    // SAFETY: the caller upholds `FreeLibrary`'s contract, and the handle is one this HLE issued.
+    unsafe { kernel32::FreeLibrary(module) }
+}
+
+/// Answers `GetModuleHandleW` for the title and forwards every other name.
+///
+/// # Safety
+/// As `GetModuleHandleW`: `name` is null or a NUL-terminated UTF-16 string that stays valid for the call.
+pub unsafe extern "system" fn GetModuleHandleW(name: *const u16) -> *mut c_void {
+    // SAFETY: the caller upholds `GetModuleHandleW`'s contract; the title slot is immutable for the process lifetime.
+    unsafe { get_module_handle_w_for(crate::title::module(), name) }
+}
+
+/// Answers `GetModuleHandleA` for the title and forwards every other name.
+///
+/// # Safety
+/// As `GetModuleHandleA`: `name` is null or a NUL-terminated ANSI string that stays valid for the call.
+pub unsafe extern "system" fn GetModuleHandleA(name: *const u8) -> *mut c_void {
+    // SAFETY: the caller upholds `GetModuleHandleA`'s contract; the title slot is immutable for the process lifetime.
+    unsafe { get_module_handle_a_for(crate::title::module(), name) }
+}
+
+/// Answers `GetModuleFileNameW` for the title's base (or Win32's null "this executable" handle) and forwards every
+/// other module.
+///
+/// # Safety
+/// As `GetModuleFileNameW`: `buffer` is null or writable for `size` UTF-16 units, and `size` is its length.
+pub unsafe extern "system" fn GetModuleFileNameW(
+    module: *mut c_void,
+    buffer: *mut u16,
+    size: u32,
+) -> u32 {
+    // SAFETY: the caller upholds `GetModuleFileNameW`'s contract; the title slot is immutable for the process lifetime.
+    unsafe { get_module_file_name_w_for(crate::title::module(), module, buffer, size) }
+}
+
+/// Answers `GetModuleFileNameA` for the title's base (or Win32's null "this executable" handle) and forwards every
+/// other module.
+///
+/// # Safety
+/// As `GetModuleFileNameA`: `buffer` is null or writable for `size` bytes, and `size` is its length.
+pub unsafe extern "system" fn GetModuleFileNameA(
+    module: *mut c_void,
+    buffer: *mut u8,
+    size: u32,
+) -> u32 {
+    // SAFETY: the caller upholds `GetModuleFileNameA`'s contract; the title slot is immutable for the process lifetime.
+    unsafe { get_module_file_name_a_for(crate::title::module(), module, buffer, size) }
+}
+
+/// Loads a module from System32 only, refusing a path-qualified name and a file handle.
+///
+/// # Safety
+/// As `LoadLibraryExW`: `name` is null or a NUL-terminated UTF-16 string that stays valid for the call.
+pub unsafe extern "system" fn LoadLibraryExW(
+    name: *const u16,
+    file: *mut c_void,
+    flags: u32,
+) -> *mut c_void {
+    // SAFETY: the caller upholds `LoadLibraryExW`'s contract; no title state is needed to restrict the search.
+    unsafe { load_library_ex_w_for(crate::title::module(), name, file, flags) }
+}
+
+/// Loads a module from System32 only, refusing a path-qualified name and a file handle.
+///
+/// # Safety
+/// As `LoadLibraryExA`: `name` is null or a NUL-terminated ANSI string that stays valid for the call.
+pub unsafe extern "system" fn LoadLibraryExA(
+    name: *const u8,
+    file: *mut c_void,
+    flags: u32,
+) -> *mut c_void {
+    // SAFETY: the caller upholds `LoadLibraryExA`'s contract; no title state is needed to restrict the search.
+    unsafe { load_library_ex_a_for(crate::title::module(), name, file, flags) }
+}
+
+/// Loads a module from System32 only, refusing a path-qualified name.
+///
+/// # Safety
+/// As `LoadLibraryW`: `name` is null or a NUL-terminated UTF-16 string that stays valid for the call.
+pub unsafe extern "system" fn LoadLibraryW(name: *const u16) -> *mut c_void {
+    // SAFETY: the caller upholds `LoadLibraryW`'s contract; no title state is needed to restrict the search.
+    unsafe { load_library_w_for(crate::title::module(), name) }
+}
+
+/// Returns no export for the title's base and forwards every other module unchanged.
+///
+/// # Safety
+/// As `GetProcAddress`: `module` is a module handle, and `name` is null or a NUL-terminated ANSI name whose low word
+/// is zero, or a low-word ordinal.
+pub unsafe extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void {
+    // SAFETY: the caller upholds `GetProcAddress`'s contract; the title slot is immutable for the process lifetime.
+    unsafe { get_proc_address_for(crate::title::module(), module, name) }
+}
+
+/// Releases a module only when this HLE loaded it; the title's base and every unknown handle return `TRUE`.
+///
+/// # Safety
+/// As `FreeLibrary`: `module` is a module handle.
+pub unsafe extern "system" fn FreeLibrary(module: *mut c_void) -> i32 {
+    // SAFETY: the caller upholds `FreeLibrary`'s contract; the title slot is immutable for the process lifetime.
+    unsafe { free_library_for(crate::title::module(), module) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::ffi::CString;
+    use std::path::Path;
+
+    use windows::Win32::Foundation::GetLastError;
+
+    use crate::title::TitleVa;
+
+    fn title() -> TitleModule {
+        TitleModule::new(
+            TitleVa::new(0x1_4000_0000),
+            0x20_0000,
+            Path::new(r"C:\t\game.exe"),
+        )
+    }
+
+    fn base(title: &TitleModule) -> *mut c_void {
+        title.base().get() as usize as *mut c_void
+    }
+
+    fn utf16(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(Some(0)).collect()
+    }
+
+    fn last_error() -> u32 {
+        // SAFETY: `GetLastError` takes no arguments and touches no memory.
+        unsafe { GetLastError() }.0
+    }
+
+    #[test]
+    fn names_title_matches_file_name_with_or_without_exe_in_any_case() {
+        let title = title();
+        for name in ["game.exe", "GAME", "Game.EXE", r"C:\t\game.exe"] {
+            assert!(names_title(&utf16(name), &title), "{name}");
+        }
+        for name in ["game.dll", "kernel32.dll", r"C:\u\game.exe"] {
+            assert!(!names_title(&utf16(name), &title), "{name}");
+        }
+    }
+
+    #[test]
+    fn has_path_separator() {
+        for name in [r"a\b", "a/b", "C:x"] {
+            assert!(super::has_path_separator(&utf16(name)), "{name}");
+        }
+        assert!(!super::has_path_separator(&utf16("version.dll")));
+    }
+
+    #[test]
+    fn rewrite_load_flags() {
+        assert_eq!(super::rewrite_load_flags(0x0), 0x800);
+        assert_eq!(super::rewrite_load_flags(0x8), 0x800);
+        assert_eq!(super::rewrite_load_flags(0x2 | 0x200), 0x2 | 0x800);
+        assert_eq!(super::rewrite_load_flags(0x20), 0x20 | 0x800);
+    }
+
+    #[test]
+    fn copy_path_w_follows_win32_truncation() {
+        let path = utf16(r"C:\t\game.exe");
+        let length = path.len();
+
+        let mut roomy = vec![0xffffu16; length + 1];
+        let (written, error) = copy_path_w(&path, &mut roomy);
+        assert_eq!((written, error), (length as u32, None));
+        assert_eq!(&roomy[..length], &path[..]);
+        assert_eq!(roomy[length], 0);
+
+        let mut exact = vec![0xffffu16; length];
+        let (written, error) = copy_path_w(&path, &mut exact);
+        assert_eq!(
+            (written, error),
+            (length as u32, Some(ERROR_INSUFFICIENT_BUFFER))
+        );
+        assert_eq!(&exact[..length - 1], &path[..length - 1]);
+        assert_eq!(exact[length - 1], 0);
+
+        let (written, error) = copy_path_w(&path, &mut []);
+        assert_eq!((written, error), (0, Some(ERROR_INSUFFICIENT_BUFFER)));
+    }
+
+    #[test]
+    fn loaded_modules_release_only_what_was_issued() {
+        let mut loaded = LoadedModules::default();
+        loaded.issued(0x1000);
+        loaded.issued(0x1000);
+        assert!(loaded.release(0x1000));
+        assert!(loaded.release(0x1000));
+        assert!(!loaded.release(0x1000));
+        assert!(!loaded.release(0x2000));
+    }
+
+    #[test]
+    fn get_module_handle_without_a_title_forwards_the_null_name() {
+        // SAFETY: a null name is Win32's own-process query.
+        let forwarded = unsafe { kernel32::GetModuleHandleW(ptr::null()) };
+        // SAFETY: as above, and no title is published in this process.
+        let answered = unsafe { get_module_handle_w_for(None, ptr::null()) };
+        assert_eq!(answered, forwarded);
+        assert!(!answered.is_null());
+    }
+
+    #[test]
+    fn load_library_ex_w_loads_and_frees_a_system32_module() {
+        let name = wide("version.dll");
+        // SAFETY: `name` is NUL-terminated and outlives the call; null file handle and no flags are documented.
+        let loaded = unsafe { load_library_ex_w_for(None, name.as_ptr(), ptr::null_mut(), 0) };
+        assert!(!loaded.is_null(), "version.dll loads from System32");
+        // SAFETY: `loaded` is the non-null handle just returned by the HLE, which counted it.
+        let freed = unsafe { free_library_for(None, loaded) };
+        assert_ne!(freed, 0, "a handle the HLE issued is released");
+    }
+
+    #[test]
+    fn load_library_refuses_a_path_and_a_file_handle() {
+        let path = wide(r"..\version.dll");
+        // SAFETY: `path` is NUL-terminated and outlives the call.
+        let loaded = unsafe { load_library_w_for(None, path.as_ptr()) };
+        assert!(loaded.is_null(), "a path-qualified name is refused");
+        assert_eq!(last_error(), ERROR_MOD_NOT_FOUND);
+
+        let name = wide("version.dll");
+        // SAFETY: `name` is NUL-terminated and outlives the call; the file handle value is deliberately invalid.
+        let loaded = unsafe { load_library_ex_w_for(None, name.as_ptr(), ptr::dangling_mut(), 0) };
+        assert!(loaded.is_null(), "a file-backed load is refused");
+        assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+
+        // SAFETY: `path` is NUL-terminated and outlives the call; the file handle is null.
+        let loaded = unsafe { load_library_ex_w_for(None, path.as_ptr(), ptr::null_mut(), 0) };
+        assert!(loaded.is_null(), "the Ex form refuses a path too");
+        assert_eq!(last_error(), ERROR_MOD_NOT_FOUND);
+    }
+
+    #[test]
+    fn free_library_never_drops_a_handle_it_did_not_issue() {
+        let name = wide("kernel32.dll");
+        // SAFETY: `name` is NUL-terminated and outlives the call; no title is published.
+        let kernel32 = unsafe { get_module_handle_w_for(None, name.as_ptr()) };
+        assert!(!kernel32.is_null());
+
+        // SAFETY: `kernel32` is the handle just returned; the HLE never counted it because GetModuleHandle did not
+        // load it, so this must not reach Win32's FreeLibrary.
+        let freed = unsafe { free_library_for(None, kernel32) };
+        assert_ne!(freed, 0);
+        // SAFETY: as above; a second lookup still finds the host's kernel32.
+        assert!(!unsafe { get_module_handle_w_for(None, name.as_ptr()) }.is_null());
+
+        // SAFETY: an unknown low handle value must also be a no-op rather than a Win32 call.
+        assert_ne!(unsafe { free_library_for(None, ptr::dangling_mut()) }, 0);
+    }
+
+    #[test]
+    fn get_proc_address_forwards_by_name_and_ordinal() {
+        let name = wide("kernel32.dll");
+        // SAFETY: `name` is NUL-terminated and outlives the call.
+        let kernel32 = unsafe { get_module_handle_w_for(None, name.as_ptr()) };
+        assert!(!kernel32.is_null());
+
+        let proc = CString::new("GetCurrentProcessId").expect("the name has no NUL");
+        // SAFETY: `kernel32` is a live module handle and `proc` is a NUL-terminated ANSI string.
+        let ours = unsafe { get_proc_address_for(None, kernel32, proc.as_ptr().cast()) };
+        // SAFETY: as above; this is the same call the HLE forwards to.
+        let win32 = unsafe { kernel32::GetProcAddress(kernel32, proc.as_ptr().cast()) };
+        assert_eq!(ours, win32);
+        assert!(!ours.is_null());
+
+        for ordinal in [1u16, 16] {
+            let pointer = ordinal as usize as *const u8;
+            // SAFETY: a low-word pointer is a documented ordinal lookup, and `kernel32` is live.
+            let ours = unsafe { get_proc_address_for(None, kernel32, pointer) };
+            // SAFETY: as above.
+            let win32 = unsafe { kernel32::GetProcAddress(kernel32, pointer) };
+            assert_eq!(ours, win32, "ordinal {ordinal}");
+        }
+    }
+
+    #[test]
+    fn get_module_handle_answers_the_title_name_and_null() {
+        let title = title();
+        let base = base(&title);
+
+        // SAFETY: a null name is Win32's own-process query, which the title answers for.
+        assert_eq!(
+            unsafe { get_module_handle_w_for(Some(&title), ptr::null()) },
+            base
+        );
+        for name in ["game.exe", "GAME", "Game.EXE", r"C:\t\game.exe"] {
+            let name = wide(name);
+            // SAFETY: `name` is NUL-terminated and outlives the call.
+            assert_eq!(
+                unsafe { get_module_handle_w_for(Some(&title), name.as_ptr()) },
+                base,
+                "{name:?}"
+            );
+        }
+
+        let other = wide("kernel32.dll");
+        // SAFETY: `other` is NUL-terminated and outlives the call; a foreign host module still forwards.
+        let forwarded = unsafe { get_module_handle_w_for(Some(&title), other.as_ptr()) };
+        assert!(!forwarded.is_null());
+        assert_ne!(forwarded, base);
+
+        let ansi = CString::new("game.exe").expect("the name has no NUL");
+        // SAFETY: `ansi` is a NUL-terminated ANSI string that outlives the call.
+        assert_eq!(
+            unsafe { get_module_handle_a_for(Some(&title), ansi.as_ptr().cast()) },
+            base
+        );
+    }
+
+    #[test]
+    fn get_module_file_name_w_copies_the_title_path_with_truncation() {
+        let title = title();
+        let base = base(&title);
+        let path: Vec<u16> = title.path().as_os_str().encode_wide().collect();
+        let length = path.len();
+
+        let mut roomy = vec![0xffffu16; length + 1];
+        // SAFETY: `roomy` is writable for its whole length, which is what the call is told.
+        let written = unsafe {
+            get_module_file_name_w_for(Some(&title), base, roomy.as_mut_ptr(), roomy.len() as u32)
+        };
+        assert_eq!(written as usize, length);
+        assert_eq!(&roomy[..length], &path[..]);
+        assert_eq!(roomy[length], 0);
+
+        let mut exact = vec![0xffffu16; length];
+        // SAFETY: as above.
+        let written = unsafe {
+            get_module_file_name_w_for(Some(&title), base, exact.as_mut_ptr(), exact.len() as u32)
+        };
+        assert_eq!(written as usize, length);
+        assert_eq!(&exact[..length - 1], &path[..length - 1]);
+        assert_eq!(exact[length - 1], 0);
+        assert_eq!(last_error(), ERROR_INSUFFICIENT_BUFFER);
+
+        // SAFETY: a null buffer with size 0 is Win32's size query.
+        let written = unsafe { get_module_file_name_w_for(Some(&title), base, ptr::null_mut(), 0) };
+        assert_eq!(written, 0);
+        assert_eq!(last_error(), ERROR_INSUFFICIENT_BUFFER);
+
+        // SAFETY: a null module is Win32's "this executable", which the title answers for.
+        let written = unsafe {
+            get_module_file_name_w_for(
+                Some(&title),
+                ptr::null_mut(),
+                roomy.as_mut_ptr(),
+                roomy.len() as u32,
+            )
+        };
+        assert_eq!(written as usize, length);
+    }
+
+    #[test]
+    fn get_module_file_name_a_copies_the_title_path_with_truncation() {
+        let title = title();
+        let base = base(&title);
+        let path: Vec<u16> = title.path().as_os_str().encode_wide().collect();
+        let narrow = narrow_path(&path);
+        assert_eq!(narrow, title.path().to_string_lossy().as_bytes());
+        let length = narrow.len();
+
+        let mut roomy = vec![0xffu8; length + 1];
+        // SAFETY: `roomy` is writable for its whole length, which is what the call is told.
+        let written = unsafe {
+            get_module_file_name_a_for(Some(&title), base, roomy.as_mut_ptr(), roomy.len() as u32)
+        };
+        assert_eq!(written as usize, length);
+        assert_eq!(&roomy[..length], &narrow[..]);
+        assert_eq!(roomy[length], 0);
+
+        let mut exact = vec![0xffu8; length];
+        // SAFETY: as above.
+        let written = unsafe {
+            get_module_file_name_a_for(Some(&title), base, exact.as_mut_ptr(), exact.len() as u32)
+        };
+        assert_eq!(written as usize, length);
+        assert_eq!(&exact[..length - 1], &narrow[..length - 1]);
+        assert_eq!(exact[length - 1], 0);
+        assert_eq!(last_error(), ERROR_INSUFFICIENT_BUFFER);
+
+        // SAFETY: a null buffer with size 0 is Win32's size query.
+        let written = unsafe { get_module_file_name_a_for(Some(&title), base, ptr::null_mut(), 0) };
+        assert_eq!(written, 0);
+        assert_eq!(last_error(), ERROR_INSUFFICIENT_BUFFER);
+    }
+
+    #[test]
+    fn get_proc_address_on_the_title_does_not_read_the_name() {
+        let title = title();
+        let base = base(&title);
+
+        for pointer in [1usize, 0x10, 0x4242] {
+            // SAFETY: the HLE must not dereference the pointer for the title's base; a low invalid pointer would
+            // fault if it did.
+            let result = unsafe { get_proc_address_for(Some(&title), base, pointer as *const u8) };
+            assert!(result.is_null(), "{pointer:#x}");
+            assert_eq!(last_error(), ERROR_PROC_NOT_FOUND);
+        }
+
+        let name = CString::new("GetCurrentProcessId").expect("the name has no NUL");
+        // SAFETY: the string is valid, but the title exposes no exports, so it must not be looked up.
+        let result = unsafe { get_proc_address_for(Some(&title), base, name.as_ptr().cast()) };
+        assert!(result.is_null());
+        assert_eq!(last_error(), ERROR_PROC_NOT_FOUND);
+    }
+
+    #[test]
+    fn free_library_on_the_title_releases_nothing() {
+        let title = title();
+        let base = base(&title);
+
+        // SAFETY: the title's base is a module handle the title itself named.
+        assert_eq!(unsafe { free_library_for(Some(&title), base) }, 1);
+        // SAFETY: as above; a second free must still answer without touching a reference count.
+        assert_eq!(unsafe { free_library_for(Some(&title), base) }, 1);
+        // SAFETY: a null name is Win32's own-process query, which the title answers for.
+        assert_eq!(
+            unsafe { get_module_handle_w_for(Some(&title), ptr::null()) },
+            base
+        );
+    }
+}
