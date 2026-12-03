@@ -750,25 +750,32 @@ fn execz_bits(
     Ok(bits)
 }
 
-/// Each block's path condition: true at the entry, kept along an ordinary edge, narrowed by the
-/// branch's EXEC bit on an execz not-taken edge, and the conjunction of every incoming edge at a
-/// join (a greatest fixed point, starting from true).
+/// Each block's path condition: the bits known true whenever the block is reached. The entry is
+/// true; an ordinary edge and an execz taken edge carry the predecessor's condition; an execz
+/// not-taken edge carries the predecessor's condition and the branch's EXEC bit; a join is the
+/// OR of its incoming edges, the bits true no matter which edge was taken. A least fixed point
+/// from false settles loops without claiming a bit a loop may not carry.
 fn path_conditions(
     function: &ir::Function,
     masks: &mut Masks,
     execz: &HashMap<usize, MaskExpr>,
 ) -> Result<Vec<MaskExpr>, ShaderError> {
-    let tru = masks
-        .tru()
+    let fals = masks
+        .fals()
         .map_err(|_| ShaderError::internal("a mask terminal was refused"))?;
-    let mut conditions = vec![tru; function.blocks.len()];
+    let mut conditions = vec![fals; function.blocks.len()];
+    if let Some(entry) = conditions.first_mut() {
+        *entry = masks
+            .tru()
+            .map_err(|_| ShaderError::internal("a mask terminal was refused"))?;
+    }
     loop {
         let mut changed = false;
         for (b, block) in function.blocks.iter().enumerate() {
             if b == 0 {
                 continue;
             }
-            let mut incoming: Option<MaskExpr> = None;
+            let mut next = fals;
             for &p in &block.preds {
                 let mut edge = conditions[p];
                 if let Some(&branch_bit) = execz.get(&p)
@@ -778,14 +785,10 @@ fn path_conditions(
                         .and(edge, branch_bit)
                         .map_err(|_| unsupported_at(&function.blocks[p]))?;
                 }
-                incoming = Some(match incoming {
-                    None => edge,
-                    Some(current) => masks
-                        .and(current, edge)
-                        .map_err(|_| unsupported_at(&function.blocks[p]))?,
-                });
+                next = masks
+                    .or(next, edge)
+                    .map_err(|_| unsupported_at(&function.blocks[p]))?;
             }
-            let next = incoming.unwrap_or(tru);
             if next != conditions[b] {
                 conditions[b] = next;
                 changed = true;
@@ -939,7 +942,8 @@ fn first_join_reader(function: &ir::Function, value: Value) -> Option<&ir::Inst>
 /// Q10: a global load or store whose guard its block's path condition does not imply, or that
 /// sits in a divergent block, must name a lane-private static range. The window base is SADDR
 /// 125 (`null`, zero); the high address dword is a `v_mov_b32` of the window number (0 for
-/// loads, 1 for stores); the low address is `4 * v0 + constant`.
+/// loads, 1 for stores); the low address is `4 * v0 + constant`. Two proved lane-private stores
+/// may not name intersecting group ranges, as in the hand path's `prove_memory`.
 fn guarded_memory(
     function: &ir::Function,
     iface: &ComputeInterface,
@@ -955,6 +959,7 @@ fn guarded_memory(
         .find(|&&(reg, _)| reg == Reg::V(0))
         .map(|&(_, value)| value);
     let lanes = u64::from(iface.threads[0]);
+    let mut stores: Vec<(&ir::Inst, u64)> = Vec::new();
     for (b, block) in function.blocks.iter().enumerate() {
         for (index, inst) in block.insts.iter().enumerate() {
             let window = match inst.name() {
@@ -963,8 +968,25 @@ fn guarded_memory(
                 _ => continue,
             };
             let guarded = divergent.contains(&b) || !masks.implies(conditions[b], guards[b][index]);
-            if guarded {
-                prove_memory_site(&defs, local_x, lanes, inst, window)?;
+            if !guarded {
+                continue;
+            }
+            let base = prove_memory_site(&defs, local_x, lanes, inst, window)?;
+            if window == 1 {
+                stores.push((inst, base));
+            }
+        }
+    }
+    let size = 4 * lanes;
+    for (index, &(inst, base)) in stores.iter().enumerate() {
+        for &(_, other) in &stores[..index] {
+            let (low, high) = if base <= other {
+                (base, other)
+            } else {
+                (other, base)
+            };
+            if high < low + size {
+                return Err(unsupported(inst));
             }
         }
     }
@@ -1107,6 +1129,15 @@ fn memory_in_cycles(function: &ir::Function, iface: &ComputeInterface) -> Result
     Ok(())
 }
 
+/// A control-flow branch. It has no `exec_mask`, so it cannot satisfy `guard => branch_bit`,
+/// and for a skipped lane it is control flow with no architectural effect; Q13 exempts it.
+fn is_control_flow(inst: &ir::Inst) -> bool {
+    matches!(
+        inst.name(),
+        "s_branch" | "s_cbranch_scc0" | "s_cbranch_scc1" | "s_cbranch_execz"
+    )
+}
+
 /// Q13: an execz skips only to its block's immediate post-dominator, and every instruction on
 /// the skipped path carries a guard that implies the branch's EXEC bit. EXEC is not widened
 /// before the target: a written EXEC mask that does not imply the branch bit is refused at the
@@ -1140,10 +1171,14 @@ fn execz_skips(
             }
             for (index, inst) in function.blocks[x].insts.iter().enumerate() {
                 // Mask operations are per-lane functions of the mask algebra: they need no
-                // execution guard, which is also why Q8 exempts them. Ordinary scalar work has
-                // no per-lane guard, so it cannot be walked by a skipped lane. An EXEC write is
+                // execution guard, which is also why Q8 exempts them. A branch has no
+                // `exec_mask` and no effect for a skipped lane. Ordinary scalar work has no
+                // per-lane guard, so it cannot be walked by a skipped lane. An EXEC write is
                 // always checked: widening EXEC before the target re-enables skipped lanes.
-                if !is_mask_operation(inst, map) && !masks.implies(guards[x][index], branch_bit) {
+                if !is_mask_operation(inst, map)
+                    && !is_control_flow(inst)
+                    && !masks.implies(guards[x][index], branch_bit)
+                {
                     return Err(unsupported(branch));
                 }
                 for &(reg, value) in &inst.writes {
@@ -1855,9 +1890,10 @@ mod tests {
     #[test]
     fn q9_absorbed_restore_is_accepted() {
         // The LLVM if shape: `s_and_saveexec` narrows EXEC, `s_xor` computes the complement in
-        // the saved register, and the join restores with `s_or exec, exec, saved`. Both join
-        // phis carry the same expression on both edges; the OR absorbs the narrowed mask into
-        // the entry one: (e & c) | (e & ~c) = e.
+        // the saved register, and `s_or exec, exec, saved` restores. Both arms reach the target
+        // with the same EXEC value, so the IR's trivial-phi removal collapses the join and Q9
+        // sees no mask phi here; the restore's `(e & c) | (e & ~c) = e` absorption is pinned in
+        // `mask.rs`.
         let items = vec![
             Item::Inst(vopc_compare(Opcode::VCmpEqU32, 128, 1)),
             Item::Inst(with(
@@ -1927,7 +1963,45 @@ mod tests {
     }
 
     #[test]
+    fn q9_a_wave64_pair_with_unequal_edges_is_unsupported() {
+        // The fall arm leaves the saved pair at the entry mask; the taken arm narrows it to
+        // `e & c`. Each edge's two dwords agree, so Q4 accepts every definition, but the join
+        // phi has no single expression: Q9 refuses at the instruction that reads the pair as
+        // data.
+        let items = vec![
+            Item::Inst(vopc_compare(Opcode::VCmpEqU32, 128, 1)),
+            Item::Inst(with(
+                Opcode::SAndSaveexecB64,
+                &[("SDST", 8), ("SSRC0", 106)],
+            )),
+            Item::Inst(cmp_eq(0, 1)),
+            Item::Branch(Opcode::SCbranchScc1, "T"),
+            Item::Branch(Opcode::SBranch, "J"),
+            Item::Label("T"),
+            Item::Inst(with(
+                Opcode::SAndB64,
+                &[("SDST", 8), ("SSRC0", 126), ("SSRC1", 8)],
+            )),
+            Item::Branch(Opcode::SBranch, "J"),
+            Item::Label("J"),
+            Item::Inst(sop2(Opcode::SAddU32, 10, 8, 0)),
+            Item::Inst(end()),
+        ];
+        let pc = item_pc(&items, 9);
+        assert_eq!(
+            refusal(&assemble(&items), &wave64()),
+            ShaderError::Unsupported {
+                pc,
+                mnemonic: "s_add_u32",
+            }
+        );
+    }
+
+    #[test]
     fn q10_a_shared_store_address_under_a_guard_is_unsupported() {
+        // The store sits in the execz's skipped region, so Q10 proves its address. It names
+        // window 1 through the high dword, but its low dword is a constant move, not
+        // `4 * v0 + constant`: `affine` refuses the shared (non-v0-indexed) range.
         let items = vec![
             Item::Inst(vopc_compare(Opcode::VCmpEqU32, 128, 1)),
             Item::Inst(with(
@@ -1937,10 +2011,11 @@ mod tests {
             Item::Branch(Opcode::SCbranchExecz, "END"),
             Item::Inst(crate::lower::test_support::mov_v(1, 128)),
             Item::Inst(crate::lower::test_support::mov_v(2, 128)),
-            Item::Inst(crate::lower::test_support::mov_v(3, 128)),
-            Item::Inst(with(
+            Item::Inst(crate::lower::test_support::mov_v(3, 129)),
+            Item::Inst(crate::lower::test_support::global(
                 Opcode::GlobalStoreDword,
-                &[("ADDR", 2), ("DATA", 1), ("SADDR", 0), ("OFFSET", 0)],
+                2,
+                1,
             )),
             Item::Label("END"),
             Item::Inst(with(
@@ -1952,6 +2027,147 @@ mod tests {
         let pc = item_pc(&items, 6);
         assert_eq!(
             refusal(&assemble(&items), &iface()),
+            ShaderError::Unsupported {
+                pc,
+                mnemonic: "global_store_dword",
+            }
+        );
+    }
+
+    #[test]
+    fn q10_a_guarded_store_after_an_execz_join_is_unsupported() {
+        // The store sits in the execz's target, not in the skipped region, so only the guard
+        // implication makes Q10 prove it. The block is reached from the taken edge, whose
+        // condition is the entry's (true), and from the region (`e & c`); the join is their OR,
+        // true, which does not imply the store's guard `e & c`. Joining with AND would call
+        // the guard implied and leave a skipped lane storing at a shared address.
+        let items = vec![
+            Item::Inst(vopc_compare(Opcode::VCmpEqU32, 128, 1)),
+            Item::Inst(with(
+                Opcode::SAndSaveexecB32,
+                &[("SDST", 5), ("SSRC0", 106)],
+            )),
+            Item::Branch(Opcode::SCbranchExecz, "T"),
+            Item::Inst(crate::lower::test_support::mov_v(1, 133)),
+            Item::Label("T"),
+            Item::Inst(crate::lower::test_support::mov_v(2, 128)),
+            Item::Inst(crate::lower::test_support::mov_v(3, 129)),
+            Item::Inst(crate::lower::test_support::global(
+                Opcode::GlobalStoreDword,
+                2,
+                1,
+            )),
+            Item::Inst(with(
+                Opcode::SOrB32,
+                &[("SDST", 126), ("SSRC0", 126), ("SSRC1", 5)],
+            )),
+            Item::Inst(end()),
+        ];
+        let pc = item_pc(&items, 7);
+        assert_eq!(
+            refusal(&assemble(&items), &iface()),
+            ShaderError::Unsupported {
+                pc,
+                mnemonic: "global_store_dword",
+            }
+        );
+    }
+
+    #[test]
+    fn q10_a_non_divergent_guarded_store_with_a_constant_address_is_unsupported() {
+        // No branch: the block's path condition is the entry's, true, while the store's guard is
+        // `e & c` after the saveexec. Q10 must test `condition => guard`, not the reverse.
+        let items = vec![
+            Item::Inst(crate::lower::test_support::mov_v(1, 128)),
+            Item::Inst(crate::lower::test_support::mov_v(2, 128)),
+            Item::Inst(crate::lower::test_support::mov_v(3, 129)),
+            Item::Inst(vopc_compare(Opcode::VCmpEqU32, 128, 1)),
+            Item::Inst(with(
+                Opcode::SAndSaveexecB32,
+                &[("SDST", 5), ("SSRC0", 106)],
+            )),
+            Item::Inst(crate::lower::test_support::global(
+                Opcode::GlobalStoreDword,
+                2,
+                1,
+            )),
+            Item::Inst(end()),
+        ];
+        let pc = item_pc(&items, 5);
+        assert_eq!(
+            refusal(&assemble(&items), &iface()),
+            ShaderError::Unsupported {
+                pc,
+                mnemonic: "global_store_dword",
+            }
+        );
+    }
+
+    #[test]
+    fn q10_a_non_divergent_guarded_store_with_a_v0_address_is_accepted() {
+        let items = vec![
+            Item::Inst(vop2(Opcode::VLshlrevB32, 2, 130, 0)),
+            Item::Inst(vop2(Opcode::VAddNcU32, 3, 192, 2)),
+            Item::Inst(crate::lower::test_support::mov_v(4, 129)),
+            Item::Inst(crate::lower::test_support::mov_v(1, 128)),
+            Item::Inst(vopc_compare(Opcode::VCmpEqU32, 128, 1)),
+            Item::Inst(with(
+                Opcode::SAndSaveexecB32,
+                &[("SDST", 5), ("SSRC0", 106)],
+            )),
+            Item::Inst(crate::lower::test_support::global(
+                Opcode::GlobalStoreDword,
+                3,
+                1,
+            )),
+            Item::Inst(end()),
+        ];
+        let function = function(&assemble(&items), &iface());
+        assert!(
+            prove(&function, &iface()).is_ok(),
+            "a guarded store with a lane-private address is accepted without divergence"
+        );
+    }
+
+    #[test]
+    fn q10_intersecting_lane_private_store_ranges_are_refused() {
+        // Both stores are lane-private, but their group ranges `[4 * v0 + 64, ...]` overlap:
+        // the hand path's intersecting-range check (control_flow.rs) carries over.
+        let items = vec![
+            Item::Inst(vop2(Opcode::VLshlrevB32, 2, 130, 0)),
+            Item::Inst(vop2(Opcode::VAddNcU32, 3, 192, 2)),
+            Item::Inst(crate::lower::test_support::mov_v(4, 129)),
+            Item::Inst(crate::lower::test_support::mov_v(1, 128)),
+            Item::Inst(vopc_compare(Opcode::VCmpEqU32, 128, 1)),
+            Item::Inst(with(
+                Opcode::SAndSaveexecB32,
+                &[("SDST", 5), ("SSRC0", 106)],
+            )),
+            Item::Branch(Opcode::SCbranchExecz, "END"),
+            Item::Inst(crate::lower::test_support::global(
+                Opcode::GlobalStoreDword,
+                3,
+                1,
+            )),
+            Item::Inst(crate::lower::test_support::global(
+                Opcode::GlobalStoreDword,
+                3,
+                1,
+            )),
+            Item::Label("END"),
+            Item::Inst(with(
+                Opcode::SOrB32,
+                &[("SDST", 126), ("SSRC0", 126), ("SSRC1", 5)],
+            )),
+            Item::Inst(end()),
+        ];
+        let iface = ComputeInterface {
+            threads: [8, 1, 1],
+            ..iface()
+        };
+        let pc = item_pc(&items, 8);
+        assert_eq!(
+            refusal(&assemble(&items), &iface),
             ShaderError::Unsupported {
                 pc,
                 mnemonic: "global_store_dword",
@@ -2048,28 +2264,75 @@ mod tests {
     }
 
     #[test]
-    fn q13_execz_target_not_the_post_dominator_is_unsupported() {
+    fn q13_execz_to_a_second_end_block_is_unsupported() {
+        // The target is one of two end blocks, so the program's common post-dominator is the
+        // virtual exit and Q13(a) refuses at the branch. The not-taken region holds no branch
+        // and no EXEC widening; its terminator is also refused by Q13(b), which is why the
+        // isolated (a) control below replaces the post-dominator table instead.
         let items = vec![
             Item::Inst(vopc_compare(Opcode::VCmpEqU32, 128, 1)),
             Item::Inst(with(
                 Opcode::SAndSaveexecB32,
                 &[("SDST", 5), ("SSRC0", 106)],
             )),
-            Item::Branch(Opcode::SCbranchExecz, "ELSE"),
+            Item::Branch(Opcode::SCbranchExecz, "OTHER"),
             Item::Inst(crate::lower::test_support::mov_v(1, 133)),
-            Item::Branch(Opcode::SBranch, "ENDIF"),
-            Item::Label("ELSE"),
-            Item::Inst(crate::lower::test_support::mov_v(1, 130)),
-            Item::Label("ENDIF"),
-            Item::Inst(with(
-                Opcode::SOrB32,
-                &[("SDST", 126), ("SSRC0", 126), ("SSRC1", 5)],
-            )),
+            Item::Inst(end()),
+            Item::Label("OTHER"),
             Item::Inst(end()),
         ];
         let pc = item_pc(&items, branch_index(&items, Opcode::SCbranchExecz));
         assert_eq!(
             refusal(&assemble(&items), &iface()),
+            ShaderError::Unsupported {
+                pc,
+                mnemonic: "s_cbranch_execz",
+            }
+        );
+    }
+
+    #[test]
+    fn q13_execz_target_not_the_post_dominator_is_unsupported() {
+        // A valid early-out skip whose target is the post-dominator. Handing the check a table
+        // that does not name the target isolates Q13(a) from (b): a real program whose
+        // not-taken path misses the target ends in `s_endpgm`, which (b) refuses too, so no
+        // end-to-end fixture can make (a) the only refusal.
+        let items = vec![
+            Item::Inst(vopc_compare(Opcode::VCmpEqU32, 128, 1)),
+            Item::Inst(with(
+                Opcode::SAndSaveexecB32,
+                &[("SDST", 5), ("SSRC0", 106)],
+            )),
+            Item::Branch(Opcode::SCbranchExecz, "END"),
+            Item::Inst(crate::lower::test_support::mov_v(1, 133)),
+            Item::Inst(crate::lower::test_support::mov_v(2, 130)),
+            Item::Label("END"),
+            Item::Inst(end()),
+        ];
+        let function = function(&assemble(&items), &iface());
+        let branch = function
+            .blocks
+            .iter()
+            .position(|block| matches!(block.exit, Exit::Branch { .. }))
+            .expect("the fixture branches");
+        let Exit::Branch { taken, .. } = function.blocks[branch].exit else {
+            panic!("the fixture branches");
+        };
+        let mut post_dominators = post_dominators(&function);
+        assert_eq!(
+            post_dominators[branch],
+            Some(taken),
+            "the fixture joins at its target"
+        );
+        post_dominators[branch] = None;
+        let mut masks = Masks::new(MASK_NODE_CAP);
+        let map = evaluate(&function, &mut masks).expect("the fixture's masks evaluate");
+        let execz = execz_bits(&function, &map).expect("the fixture has the branch bit");
+        let guards = guards(&function, &map, &masks).expect("the fixture's guards read");
+        let pc = item_pc(&items, branch_index(&items, Opcode::SCbranchExecz));
+        assert_eq!(
+            execz_skips(&function, &map, &masks, &guards, &execz, &post_dominators)
+                .expect_err("a target that is not the post-dominator is refused"),
             ShaderError::Unsupported {
                 pc,
                 mnemonic: "s_cbranch_execz",
@@ -2143,6 +2406,37 @@ mod tests {
         assert!(
             prove(&function, &iface()).is_ok(),
             "an early-out execz to the end-only post-dominator is a skip"
+        );
+    }
+
+    #[test]
+    fn q13_a_nested_skip_in_the_skipped_region_is_accepted() {
+        // The outer execz's skipped region holds an inner execz and an `s_branch`. Neither has
+        // an exec_mask, so neither can satisfy `guard => branch_bit`; they are control flow
+        // with no architectural effect for a skipped lane, and Q13 exempts them. The guarded
+        // work on both paths still implies the outer bit.
+        let items = vec![
+            Item::Inst(vopc_compare(Opcode::VCmpEqU32, 128, 1)),
+            Item::Inst(with(
+                Opcode::SAndSaveexecB32,
+                &[("SDST", 5), ("SSRC0", 106)],
+            )),
+            Item::Branch(Opcode::SCbranchExecz, "OUTER"),
+            Item::Inst(crate::lower::test_support::mov_v(1, 133)),
+            Item::Branch(Opcode::SCbranchExecz, "OUTER"),
+            Item::Inst(crate::lower::test_support::mov_v(2, 130)),
+            Item::Branch(Opcode::SBranch, "OUTER"),
+            Item::Label("OUTER"),
+            Item::Inst(with(
+                Opcode::SOrB32,
+                &[("SDST", 126), ("SSRC0", 126), ("SSRC1", 5)],
+            )),
+            Item::Inst(end()),
+        ];
+        let function = function(&assemble(&items), &iface());
+        assert!(
+            prove(&function, &iface()).is_ok(),
+            "a nested skip is control flow, not unguarded work"
         );
     }
 
