@@ -769,8 +769,8 @@ fn divergent_if_else_program(wave64: bool) -> Vec<u32> {
     asm.push(andn2_saved(8, wave64));
     asm.branch(Opcode::SCbranchExecz, "JOIN");
 
-    // Else: even lanes keep the entry's 300.
-    asm.push(lit_v(1, 300));
+    // Else: even lanes take 250, distinct from the entry's 300 so a dropped arm shows.
+    asm.push(lit_v(1, 250));
     asm.branch(Opcode::SBranch, "JOIN");
 
     labels.insert("JOIN", asm.instrs.len());
@@ -790,6 +790,8 @@ void main(uint3 tid : SV_GroupThreadID)
     uint value = 300;
     if ((i & 1) != 0) {{
         value = 200;
+    }} else {{
+        value = 250;
     }}
     RWByteAddressBuffer output = ResourceDescriptorHeap[NonUniformResourceIndex(1)];
     output.Store(4 * i, value);
@@ -809,8 +811,8 @@ fn c4_divergent_if_else_on_v0_matches_hlsl() {
             let code = divergent_if_else_program(wave64);
             let hlsl = divergent_if_else_hlsl(threads);
             let mut expected = vec![0u32; WINDOW_WORDS];
-            for lane in 0..threads as usize {
-                expected[lane] = if lane & 1 != 0 { 200 } else { 300 };
+            for (lane, slot) in expected.iter_mut().enumerate().take(threads as usize) {
+                *slot = if lane & 1 != 0 { 200 } else { 250 };
             }
             let (lowered, oracle) = harness
                 .run_with_hlsl(&code, &iface, &[], &[], &hlsl)
@@ -892,8 +894,8 @@ fn c4_nested_ifs_match_hlsl() {
             let code = nested_ifs_program(wave64);
             let hlsl = nested_ifs_hlsl(threads);
             let mut expected = vec![0u32; WINDOW_WORDS];
-            for lane in 0..threads as usize {
-                expected[lane] = if lane & 1 == 0 {
+            for (lane, slot) in expected.iter_mut().enumerate().take(threads as usize) {
+                *slot = if lane & 1 == 0 {
                     10
                 } else if lane & 2 == 0 {
                     20
@@ -961,8 +963,8 @@ fn c4_skipless_if_matches_hlsl() {
             let code = skipless_if_program(wave64);
             let hlsl = skipless_if_hlsl(threads);
             let mut expected = vec![0u32; WINDOW_WORDS];
-            for lane in 0..threads as usize {
-                expected[lane] = if lane & 1 != 0 { 20 } else { 10 };
+            for (lane, slot) in expected.iter_mut().enumerate().take(threads as usize) {
+                *slot = if lane & 1 != 0 { 20 } else { 10 };
             }
             let (lowered, oracle) = harness
                 .run_with_hlsl(&code, &iface, &[], &[], &hlsl)
@@ -1030,8 +1032,8 @@ fn c4_vcc_sourced_mask_matches_hlsl() {
             let code = vcc_sourced_mask_program(wave64);
             let hlsl = vcc_sourced_mask_hlsl(threads);
             let mut expected = vec![0u32; WINDOW_WORDS];
-            for lane in 0..threads as usize {
-                expected[lane] = if lane & 1 != 0 { 15 } else { 10 };
+            for (lane, slot) in expected.iter_mut().enumerate().take(threads as usize) {
+                *slot = if lane & 1 != 0 { 15 } else { 10 };
             }
             let (lowered, oracle) = harness
                 .run_with_hlsl(&code, &iface, &[], &[], &hlsl)
@@ -1207,8 +1209,8 @@ fn c4_uniform_diamond_mixed_with_a_per_lane_if_matches_hlsl() {
                 ("unequal", vec![5u32, 6, 0, 0, 0, 0, 0, 0], false),
             ] {
                 let mut expected = vec![0u32; WINDOW_WORDS];
-                for lane in 0..threads as usize {
-                    expected[lane] = if equal {
+                for (lane, slot) in expected.iter_mut().enumerate().take(threads as usize) {
+                    *slot = if equal {
                         if lane & 1 != 0 { 2 } else { 1 }
                     } else {
                         3
@@ -1365,8 +1367,8 @@ fn c4_guarded_rmw_keeps_the_old_value_matches_hlsl() {
             let code = guarded_rmw_program(wave64);
             let hlsl = guarded_rmw_hlsl(threads);
             let mut expected = vec![0u32; WINDOW_WORDS];
-            for lane in 0..threads as usize {
-                expected[lane] = if lane & 1 != 0 { 107 } else { 100 };
+            for (lane, slot) in expected.iter_mut().enumerate().take(threads as usize) {
+                *slot = if lane & 1 != 0 { 107 } else { 100 };
             }
             let (lowered, oracle) = harness
                 .run_with_hlsl(&code, &iface, &[], &[], &hlsl)
