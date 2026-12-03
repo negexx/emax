@@ -219,8 +219,8 @@ fn probe(ctx: &ProbeContext, dev: &GpuDevice, m: &mut Measurements) -> Result<Ve
     // objects still hold references to it (see `AgsDevice::device`).
     // SAFETY: on the normal path `gpu` is dropped below, before `ags_device.destroy()`, and
     // every object `check_load` made from it is dropped. On the busy path `check_load` leaks
-    // those objects, so `ags_device` is forgotten and never destroyed. No clone outlives a
-    // destroyed device.
+    // those objects, so `ags_device` and the AGS context are forgotten and never destroyed. No
+    // clone outlives a destroyed device, and `agsDeInitialize` never runs under a live device.
     let ags_device_ref = unsafe { ags_device.device() };
     let gpu = GpuDevice {
         device: ags_device_ref,
@@ -231,8 +231,11 @@ fn probe(ctx: &ProbeContext, dev: &GpuDevice, m: &mut Measurements) -> Result<Ve
     drop(gpu);
     if gpu_busy {
         // Deliberate one-shot leak: the forgotten objects still hold references to this device,
-        // so destroying it would free state they still depend on.
+        // so destroying it would free state they still depend on. The context is leaked with it:
+        // AGS asks for `agsDeInitialize` after the device is destroyed, and the device keeps the
+        // context pointer.
         std::mem::forget(ags_device);
+        std::mem::forget(ags);
         return verdict;
     }
     m.record(

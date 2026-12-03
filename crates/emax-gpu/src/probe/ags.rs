@@ -293,7 +293,9 @@ impl AgsError {
 }
 
 /// An initialised AGS context. Dropping it calls `agsDeInitialize`; every [`AgsDevice`]
-/// borrows it, so devices are destroyed first.
+/// borrows it, so devices are destroyed first. A device that must outlive its leaked D3D12
+/// children is leaked together with the context: `agsDeInitialize` must not run while a device
+/// created from it is alive, and the device keeps the context pointer.
 pub(crate) struct Ags {
     _library: Library,
     context: *mut AgsContext,
