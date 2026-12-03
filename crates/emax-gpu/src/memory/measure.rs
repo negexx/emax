@@ -749,11 +749,11 @@ impl SectionTrial {
         let Some(title) = self.title_view.take() else {
             return Ok(());
         };
-        // SAFETY: `title` was mapped by `open_section` and is unmapped once, here or in
-        // `release`; G1's separate view keeps the section's pages alive.
         let view = MEMORY_MAPPED_VIEW_ADDRESS {
             Value: title as *mut c_void,
         };
+        // SAFETY: `title` was mapped by `open_section` and is unmapped once, here or in
+        // `release`; G1's separate view keeps the section's pages alive.
         if let Err(error) = unsafe { UnmapViewOfFile(view) } {
             self.title_view = Some(title);
             return Err(error);
@@ -861,10 +861,13 @@ fn open_section(dev: &GpuDevice, committed: bool) -> Result<SectionTrial, GpuErr
     };
     if g1.Value.is_null() {
         let error = Error::from_thread();
-        // SAFETY: `title` and `section` are the mappings and handle made above, owned here.
+        // SAFETY: `title` is the view mapped above, owned here and unmapped only on this failure
+        // path.
         if let Err(cleanup) = unsafe { UnmapViewOfFile(title) } {
             tracing::warn!(%cleanup, "unmapping a title view after the second view failed");
         }
+        // SAFETY: `section` is the handle created by `open_section`, owned here and closed only
+        // on this failure path.
         if let Err(cleanup) = unsafe { CloseHandle(section) } {
             tracing::warn!(%cleanup, "closing a section after its second view failed");
         }

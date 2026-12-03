@@ -23,9 +23,10 @@ impl HeapSource for AddressSource {
         device: &ID3D12Device3,
         backing: &VirtualRegion,
     ) -> windows::core::Result<ID3D12Heap> {
-        // SAFETY: `backing.address()` is the base of a committed read-write region that the
-        // caller keeps allocated until the returned heap is released. The call takes no size:
-        // the heap covers the whole `VirtualAlloc` region.
+        // SAFETY: `backing.address()` is the base of a committed read-write `VirtualAlloc`
+        // region. `OpenHeap` owns `backing`, and `release_in_order` drops `heap` before
+        // `backing` (field order, then `Drop::drop`), so the region stays committed for the
+        // heap's whole life. The call takes no size: the heap covers the whole region.
         unsafe { device.OpenExistingHeapFromAddress::<ID3D12Heap>(backing.address()) }
     }
 
