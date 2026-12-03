@@ -19,7 +19,7 @@ use crate::isa::Operand;
 use crate::lower::{ComputeInterface, unsupported};
 
 use super::super::uniform;
-use super::super::{compare_operands, unsupported_at};
+use super::super::{plain_compare, unsupported_at};
 use super::mask::{MASK_NODE_CAP, MaskExpr, MaskMap, Masks, bit, evaluate, first_invalid_read};
 
 /// What a proved stage two program hands its later stages.
@@ -70,7 +70,15 @@ pub(super) fn prove(
     let guards = guards(function, &mask_map, &masks)?;
 
     // Q10: memory under a guard.
-    guarded_memory(function, iface, &masks, &conditions, &guards, &divergent)?;
+    guarded_memory(
+        function,
+        iface,
+        mask_map.entry_exec(),
+        &masks,
+        &conditions,
+        &guards,
+        &divergent,
+    )?;
     // Q11: P11 with more than one invocation.
     memory_in_cycles(function, iface)?;
     // Q12: P12, shared with stage one.
@@ -415,23 +423,15 @@ fn mask_derived_scc(function: &ir::Function, map: &MaskMap) -> HashSet<Value> {
 }
 
 /// Q6: only `v_cmp`/`v_cmpx` with `eq, ne, lt, le, gt, ge` on `u32` or `i32`, in VOPC or VOP3
-/// form. The shared [`compare_operands`] check also refuses a source modifier or an operand
-/// shape the unmodified `icmp` would misrepresent.
+/// form. The shared [`plain_compare`] check refuses any other encoding or operand mode and any
+/// source modifier the unmodified `icmp` would silently drop; the operand shape itself is not
+/// restricted, since `Lowerer::operand` lowers VGPR, SGPR and constant sources alike.
 fn compares(function: &ir::Function) -> Result<(), ShaderError> {
     for block in &function.blocks {
         for inst in &block.insts {
             let name = inst.name();
             if !name.starts_with("v_cmp") {
                 continue;
-            }
-            if !matches!(
-                inst.instr.encoding,
-                Encoding::Vopc
-                    | Encoding::VopcInstLiteral
-                    | Encoding::Vop3
-                    | Encoding::Vop3InstLiteral
-            ) {
-                return Err(unsupported(inst));
             }
             let rest = name.strip_prefix("v_cmp").unwrap_or(name);
             let rest = rest.strip_prefix('x').unwrap_or(rest);
@@ -452,7 +452,7 @@ fn compares(function: &ir::Function) -> Result<(), ShaderError> {
             ) {
                 return Err(unsupported(inst));
             }
-            compare_operands(inst)?;
+            plain_compare(inst)?;
         }
     }
     Ok(())
@@ -947,13 +947,18 @@ fn first_join_reader(function: &ir::Function, value: Value) -> Option<&ir::Inst>
 }
 
 /// Q10: a global load or store whose guard its block's path condition does not imply, or that
-/// sits in a divergent block, must name a lane-private static range. The window base is SADDR
-/// 125 (`null`, zero); the high address dword is a `v_mov_b32` of the window number (0 for
-/// loads, 1 for stores); the low address is `4 * v0 + constant`. Two proved lane-private stores
-/// may not name intersecting group ranges, as in the hand path's `prove_memory`.
+/// sits in a divergent block, must name a lane-private static range. The guard implication runs
+/// under the per-invocation fact that the entry EXEC bit is true (`Masks::implies_live`), so an
+/// instruction guarded only by the entry EXEC is unconditional, not guarded; without the
+/// cofactor a stage two program that reads EXEC first refuses every shared-address memory op.
+/// The window base is SADDR 125 (`null`, zero); the high address dword is a `v_mov_b32` of the
+/// window number (0 for loads, 1 for stores); the low address is `4 * v0 + constant`. Two proved
+/// lane-private stores may not name intersecting group ranges, as in the hand path's
+/// `prove_memory`.
 fn guarded_memory(
     function: &ir::Function,
     iface: &ComputeInterface,
+    entry_exec: Option<Value>,
     masks: &Masks,
     conditions: &[MaskExpr],
     guards: &[Vec<MaskExpr>],
@@ -974,7 +979,8 @@ fn guarded_memory(
                 "global_store_dword" => 1,
                 _ => continue,
             };
-            let guarded = divergent.contains(&b) || !masks.implies(conditions[b], guards[b][index]);
+            let guarded = divergent.contains(&b)
+                || !masks.implies_live(entry_exec, conditions[b], guards[b][index]);
             if !guarded {
                 continue;
             }
@@ -1769,9 +1775,9 @@ mod tests {
     #[test]
     fn q6_a_modified_compare_is_unsupported() {
         // A VOP3 compare carrying a source modifier would lower to an unmodified `icmp`: the
-        // negation or absolute value would be silently dropped. The shared lane/constant
-        // operand check refuses the encoding; Q6 must run it, not just match the mnemonic.
-        for name in ["ABS", "NEG"] {
+        // modifier would be silently dropped. Q6 must run the shared plain-compare check over
+        // every modifier name, not just match the mnemonic.
+        for name in ["ABS", "CLAMP", "NEG", "OMOD", "OP_SEL"] {
             let mut compare = vop3_compare(Opcode::VCmpLtI32, 8, 256, 128);
             assert!(compare.fields.set(name, 1), "v_cmp_lt_i32 declares {name}");
             assert_eq!(
@@ -1793,7 +1799,7 @@ mod tests {
                 let opcode = opcode_of(&mnemonic);
                 for program in [
                     vec![vopc_compare(opcode, 128, 1), end()],
-                    vec![vop3_compare(opcode, 8, 256, 128), end()],
+                    vec![vop3_compare(opcode, 8, 0, 1), end()],
                 ] {
                     let function = function(&program, &iface());
                     assert!(
@@ -1803,6 +1809,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn q6_a_two_vgpr_compare_is_accepted() {
+        // `v_cmp_eq_u32 vcc, v0, v1`: Q6 restricts only the predicate, type and encoding, so a
+        // compare of two VGPRs (which the hand path's lane/constant shape refuses) is accepted.
+        let program = [vopc_compare(Opcode::VCmpEqU32, 256, 1), end()];
+        let function = function(&program, &iface());
+        assert!(
+            prove(&function, &iface()).is_ok(),
+            "Q6 does not restrict the compare's operand shape"
+        );
     }
 
     /// A loop with no scalar work of its own whose body writes a mask: Q7 refuses the write.
@@ -2172,6 +2190,30 @@ mod tests {
         assert!(
             prove(&function, &iface()).is_ok(),
             "a guarded store with a lane-private address is accepted without divergence"
+        );
+    }
+
+    #[test]
+    fn q10_an_unguarded_shared_store_is_accepted() {
+        // The store's guard is the entry EXEC, true for every invocation, so Q10 does not
+        // apply: its constant shared address needs no lane-private range. The compare keeps
+        // the program on stage two.
+        let items = vec![
+            Item::Inst(crate::lower::test_support::mov_v(1, 128)),
+            Item::Inst(crate::lower::test_support::mov_v(2, 128)),
+            Item::Inst(crate::lower::test_support::mov_v(3, 129)),
+            Item::Inst(vopc_compare(Opcode::VCmpEqU32, 128, 1)),
+            Item::Inst(crate::lower::test_support::global(
+                Opcode::GlobalStoreDword,
+                2,
+                1,
+            )),
+            Item::Inst(end()),
+        ];
+        let function = function(&assemble(&items), &iface());
+        assert!(
+            prove(&function, &iface()).is_ok(),
+            "an unconditional shared store is outside Q10"
         );
     }
 

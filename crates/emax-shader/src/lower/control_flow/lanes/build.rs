@@ -12,12 +12,13 @@ use std::collections::{HashMap, HashSet};
 
 use crate::dxil::bitcode::{Bin, Term, V, pred};
 use crate::error::ShaderError;
+use crate::generated::Encoding;
 use crate::ir::{self, Exit, Reg};
 use crate::isa::Operand;
 use crate::lower::{Kind, Lowerer, Typed, unsupported};
 
 use super::super::uniform;
-use super::super::{compare_operands, dominate_inputs, lower_checked, lower_compare};
+use super::super::{dominate_inputs, lower_checked, lower_compare, plain_compare};
 use super::mask::{MaskExpr, MaskMap, bit};
 use super::prove::{Proof, live_lane_phis};
 
@@ -606,10 +607,23 @@ fn source_operands(inst: &ir::Inst) -> Result<Vec<Operand>, ShaderError> {
 }
 
 /// The raw `icmp` of a stage two compare, without the EXEC guard: the mask evaluator's leaf.
-/// The shared [`compare_operands`] check has already refused any modifier or operand shape the
-/// unmodified `icmp` would misrepresent.
+/// [`plain_compare`] has already refused any modifier or encoding the unmodified `icmp` would
+/// misrepresent; the two encoded operands are read here, and `Lowerer::operand` lowers a VGPR,
+/// SGPR or constant source.
 fn raw_compare(lowerer: &mut Lowerer, inst: &ir::Inst) -> Result<V, ShaderError> {
-    let (a, b) = compare_operands(inst)?;
+    plain_compare(inst)?;
+    let fields = &inst.instr.fields;
+    let (a, b) = match inst.instr.encoding {
+        Encoding::Vopc | Encoding::VopcInstLiteral => (
+            fields.source("SRC0").ok_or_else(|| unsupported(inst))?,
+            fields.vector("VSRC1").ok_or_else(|| unsupported(inst))?,
+        ),
+        Encoding::Vop3 | Encoding::Vop3InstLiteral => (
+            fields.source("SRC0").ok_or_else(|| unsupported(inst))?,
+            fields.source("SRC1").ok_or_else(|| unsupported(inst))?,
+        ),
+        _ => return Err(unsupported(inst)),
+    };
     let a = lowerer.operand(inst, a, Kind::I32)?;
     let b = lowerer.operand(inst, b, Kind::I32)?;
     let predicate = compare_predicate(inst)?;

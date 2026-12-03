@@ -574,11 +574,34 @@ fn prove_bookkeeping(
     Ok(())
 }
 
-/// The compare's two encoded operands: one lane VGPR and one integer constant, in either order,
-/// with no NEG/ABS/OMOD/CLAMP/OP_SEL modifier and no SDWA/DPP encoding. Shared by the canonical
-/// EXEC shape (its recognizer and emitter) and stage two (Q6 and the mask emitter): both lower a
-/// compare to an unmodified `icmp`, so a form this check refuses would be a silent miscompile.
+/// The compare encoding and modifier check shared by every compare site: VOPC or VOP3 form with
+/// no ABS/CLAMP/NEG/OMOD/OP_SEL modifier and no SDWA/DPP encoding. The canonical EXEC shape,
+/// stage two's Q6 and stage two's mask emitter all lower a compare to an unmodified `icmp`, so a
+/// form this check refuses would be a silent miscompile. Operand shape is each site's own: the
+/// hand path below requires a lane VGPR and an integer constant, while stage two lowers whatever
+/// `Lowerer::operand` accepts.
+fn plain_compare(compare: &ir::Inst) -> Result<(), ShaderError> {
+    if !matches!(
+        compare.instr.encoding,
+        Encoding::Vopc | Encoding::VopcInstLiteral | Encoding::Vop3 | Encoding::Vop3InstLiteral
+    ) {
+        return Err(unsupported(compare));
+    }
+    for name in ["ABS", "CLAMP", "NEG", "OMOD", "OP_SEL"] {
+        if compare.instr.fields.get(name).unwrap_or(0) != 0 {
+            return Err(unsupported(compare));
+        }
+    }
+    Ok(())
+}
+
+/// The hand path's compare operands: one lane VGPR and one integer constant, in either order, in
+/// the encoding [`plain_compare`] accepts. Shared by the canonical EXEC shape's recognizer and
+/// emitter, which project the compare to a per-lane `icmp` between an invocation value and a
+/// uniform constant. Stage two calls [`plain_compare`] directly because its `Lowerer::operand`
+/// reads VGPR, SGPR and constant sources alike.
 fn compare_operands(compare: &ir::Inst) -> Result<(Operand, Operand), ShaderError> {
+    plain_compare(compare)?;
     let fields = &compare.instr.fields;
     let (a, b) = match compare.instr.encoding {
         Encoding::Vopc | Encoding::VopcInstLiteral => (
@@ -591,11 +614,6 @@ fn compare_operands(compare: &ir::Inst) -> Result<(Operand, Operand), ShaderErro
         ),
         _ => return Err(unsupported(compare)),
     };
-    for name in ["ABS", "CLAMP", "NEG", "OMOD", "OP_SEL"] {
-        if compare.instr.fields.get(name).unwrap_or(0) != 0 {
-            return Err(unsupported(compare));
-        }
-    }
     let lane_a = matches!(a, Operand::Vgpr(_)) && constant_bits(b).is_some();
     let lane_b = constant_bits(a).is_some() && matches!(b, Operand::Vgpr(_));
     if !lane_a && !lane_b {
