@@ -667,11 +667,14 @@ fn run_block(lines: &[WorkflowLine<'_>], index: usize) -> RunBlock {
     let mut commented = false;
     let mut more_indented = false;
     // The marker that ended the previous content line, when that marker was an unescaped line
-    // continuation, and which kind of line has replaced its break since. A blank line folds away
-    // in a `>` block but survives in a `|` block; a comment line survives in both.
+    // continuation, and which kind of line has replaced its break since. YAML folds the break into
+    // a space only when it preserves none; otherwise it keeps one break per blank line, and one
+    // more when the marker line or the next content line is more-indented. A comment line
+    // survives in both styles and blocks the join.
     let mut previous_marker: Option<u8> = None;
+    let mut marker_more_indented = false;
     let mut skipped_comment = false;
-    let mut skipped_blank = false;
+    let mut skipped_blank = 0usize;
     // In a folded block, YAML does not fold a line indented past the block's base into the
     // previous line: the break before and after it stays a newline, so the shell sees a separate
     // command. A plain or quoted scalar folds every continuation line, whatever its indent.
@@ -684,7 +687,7 @@ fn run_block(lines: &[WorkflowLine<'_>], index: usize) -> RunBlock {
             if line.shell_comment {
                 skipped_comment = true;
             } else {
-                skipped_blank = true;
+                skipped_blank += 1;
             }
             if style == RunStyle::Literal {
                 if !line.shell_comment {
@@ -722,8 +725,11 @@ fn run_block(lines: &[WorkflowLine<'_>], index: usize) -> RunBlock {
             let preserve = style == RunStyle::Literal || paragraph_break || more_indented || more;
             if preserve {
                 let continues = match (style, previous_marker) {
-                    (RunStyle::Literal, Some(_)) => !skipped_comment && !skipped_blank,
-                    (RunStyle::Folded, Some(b'\\')) => !skipped_comment,
+                    (RunStyle::Literal, Some(_)) => !skipped_comment && skipped_blank == 0,
+                    (RunStyle::Folded, Some(b'\\')) => {
+                        !skipped_comment
+                            && skipped_blank + usize::from(marker_more_indented || more) == 1
+                    }
                     _ => false,
                 };
                 if continues {
@@ -746,8 +752,9 @@ fn run_block(lines: &[WorkflowLine<'_>], index: usize) -> RunBlock {
         } else {
             None
         };
+        marker_more_indented = more && previous_marker.is_some();
         skipped_comment = false;
-        skipped_blank = false;
+        skipped_blank = 0;
         more_indented = more;
         commented = style == RunStyle::Folded && line.shell_comment && !more;
     }
@@ -4820,6 +4827,97 @@ jobs:
             unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
             vec![2],
             "a backtick opens a command substitution in bash, so the filter is a separate command"
+        );
+    }
+
+    #[test]
+    fn allows_a_folded_backslash_continuation_across_one_blank_line() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only \\
+
+          -E 'test(/test_title/)'
+";
+        assert!(
+            kinds(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
+            "one blank line preserves exactly one break, which the backslash escapes"
+        );
+    }
+
+    #[test]
+    fn flags_a_folded_marker_across_two_blank_lines() {
+        for marker in ['\\', '`'] {
+            let text = format!(
+                "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only {marker}
+
+
+          -E 'test(/test_title/)'
+"
+            );
+            assert_eq!(
+                unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()),
+                vec![2],
+                "two blank lines preserve two breaks, so the shell leaves a newline after \
+                 {marker:?} and -E is its own command"
+            );
+        }
+    }
+
+    #[test]
+    fn flags_a_folded_marker_with_a_blank_line_before_a_more_indented_line() {
+        for marker in ['\\', '`'] {
+            let text = format!(
+                "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only {marker}
+
+            -E 'test(/test_title/)'
+"
+            );
+            assert_eq!(
+                unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()),
+                vec![2],
+                "the blank line and the more-indented line each preserve a break after \
+                 {marker:?}, so -E is its own command"
+            );
+        }
+    }
+
+    #[test]
+    fn flags_a_folded_more_indented_marker_across_one_blank_line() {
+        for marker in ['\\', '`'] {
+            let text = format!(
+                "\
+      - run: >-
+          echo start
+            cargo nextest run --workspace --run-ignored only {marker}
+
+          -E 'test(/test_title/)'
+"
+            );
+            assert_eq!(
+                unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()),
+                vec![3],
+                "a more-indented marker line preserves a break after itself, and the blank \
+                 line another, so -E is its own command"
+            );
+        }
+    }
+
+    #[test]
+    fn flags_a_folded_backtick_across_one_blank_line() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only `
+
+          -E 'test(/test_title/)'
+";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()),
+            vec![2],
+            "a backtick is not a bash continuation in a folded block, blank line or not"
         );
     }
 
