@@ -217,10 +217,8 @@ fn pipeline(
     dxil: &[u8],
 ) -> Result<ID3D12PipelineState, RunError> {
     alive(dev)?;
-    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-        // SAFETY: a bitwise copy of the interface pointer into a `ManuallyDrop` field that is
-        // never dropped, so no reference is released; `root` outlives the call.
-        pRootSignature: unsafe { std::mem::transmute_copy(root) },
+    let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: ManuallyDrop::new(Some(root.clone())),
         CS: D3D12_SHADER_BYTECODE {
             pShaderBytecode: dxil.as_ptr().cast(),
             BytecodeLength: dxil.len(),
@@ -228,10 +226,15 @@ fn pipeline(
         ..Default::default()
     };
     // SAFETY: `desc` and the DXIL bytes it points at outlive the call; the device is live.
-    match unsafe {
+    let result = unsafe {
         dev.device
             .CreateComputePipelineState::<ID3D12PipelineState>(&desc)
-    } {
+    };
+    // SAFETY: the call has returned, so nothing reads the descriptor; its nested `ManuallyDrop`
+    // root signature is the descriptor's only owner, and dropping it here keeps the cloned COM
+    // reference balanced.
+    unsafe { ManuallyDrop::drop(&mut desc.pRootSignature) };
+    match result {
         Ok(state) => Ok(state),
         Err(e) => {
             alive(dev)?;
@@ -390,26 +393,34 @@ fn build(dev: &GpuDevice, job: &Job<'_>) -> Result<Work, RunError> {
     })
 }
 
-fn transition(
+fn resource_barrier(
+    list: &ID3D12GraphicsCommandList,
     resource: &ID3D12Resource,
     before: D3D12_RESOURCE_STATES,
     after: D3D12_RESOURCE_STATES,
-) -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
+) {
+    let mut barrier = D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
             Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                // SAFETY: a bitwise copy of the interface pointer into a `ManuallyDrop` field
-                // that is never dropped, so no reference is released; the caller keeps
-                // `resource` alive for as long as the barrier is used.
-                pResource: unsafe { std::mem::transmute_copy(resource) },
+                pResource: ManuallyDrop::new(Some(resource.clone())),
                 Subresource:
                     windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                 StateBefore: before,
                 StateAfter: after,
             }),
         },
+    };
+    // SAFETY: the list is recording and the barrier names a live resource moving from `before`
+    // to the state the recorded work next needs.
+    unsafe { list.ResourceBarrier(std::slice::from_ref(&barrier)) };
+    // SAFETY: the call has returned, so nothing reads the barrier; its nested `ManuallyDrop`
+    // resource field is the barrier's only owner, and releasing it here keeps the cloned COM
+    // reference balanced.
+    unsafe {
+        let transition = &mut *barrier.Anonymous.Transition;
+        ManuallyDrop::drop(&mut transition.pResource);
     }
 }
 
@@ -434,16 +445,16 @@ fn execute(dev: &GpuDevice, work: &Work, job: &Job<'_>) -> Result<(), (RunError,
         }
         work.list.Dispatch(1, 1, 1);
     }
-    let barrier = transition(
+    resource_barrier(
+        &work.list,
         &work.output,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         D3D12_RESOURCE_STATE_COPY_SOURCE,
     );
-    // SAFETY: the list is recording; the barrier names `work.output`, which is live, and was
-    // created in UNORDERED_ACCESS, the state the barrier transitions from. `readback` was
-    // created in COPY_DEST. Both are buffers of at least `output_bytes` bytes.
+    // SAFETY: the list is recording; `work.output` is live and was transitioned to COPY_SOURCE
+    // above; `readback` was created in COPY_DEST. Both are buffers of at least `output_bytes`
+    // bytes.
     unsafe {
-        work.list.ResourceBarrier(&[barrier]);
         work.list
             .CopyBufferRegion(&work.readback, 0, &work.output, 0, job.output_bytes);
     }
