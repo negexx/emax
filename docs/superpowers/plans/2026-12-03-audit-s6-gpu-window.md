@@ -1,12 +1,12 @@
 # S6: emax-gpu memory window and lease soundness
 
 > **For agentic workers:** this plan is executed task by task with test-driven development.
-> Each task has a red run, a green run and one restored mutation before its commit, except the two
-> documentation-only tasks (5 and 6) called out below. Never accept `insta` snapshots, never push,
-> never touch `main`.
+> Each task has a red run, a green run and one restored mutation before its commit, except the
+> documentation-only tasks (5 and 6; Task 6 also carries the conditional lint-enablement step)
+> called out below. Never accept `insta` snapshots, never push, never touch `main`.
 
-**Status** Revised after plan review (REQUEST_CHANGES round 1). No product code is written until a
-fresh reviewer approves this plan.
+**Status** Revised after plan review round 3 (REQUEST_CHANGES: four plan-text corrections; the
+design was accepted). No product code is written until a fresh reviewer approves this plan.
 
 **Branch** `fix/audit-s6-gpu-window`, cut from `main` at `c3e313b6`. Briefs commit `bb64fed`.
 Worktree `<checkout>`.
@@ -61,23 +61,37 @@ of the pin. The view is unmapped by the last pin share, before `unpin`.
   and unpins; the heap is gone before the pin unmaps the view.
 - `Window::drop` no longer calls `release_view`; its device check stays between the heap release
   and the pin share drop.
-- Update the docs that currently promise the view dies with the window: `GpuObject::View`
-  (`window.rs:113-119`), `BufferLease` (`window.rs:367-380`), `WindowTable::close`
-  (`window.rs:853-861`), the module header (`window.rs:4-9`), `InPlaceHeap`
-  (`window.rs:140-143`), plus the two stale view comments:
+- In the confirmed branch, update the docs that would otherwise promise the view dies with the
+  window: `GpuObject::View` (`window.rs:113-119`), `BufferLease` (`window.rs:367-380`),
+  `WindowTable::close` (`window.rs:853-861`), the module header (`window.rs:4-9`), `InPlaceHeap`
+  (`window.rs:140-143`), the `InPlaceHeap::view` field doc (`window.rs:146-147`, now
+  `Option<SectionMapping>`), `InPlaceHeap::release_heap`'s doc (`window.rs:184-185`, whose link to
+  the deleted `release_view` would dangle), and every other comment in `InPlaceHeap` or
+  `Window::drop` that names `release_view` or puts the view's release in the window's teardown
+  (`InPlaceHeap`'s `Drop` comment at `window.rs:218-219`, `Window::drop`'s body comment at
+  `window.rs:343-345`).
+- Two more comments are accurate for today's ownership and become stale only when the view moves;
+  change them only in the confirmed branch, never in the not-reproduced branch:
   - `window.rs:643-645`, the `MapViewOfFile3` SAFETY line "it stays mapped until `InPlaceHeap`
-    drops" — it stays mapped until the last pin share releases it, after the heap.
+    drops" — after the move it stays mapped until the last pin share releases it, after the heap.
   - `window.rs:279-282`, the `RangePin` `Drop` SAFETY line "the window and leases release their
-    GPU objects before their pin shares" — the window releases the buffer and heap before its
-    share drops; this drop unmaps the view and then unpins, and submitted window references
-    reach it after retirement.
+    GPU objects before their pin shares" — after the move the window releases the buffer and heap
+    before its share drops; this drop unmaps the view and then unpins, and submitted window
+    references reach it after retirement.
 
 Confirmation test (`crates/emax-gpu/tests/g1_windows.rs`), run first; it is expected red on
 current code: open a `WindowPolicy::measuring()` section window, take `table.buffer(id)`, call
-`close_without_spine_for_test(id)`, record a real copy through `lease.with_resource` with the
-existing `gpu_copy` helper, then assert `dev.removed_reason() == S_OK`, the title view holds the
-pattern, and `dev.validation_errors()` is empty. Three outcomes, each recorded verbatim in the
-task report:
+`close_without_spine_for_test(id)`, record a real copy through `lease.with_resource`, then read
+`dev.removed_reason()`, `dev.validation_errors()`, the readback and the title view. The copy uses
+a new non-asserting helper beside `gpu_copy`, `gpu_copy_result`: the same recording body, but it
+returns the `Signal` outcome and the `WaitForSingleObject` result and maps the readback only when
+both succeeded (`Option<Vec<u8>>`), and asserts nothing. `gpu_copy` keeps its assertions for
+every other call site (it may delegate to the same helper and assert). On current code the copy
+into the unmapped section faults or times out, so the test records the failed `Signal` or wait,
+`removed_reason` and the validation messages before any assertion;
+the assertions are `removed_reason() == S_OK`, the readback and the title view hold the pattern,
+and `validation_errors()` is empty; each failure message carries the recorded evidence. Three
+outcomes, each recorded verbatim in the task report:
 
 - `Err(GpuError::Unsupported("ID3D12Device13"))` on the open: this is not "not reproduced". The
   test prints a skip and returns; rerun with `$env:EMAX_TEST_ADAPTER="hw"`. If the hardware adapter
@@ -87,8 +101,9 @@ task report:
   `validation_errors` output: the residual is the window releasing the heap while a lease holds
   the resource, a wider lifetime gap than the view. Never weaken `removed_reason`,
   `validation_errors` or the `title_bytes` assertion to get green; do not commit a red test.
-- Green before the change on a capable adapter: keep the test as the guard, fix only the stale
-  comments, and report B-M2 as not reproduced. The mutation below is skipped in this branch.
+- Green before the change on a capable adapter: keep the test as the guard, leave the docs and
+  both comments unchanged (today's ownership is correct), and report B-M2 as not reproduced. The
+  mutation below is skipped in this branch.
 
 Mutation, only in the confirmed branch and only once the test is green: add
 `self.pin.attach_view(None)` as the first line of `Window::drop` (the assignment drops and
@@ -114,14 +129,20 @@ The third argument is the window's GPU base (`Window::gpu_va`); the job adds its
 Tests: a `compile_fail,E0599` doctest on `BufferLease` showing `lease.gpu_va()` does not exist
 (red today: the snippet compiles, so the `compile_fail` doctest fails); the two existing
 `g1_windows` assertions that used `buffer.gpu_va()` (`g1_windows.rs:559-564` and `:1256-1260`)
-move to `table.translate(...)` (`translate(va, 4096)` supplies the base); a positive test
-captures the job's VA and asserts it equals `table.translate(va, ...)` and is non-zero.
+stop deriving the base from the lease. `translate_stays_inside_one_window` becomes the positive
+job-VA test: it records one window job through a `Spine`, captures its third argument, and
+asserts the value is non-zero and equals `table.translate(va, 4096)`; the last-4 KiB offset
+assertion and the straddle and before-window `None` assertions stay, and the test never compares
+`translate` with itself. At `:1256-1260` the non-zero check becomes
+`table.translate(va, MIB).is_some_and(|base| base != 0)`.
 
 Stale docs to fix with the removal: `window.rs:371` ("A shipping build exposes only
 `BufferLease::gpu_va`"), the `expect(dead_code, ...)` reason at `window.rs:382-388` ("...exposes
-only the GPU address" — the resource is now held only for its `Drop`), and `Window::gpu_va`'s
+only the GPU address" — the resource is now held only for its `Drop`), `Window::gpu_va`'s
 field doc at `window.rs:231` ("exposed by its buffer leases and the test translation helper" — the
-lease no longer exposes it; the recorded job and the test translation helper do).
+lease no longer exposes it; the recorded job and the test translation helper do), and
+`WindowTable::buffer`'s doc at `window.rs:842-843` ("A shipping build exposes the GPU address
+through the lease" — only the recorded job and the test translation helper expose it now).
 
 ### B-L1: the `unsafe impl TitleMemory for TestTitleMemory` contract is overclaimed
 
@@ -147,10 +168,14 @@ lease no longer exposes it; the recorded job and the test translation helper do)
   free/close decommit/unmap paths refuse live pins; drop leaks in release, and debug builds
   assert instead; section handles and title views stay open until release; each successful pin is
   released exactly once. Then the adopted-stride hole from the paragraph above.
-- Tests: `lie_next` / `lie_next_range` call sites gain `unsafe` blocks and `SAFETY` lines; a
-  `#[cfg(not(debug_assertions))]` test pins a range, drops the double, and asserts the leak
-  probe (run once with `cargo nextest run -p emax-gpu --release -E 'test(/drop_leaks/)'`). The
-  `g1_strides` test is unchanged by this finding.
+- Tests: the `unsafe fn` conversion cannot have a failing runtime test — the contract is enforced
+  at compile time, so the compiler rejecting every existing call site until it gains an `unsafe`
+  block and `SAFETY` line is the red evidence, and `cargo check --workspace --all-targets` is
+  what shows it. `lie_next` / `lie_next_range` call sites gain `unsafe` blocks and `SAFETY`
+  lines; the behaviour change is the release leak probe: a `#[cfg(not(debug_assertions))]` test
+  pins a range, drops the double, and asserts the leak probe (run once with
+  `cargo nextest run -p emax-gpu --release -E 'test(/drop_leaks/)'`). The `g1_strides` test is
+  unchanged by this finding.
 
 ### B-L5: recording jobs hold a clonable `ID3D12GraphicsCommandList`
 
@@ -246,29 +271,32 @@ change (there is no indirect path yet).
 
 Each task: write the test first, show it red for the stated reason, implement the minimum, show
 it green, restore one mutation to show the test still bites, restore the fix, commit. Tasks 5 and
-6 are documentation-only: a red test and a mutation are impossible because no behaviour changes,
-and the existing suite plus `cargo clippy … -D warnings` stand in (the brief's process rule allows
-this when a failing test is impossible).
+6 are documentation-only (Task 6 also carries the conditional lint-enablement step): a red test
+and a mutation are impossible because no behaviour changes, and the existing suite plus
+`cargo clippy … -D warnings` stand in (the brief's process rule allows this when a failing test
+is impossible).
 
 ### Task 1 — B-M2 confirmation and view ownership
 
 Files: `crates/emax-gpu/src/memory/window.rs`, `crates/emax-gpu/tests/g1_windows.rs`.
 
-- [ ] Add `a_held_lease_keeps_the_section_view_mapped_past_close` exactly as above. Run
+- [ ] Add `a_held_lease_keeps_the_section_view_mapped_past_close` exactly as above, plus the
+      non-asserting `gpu_copy_result` helper beside `gpu_copy` so the red run prints
+      `removed_reason` and the validation messages instead of panicking inside the helper. Run
       `cargo nextest run -p emax-gpu --test g1_windows -E 'test(/held_lease_keeps_the_section/)'`
       on WARP; record the observed `removed_reason` / validation messages. On
       `Unsupported("ID3D12Device13")`, rerun once with `$env:EMAX_TEST_ADAPTER="hw"`; a second
       unsupported result stops the task with B-M2 reported unconfirmed (adapter).
 - [ ] If confirmed: add `SectionMapping`, move the view to `RangePin` with the atomic
-      `pin.attach_view(heap.take_view())` transfer, update the docs and stale comments listed
-      above, and carry the `release_view` `SAFETY` obligation to the new
+      `pin.attach_view(heap.take_view())` transfer, update the confirmed-branch docs and comments
+      listed above, and carry the `release_view` `SAFETY` obligation to the new
       `SectionMapping::unmap` comment. If not reproduced on a capable adapter: keep the test and
-      only fix the stale comments.
+      leave every doc and comment unchanged (today's ownership is correct).
 - [ ] Re-run the test (green). Mutation, confirmed branch only: add `self.pin.attach_view(None)`
       as the first line of `Window::drop`, confirm the test goes red, remove it. If the fix is
       still red with validation naming the heap or a failed copy, stop and report (no commit).
 - [ ] Commit `fix: keep the section view mapped while a lease holds the range` (or, if not
-      reproduced, `test: cover a section view under a live lease` plus `docs:` for the comments).
+      reproduced, `test: cover a section view under a live lease`).
 
 ### Task 2 — B-L5 recording-jobs wrapper
 
@@ -299,11 +327,11 @@ by the wrapper); it is required by the new job type and is not owned by another 
 (coordinator ruling).
 
 - [ ] Add the `BufferLease` `compile_fail,E0599` doctest (red: `gpu_va()` compiles today) and the
-      positive job-VA test.
+      job-VA-based assertions at `g1_windows.rs:559-564` / `:1256-1260` described above.
 - [ ] Remove the lease's `gpu_va` field and method; add the third job parameter; update every
-      `record_window` closure and replace the two `buffer.gpu_va()` test assertions with
-      `table.translate`. Fix the stale docs at `window.rs:231`, `:371` and the `expect(dead_code)`
-      reason at `:382-388`.
+      `record_window` closure and replace the two `buffer.gpu_va()` test assertions. Fix the
+      stale docs at `window.rs:231`, `:371`, `:842-843` and the `expect(dead_code)` reason at
+      `:382-388`.
 - [ ] Run `cargo test --doc -p emax-gpu` and
       `cargo nextest run -p emax-gpu --test g1_windows` plus
       `cargo nextest run -p emax-hle --test a2_g1_lifetime`. Mutation: re-add the lease accessor
@@ -316,9 +344,12 @@ Files: `crates/emax-gpu/src/memory/test_memory.rs`, `crates/emax-gpu/tests/g1_te
 `crates/emax-gpu/tests/g1_windows.rs`.
 
 - [ ] Make `lie_next` / `lie_next_range` `unsafe` with their `# Safety` wording as above; update
-      their callers in `g1_windows` with `SAFETY` lines. Rewrite the `unsafe impl` `SAFETY`
-      comment (double-owned ranges, release-once, drop leaks in release / debug asserts) and
-      document `adopt_stride`'s known hole on the method.
+      their callers in `g1_windows` with `SAFETY` lines. This conversion has no failing runtime
+      test: the contract is compile-time, the compiler rejects every un-updated call site, and
+      `cargo check --workspace --all-targets` is the red evidence; the release leak probe is the
+      behaviour test. Rewrite the `unsafe impl` `SAFETY` comment (double-owned ranges,
+      release-once, drop leaks in release / debug asserts) and document `adopt_stride`'s known
+      hole on the method.
 - [ ] Leave `adopt_stride`'s signature and behaviour unchanged: its ownership change needs the
       S5-owned `crates/emax-gpu/src/memory/measure.rs` call site, which this slice must not edit.
       Report B-L1 partly fixed; do not add an alternative.
@@ -334,19 +365,28 @@ Files: `crates/emax-gpu/src/memory/test_memory.rs`, `crates/emax-gpu/tests/g1_te
 Files: `crates/emax-gpu/src/memory/window.rs`, `crates/emax-gpu/src/submit/spine.rs`,
 `crates/emax-gpu/src/submit/record.rs`, `crates/emax-gpu/tests/g1_test_memory.rs`.
 
-- [ ] Rewrite the comments listed in the brief with the corrected `RangePin::drop` order
-      (`Window::drop` releases the heap first; `RangePin::drop` unmaps the view, then `unpin`s),
-      and hoist the two `g1_test_memory` unsafe values as described. No behaviour change: no red
-      test and no mutation are possible, and the existing suite plus
-      `cargo clippy … -D warnings` stand in (documentation-only exception).
+- [ ] Rewrite the comments listed in the brief. The `RangePin::drop` order is whichever Task 1
+      landed: if B-M2 was confirmed, `Window::drop` releases the heap first and `RangePin::drop`
+      unmaps the view, then `unpin`s; if B-M2 was not reproduced, keep today's wording (the
+      window releases its buffer, heap and view before its pin share drops). Hoist the two
+      `g1_test_memory` unsafe values as described. No behaviour change: no red test and no
+      mutation are possible, and the existing suite plus `cargo clippy … -D warnings` stand in
+      (documentation-only exception).
 - [ ] Commit `docs: state checkable invariants in the G1 SAFETY comments`.
 
 ### Task 6 — indirect-argument rule
 
-Files: `.claude/rules/gpu-d3d12.md`.
+Files: `.claude/rules/gpu-d3d12.md`, plus the root `Cargo.toml` or `crates/emax-gpu/Cargo.toml`
+only in the conditional merge-order step.
 
 - [ ] Add the sentence to the indirect-execution bullet. Documentation only: no red test and no
       mutation are possible.
+- [ ] Conditional merge-order step: if S6 is the slice merging second (S5 has not enabled
+      `clippy::undocumented_unsafe_blocks`), enable it in `[workspace.lints.clippy]` (or the
+      emax-gpu package lints), run the full gate, and commit
+      `chore: enable clippy's undocumented_unsafe_blocks`, naming the coordinated out-of-list
+      file exception in the message. If S5 has already enabled it, only check that the gate stays
+      green.
 - [ ] Commit `docs: require the argument bound with the first indirect path`.
 
 ## Coordination decisions (resolved)
@@ -370,10 +410,11 @@ Files: `.claude/rules/gpu-d3d12.md`.
 3. **GPU address type:** a plain `u64` for the job's GPU base is accepted for D2(a). No `GpuVa`
    newtype and no `emax-core` change; the newtype gap is out of scope for S6.
 4. **`clippy::undocumented_unsafe_blocks` merge-order coordination (S5's brief):** whichever of
-   S5 and S6 merges second enables the lint. If S6 merges second it may enable it in the root
-   `Cargo.toml`'s `[workspace.lints.clippy]` (or the emax-gpu package lints), which is a file
-   outside the S6 list; record that as a deliberate, coordinated exception in the task report. If
-   S5 has already enabled it, S6 only has to keep the gate green.
+   S5 and S6 merges second enables the lint. If S6 merges second it must enable it in the root
+   `Cargo.toml`'s `[workspace.lints.clippy]` (or the emax-gpu package lints) before the branch is
+   reported done, per Task 6's conditional step. That file is outside the S6 list; the change is
+   a deliberate, coordinated exception, recorded in the task report and the commit message. If S5
+   has already enabled it, S6 only has to keep the gate green.
 
 ## Process and report
 
