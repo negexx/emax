@@ -7,7 +7,7 @@
 | Threat | How it happens | Countermeasure |
 |--------|----------------|----------------|
 | Stranger runs code on the machine | A workflow triggered by a fork's PR (or a comment) runs on the self-hosted label | Self-hosted jobs trigger only on `push` to `main`, `schedule`, `workflow_dispatch`; repo-name guard; private repo preferred |
-| Game files leak | Artifacts, caches, logs, crash dumps or snapshots uploaded from a game-data run | No artifact/cache uploads from self-hosted jobs except numeric results; logs never print game paths or contents |
+| Game files leak | Artifacts, caches, logs, crash dumps or snapshots uploaded from a game-data run | No artifact or cache uploads from self-hosted jobs, not even numeric results; logs never print game paths or contents |
 | Malicious dependency or action | A compromised crate or action runs with the runner's rights | Runner account has read-only access to the game and nothing else; actions pinned by SHA; `Cargo.lock` committed |
 | Persistence between jobs | A job leaves files or processes behind | Ephemeral runner (`--ephemeral`) or a job-completed cleanup hook wiping `_work` |
 | Credential theft | Runner shares a user profile with your browser, SSH keys, tokens | Dedicated local user with no other credentials |

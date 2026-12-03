@@ -93,7 +93,8 @@ pub fn check_file(path: &Path, bytes: &[u8]) -> Vec<Finding> {
 
 /// The hosted CI selects ignored tests with `test(/test_title/)` alone, so a game-data test
 /// (`EMAX_GAME_DIR`, never hosted) must not carry that marker in its nextest path or name. The
-/// scanned path is the file path; the name is the declared function, not a comment mention.
+/// scanned path is the file path; the name is the declared function, and a `test_title` module
+/// declaration also puts the marker in every test name inside it. Comments are not declarations.
 fn check_game_data_test_names(path: &Path, bytes: &[u8]) -> Vec<Finding> {
     let display = display_path(path);
     if !display.starts_with("crates/") || !display.ends_with(".rs") {
@@ -103,22 +104,28 @@ fn check_game_data_test_names(path: &Path, bytes: &[u8]) -> Vec<Finding> {
         return Vec::new();
     };
     let in_test_title_path = display.contains("test_title");
-    function_names(text)
+    let has_test_title_module =
+        declared_names(text, "mod").any(|(_, name)| name.contains("test_title"));
+    declared_names(text, "fn")
         .find(|(_, name)| {
-            name.contains("game_data_") && (in_test_title_path || name.contains("test_title"))
+            name.contains("game_data_")
+                && (in_test_title_path || has_test_title_module || name.contains("test_title"))
         })
         .map(|(line, _)| vec![finding(path, Some(line), FindingKind::GameDataTestNamed)])
         .unwrap_or_default()
 }
 
-/// Declared function names with their 1-based line number, in source order. Line comments are
-/// dropped so a comment that mentions a name is not taken for a declaration.
-fn function_names(text: &str) -> impl Iterator<Item = (usize, &str)> {
-    text.lines().enumerate().filter_map(|(index, line)| {
+/// Declared `fn` or `mod` names with their 1-based line number, in source order. Line comments
+/// are dropped so a comment that mentions a name is not taken for a declaration.
+fn declared_names<'a>(
+    text: &'a str,
+    keyword: &'static str,
+) -> impl Iterator<Item = (usize, &'a str)> + 'a {
+    text.lines().enumerate().filter_map(move |(index, line)| {
         let code = line.split("//").next().unwrap_or_default();
         let mut words = code.split_whitespace();
         while let Some(word) = words.next() {
-            if word == "fn" {
+            if word == keyword {
                 let name = words.next()?;
                 let name = name
                     .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
@@ -183,17 +190,25 @@ fn run_ignored_is_filtered(command: &str) -> bool {
         && filter_expression(command).is_some_and(is_positive_test_filter)
 }
 
+/// Every `--run-ignored` in a run block must be `only`: the block is matched as one command, and
+/// a filtered command does not license an unfiltered one after it.
 fn run_ignored_mode_is_only(command: &str) -> bool {
     let mut words = command.split_whitespace();
+    let mut seen = false;
     while let Some(word) = words.next() {
         if let Some(mode) = word.strip_prefix("--run-ignored=") {
-            return mode == "only";
-        }
-        if word == "--run-ignored" {
-            return words.next() == Some("only");
+            if mode != "only" {
+                return false;
+            }
+            seen = true;
+        } else if word == "--run-ignored" {
+            if words.next() != Some("only") {
+                return false;
+            }
+            seen = true;
         }
     }
-    false
+    seen
 }
 
 /// The `-E` expression in a command, with its shell quotes removed.
@@ -386,7 +401,9 @@ fn push_is_main_only(lines: &[&str], key_index: usize, end: usize) -> bool {
     let mut index = key_index + 1;
     while index < block_end {
         let trimmed = lines[index].trim_start();
-        if trimmed.starts_with("tags:") {
+        if let Some((key, _)) = trimmed.split_once(':')
+            && matches!(strip_quotes(key.trim()), "tags" | "tags-ignore")
+        {
             has_tags = true;
         }
         if let Some(rest) = trimmed.strip_prefix("branches:") {
@@ -729,14 +746,15 @@ const PLACEHOLDER_ACCOUNTS: &[&str] = &[
     "runneradmin",
     "runner",
     "public",
-    // Windows' built-in profile folders, not people.
-    "default",
-    "all users",
     "<user>",
     "<name>",
     "<account>",
     "<username>",
 ];
+
+/// Windows' built-in profile folders, not people: allowed after `C:\Users\`, but a Linux home
+/// directory named `default` is still an account name.
+const WINDOWS_PROFILE_FOLDERS: &[&str] = &["default", "all users"];
 
 fn line_has_user_path(line: &str) -> bool {
     let bytes = line.as_bytes();
@@ -786,15 +804,18 @@ fn user_account_after_users(bytes: &[u8], start: usize) -> Option<usize> {
 /// A placeholder may contain a space (`all users`), so it is matched against the raw bytes and
 /// must end at a non-account byte.
 fn is_placeholder_at(bytes: &[u8], start: usize) -> bool {
-    PLACEHOLDER_ACCOUNTS.iter().any(|account| {
-        let account = account.as_bytes();
-        bytes
-            .get(start..start + account.len())
-            .is_some_and(|window| window.eq_ignore_ascii_case(account))
-            && bytes
-                .get(start + account.len())
-                .is_none_or(|byte| !is_account_byte(*byte))
-    })
+    PLACEHOLDER_ACCOUNTS
+        .iter()
+        .chain(WINDOWS_PROFILE_FOLDERS)
+        .any(|account| {
+            let account = account.as_bytes();
+            bytes
+                .get(start..start + account.len())
+                .is_some_and(|window| window.eq_ignore_ascii_case(account))
+                && bytes
+                    .get(start + account.len())
+                    .is_none_or(|byte| !is_account_byte(*byte))
+        })
 }
 
 fn is_users_at(bytes: &[u8], at: usize) -> bool {
@@ -2698,6 +2719,106 @@ jobs:
     }
 
     #[test]
+    fn allows_a_filtered_run_ignored_in_a_literal_run_block() {
+        let text = "\
+      - run: |
+          cargo nextest run --workspace --run-ignored=only \\
+            -E 'test(/test_title/)'
+";
+        assert!(
+            kinds(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
+            "a literal block with one filtered command is allowed"
+        );
+    }
+
+    #[test]
+    fn flags_a_second_unfiltered_run_ignored_in_the_same_run_block() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only
+          -E 'test(/test_title/)'
+          cargo nextest run --workspace --run-ignored all
+";
+        assert_eq!(
+            check_file(
+                Path::new(".github/workflows/test-title.yml"),
+                text.as_bytes()
+            ),
+            vec![
+                Finding {
+                    path: PathBuf::from(".github/workflows/test-title.yml"),
+                    line: Some(2),
+                    kind: FindingKind::UnfilteredRunIgnored,
+                },
+                Finding {
+                    path: PathBuf::from(".github/workflows/test-title.yml"),
+                    line: Some(4),
+                    kind: FindingKind::UnfilteredRunIgnored,
+                },
+            ],
+            "a filtered command does not license an unfiltered one after it"
+        );
+    }
+
+    #[test]
+    fn flags_run_ignored_equals_all_after_a_filtered_command() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only
+          -E 'test(/test_title/)'
+          cargo nextest run --workspace --run-ignored=all
+";
+        assert_eq!(
+            check_file(
+                Path::new(".github/workflows/test-title.yml"),
+                text.as_bytes()
+            ),
+            vec![
+                Finding {
+                    path: PathBuf::from(".github/workflows/test-title.yml"),
+                    line: Some(2),
+                    kind: FindingKind::UnfilteredRunIgnored,
+                },
+                Finding {
+                    path: PathBuf::from(".github/workflows/test-title.yml"),
+                    line: Some(4),
+                    kind: FindingKind::UnfilteredRunIgnored,
+                },
+            ],
+            "the =all form must be read like the separated form"
+        );
+    }
+
+    #[test]
+    fn flags_a_second_unfiltered_run_ignored_in_a_literal_run_block() {
+        let text = "\
+      - run: |
+          cargo nextest run --workspace --run-ignored only \\
+            -E 'test(/test_title/)'
+          cargo nextest run --workspace --run-ignored all
+";
+        assert_eq!(
+            check_file(
+                Path::new(".github/workflows/test-title.yml"),
+                text.as_bytes()
+            ),
+            vec![
+                Finding {
+                    path: PathBuf::from(".github/workflows/test-title.yml"),
+                    line: Some(2),
+                    kind: FindingKind::UnfilteredRunIgnored,
+                },
+                Finding {
+                    path: PathBuf::from(".github/workflows/test-title.yml"),
+                    line: Some(4),
+                    kind: FindingKind::UnfilteredRunIgnored,
+                },
+            ],
+            "the literal block form has the same bypass"
+        );
+    }
+
+    #[test]
     fn flags_a_game_data_test_named_with_test_title() {
         let text =
             "#[test]\n#[ignore = \"needs EMAX_GAME_DIR\"]\nfn game_data_test_title_overlay() {}\n";
@@ -2755,6 +2876,39 @@ fn game_data_overlay_reads_the_install() {
         assert!(
             kinds("crates/emax-loader/tests/overlay.rs", text.as_bytes()).is_empty(),
             "a comment mention must not turn a game_data test into a finding"
+        );
+    }
+
+    #[test]
+    fn flags_a_game_data_test_inside_a_test_title_module() {
+        let text = "\
+#[cfg(test)]
+mod test_title {
+    #[test]
+    fn game_data_overlay_reads_the_install() {}
+}
+";
+        assert_eq!(
+            check_file(Path::new("crates/emax-loader/src/tls.rs"), text.as_bytes()),
+            vec![Finding {
+                path: PathBuf::from("crates/emax-loader/src/tls.rs"),
+                line: Some(4),
+                kind: FindingKind::GameDataTestNamed,
+            }],
+            "nextest includes the module path, so the hosted filter selects this test"
+        );
+    }
+
+    #[test]
+    fn a_commented_test_title_module_does_not_flag_a_game_data_test() {
+        let text = "\
+// mod test_title {
+#[test]
+fn game_data_overlay_reads_the_install() {}
+";
+        assert!(
+            kinds("crates/emax-loader/src/tls.rs", text.as_bytes()).is_empty(),
+            "a commented module declaration is not a declaration"
         );
     }
 
@@ -2855,6 +3009,48 @@ jobs:
                 "push is not restricted to main".to_owned()
             )],
             "a tag push is not a push to main"
+        );
+    }
+
+    #[test]
+    fn flags_a_self_hosted_push_trigger_with_a_tags_ignore_filter() {
+        let text = "\
+on:
+  push:
+    branches: [main]
+    tags-ignore: ['legacy-*']
+  workflow_dispatch:
+jobs:
+  amd:
+    runs-on: [self-hosted, windows, amd-gpu]
+";
+        assert_eq!(
+            kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![FindingKind::SelfHostedGuardrail(
+                "push is not restricted to main".to_owned()
+            )],
+            "tags-ignore still lets a tag push start the self-hosted job"
+        );
+    }
+
+    #[test]
+    fn flags_a_self_hosted_push_trigger_with_a_quoted_tags_key() {
+        let text = "\
+on:
+  push:
+    branches: [main]
+    'tags': ['v*']
+  workflow_dispatch:
+jobs:
+  amd:
+    runs-on: [self-hosted, windows, amd-gpu]
+";
+        assert_eq!(
+            kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![FindingKind::SelfHostedGuardrail(
+                "push is not restricted to main".to_owned()
+            )],
+            "a quoted tags key is still a tags key"
         );
     }
 
@@ -3123,6 +3319,21 @@ jobs:
                 );
             }
         }
+    }
+
+    #[test]
+    fn windows_default_profile_is_allowed_but_linux_home_default_is_flagged() {
+        let account = "default";
+        let windows = format!("C:{sep}Users{sep}{account}{sep}AppData\n", sep = '\\');
+        assert!(
+            kinds("notes/setup.md", windows.as_bytes()).is_empty(),
+            "Default is a built-in Windows profile folder"
+        );
+        assert_eq!(
+            kinds("notes/setup.md", unix_user_path(account).as_bytes()),
+            vec![FindingKind::UserPath],
+            "default is still an account name on Linux"
+        );
     }
 
     fn windows_user_path(account: &str, separator: char) -> String {

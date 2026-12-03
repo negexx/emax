@@ -178,6 +178,11 @@ mod tests {
     }
 
     #[test]
+    fn user_path_cannot_be_allowlisted() {
+        assert!(Allowlist::parse("notes/setup.md\tuser-path\tfixture\n").is_err());
+    }
+
+    #[test]
     fn allows_only_the_named_path_and_rule() {
         let list =
             Allowlist::parse("src/keys.rs\thex-run\treviewed fixture\n").expect("valid entry");
