@@ -11,8 +11,8 @@ use std::time::Duration;
 use emax_core::switches::TestAdapter;
 use emax_diag::frame_log::{FrameLog, FrameRecord};
 use emax_gpu::ownership::QueueKind;
-use emax_gpu::submit::{Item, Spine, SpineConfig, TitleFence};
-use emax_gpu::{GpuDevice, create_device};
+use emax_gpu::submit::{Item, Spine, SpineConfig, TitleFence, submit_latency_workload};
+use emax_gpu::{GpuDevice, GpuError, create_device};
 
 fn device() -> GpuDevice {
     create_device(TestAdapter::from_env().expect("EMAX_TEST_ADAPTER must be valid"))
@@ -27,20 +27,27 @@ fn scratch_path(tag: &str) -> PathBuf {
     ))
 }
 
-/// A spine whose frame log writes to a fresh scratch file. The caller reads the file only after
-/// dropping the spine.
-fn logged_spine(dev: &GpuDevice, tag: &str) -> (Spine, PathBuf) {
+/// A logged spine with an explicit timer-slot count, writing to a fresh scratch file. The caller
+/// reads the file only after dropping the spine.
+fn logged_spine_with_slots(dev: &GpuDevice, tag: &str, timer_slots: usize) -> (Spine, PathBuf) {
     let path = scratch_path(tag);
     let sink = FrameLog::create(&path, 64).expect("the frame log opens");
     let spine = Spine::new(
         dev,
         SpineConfig {
             frame_log: Some(sink),
+            timer_slots,
             ..SpineConfig::default()
         },
     )
     .expect("the spine must start");
     (spine, path)
+}
+
+/// A spine whose frame log writes to a fresh scratch file. The caller reads the file only after
+/// dropping the spine.
+fn logged_spine(dev: &GpuDevice, tag: &str) -> (Spine, PathBuf) {
+    logged_spine_with_slots(dev, tag, emax_gpu::submit::DEFAULT_TIMER_SLOTS)
 }
 
 /// Reads every record and checks the count invariant each one must hold.
@@ -157,8 +164,8 @@ fn cpu_submits_counts_submit_calls_and_queue_submissions_count_batches() {
         record.queues.direct.submissions, 2,
         "only the two Lists items that reached ExecuteCommandLists count"
     );
-    assert_eq!(record.queues.direct.untimed, 2);
-    assert_eq!(record.queues.direct.timed, 0);
+    assert_eq!(record.queues.direct.timed, 2);
+    assert_eq!(record.queues.direct.untimed, 0);
     assert_eq!(record.queues.compute.submissions, 0);
     assert_eq!(record.queues.copy.submissions, 0);
 }
@@ -223,6 +230,186 @@ fn wait_ahead_time_is_attributed_to_the_next_ended_frame() {
         "the wait must be attributed to the frame ended after it, got {}",
         records[1].cpu.wait_ahead_ns
     );
+}
+
+#[test]
+fn direct_queue_batches_are_timed() {
+    let dev = device();
+    let (spine, path) = logged_spine(&dev, "direct-timed");
+
+    submit_latency_workload(&spine, 1).expect("one direct copy must complete");
+    spine.end_frame();
+    drop(spine);
+
+    let records = read_records(&path);
+    assert_eq!(records.len(), 1);
+    let direct = &records[0].queues.direct;
+    assert!(
+        direct.timed >= 1,
+        "the direct batch must be timed, got {direct:?}"
+    );
+    let busy = direct
+        .busy_ns
+        .expect("a timed direct batch reports its busy time");
+    assert!(
+        busy > 0,
+        "a real copy must take a measurable time, got {busy} ns"
+    );
+    let span = direct
+        .span_ns
+        .expect("a timed direct batch reports its span");
+    assert!(
+        span >= busy,
+        "one batch's span must cover its busy time: span {span}, busy {busy}"
+    );
+}
+
+#[test]
+fn a_lists_item_whose_recordings_all_failed_takes_no_slot() {
+    let dev = device();
+    let (spine, path) = logged_spine_with_slots(&dev, "failed-recording", 1);
+    let release = TitleFence::new(&dev).expect("the title fence must be created");
+
+    let failed = spine.recorder().record(
+        QueueKind::Direct,
+        Box::new(|_| Err(GpuError::Record("injected recording failure".to_owned()))),
+    );
+    // The hold keeps the failed submission's fence value from passing until both submissions are
+    // dispatched and have taken their slots. A slot wrongly taken for the failed item therefore
+    // cannot be released before the good batch asks for one.
+    spine
+        .submit(
+            QueueKind::Direct,
+            vec![Item::Wait(release.clone(), 1), Item::Lists(vec![failed])],
+        )
+        .expect("the submission with a failing recording must be accepted");
+    let good = spine
+        .recorder()
+        .record(QueueKind::Direct, Box::new(|_| Ok(())));
+    spine
+        .submit(QueueKind::Direct, vec![Item::Lists(vec![good])])
+        .expect("the good batch must be accepted");
+    spine
+        .submit(QueueKind::Compute, vec![Item::Signal(release, 2)])
+        .expect("the release must be accepted");
+
+    spine.end_frame();
+    drop(spine);
+
+    let records = read_records(&path);
+    assert_eq!(records.len(), 1);
+    let direct = &records[0].queues.direct;
+    assert_eq!(
+        direct.submissions, 1,
+        "only the good batch reached ExecuteCommandLists"
+    );
+    assert!(
+        direct.timed >= 1,
+        "a failed Lists item must not consume the only slot: {direct:?}"
+    );
+    assert_eq!(
+        direct.untimed, 0,
+        "the good batch must be the one that took the slot: {direct:?}"
+    );
+}
+
+#[test]
+fn exhausted_slots_count_untimed_without_blocking() {
+    let dev = device();
+    let (spine, path) = logged_spine_with_slots(&dev, "exhausted", 1);
+    let release = TitleFence::new(&dev).expect("the title fence must be created");
+
+    spine
+        .submit(QueueKind::Direct, vec![Item::Wait(release.clone(), 1)])
+        .expect("the hold must be accepted");
+    for _ in 0..3 {
+        let recording = spine
+            .recorder()
+            .record(QueueKind::Direct, Box::new(|_| Ok(())));
+        spine
+            .submit(QueueKind::Direct, vec![Item::Lists(vec![recording])])
+            .expect("the held batch must be accepted");
+    }
+    spine
+        .submit(QueueKind::Compute, vec![Item::Signal(release, 2)])
+        .expect("the release must be accepted");
+
+    spine.end_frame();
+    drop(spine);
+
+    let records = read_records(&path);
+    assert_eq!(records.len(), 1);
+    let direct = &records[0].queues.direct;
+    assert!(
+        direct.timed >= 1,
+        "the first held batch takes the only slot: {direct:?}"
+    );
+    assert!(
+        direct.untimed >= 1,
+        "a full slot ring must count the extra batches untimed: {direct:?}"
+    );
+    assert_eq!(direct.submissions, direct.timed + direct.untimed);
+}
+
+#[test]
+fn submissions_equal_timed_plus_untimed() {
+    let dev = device();
+    let (spine, path) = logged_spine_with_slots(&dev, "timed-untimed", 1);
+    let release = TitleFence::new(&dev).expect("the title fence must be created");
+
+    spine
+        .submit(QueueKind::Direct, vec![Item::Wait(release.clone(), 1)])
+        .expect("the hold must be accepted");
+    for _ in 0..2 {
+        let recording = spine
+            .recorder()
+            .record(QueueKind::Direct, Box::new(|_| Ok(())));
+        spine
+            .submit(QueueKind::Direct, vec![Item::Lists(vec![recording])])
+            .expect("the held batch must be accepted");
+    }
+    spine
+        .submit(QueueKind::Compute, vec![Item::Signal(release, 1)])
+        .expect("the release must be accepted");
+
+    spine.end_frame();
+    drop(spine);
+
+    let records = read_records(&path);
+    assert_eq!(records.len(), 1);
+    let direct = &records[0].queues.direct;
+    assert!(direct.timed >= 1, "one batch keeps the only slot");
+    assert!(direct.untimed >= 1, "the batch behind it gets none");
+    assert_eq!(direct.submissions, direct.timed + direct.untimed);
+    for (queue, totals) in [
+        ("direct", &records[0].queues.direct),
+        ("compute", &records[0].queues.compute),
+        ("copy", &records[0].queues.copy),
+    ] {
+        assert_eq!(
+            totals.submissions,
+            totals.timed + totals.untimed,
+            "frame 1 queue {queue}: submissions must equal timed + untimed"
+        );
+    }
+}
+
+#[test]
+fn query_heaps_are_created_only_for_logged_direct_and_compute_queues() {
+    let dev = device();
+    let (spine, path) = logged_spine(&dev, "heap-count");
+    assert_eq!(
+        spine.timer_heaps(),
+        2,
+        "direct and compute each get a timestamp heap; copy has none yet"
+    );
+    drop(spine);
+    let _ = std::fs::remove_file(path);
+
+    let (spine, path) = logged_spine_with_slots(&dev, "heap-count-zero", 0);
+    assert_eq!(spine.timer_heaps(), 0, "zero slots creates no heaps");
+    drop(spine);
+    let _ = std::fs::remove_file(path);
 }
 
 #[test]

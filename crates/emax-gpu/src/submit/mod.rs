@@ -11,6 +11,7 @@ mod frames;
 mod queues;
 mod record;
 mod spine;
+mod timers;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

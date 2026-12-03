@@ -13,6 +13,7 @@ use emax_diag::frame_log::{
     CpuTotals, FrameLogSink, FrameRecord, QueueSet, QueueTotals, SCHEMA_VERSION,
 };
 
+use super::timers::Timing;
 use crate::ownership::{QUEUES, QueueKind, Values};
 
 /// The spine's frame log: the sink, and the counters for the frame that is currently open.
@@ -83,6 +84,9 @@ pub(super) struct FrameAssembly {
     sink: Arc<FrameLogSink>,
     pending: VecDeque<PendingFrame>,
     contributions: [VecDeque<Contribution>; QUEUES],
+    /// Each queue's timestamp frequency, read once when its timers were created. `None` means
+    /// the queue has no timers, so its batches can never be timed.
+    frequencies: [Option<u64>; QUEUES],
 }
 
 struct PendingFrame {
@@ -94,32 +98,39 @@ struct PendingFrame {
 /// What one completed submission adds to the frame that owns its fence value.
 struct Contribution {
     value: u64,
+    /// Every `Lists` item that reached `ExecuteCommandLists`.
     batches: u64,
     copy_bytes: u64,
+    /// The ticks of each batch that held a timer slot, in execution order.
+    timed: Vec<Timing>,
 }
 
 impl FrameAssembly {
-    pub(super) fn new(sink: Arc<FrameLogSink>) -> Self {
+    pub(super) fn new(sink: Arc<FrameLogSink>, frequencies: [Option<u64>; QUEUES]) -> Self {
         Self {
             sink,
             pending: VecDeque::new(),
             contributions: std::array::from_fn(|_| VecDeque::new()),
+            frequencies,
         }
     }
 
-    /// Records one completed submission's declared bytes and executed batches. Notices for a
-    /// queue arrive in fence-value order, so the queue's contributions stay ordered.
+    /// Records one completed submission's declared bytes, executed batches and the ticks of the
+    /// batches a timer measured. Notices for a queue arrive in fence-value order, so the queue's
+    /// contributions stay ordered.
     pub(super) fn record_notice(
         &mut self,
         queue: QueueKind,
         value: u64,
         batches: u64,
         copy_bytes: u64,
+        timed: Vec<Timing>,
     ) {
         self.contributions[queue as usize].push_back(Contribution {
             value,
             batches,
             copy_bytes,
+            timed,
         });
     }
 
@@ -145,10 +156,11 @@ impl FrameAssembly {
     }
 
     fn assemble(&mut self, frame: PendingFrame) -> FrameRecord {
-        let mut totals: [QueueTotals; QUEUES] = std::array::from_fn(|_| untimed(0));
+        let mut totals: [QueueTotals; QUEUES] = std::array::from_fn(|_| timed_totals(0, &[], None));
         let mut copy_bytes = 0;
         for (index, queue_totals) in totals.iter_mut().enumerate() {
             let mut batches = 0;
+            let mut timed = Vec::new();
             while self.contributions[index]
                 .front()
                 .is_some_and(|contribution| contribution.value <= frame.values[index])
@@ -158,8 +170,9 @@ impl FrameAssembly {
                 };
                 batches += contribution.batches;
                 copy_bytes += contribution.copy_bytes;
+                timed.extend(contribution.timed);
             }
-            *queue_totals = untimed(batches);
+            *queue_totals = timed_totals(batches, &timed, self.frequencies[index]);
         }
         let [direct, compute, copy] = totals;
         FrameRecord {
@@ -185,15 +198,63 @@ fn ready(values: &Values, completed: &Values, issued: &Values) -> bool {
     (0..QUEUES).all(|index| completed[index] >= values[index] && issued[index] >= values[index])
 }
 
-/// A queue's totals when `batches` batches ran but no timer measured them: every batch is
-/// untimed, and both durations are unknown. Zero batches means the queue ran nothing, which is
-/// a measured zero rather than an unknown.
-fn untimed(batches: u64) -> QueueTotals {
+/// A queue's totals: every batch counted, and the durations summed over the batches a timer
+/// measured.
+///
+/// Zero batches means the queue ran nothing, which is a measured zero rather than an unknown.
+/// Batches that ran without a timer make both durations unknown (`None`) when none was timed;
+/// when some were timed, the durations cover only those batches.
+fn timed_totals(batches: u64, timed: &[Timing], frequency: Option<u64>) -> QueueTotals {
+    if batches == 0 {
+        return QueueTotals {
+            submissions: 0,
+            timed: 0,
+            untimed: 0,
+            busy_ns: Some(0),
+            span_ns: Some(0),
+        };
+    }
+    let timed_count = u64::try_from(timed.len()).unwrap_or(u64::MAX);
+    let untimed = batches.saturating_sub(timed_count);
+    if timed.is_empty() {
+        return QueueTotals {
+            submissions: batches,
+            timed: 0,
+            untimed,
+            busy_ns: None,
+            span_ns: None,
+        };
+    }
+    let mut busy_ticks: u128 = 0;
+    let mut first = u64::MAX;
+    let mut last = 0;
+    for timing in timed {
+        busy_ticks += u128::from(timing.end.saturating_sub(timing.begin));
+        first = first.min(timing.begin);
+        last = last.max(timing.end);
+    }
+    let span_ticks = u128::from(last.saturating_sub(first));
+    let (busy_ns, span_ns) = match frequency {
+        Some(frequency) => (
+            Some(ticks_to_ns(busy_ticks, frequency)),
+            Some(ticks_to_ns(span_ticks, frequency)),
+        ),
+        // Timed batches imply timers, so this is unreachable unless the timer set and the
+        // assembly are wired inconsistently; report the durations as unknown rather than guess.
+        None => (None, None),
+    };
     QueueTotals {
         submissions: batches,
-        timed: 0,
-        untimed: batches,
-        busy_ns: if batches == 0 { Some(0) } else { None },
-        span_ns: if batches == 0 { Some(0) } else { None },
+        timed: timed_count,
+        untimed,
+        busy_ns,
+        span_ns,
     }
+}
+
+/// Converts a tick duration to nanoseconds. The product is carried in `u128` because a GPU's
+/// timestamp can be past `u64::MAX / 1e9` ticks.
+fn ticks_to_ns(ticks: u128, frequency: u64) -> u64 {
+    let frequency = u128::from(frequency.max(1));
+    u64::try_from(ticks.saturating_mul(1_000_000_000) / frequency).unwrap_or(u64::MAX)
 }

@@ -77,6 +77,11 @@ pub enum GpuError {
     },
     /// The resource still has work in flight, so it may not move or be released.
     Busy,
+    /// A queue's frame-log timestamp timers could not be created at spine start.
+    TimerSetup {
+        queue: QueueKind,
+        reason: String,
+    },
 }
 
 impl fmt::Display for GpuError {
@@ -141,6 +146,10 @@ impl fmt::Display for GpuError {
                 )
             }
             GpuError::Busy => f.write_str("the resource is still in use"),
+            GpuError::TimerSetup { queue, reason } => write!(
+                f,
+                "the {queue:?} queue's timestamp timers could not be set up: {reason}"
+            ),
         }
     }
 }
@@ -173,7 +182,8 @@ impl GpuError {
             | GpuError::Record(_)
             | GpuError::SubmissionTimedOut { .. }
             | GpuError::SubmissionAbandoned { .. }
-            | GpuError::Busy => E_FAIL.0,
+            | GpuError::Busy
+            | GpuError::TimerSetup { .. } => E_FAIL.0,
         }
     }
 }
@@ -205,7 +215,8 @@ impl Error for GpuError {
             | GpuError::RecordingDeviceMismatch
             | GpuError::SubmissionTimedOut { .. }
             | GpuError::SubmissionAbandoned { .. }
-            | GpuError::Busy => None,
+            | GpuError::Busy
+            | GpuError::TimerSetup { .. } => None,
         }
     }
 }
@@ -254,6 +265,10 @@ mod tests {
             GpuError::SubmissionTimedOut { id },
             GpuError::SubmissionAbandoned { id },
             GpuError::Busy,
+            GpuError::TimerSetup {
+                queue: QueueKind::Direct,
+                reason: "creating the query heap failed".to_owned(),
+            },
         ] {
             assert!(err.source().is_none(), "{err:?} must not expose a source");
         }
@@ -374,6 +389,16 @@ mod tests {
                 .contains("different device")
         );
         assert!(!GpuError::Busy.to_string().is_empty());
+        let timer = GpuError::TimerSetup {
+            queue: QueueKind::Compute,
+            reason: "creating the readback buffer failed".to_owned(),
+        }
+        .to_string();
+        assert!(timer.contains("Compute"), "{timer}");
+        assert!(
+            timer.contains("creating the readback buffer failed"),
+            "{timer}"
+        );
     }
 
     #[test]
@@ -447,6 +472,10 @@ mod tests {
                 },
             },
             GpuError::Busy,
+            GpuError::TimerSetup {
+                queue: QueueKind::Direct,
+                reason: "reading the timestamp frequency failed".to_owned(),
+            },
         ] {
             assert_eq!(err.hresult(), E_FAIL.0, "{err:?}");
         }
