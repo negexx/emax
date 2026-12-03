@@ -309,19 +309,21 @@ fn strides_are_aligned_and_open_whole() {
         assert_eq!(stride.window_bytes(), TEST_WINDOW_BYTES);
     }
 
+    let first_base = strides[0].base();
+    let second_base = strides[1].base();
     let memory = Arc::new(TestTitleMemory::new());
-    for stride in &strides {
+    for stride in strides {
         memory.adopt_stride(stride);
     }
     let table = WindowTable::new(&dev, memory.clone(), WindowPolicy::SHIPPING);
     let spine = Spine::new(&dev, SpineConfig::default()).expect("the spine must start");
 
     let first = table
-        .open_async(TitleVa::new(strides[0].base()), TEST_WINDOW_BYTES)
+        .open_async(TitleVa::new(first_base), TEST_WINDOW_BYTES)
         .wait()
         .expect("the first stride must open as a whole window");
     let second = table
-        .open_async(TitleVa::new(strides[1].base()), TEST_WINDOW_BYTES)
+        .open_async(TitleVa::new(second_base), TEST_WINDOW_BYTES)
         .wait()
         .expect("the second stride must open as a whole window");
 
@@ -331,7 +333,7 @@ fn strides_are_aligned_and_open_whole() {
     let readback = with_buffer(&buffer, |resource| gpu_copy(&dev, resource, COPY_OFFSET));
     assert_eq!(readback, pattern(), "the readback must hold the pattern");
     assert_eq!(
-        title_bytes(TitleVa::new(strides[1].base() + COPY_OFFSET), COPY_BYTES),
+        title_bytes(TitleVa::new(second_base + COPY_OFFSET), COPY_BYTES),
         pattern(),
         "the stride's own memory must hold the pattern"
     );
@@ -340,6 +342,43 @@ fn strides_are_aligned_and_open_whole() {
     drop(buffer);
     table.close(first, &spine);
     table.close(second, &spine);
+    drop(spine);
+    drop(table);
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    assert!(errors.is_empty(), "validation errors: {errors:#?}");
+}
+
+#[test]
+fn an_adopted_stride_stays_alive_after_the_callers_handle_is_gone() {
+    let dev = device();
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+    let strides = reserve_strides(1, TEST_WINDOW_BYTES).expect("a free stride");
+    let base = strides[0].base();
+    let memory = Arc::new(TestTitleMemory::new());
+    // The double owns the stride now; the caller's only handle is moved into it.
+    for stride in strides {
+        memory.adopt_stride(stride);
+    }
+    let table = WindowTable::new(&dev, memory.clone(), WindowPolicy::SHIPPING);
+    let spine = Spine::new(&dev, SpineConfig::default()).expect("the spine must start");
+
+    let id = table
+        .open_async(TitleVa::new(base), TEST_WINDOW_BYTES)
+        .wait()
+        .expect("the adopted stride must open after its caller handle is gone");
+    let buffer = table.buffer(id).expect("the window must have a buffer");
+    let readback = with_buffer(&buffer, |resource| gpu_copy(&dev, resource, COPY_OFFSET));
+    assert_eq!(
+        readback,
+        pattern(),
+        "the adopted stride's memory must still hold the pattern"
+    );
+
+    drop(buffer);
+    table.close(id, &spine);
     drop(spine);
     drop(table);
     let errors = dev

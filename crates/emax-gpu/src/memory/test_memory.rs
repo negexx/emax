@@ -55,8 +55,9 @@ struct SectionAllocation {
 #[derive(Default)]
 struct State {
     whole: Vec<WholeAllocation>,
-    /// Windows of strides the test adopted; the `Stride`s own the memory and free it.
-    adopted: Vec<WholeAllocation>,
+    /// Windows of strides the test adopted; the double owns the `Stride`s and drops them with
+    /// this state, after the `Drop` pin check.
+    adopted: Vec<Stride>,
     parts: Vec<PartAllocation>,
     sections: Vec<SectionAllocation>,
     events: Vec<(Event, TitleVa)>,
@@ -126,18 +127,25 @@ impl TestTitleMemory {
         free(allocation.base)
     }
 
-    /// Reports a stride's window as a whole allocation without owning it: the [`Stride`] frees
-    /// the memory, this double only describes it.
+    /// Reports a stride's window as a whole allocation and owns the [`Stride`], so the memory
+    /// stays committed for as long as this double or any pin it reports lives.
     ///
-    /// The double does not own the `Stride` and cannot enforce its lifetime: the caller must keep
-    /// every adopted `Stride` alive for as long as the double and every pin it reports may be
-    /// used. An adopted window whose `Stride` drops first is a known hole this safe signature
-    /// cannot close; taking ownership is blocked on the S5-owned `measure.rs` call site.
-    pub fn adopt_stride(&self, stride: &Stride) {
-        self.lock().adopted.push(WholeAllocation {
-            base: TitleVa::new(stride.base()),
-            len: stride.window_bytes(),
-        });
+    /// Taking the stride by value makes the old misuse impossible to write: a caller cannot keep
+    /// its own handle and drop it before the double. The double drops every adopted stride with
+    /// its state, after the `Drop` pin check.
+    ///
+    /// ```compile_fail,E0308
+    /// use emax_gpu::memory::{Stride, TestTitleMemory};
+    ///
+    /// fn stride() -> Stride {
+    ///     unimplemented!()
+    /// }
+    ///
+    /// let memory = TestTitleMemory::new();
+    /// memory.adopt_stride(&stride());
+    /// ```
+    pub fn adopt_stride(&self, stride: Stride) {
+        self.lock().adopted.push(stride);
     }
 
     /// A private allocation of `total` bytes with the designated part at `part_offset`;
@@ -376,12 +384,9 @@ impl TestTitleMemory {
 // the pin is released, so `offset` and `len` stay valid through G1's secondary view. `Drop` leaks
 // the state when a pin is still live in a release build and asserts in a debug build, instead of
 // freeing or unmapping a range a pin names. Each successful `try_pin` is released once by
-// `unpin`, which only removes the recorded pin.
-//
-// Known hole: an adopted-stride window is described from a `Stride` the double does not own.
-// `adopt_stride`'s safe signature cannot tie that `Stride` to the double, so its caller must keep
-// it alive for the double and every pin; taking ownership is blocked on the S5-owned `measure.rs`
-// call site. B-L1 reports this as partly fixed.
+// `unpin`, which only removes the recorded pin. An adopted stride is owned by the double and
+// dropped with its state after that pin check, so its window stays committed while the double or
+// any pin it reported lives.
 unsafe impl TitleMemory for TestTitleMemory {
     fn try_pin(&self, va: TitleVa, len: u64) -> Option<TitleRange> {
         if len == 0 {
@@ -399,10 +404,16 @@ unsafe impl TitleMemory for TestTitleMemory {
         let found = state
             .whole
             .iter()
-            .chain(state.adopted.iter())
-            .find(|allocation| contains(allocation.base, allocation.len, va, end))
-            .map(|allocation| {
-                if va == allocation.base && len == allocation.len {
+            .map(|allocation| (allocation.base, allocation.len))
+            .chain(
+                state
+                    .adopted
+                    .iter()
+                    .map(|stride| (TitleVa::new(stride.base()), stride.window_bytes())),
+            )
+            .find(|(base, allocation_len)| contains(*base, *allocation_len, va, end))
+            .map(|(base, allocation_len)| {
+                if va == base && len == allocation_len {
                     Backing::WholeAllocation
                 } else {
                     Backing::PrivatePart

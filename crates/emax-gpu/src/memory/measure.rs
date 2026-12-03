@@ -322,7 +322,7 @@ pub fn aligned_window(dev: &GpuDevice, window_bytes: u64) -> Result<Measurements
     let base = stride.base();
 
     let concrete = Arc::new(TestTitleMemory::new());
-    concrete.adopt_stride(&stride);
+    concrete.adopt_stride(stride);
     let memory: Arc<dyn TitleMemory> = concrete.clone();
     let table = WindowTable::new(dev, memory, WindowPolicy::measuring());
     let started = Instant::now();
@@ -343,14 +343,14 @@ pub fn aligned_window(dev: &GpuDevice, window_bytes: u64) -> Result<Measurements
             // The GPU may still be writing the window's first `WINDOW_COPY_BYTES`. The window
             // allocation, the table that pins it, the buffer lease and the title-memory double
             // are leaked rather than released under the running copy.
-            std::mem::forget((buffer, table, concrete, stride));
+            std::mem::forget((buffer, table, concrete));
         }
         return Err(failure.error);
     }
     // SAFETY: `window_bytes` is at least `WINDOW_COPY_BYTES` (the guard at the top), `base` is
-    // the start of the committed allocation `stride` owns, and the allocation lives until the
-    // stride drops at the end of this function; the GPU copy of the first `WINDOW_COPY_BYTES`
-    // completed at the fence `gpu_fill` waited for.
+    // the start of the committed allocation the double owns through its adopted `Stride`, and
+    // the allocation lives until `drop(concrete)` below; the GPU copy of the first
+    // `WINDOW_COPY_BYTES` completed at the fence `gpu_fill` waited for.
     let view = unsafe {
         std::slice::from_raw_parts(base as usize as *const u8, WINDOW_COPY_BYTES as usize)
     };
@@ -362,7 +362,6 @@ pub fn aligned_window(dev: &GpuDevice, window_bytes: u64) -> Result<Measurements
     table.close_without_spine_for_test(id);
     drop(table);
     drop(concrete);
-    drop(stride);
 
     let mut m = Measurements::new();
     push(&mut m, "base", base);
