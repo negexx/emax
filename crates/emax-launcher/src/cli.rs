@@ -2343,4 +2343,25 @@ mod tests {
             "emax-host: cannot parse the image\n"
         );
     }
+
+    #[test]
+    fn a_scrubbed_host_diagnostic_stays_out_of_run_report_json_and_stderr() {
+        let dir = ScratchDir::new("zzsecret-a2-report");
+        let out = dir.path().join("run-report.json");
+        let raw = br"emax-host: cannot use C:\Users\zzsecret\AppData\Local\Temp\zzsecret-run\emax-boot.json: not found
+usage: emax-host --image <abs path> --scratch <abs dir> [--relocate]";
+        let mut report = sample_report();
+        report.host_diagnostic = Some(run::host_message(raw));
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        finish_run(report, &out, &mut stdout, &mut stderr).expect("the report is written");
+
+        let printed = String::from_utf8(stderr).expect("stderr is UTF-8");
+        assert!(!printed.contains("zzsecret"), "{printed}");
+        assert!(printed.contains("<path>"), "{printed}");
+        let persisted = std::fs::read_to_string(&out).expect("the report is written");
+        assert!(!persisted.contains("zzsecret"), "{persisted}");
+        assert!(persisted.contains("<path>"), "{persisted}");
+    }
 }

@@ -530,6 +530,13 @@ pub(crate) fn canonicalize_allow_missing(path: &Path) -> Result<PathBuf, RunErro
     })
 }
 
+/// The last component of an operator path, for a message that must not carry its directory — the same policy as
+/// `LoaderError::Read`. A path with no file name (a drive root, `..`) is shown as given, so there is no directory
+/// component to hide.
+pub(crate) fn file_name_only(path: &Path) -> std::path::Display<'_> {
+    Path::new(path.file_name().unwrap_or(path.as_os_str())).display()
+}
+
 /// A file name with no directory part, so the path it forms can only name a file inside the folder it is joined to.
 fn is_bare_file_name(name: &str) -> bool {
     !name.is_empty() && !name.contains(['\\', '/', ':']) && name != ".." && name != "."
@@ -546,7 +553,7 @@ fn host_diagnostic(stderr: &[u8]) -> Option<String> {
 /// on a character boundary, with an ellipsis when it was cut. An empty, whitespace-only or invalid-UTF-8 stderr yields
 /// what it can and never panics; only the first 4 KiB is decoded, so a runaway child cannot make the launcher allocate
 /// a diagnostic it will not use.
-fn host_message(stderr: &[u8]) -> String {
+pub(crate) fn host_message(stderr: &[u8]) -> String {
     const SCAN: usize = 4096;
     const LIMIT: usize = 512;
 
@@ -557,11 +564,43 @@ fn host_message(stderr: &[u8]) -> String {
         .map(str::trim)
         .find(|line| !line.is_empty())
         .unwrap_or_default();
-    let mut message: String = line.chars().take(LIMIT).collect();
-    if line.chars().nth(LIMIT).is_some() {
+    let scrubbed = scrub_paths(line);
+    let mut message: String = scrubbed.chars().take(LIMIT).collect();
+    if scrubbed.chars().nth(LIMIT).is_some() {
         message.push('…');
     }
     message
+}
+
+/// `text` with its first drive or UNC path replaced by `<path>`.
+///
+/// The replacement runs to the end of `text`: a Windows path may contain spaces, and stopping at the first space could
+/// leave a later component — including a user-name one — behind. The host's own one-liners carry no absolute path once
+/// [`crate::boot::BootError`] shows only a file name; this is the fallback for arbitrary title output and for a panic
+/// hook's `panicked at <location>` line, whose registry path is absolute.
+fn scrub_paths(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let drive = |index: usize| {
+        bytes[index].is_ascii_alphabetic()
+            && bytes.get(index + 1) == Some(&b':')
+            && matches!(bytes.get(index + 2), Some(&b'\\' | &b'/'))
+    };
+    let unc = |index: usize| {
+        matches!(
+            (bytes[index], bytes.get(index + 1)),
+            (b'\\', Some(&b'\\')) | (b'/', Some(&b'/'))
+        )
+    };
+    for index in 0..bytes.len() {
+        if drive(index) || unc(index) {
+            // The detected byte is ASCII, so it is a character boundary.
+            let mut scrubbed = String::with_capacity(index + "<path>".len());
+            scrubbed.push_str(&text[..index]);
+            scrubbed.push_str("<path>");
+            return scrubbed;
+        }
+    }
+    text.to_owned()
 }
 
 #[cfg(test)]
@@ -848,6 +887,91 @@ mod tests {
             Some("emax-host: cannot parse the image")
         );
         assert!(report.incomplete.is_some());
+    }
+
+    #[test]
+    fn a_host_diagnostic_carries_no_drive_or_unc_path() {
+        let drive = host_diagnostic(
+            br"emax-host: cannot use C:\Users\zzsecret\AppData\Local\Temp\zzsecret-run\emax-boot.json: not found",
+        )
+        .expect("the host wrote a line");
+        assert!(!drive.contains("zzsecret"), "{drive}");
+        assert!(!drive.contains("Users"), "{drive}");
+        assert!(drive.contains("<path>"), "{drive}");
+
+        let unc = host_diagnostic(
+            br"emax-host: cannot read \\server\share\zzsecret\title.exe: access denied",
+        )
+        .expect("the host wrote a line");
+        assert!(!unc.contains("zzsecret"), "{unc}");
+        assert!(unc.contains("<path>"), "{unc}");
+    }
+
+    #[test]
+    fn a_panic_hook_location_is_scrubbed_from_the_diagnostic() {
+        // A panic inside a registry crate prints its absolute source location, which carries the account name. The
+        // default hook writes that line to the host's stderr before the attached host terminates, so it reaches the
+        // launcher's first-line diagnostic.
+        let stderr = br"thread 'main' (4242) panicked at C:\Users\zzsecret\.cargo\registry\src\index.crates.io-abc\windows-0.62.0\src\core\mod.rs:12:5:
+a registry crate panicked
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace";
+        let message = host_diagnostic(stderr).expect("the hook wrote a line");
+        assert!(!message.contains("zzsecret"), "{message}");
+        assert!(!message.contains("registry"), "{message}");
+        assert_eq!(message, "thread 'main' (4242) panicked at <path>");
+    }
+
+    #[test]
+    fn a_host_with_a_bad_bootstrap_variable_names_no_directory() {
+        let host = test_host_binary();
+        let secret = ScratchDir::new("zzsecret-a2-host");
+        let missing = secret.path().join("emax-boot.json");
+        let output = std::process::Command::new(&host)
+            .env("EMAX_BOOT", &missing)
+            .output()
+            .expect("the host binary starts");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code().map(|code| code as u32),
+            Some(ExitCode::BadArguments as u32),
+            "stderr:\n{stderr}"
+        );
+        assert!(stderr.contains("emax-boot.json"), "{stderr}");
+        assert!(
+            !stderr.contains("zzsecret"),
+            "the host's stderr carries the operator directory:\n{stderr}"
+        );
+
+        let diagnostic = host_diagnostic(&output.stderr).expect("the host wrote a diagnostic");
+        assert!(!diagnostic.contains("zzsecret"), "{diagnostic}");
+        let report = RunReport::from_fold(
+            fold(
+                protocol::RunOutcome::UnknownExit,
+                Some(ExitCode::BadArguments as u32),
+            ),
+            "basic.exe".to_owned(),
+            Some(diagnostic),
+        );
+        let json = serde_json::to_string(&report).expect("the report serialises");
+        assert!(
+            !json.contains("zzsecret"),
+            "run-report.json carries the operator directory: {json}"
+        );
+    }
+
+    /// The `emax-host` binary beside the profile directory the test executables sit under.
+    fn test_host_binary() -> PathBuf {
+        let test_exe = std::env::current_exe().expect("the test executable has a path");
+        let host = test_exe
+            .parent()
+            .and_then(Path::parent)
+            .expect("the test executable sits in target/<profile>/deps")
+            .join("emax-host.exe");
+        assert!(
+            host.is_file(),
+            "the workspace test build puts the host at {host:?}"
+        );
+        host
     }
 
     #[test]
