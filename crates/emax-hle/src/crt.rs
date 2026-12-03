@@ -1,4 +1,5 @@
-//! The title's own C runtime startup state: `_configure_narrow_argv` and the `__p___argc`/`__p___argv` accessors.
+//! The title's own C runtime state: `_configure_narrow_argv` and the `__p___argc`/`__p___argv` accessors, plus the
+//! `_CxxThrowException` entry point that must know the title's image base.
 //!
 //! The title shares the dedicated host's process, so the process command line starts with the host executable: the
 //! launcher runs `<host> [host arguments] -- <title arguments>`. Windows' own argv and the UCRT startup state
@@ -6,14 +7,18 @@
 //! arguments. This module parses the title's half of the command line with the MSVC 2008+ rules, prepends the
 //! published title path as `argv[0]`, narrows the result in the process ANSI code page, and publishes it through the
 //! CRT accessors. Nothing here logs the title path: tracing events carry fixed text and numbers only.
+//!
+//! The throw entry point exists for the same reason: Windows' `RtlPcToFileHeader` does not know the loader-mapped
+//! title, so a forwarded `_CxxThrowException` would raise with image base 0. This module raises the same exception
+//! with the title's base instead.
 
-use std::ffi::{CString, c_char};
+use std::ffi::{CString, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
 
-use crate::title;
+use crate::title::{self, TitleModule, TitleVa};
 
 /// `_crt_argv_expanded_arguments`: the UCRT startup asked for wildcard expansion of the title's arguments.
 const EXPANDED_ARGUMENTS_MODE: i32 = 2;
@@ -30,7 +35,17 @@ const TAB: u16 = b'\t' as u16;
 /// `EINVAL` (`errno.h`): the requested argument configuration cannot be satisfied.
 pub const EINVAL: i32 = 22;
 
+/// `0xE06D7363`: the MSVC C++ exception code, what vcruntime's `_CxxThrowException` raises.
+const CXX_EXCEPTION_CODE: u32 = 0xE06D_7363;
+/// `EXCEPTION_NONCONTINUABLE` (`winnt.h`): a C++ throw cannot resume at the throw site.
+const EXCEPTION_NONCONTINUABLE: u32 = 1;
+/// The magic first parameter of the x64 C++ exception, from Raymond Chen's "Decoding the parameters of a thrown C++
+/// exception (0xE06D7363)".
+const CXX_EXCEPTION_MAGIC: usize = 0x1993_0520;
+
 mod kernel32 {
+    use std::ffi::c_void;
+
     windows::core::link!("kernel32.dll" "system" fn WideCharToMultiByte(
         codepage: u32,
         dwflags: u32,
@@ -43,6 +58,18 @@ mod kernel32 {
     ) -> i32);
 
     windows::core::link!("kernel32.dll" "system" fn GetCommandLineW() -> windows::core::PCWSTR);
+
+    windows::core::link!("kernel32.dll" "system" fn RaiseException(
+        dwexceptioncode: u32,
+        dwexceptionflags: u32,
+        nnumberofarguments: u32,
+        lparguments: *const usize,
+    ));
+
+    windows::core::link!("kernel32.dll" "system" fn RtlPcToFileHeader(
+        pcvalue: *const c_void,
+        baseofimage: *mut *mut c_void,
+    ) -> *mut c_void);
 }
 
 /// The tokens after the first argument equal to `--`, excluding `argv[0]`, or none when the line has no separator.
@@ -309,13 +336,175 @@ fn process_command_line() -> Vec<u16> {
     unsafe { std::slice::from_raw_parts(line.0, length) }.to_vec()
 }
 
+/// The MSVC C++ exception payload: the exception code, `EXCEPTION_NONCONTINUABLE`, and the four `RaiseException`
+/// parameters.
+pub struct ThrowArguments {
+    pub code: u32,
+    pub flags: u32,
+    pub parameters: [usize; 4],
+}
+
+/// The arguments `_CxxThrowException` raises with: exception code `0xE06D7363`, `EXCEPTION_NONCONTINUABLE`, and the
+/// four parameters magic `0x19930520`, the thrown object, the `ThrowInfo` and the image base that owns the throw info.
+///
+/// On x64, vcruntime answers the image base with `RtlPcToFileHeader`, which knows only the modules Windows loaded.
+/// The title is mapped by the emax loader, so a `throw_info` inside the title image takes `title`'s base instead;
+/// anything else takes `pc_to_base`'s answer, zero included, exactly as vcruntime would pass it. The parameter format
+/// is public: Raymond Chen, "Decoding the parameters of a thrown C++ exception (0xE06D7363)".
+pub fn throw_arguments(
+    object: *mut c_void,
+    throw_info: *const c_void,
+    title: Option<&TitleModule>,
+    pc_to_base: impl Fn(usize) -> usize,
+) -> ThrowArguments {
+    let throw_info_address = throw_info as usize;
+    let image_base = match title {
+        Some(module) if module.contains(TitleVa::new(throw_info_address as u64)) => {
+            module.base().get() as usize
+        }
+        _ => pc_to_base(throw_info_address),
+    };
+    ThrowArguments {
+        code: CXX_EXCEPTION_CODE,
+        flags: EXCEPTION_NONCONTINUABLE,
+        parameters: [
+            CXX_EXCEPTION_MAGIC,
+            object as usize,
+            throw_info_address,
+            image_base,
+        ],
+    }
+}
+
+/// Raises the C++ exception vcruntime's `_CxxThrowException` raises, with the title's image base for a `ThrowInfo`
+/// inside the title image.
+///
+/// A forwarded title `throw` would crash: the PC's vcruntime finds the image base with `RtlPcToFileHeader`, which does
+/// not see the hand-mapped title, and raises with image base 0. Catching needs nothing else: the frame handlers read
+/// the image base from the dispatcher context, which the loader-registered function table supplies. See Raymond
+/// Chen, "Decoding the parameters of a thrown C++ exception (0xE06D7363)", and Microsoft Learn `RaiseException` and
+/// `RtlPcToFileHeader`.
+///
+/// # Safety
+/// The loader installs this address in the title's import slot, so the call comes from the title's own code. `object`
+/// and `throw_info` must be the thrown object and its descriptor for the duration of the dispatch, as the MSVC ABI
+/// requires; nothing here reads through them.
+pub unsafe extern "C" fn cxx_throw_exception(object: *mut c_void, throw_info: *const c_void) -> ! {
+    let arguments = throw_arguments(object, throw_info, title::module(), |address| {
+        let mut module_base = std::ptr::null_mut();
+        // SAFETY: `RtlPcToFileHeader` only reads the process's loaded-module list; the address is never dereferenced
+        // here, and `module_base` is a live out-parameter that receives a null base when no loaded module owns the
+        // address.
+        let base =
+            unsafe { kernel32::RtlPcToFileHeader(address as *const c_void, &mut module_base) };
+        base as usize
+    });
+    // SAFETY: the four parameters describe the thrown object and its `ThrowInfo`, which the title owns for the whole
+    // dispatch, and `RaiseException` only reads them. The noncontinuable flag means the dispatch never resumes at the
+    // throw site: the call returns only if no handler runs, and `unreachable!` below names that invariant.
+    unsafe {
+        kernel32::RaiseException(
+            arguments.code,
+            arguments.flags,
+            arguments.parameters.len() as u32,
+            arguments.parameters.as_ptr(),
+        );
+    }
+    unreachable!("RaiseException with EXCEPTION_NONCONTINUABLE does not return");
+}
+
 #[cfg(test)]
 mod tests {
-    use std::ffi::CStr;
+    use std::ffi::{CStr, c_void};
     use std::path::Path;
 
-    use super::{EINVAL, build_argv, configure_narrow_argv, p_argc, p_argv, title_args, to_narrow};
+    use super::{
+        EINVAL, ThrowArguments, build_argv, configure_narrow_argv, p_argc, p_argv, throw_arguments,
+        title_args, to_narrow,
+    };
     use crate::title::{self, TitleModule, TitleVa};
+
+    const TITLE_BASE: u64 = 0x1_4000_0000;
+    const TITLE_SIZE: u64 = 0x2000;
+
+    fn title_image() -> TitleModule {
+        TitleModule::new(
+            TitleVa::new(TITLE_BASE),
+            TITLE_SIZE,
+            Path::new(r"C:\t\game.exe"),
+        )
+    }
+
+    fn address(value: usize) -> *const c_void {
+        std::ptr::without_provenance(value)
+    }
+
+    fn assert_cxx_exception_layout(arguments: &ThrowArguments) {
+        assert_eq!(arguments.code, 0xE06D_7363);
+        assert_eq!(arguments.flags, 1, "EXCEPTION_NONCONTINUABLE");
+        assert_eq!(arguments.parameters[0], 0x1993_0520);
+    }
+
+    #[test]
+    fn throw_arguments_carry_the_msvc_cxx_exception_payload() {
+        let object = 0x1000usize;
+        let throw_info = 0x2000usize;
+        let arguments =
+            throw_arguments(address(object).cast_mut(), address(throw_info), None, |_| 0);
+        assert_cxx_exception_layout(&arguments);
+        assert_eq!(arguments.parameters[1], object);
+        assert_eq!(arguments.parameters[2], throw_info);
+    }
+
+    #[test]
+    fn throw_arguments_take_the_title_base_inside_the_image() {
+        let title = title_image();
+        for throw_info in [TITLE_BASE, TITLE_BASE + TITLE_SIZE - 1] {
+            let arguments = throw_arguments(
+                std::ptr::null_mut(),
+                address(throw_info as usize),
+                Some(&title),
+                |address| {
+                    panic!(
+                        "the system lookup is not asked about {address:#x} inside the title image"
+                    )
+                },
+            );
+            assert_cxx_exception_layout(&arguments);
+            assert_eq!(arguments.parameters[3], TITLE_BASE as usize);
+        }
+    }
+
+    #[test]
+    fn throw_arguments_outside_the_image_ask_for_the_system_base() {
+        let title = title_image();
+        // `base + size` is the first byte past the image: it must not take the title's base.
+        for throw_info in [TITLE_BASE + TITLE_SIZE, 0x0000_7FFB_1234_5678] {
+            let arguments = throw_arguments(
+                std::ptr::null_mut(),
+                address(throw_info as usize),
+                Some(&title),
+                |address| {
+                    assert_eq!(address, throw_info as usize, "the lookup sees throw_info");
+                    0x7FF8_0000usize
+                },
+            );
+            assert_cxx_exception_layout(&arguments);
+            assert_eq!(arguments.parameters[3], 0x7FF8_0000);
+        }
+    }
+
+    #[test]
+    fn throw_arguments_are_zero_without_a_title_and_without_a_system_base() {
+        let throw_info = TITLE_BASE as usize;
+        let arguments =
+            throw_arguments(std::ptr::null_mut(), address(throw_info), None, |address| {
+                assert_eq!(address, throw_info, "the lookup sees throw_info");
+                0
+            });
+        assert_cxx_exception_layout(&arguments);
+        assert_eq!(arguments.parameters[3], 0);
+    }
 
     fn utf16(text: &str) -> Vec<u16> {
         text.encode_utf16().collect()

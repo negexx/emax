@@ -1,10 +1,11 @@
 //! Rows for the MSVC C++ runtime DLLs (`vcruntime*`, `msvcp*`, `concrt*`) and direct `ucrtbase` imports, the census
 //! family `msvc_runtime`. Every reviewed import forwards to the same-named export of its own DLL in System32 as a
 //! required binding: the title's C++ startup, stream and exception machinery calls them as real functions, and the data
-//! exports (`??_7…` vtables, `?id@…` locale ids) hand the caller an address it reads. The five deliberate stops
-//! (`__std_terminate`, `_purecall`, both `?_Fiopen@std@@` names and `_CxxThrowException`) keep the unknown-import trap;
-//! `_set_purecall_handler` is the family's one counted stub. `family_ownership` in `mod.rs` checks that every row here
-//! names one of those DLLs.
+//! exports (`??_7…` vtables, `?id@…` locale ids) hand the caller an address it reads. The four deliberate stops
+//! (`__std_terminate`, `_purecall` and both `?_Fiopen@std@@` names) keep the unknown-import trap;
+//! `_set_purecall_handler` is the family's one counted stub. `_CxxThrowException` is its one HLE row, because a
+//! forwarded throw cannot find the loader-mapped title's image base. `family_ownership` in `mod.rs` checks that
+//! every row here names one of those DLLs.
 
 use super::{ImportRule, Key, Rule, RuleTable};
 
@@ -1096,6 +1097,13 @@ pub(super) static ROWS: RuleTable = RuleTable(&[
             symbol: "_Xtime_get_ticks",
         },
     },
+    // The title's C++ throw (`crt.rs`): a forwarded `_CxxThrowException` would find no image base for the
+    // loader-mapped title and raise with 0, so this entry point raises the exception with the title's base.
+    ImportRule {
+        dll: "vcruntime140",
+        key: Key::Name("_CxxThrowException"),
+        rule: Rule::Hle(crate::crt::cxx_throw_exception as *const ()),
+    },
     // Counted stub: the host installs no purecall handler, and the title's registration would replace the host's.
     ImportRule {
         dll: "vcruntime140",
@@ -1649,6 +1657,11 @@ mod tests {
             .collect();
         expected.push((
             "vcruntime140",
+            "_CxxThrowException",
+            Rule::Hle(crate::crt::cxx_throw_exception as *const ()),
+        ));
+        expected.push((
+            "vcruntime140",
             "_set_purecall_handler",
             Rule::Stub { ret: 0 },
         ));
@@ -1695,15 +1708,40 @@ mod tests {
     }
 
     #[test]
+    fn msvc_throw_binds_the_title_aware_entry_point() {
+        const VCRUNTIME: &str = "vcruntime140";
+        let expected = Rule::Hle(crate::crt::cxx_throw_exception as *const ());
+
+        let row = ROWS
+            .0
+            .iter()
+            .find(|row| {
+                row.dll == VCRUNTIME && key_matches(&row.key, ImportKey::Name("_CxxThrowException"))
+            })
+            .unwrap_or_else(|| panic!("{VCRUNTIME}!_CxxThrowException has a row"));
+        assert_eq!(row.rule, expected);
+
+        for variant in [
+            VCRUNTIME.to_owned(),
+            format!("{VCRUNTIME}.dll"),
+            VCRUNTIME.to_ascii_uppercase(),
+            format!("{}.DLL", VCRUNTIME.to_ascii_uppercase()),
+        ] {
+            let source = lookup(&variant, ImportKey::Name("_CxxThrowException"))
+                .unwrap_or_else(|| panic!("{variant}!_CxxThrowException resolves"));
+            assert_eq!(source.kind, RuleKind::Hle, "{variant}");
+            assert_eq!(source.rule, expected, "{variant}");
+        }
+    }
+
+    #[test]
     fn msvc_kept_traps_have_no_rule() {
-        // The five deliberate stops: two terminating paths, the two `_Fiopen` names slice F takes, and the throw entry
-        // point Task 4 binds.
+        // The four deliberate stops: two terminating paths and the two `_Fiopen` names slice F takes.
         for (dll, symbol) in [
             ("vcruntime140", "__std_terminate"),
             ("vcruntime140", "_purecall"),
             ("msvcp140", "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z"),
             ("msvcp140", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z"),
-            ("vcruntime140", "_CxxThrowException"),
         ] {
             for variant in [
                 dll.to_owned(),
