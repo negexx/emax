@@ -657,9 +657,11 @@ impl<'a> Evaluator<'a> {
         };
         self.active.remove(&value);
         let result = result?;
-        if result != Resolved::NotMask {
-            self.resolved.insert(value, result);
-        }
+        // Cache `NotMask` too: a chain of ordinary scalar bitwise operations probes each
+        // previous definition through both sources, so leaving negatives uncached re-resolves
+        // the whole chain at every level (exponentially). The demand-aware check above still
+        // bypasses the cache for a later `Demand::Mask`, which must re-resolve and may reject.
+        self.resolved.insert(value, result);
         Ok(result)
     }
 
@@ -812,7 +814,8 @@ impl<'a> Evaluator<'a> {
             // An ordinary scalar op is not a mask just because its sources are constants: the
             // `0`/all-ones row holds only for a constant used as a mask. At `Optional` the value
             // stays not-a-mask, so a later data read is not a whole-wave observation; a later
-            // mask demand resolves it again, because `NotMask` is not cached.
+            // mask demand re-resolves it, because `resolve` bypasses a cached `NotMask` for
+            // `Demand::Mask`.
             if demand != Demand::Mask {
                 return Ok(());
             }
@@ -1887,6 +1890,30 @@ mod tests {
             bit(&map, write(&function, 0, 1, 126)),
             Some(masks.fals().unwrap()),
             "exec & 0 is false"
+        );
+    }
+
+    #[test]
+    fn a_long_scalar_bitwise_chain_resolves_each_value_once() {
+        // Each `s_and_b32 s5, s5, s5` probes its previous definition through both sources. If a
+        // completed `NotMask` result is not cached, every level re-resolves the whole chain and
+        // this 40-instruction program needs 2^40 resolutions. The fixed evaluator is linear; a
+        // regression shows up as the runner's timeout, not a timing assertion.
+        let mut instrs = vec![mov_s(5, 128)];
+        instrs.extend((0..40).map(|_| sop2(Opcode::SAndB32, 5, 5, 5)));
+        instrs.push(end());
+        let function = function_of(&instrs, false);
+        let mut masks = Masks::new(MASK_NODE_CAP);
+        let map = evaluate(&function, &mut masks).expect("a scalar bitwise chain is not a mask");
+        assert_eq!(
+            first_invalid_read(&map, &function).map(|inst| inst.pc),
+            None,
+            "a scalar bitwise chain never reads a mask"
+        );
+        assert_eq!(
+            bit(&map, write(&function, 0, 40, 5)),
+            None,
+            "the chain's last value is not a mask"
         );
     }
 
