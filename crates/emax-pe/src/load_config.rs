@@ -707,6 +707,35 @@ mod tests {
         assert_eq!(parsed.dynamic_value_reloc_table_section, None);
     }
 
+    #[test]
+    fn a_cf_table_at_a_section_end_is_not_interpreted() {
+        let mut config = inactive_guard_config();
+        put_u64(&mut config, 0x80, IMAGE_BASE + u64::from(DATA_END_RVA));
+        put_u64(&mut config, 0x88, 1);
+        let bytes = image_with_config(&config, 0x140);
+        let (image, parsed) = parsed(&bytes);
+
+        assert_eq!(
+            parsed.boot_support(&image),
+            Err(UnsupportedLoadConfig::GuardTable {
+                what: "GuardCFFunctionTable",
+            })
+        );
+    }
+
+    #[test]
+    fn a_cookie_that_runs_past_its_section_is_unbacked() {
+        let mut table = config(0x70);
+        let cookie_va = IMAGE_BASE + u64::from(DATA_END_RVA - 4);
+        put_u64(&mut table, 0x58, cookie_va);
+        let bytes = image_with_config(&table, 0x70);
+
+        assert_eq!(
+            support(&bytes),
+            Err(UnsupportedLoadConfig::SecurityCookieUnbacked { va: cookie_va })
+        );
+    }
+
     /// The verified zero-table profile: the same backed check/dispatch, XFG and CastGuard metadata with the CF table
     /// field absent and the count zero.
     fn zero_table_guard_config() -> Vec<u8> {

@@ -393,6 +393,48 @@ mod tests {
     }
 
     #[test]
+    fn relocation_block_size_errors_name_the_later_block() {
+        let mut data = Vec::new();
+        put_u32(&mut data, 0, 0x1000);
+        put_u32(&mut data, 4, 8);
+        put_u32(&mut data, 8, 0x2000);
+        put_u32(&mut data, 12, 4);
+        let bytes = image(&data);
+        let raw = PeImage::parse(&bytes).expect("fixture parses").sections()[1].raw_offset as usize;
+        let image = PeImage::parse(&bytes).expect("fixture parses");
+
+        assert_eq!(
+            image.relocations().err(),
+            Some(PeError::Malformed {
+                what: "relocation block size",
+                offset: raw + 8,
+            })
+        );
+    }
+
+    #[test]
+    fn relocation_entry_errors_name_the_second_block() {
+        let mut data = Vec::new();
+        put_u32(&mut data, 0, 0x1000);
+        put_u32(&mut data, 4, 8);
+        put_u32(&mut data, 8, 0xFFFF_FFF0);
+        put_u32(&mut data, 12, 8 + 2 * 2);
+        put_u16(&mut data, 16, 0);
+        put_u16(&mut data, 18, 0x20);
+        let bytes = image(&data);
+        let raw = PeImage::parse(&bytes).expect("fixture parses").sections()[1].raw_offset as usize;
+        let image = PeImage::parse(&bytes).expect("fixture parses");
+
+        assert_eq!(
+            image.relocations().err(),
+            Some(PeError::Malformed {
+                what: "relocation entry RVA",
+                offset: raw + 8 + 8 + 2,
+            })
+        );
+    }
+
+    #[test]
     fn relocation_entry_errors_name_the_exact_entry() {
         let mut data = Vec::new();
         put_u32(&mut data, 0, 0xFFFF_FFF0);

@@ -176,6 +176,28 @@ mod tests {
         PeImage::parse(&bytes).expect("a later span is not an overlap");
     }
 
+    /// A zero-size section names no bytes, even when its pointer is past the file.
+    #[test]
+    fn a_zero_raw_size_section_may_point_past_eof() {
+        let mut bytes = PeBuilder::new()
+            .section(".a", 0x1000, &[0x11; 0x30], 0x30)
+            .section(".b", 0x2000, &[0x22; 0x40], 0x40)
+            .build();
+        let file_len = bytes.len() as u32;
+        patch(
+            &mut bytes,
+            section_header(0) + RAW_SIZE_FROM_SECTION,
+            &0u32.to_le_bytes(),
+        );
+        patch(
+            &mut bytes,
+            section_header(0) + RAW_OFFSET_FROM_SECTION,
+            &(file_len + 0x100).to_le_bytes(),
+        );
+
+        PeImage::parse(&bytes).expect("a zero-size section has no bytes to bound");
+    }
+
     /// A zero-size section names no bytes, so its pointer cannot overlap another section.
     #[test]
     fn a_zero_raw_size_section_never_overlaps() {
