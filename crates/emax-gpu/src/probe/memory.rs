@@ -300,11 +300,10 @@ mod tests {
         let mut region = VirtualRegion::commit(MIB).expect("commit");
         assert_eq!(region.len(), MIB);
         assert_eq!(region.address() as usize % 65536, 0, "64 KiB aligned base");
-        // SAFETY: no GPU work exists in this test, so nothing writes the region's memory.
-        assert!(
-            unsafe { region.as_slice() }.iter().all(|&b| b == 0),
-            "zero-filled"
-        );
+        // SAFETY: no GPU work exists in this test, so nothing writes the region's memory; the
+        // region owns the live committed mapping until it is dropped.
+        let bytes = unsafe { region.as_slice() };
+        assert!(bytes.iter().all(|&b| b == 0), "zero-filled");
         region.as_mut_slice()[MIB - 1] = 0xAB;
         // SAFETY: no GPU work exists in this test, so nothing writes the region's memory.
         assert_eq!(unsafe { region.as_slice() }[MIB - 1], 0xAB);
