@@ -97,7 +97,8 @@ pub fn check_file(path: &Path, bytes: &[u8]) -> Vec<Finding> {
 /// declaration also puts the marker in every test name inside it. Comments are not declarations.
 fn check_game_data_test_names(path: &Path, bytes: &[u8]) -> Vec<Finding> {
     let display = display_path(path);
-    if !display.starts_with("crates/") || !display.ends_with(".rs") {
+    // The policy's own tests embed the marker in fixtures, so only that source is exempt.
+    if !display.ends_with(".rs") || display == "xtask/src/policy.rs" {
         return Vec::new();
     }
     let Ok(text) = std::str::from_utf8(bytes) else {
@@ -153,12 +154,13 @@ fn is_workflow_file(path: &Path) -> bool {
         })
 }
 
-/// A workflow line that runs ignored tests must sit in a command that carries an `-E` filter
-/// naming `test_title` or `game_data_`: ignored tests include ones that leak commit until reboot
-/// and ones that need game data, and a filter such as `all()` selects both. `--run-ignored all`
-/// is rejected even with a filter, and the marker must sit inside a positive `test(...)`
-/// expression. The filter is taken from the command that holds the `--run-ignored`, never from
-/// another command in the same `run:` block.
+/// A workflow line that runs ignored tests must sit in a command whose every `-E`/`--filterset`
+/// expression is a positive `test(...)` naming `test_title` or `game_data_`: ignored tests
+/// include ones that leak commit until reboot and ones that need game data, and nextest unions
+/// repeated filters, so one `all()` beside a valid filter still selects everything.
+/// `--run-ignored all`, `--include-ignored` and a missing filter are rejected. The filter is
+/// taken from the command that holds the ignored-test flag, never from another command in the
+/// same `run:` block.
 fn check_run_ignored(path: &Path, bytes: &[u8]) -> Vec<Finding> {
     if !is_workflow_file(path) {
         return Vec::new();
@@ -170,30 +172,64 @@ fn check_run_ignored(path: &Path, bytes: &[u8]) -> Vec<Finding> {
     let mut findings = Vec::new();
     let mut checked = vec![false; lines.len()];
     for (index, line) in lines.iter().enumerate() {
-        if checked[index] || !line.text.contains("--run-ignored") {
+        if checked[index] || !mentions_ignored_flag(line.text) {
             continue;
         }
         let block = run_block(&lines, index);
         checked[block.covered.clone()].fill(true);
-        let commands = shell_commands(&block.text);
-        for (line_index, span) in &block.lines {
-            for (offset, _) in block.text[span.clone()].match_indices("--run-ignored") {
-                let at = span.start + offset;
-                let filtered = commands
-                    .iter()
-                    .find(|range| range.contains(&at))
-                    .is_some_and(|range| run_ignored_is_filtered(block.text[range.clone()].trim()));
-                if !filtered {
-                    findings.push(finding(
-                        path,
-                        Some(line_index + 1),
-                        FindingKind::UnfilteredRunIgnored,
-                    ));
+        for range in shell_commands(&block.text) {
+            let raw = &block.text[range.clone()];
+            let (offset, command) = unquote_scalar(raw);
+            // A quoted YAML scalar's semicolons and `&&` are shell separators, not YAML text.
+            for inner in shell_commands(command) {
+                let tokens = shell_tokens(&command[inner.clone()]);
+                let flags = ignored_flags(&tokens);
+                if flags.is_empty() || run_ignored_is_filtered(&tokens) {
+                    continue;
+                }
+                for flag in flags {
+                    let at = range.start + offset + inner.start + flag;
+                    if let Some((line_index, _)) =
+                        block.lines.iter().find(|(_, span)| span.contains(&at))
+                    {
+                        findings.push(finding(
+                            path,
+                            Some(line_index + 1),
+                            FindingKind::UnfilteredRunIgnored,
+                        ));
+                    }
                 }
             }
         }
     }
     findings
+}
+
+/// True when a workflow line names any ignored-test flag. A quoted mention is re-checked as a
+/// shell word before it can produce a finding.
+fn mentions_ignored_flag(line: &str) -> bool {
+    line.contains("--run-ignored")
+        || line.contains("--ignored")
+        || line.contains("--include-ignored")
+}
+
+/// A YAML scalar's own quotes are syntax, not shell quoting: a `run: "..."` value reaches the
+/// shell without them. Strip one matching outer pair when it wraps the whole command, returning
+/// the byte offset of the content in `command`.
+fn unquote_scalar(command: &str) -> (usize, &str) {
+    let trimmed = command.trim();
+    let Some(quote) = trimmed
+        .chars()
+        .next()
+        .filter(|ch| *ch == '\'' || *ch == '"')
+    else {
+        return (0, command);
+    };
+    if trimmed.len() <= 1 || !trimmed.ends_with(quote) {
+        return (0, command);
+    }
+    let leading = command.len() - command.trim_start().len();
+    (leading + 1, &trimmed[1..trimmed.len() - 1])
 }
 
 /// A workflow line with its YAML comment removed. A block scalar's content lines also have their
@@ -473,59 +509,182 @@ fn is_redirection_ampersand(bytes: &[u8], index: usize) -> bool {
     bytes.get(index + 1) == Some(&b'>') || (index > 0 && matches!(bytes[index - 1], b'>' | b'<'))
 }
 
-/// A command is filtered only when it holds exactly one `--run-ignored`, that mode is `only`,
-/// and its own `-E` expression is a positive `test(...)` filter.
-fn run_ignored_is_filtered(command: &str) -> bool {
-    command.matches("--run-ignored").count() == 1
-        && run_ignored_mode_is_only(command)
-        && filter_expression(command).is_some_and(is_positive_test_filter)
+/// A shell word: its quoting removed, with the byte offset where it starts in the command.
+struct ShellToken {
+    value: String,
+    start: usize,
 }
 
-/// Every `--run-ignored` in the command uses the `only` mode.
-fn run_ignored_mode_is_only(command: &str) -> bool {
-    let mut words = command.split_whitespace();
-    let mut seen = false;
-    while let Some(word) = words.next() {
-        if let Some(mode) = word.strip_prefix("--run-ignored=") {
-            if mode != "only" {
-                return false;
-            }
-            seen = true;
-        } else if word == "--run-ignored" {
-            if words.next() != Some("only") {
-                return false;
-            }
-            seen = true;
+/// Split a command into shell words. Quotes group whitespace and are removed, a backslash or
+/// backtick escapes the next character, and one followed by whitespace ends the word at a line
+/// continuation (the run block folds those lines with a space).
+fn shell_tokens(command: &str) -> Vec<ShellToken> {
+    let mut tokens = Vec::new();
+    let mut chars = command.char_indices().peekable();
+    while let Some(&(start, ch)) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
         }
-    }
-    seen
-}
-
-/// The `-E` expression in a command, with its shell quotes removed.
-fn filter_expression(command: &str) -> Option<&str> {
-    let bytes = command.as_bytes();
-    let mut search = 0;
-    while let Some(offset) = command[search..].find("-E") {
-        let at = search + offset;
-        let starts_word = at == 0 || bytes[at - 1].is_ascii_whitespace();
-        let ends_word = bytes
-            .get(at + 2)
-            .is_none_or(|byte| byte.is_ascii_whitespace());
-        if starts_word && ends_word {
-            return Some(expression_after(command, at + 2));
+        let mut value = String::new();
+        while let Some(&(_, ch)) = chars.peek() {
+            match ch {
+                '\'' => {
+                    chars.next();
+                    for (_, quoted) in chars.by_ref() {
+                        if quoted == '\'' {
+                            break;
+                        }
+                        value.push(quoted);
+                    }
+                }
+                '"' => {
+                    chars.next();
+                    while let Some((_, quoted)) = chars.next() {
+                        match quoted {
+                            '"' => break,
+                            '\\' | '`' => {
+                                if let Some((_, escaped)) = chars.next()
+                                    && !escaped.is_whitespace()
+                                {
+                                    value.push(escaped);
+                                }
+                            }
+                            other => value.push(other),
+                        }
+                    }
+                }
+                '\\' | '`' => {
+                    chars.next();
+                    match chars.next() {
+                        Some((_, escaped)) if escaped.is_whitespace() => break,
+                        Some((_, escaped)) => value.push(escaped),
+                        None => {}
+                    }
+                }
+                other if other.is_whitespace() => break,
+                other => {
+                    value.push(other);
+                    chars.next();
+                }
+            }
         }
-        search = at + 2;
+        tokens.push(ShellToken { value, start });
     }
-    None
+    tokens
 }
 
-fn expression_after(command: &str, at: usize) -> &str {
-    let rest = command[at..].trim_start();
-    let Some(quote) = rest.chars().next().filter(|ch| *ch == '\'' || *ch == '"') else {
-        return rest.split_whitespace().next().unwrap_or_default();
-    };
-    let inner = &rest[1..];
-    inner.find(quote).map_or(inner, |end| &inner[..end])
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IgnoredMode {
+    Default,
+    Only,
+    All,
+}
+
+/// The ignored-test mode a command requests. `None` when the command names no ignored-test flag
+/// or when its flags are malformed, duplicated or contradictory, so the caller fails closed.
+fn ignored_mode(tokens: &[ShellToken]) -> Option<IgnoredMode> {
+    let mut mode: Option<IgnoredMode> = None;
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = tokens[index].value.as_str();
+        let requested = if token == "--run-ignored" {
+            index += 1;
+            parse_ignored_mode(tokens.get(index)?.value.as_str())?
+        } else if let Some(value) = token.strip_prefix("--run-ignored=") {
+            parse_ignored_mode(value)?
+        } else if token == "--ignored" {
+            IgnoredMode::Only
+        } else if token == "--include-ignored" {
+            IgnoredMode::All
+        } else {
+            index += 1;
+            continue;
+        };
+        if mode.replace(requested).is_some() {
+            return None;
+        }
+        index += 1;
+    }
+    mode
+}
+
+/// Nextest's `--run-ignored` values; `ignored-only` is the alias its help names for `--ignored`.
+fn parse_ignored_mode(value: &str) -> Option<IgnoredMode> {
+    match value {
+        "default" => Some(IgnoredMode::Default),
+        "only" | "ignored-only" => Some(IgnoredMode::Only),
+        "all" => Some(IgnoredMode::All),
+        _ => None,
+    }
+}
+
+/// The byte offsets of every token that names an ignored-test mode, however it is spelled.
+fn ignored_flags(tokens: &[ShellToken]) -> Vec<usize> {
+    tokens
+        .iter()
+        .filter(|token| {
+            token.value == "--ignored"
+                || token.value == "--include-ignored"
+                || token.value == "--run-ignored"
+                || token.value.starts_with("--run-ignored=")
+        })
+        .map(|token| token.start)
+        .collect()
+}
+
+/// A command is filtered only when every ignored-test flag selects the `only` mode and every
+/// `-E`/`--filterset` expression is a positive `test(...)` naming the selected tests.
+fn run_ignored_is_filtered(tokens: &[ShellToken]) -> bool {
+    ignored_mode(tokens) == Some(IgnoredMode::Only)
+        && filter_expressions(tokens).is_some_and(|filters| {
+            filters
+                .iter()
+                .all(|expression| is_positive_test_filter(expression))
+        })
+}
+
+/// Every `-E`/`--filterset` expression in a command, with shell quotes removed. `None` when an
+/// option is missing its value or the command carries no filter.
+fn filter_expressions(tokens: &[ShellToken]) -> Option<Vec<&str>> {
+    let mut filters = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = tokens[index].value.as_str();
+        let expression = if token == "-E" || token == "--filterset" {
+            index += 1;
+            tokens.get(index)?.value.as_str()
+        } else if let Some(expression) = token.strip_prefix("--filterset=") {
+            expression
+        } else if let Some(expression) = token.strip_prefix("-E") {
+            expression.strip_prefix('=').unwrap_or(expression)
+        } else if let Some(expression) = short_filter(token) {
+            if expression.is_empty() {
+                index += 1;
+                tokens.get(index)?.value.as_str()
+            } else {
+                expression
+            }
+        } else {
+            index += 1;
+            continue;
+        };
+        filters.push(expression);
+        index += 1;
+    }
+    (!filters.is_empty()).then_some(filters)
+}
+
+/// The attached value of a single-dash short-option cluster containing `E` (`-rE expr`,
+/// `-rEall()`), or an empty slice when the value is the next token. Nextest's only `E` short
+/// option is `-E`/`--filterset`.
+fn short_filter(token: &str) -> Option<&str> {
+    if token.starts_with("--") {
+        return None;
+    }
+    let cluster = token.strip_prefix('-')?;
+    let (_, expression) = cluster.split_once('E')?;
+    Some(expression.strip_prefix('=').unwrap_or(expression))
 }
 
 /// A single `test(...)` atom whose regular expression names the selected tests. Compound or
@@ -1786,7 +1945,7 @@ impl fmt::Display for FindingKind {
             ),
             Self::UnfilteredRunIgnored => write!(
                 f,
-                "--run-ignored without an -E filter naming test_title or game_data_ (ignored tests leak commit or need game data)"
+                "ignored-test run without an -E filter naming test_title or game_data_ (ignored tests leak commit or need game data)"
             ),
             Self::LocalA5Artifact(name) => write!(
                 f,
@@ -2668,6 +2827,7 @@ mod tests {
             ".emax-summary-1234.tmp",
             "evidence/.emax-summary-run.tmp",
             ".EMAX-SUMMARY-X.TMP",
+            ".emax-summary-.tmp",
         ] {
             let expected = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
             assert_eq!(
@@ -3318,10 +3478,12 @@ jobs:
     }
 
     #[test]
-    fn allows_a_single_filtered_run_ignored_command_in_both_forms() {
+    fn allows_a_single_filtered_run_ignored_command_in_each_form() {
         for command in [
             "cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)'",
             "cargo nextest run --workspace --run-ignored=only -E 'test(/test_title/)'",
+            "cargo nextest run --workspace --run-ignored ignored-only -E 'test(/test_title/)'",
+            "cargo nextest run --workspace --run-ignored only -rE 'test(/test_title/)'",
         ] {
             let text = format!("          {command}\n");
             assert!(
@@ -3329,6 +3491,109 @@ jobs:
                 "one filtered command in {command:?} is allowed"
             );
         }
+    }
+
+    #[test]
+    fn flags_repeated_filters_that_union_in_a_non_marker_selection() {
+        for filters in [
+            "-E 'test(/test_title/)' -E 'all()'",
+            "-E 'test(/test_title/)' -E 'test(/not_a_selected_marker/)'",
+            "-E 'test(/test_title/)' --filterset 'all()'",
+            "-E 'test(/test_title/)' --filterset=all()",
+            "-E 'test(/test_title/)' -Eall()",
+            "-E 'test(/test_title/)' -rE 'all()'",
+            "-E 'test(/test_title/)' -rEall()",
+        ] {
+            let text = format!(
+                "      - run: cargo nextest run --workspace --run-ignored only {filters}\n"
+            );
+            assert_eq!(
+                unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()),
+                vec![1],
+                "{filters} adds a filter that selects tests outside the marker"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_repeated_filters_that_each_name_a_selected_marker() {
+        let text = "      - run: cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)' --filterset 'test(/game_data_/)'\n";
+        assert!(
+            unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
+            "every filter selects only the ignored tests the policy names"
+        );
+    }
+
+    #[test]
+    fn allows_a_single_positive_filterset_without_a_dash_e() {
+        for option in [
+            "--filterset 'test(/test_title/)'",
+            "--filterset='test(/test_title/)'",
+        ] {
+            let text =
+                format!("          cargo nextest run --workspace --run-ignored only {option}\n");
+            assert!(
+                kinds(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
+                "{option} is nextest's long form of -E"
+            );
+        }
+    }
+
+    #[test]
+    fn a_yaml_quoted_scalar_is_split_into_shell_commands() {
+        let text = "      - run: \"cargo nextest run --workspace -E 'test(/test_title/)' ; cargo nextest run --workspace --run-ignored only\"\n";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()),
+            vec![1],
+            "the -E belongs to the command before the semicolon, not the ignored one"
+        );
+    }
+
+    #[test]
+    fn a_quoted_dash_e_inside_another_argument_is_not_a_filter() {
+        let text = "      - run: cargo nextest run --workspace --run-ignored only --skip 'name -E other' -E 'test(/test_title/)'\n";
+        assert!(
+            unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
+            "only the standalone -E is a filter option"
+        );
+    }
+
+    #[test]
+    fn flags_ignored_alias_without_a_filter() {
+        let text = "      - run: cargo nextest run --workspace --ignored\n";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![1],
+            "--ignored is --run-ignored only"
+        );
+    }
+
+    #[test]
+    fn allows_ignored_alias_with_a_marker_filter() {
+        let text = "      - run: cargo nextest run --workspace --ignored -E 'test(/test_title/)'\n";
+        assert!(
+            unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
+            "the only-mode alias is safe with the marker filter"
+        );
+    }
+
+    #[test]
+    fn flags_include_ignored_alias_with_a_marker_filter() {
+        let text = "      - run: cargo nextest run --workspace --include-ignored -E 'test(/test_title/)'\n";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![1],
+            "--include-ignored is --run-ignored all, which no filter makes safe"
+        );
+    }
+
+    #[test]
+    fn flags_include_ignored_alias_without_a_filter() {
+        let text = "      - run: cargo nextest run --workspace --include-ignored\n";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![1]
+        );
     }
 
     #[test]
@@ -3815,10 +4080,20 @@ jobs:
     }
 
     #[test]
-    fn game_data_rule_reads_only_crate_sources() {
-        let text = "fn game_data_x() {} // test_title\n";
+    fn game_data_rule_skips_non_rust_sources_and_its_own_source() {
+        let text = "fn game_data_test_title_x() {}\n";
         assert!(kinds("docs/notes.md", text.as_bytes()).is_empty());
         assert!(kinds("xtask/src/policy.rs", text.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn flags_a_game_data_test_outside_the_crates_directory() {
+        let text = "fn game_data_test_title_overlay() {}\n";
+        assert_eq!(
+            kinds("xtask/tests/overlay.rs", text.as_bytes()),
+            vec![FindingKind::GameDataTestNamed],
+            "the hosted test_title filter reaches every workspace source"
+        );
     }
 
     #[test]
