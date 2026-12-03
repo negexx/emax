@@ -603,9 +603,12 @@ impl Shared {
                     .device
                     .cast()
                     .map_err(|_| GpuError::Unsupported("ID3D12Device3"))?;
-                // SAFETY: `range.va` is the base of one whole committed allocation that the
-                // title keeps untouched while the range is held; the call takes no size and
-                // covers all of it.
+                // SAFETY: `range` came from a successful `try_pin` reporting
+                // `Backing::WholeAllocation`, so `va` is the base of the whole allocation and the
+                // `TitleMemory` contract keeps it committed, uniformly protected and unfreed
+                // until `unpin`; the call takes no size and covers all of it. `RangePin::drop`
+                // runs only after `Window::drop` released this heap and G1's view, and its one
+                // action is `unpin`.
                 let heap: ID3D12Heap = unsafe {
                     device3.OpenExistingHeapFromAddress(range.va.get() as usize as *const c_void)
                 }
@@ -614,8 +617,10 @@ impl Shared {
             }
             Backing::PrivatePart => {
                 let device13 = self.device13()?;
-                // SAFETY: `range.va` is the start of one committed private range the title keeps
-                // untouched while the range is held, and `range.len` was validated.
+                // SAFETY: `range` came from a successful `try_pin` reporting
+                // `Backing::PrivatePart`, so `va` starts one committed private range inside an
+                // allocation the contract keeps mapped, uniformly protected and unfreed until
+                // `unpin`, and `len` was validated; the call covers exactly `len` bytes.
                 let heap: ID3D12Heap = unsafe {
                     device13.OpenExistingHeapFromAddress1(
                         range.va.get() as usize as *const c_void,
@@ -627,9 +632,10 @@ impl Shared {
             }
             Backing::SectionView { section, offset } => {
                 let device13 = self.device13()?;
-                // SAFETY: `section` is the title's live section handle, kept open by the
-                // provider while the range is held; `offset` and `range.len` describe a
-                // validated view of it.
+                // SAFETY: `range` came from a successful `try_pin` reporting
+                // `Backing::SectionView`, so the provider keeps this section handle open and the
+                // checked `offset` and `len` valid until `unpin`; the call maps exactly that span
+                // of the live section read-write.
                 let view = unsafe {
                     MapViewOfFile3(
                         HANDLE(section.0 as *mut c_void),

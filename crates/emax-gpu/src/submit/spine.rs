@@ -881,9 +881,11 @@ fn execute(
                 // with `[Wait, Lists]` must keep its wait GPU-side ahead of the lists, which
                 // executing every submission's lists together would break.
                 let execute: Vec<Option<ID3D12CommandList>> = lists.into_iter().map(Some).collect();
-                // SAFETY: every list is closed by its record worker, and every allocator that
-                // owns one is already retired against `value`; the call only enqueues the lists
-                // and never waits on the GPU.
+                // SAFETY: every list was admitted for this device and this queue kind by
+                // `Spine::submit`'s recorder and queue checks and was closed by its record worker;
+                // every allocator that owns one, with the window hold it carries, was retired
+                // against `value` in step 2, and this queue signals `value` only after the lists.
+                // The call enqueues the lists and never waits on the GPU.
                 unsafe { queues.queue(queue).ExecuteCommandLists(&execute) };
                 if shared.panic_after_dispatch() {
                     // A `test-memory` seam: the lists are dispatched, and everything they use

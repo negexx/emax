@@ -538,8 +538,8 @@ impl Pool {
 
 /// Resets a pair for reuse. Only called on a worker, for a pair no queue can still be using.
 fn reset(pieces: &Pieces) -> Result<(), GpuError> {
-    // SAFETY: a pair is reset only after its `Allocator` has dropped, and the owner contract on
-    // `Allocator` is that whoever holds one drops it only once every queue has passed the fence
+    // SAFETY: a pair is reset only after its `Allocator` has dropped, and `Allocator`'s owner
+    // contract is that whoever holds one drops it only once every queue has passed the fence
     // covering its last list. So no command list recorded with this allocator is pending or
     // executing when this runs.
     unsafe { pieces.allocator.Reset() }.map_err(|cause| {
@@ -556,6 +556,10 @@ fn reset(pieces: &Pieces) -> Result<(), GpuError> {
 }
 
 /// An allocator and its list, owned by a [`Pool`] until this value drops.
+///
+/// Owner contract: a holder drops it only after every queue has passed the fence covering the
+/// last list recorded with it. The spine establishes that by retiring it against the submission's
+/// private value in `execute` step 2, before any queue operation runs.
 pub(crate) struct Allocator {
     pieces: ManuallyDrop<Pieces>,
     pool: Arc<Pool>,
