@@ -29,7 +29,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATES,
     D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
     D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-    ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12Resource,
+    ID3D12DescriptorHeap, ID3D12Resource,
 };
 #[cfg(any(test, feature = "synthetic-replay"))]
 use windows::Win32::Graphics::Direct3D12::{
@@ -49,7 +49,7 @@ use windows::core::Error;
 use crate::device::GpuDevice;
 use crate::error::GpuError;
 use crate::ownership::{QUEUES, QueueKind};
-use crate::submit::{Item, Spine, SubmissionTicket};
+use crate::submit::{CommandRecorder, Item, Spine, SubmissionTicket};
 
 /// A render target and the RTV heap that describes it.
 pub(crate) struct ClearTarget {
@@ -414,38 +414,38 @@ pub(crate) fn submit_clear(
 }
 
 fn record_clear(
-    list: &ID3D12GraphicsCommandList,
+    recorder: &CommandRecorder<'_>,
     resources: &ClearRecording,
     color: [f32; 4],
     resting: D3D12_RESOURCE_STATES,
 ) -> Result<(), GpuError> {
     transition(
-        list,
+        recorder,
         &resources.target,
         resting,
         D3D12_RESOURCE_STATE_RENDER_TARGET,
     );
     // SAFETY: the list is recording, the target is in the render-target state, `rtv` names a
     // live descriptor in the retained heap, and a null rect list clears the whole view.
-    unsafe { list.ClearRenderTargetView(resources.rtv, &color, None) };
+    unsafe { recorder.ClearRenderTargetView(resources.rtv, &color, None) };
     match &resources.readback {
         Some(readback) => {
             transition(
-                list,
+                recorder,
                 &resources.target,
                 D3D12_RESOURCE_STATE_RENDER_TARGET,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             );
-            copy_to_readback(list, &resources.target, readback);
+            copy_to_readback(recorder, &resources.target, readback);
             transition(
-                list,
+                recorder,
                 &resources.target,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
                 resting,
             );
         }
         None => transition(
-            list,
+            recorder,
             &resources.target,
             D3D12_RESOURCE_STATE_RENDER_TARGET,
             resting,
@@ -455,7 +455,7 @@ fn record_clear(
 }
 
 fn transition(
-    list: &ID3D12GraphicsCommandList,
+    recorder: &CommandRecorder<'_>,
     resource: &ID3D12Resource,
     before: D3D12_RESOURCE_STATES,
     after: D3D12_RESOURCE_STATES,
@@ -474,7 +474,7 @@ fn transition(
     };
     // SAFETY: the list is recording and the barrier names a live resource moving from `before`
     // to the state the recorded work next needs.
-    unsafe { list.ResourceBarrier(std::slice::from_ref(&barrier)) };
+    unsafe { recorder.ResourceBarrier(std::slice::from_ref(&barrier)) };
     // SAFETY: the call has returned, so nothing reads the barrier; its nested `ManuallyDrop`
     // resource field is the barrier's only owner, and releasing it here keeps the cloned COM
     // reference balanced.
@@ -485,7 +485,7 @@ fn transition(
 }
 
 fn copy_to_readback(
-    list: &ID3D12GraphicsCommandList,
+    recorder: &CommandRecorder<'_>,
     source: &ID3D12Resource,
     readback: &ReadbackHold,
 ) {
@@ -506,7 +506,7 @@ fn copy_to_readback(
     // SAFETY: both resources are live, the source is in the copy-source state, the staging
     // buffer is in the copy-dest state, the footprint came from the device for this texture, and
     // a null box copies the whole subresource.
-    unsafe { list.CopyTextureRegion(&dst, 0, 0, 0, &src, None) };
+    unsafe { recorder.CopyTextureRegion(&dst, 0, 0, 0, &src, None) };
     // SAFETY: the call has returned, so nothing reads the locations; their nested `ManuallyDrop`
     // resource fields are the only owners of the clones, and releasing them here keeps the COM
     // references balanced.

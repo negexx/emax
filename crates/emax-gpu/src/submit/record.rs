@@ -16,10 +16,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
 use tracing::error;
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY,
-    D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandAllocator, ID3D12Device,
-    ID3D12GraphicsCommandList, ID3D12PipelineState,
+    D3D12_BOX, D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE,
+    D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_CPU_DESCRIPTOR_HANDLE,
+    D3D12_RESOURCE_BARRIER, D3D12_TEXTURE_COPY_LOCATION, ID3D12CommandAllocator, ID3D12Device,
+    ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -31,8 +33,111 @@ use crate::ownership::{QueueKind, Retire};
 /// reports itself under.
 const THREAD_NAME: &str = "emax-gpu-record";
 
+/// The recording surface one job is given: a borrow of its worker's command list for exactly the
+/// length of the call.
+///
+/// It is not `Clone`, has no public constructor and no `Deref`, so a job cannot keep it, clone it
+/// or name the list again; the worker itself closes the list. Each method keeps the name and
+/// arguments of the `ID3D12GraphicsCommandList` call it wraps.
+///
+/// A job receives it by reference, so it cannot move it out:
+///
+/// ```compile_fail,E0507
+/// use emax_gpu::submit::CommandRecorder;
+///
+/// fn keep<'a>(recorder: &'a CommandRecorder<'a>) -> CommandRecorder<'a> {
+///     *recorder
+/// }
+/// ```
+pub struct CommandRecorder<'a> {
+    list: &'a ID3D12GraphicsCommandList,
+}
+
+#[allow(non_snake_case)]
+impl<'a> CommandRecorder<'a> {
+    fn new(list: &'a ID3D12GraphicsCommandList) -> Self {
+        Self { list }
+    }
+
+    /// Copies a region of a buffer to another buffer, like
+    /// `ID3D12GraphicsCommandList::CopyBufferRegion`.
+    ///
+    /// # Safety
+    ///
+    /// The list must be recording; `dst` and `src` must be live resources covering
+    /// `dst_offset + bytes` and `src_offset + bytes` bytes, in the states the recorded copy
+    /// needs.
+    pub unsafe fn CopyBufferRegion(
+        &self,
+        dst: &ID3D12Resource,
+        dst_offset: u64,
+        src: &ID3D12Resource,
+        src_offset: u64,
+        bytes: u64,
+    ) {
+        // SAFETY: the caller promises the list is recording and both resources and their ranges
+        // are live and copyable.
+        unsafe {
+            self.list
+                .CopyBufferRegion(dst, dst_offset, src, src_offset, bytes)
+        }
+    }
+
+    /// Sets resource barriers, like `ID3D12GraphicsCommandList::ResourceBarrier`.
+    ///
+    /// # Safety
+    ///
+    /// The list must be recording, and every barrier must name a live resource moving from the
+    /// state it is in to the state the recorded work next needs.
+    pub unsafe fn ResourceBarrier(&self, barriers: &[D3D12_RESOURCE_BARRIER]) {
+        // SAFETY: the caller promises the list is recording and every barrier is valid.
+        unsafe { self.list.ResourceBarrier(barriers) }
+    }
+
+    /// Clears a render target view, like `ID3D12GraphicsCommandList::ClearRenderTargetView`.
+    ///
+    /// # Safety
+    ///
+    /// The list must be recording, and `rtv` must name a live descriptor for a resource in the
+    /// render-target state; `color` and `rects` must live for the call.
+    pub unsafe fn ClearRenderTargetView(
+        &self,
+        rtv: D3D12_CPU_DESCRIPTOR_HANDLE,
+        color: &[f32; 4],
+        rects: Option<&[RECT]>,
+    ) {
+        // SAFETY: the caller promises the list is recording, the view and resource are live and
+        // in the render-target state, and both argument slices outlive the call.
+        unsafe { self.list.ClearRenderTargetView(rtv, color, rects) }
+    }
+
+    /// Copies a texture region, like `ID3D12GraphicsCommandList::CopyTextureRegion`.
+    ///
+    /// # Safety
+    ///
+    /// The list must be recording; both locations, the resources they name and `src_box` must be
+    /// live for the call, and those resources must be in the states the copy needs.
+    pub unsafe fn CopyTextureRegion(
+        &self,
+        dst: &D3D12_TEXTURE_COPY_LOCATION,
+        dst_x: u32,
+        dst_y: u32,
+        dst_z: u32,
+        src: &D3D12_TEXTURE_COPY_LOCATION,
+        src_box: Option<&D3D12_BOX>,
+    ) {
+        let src_box = src_box.map(|src_box| src_box as *const D3D12_BOX);
+        // SAFETY: the caller promises the list is recording and every location, resource and box
+        // is live and in the state the copy needs.
+        unsafe {
+            self.list
+                .CopyTextureRegion(dst, dst_x, dst_y, dst_z, src, src_box)
+        }
+    }
+}
+
 /// One recording job, run against a list the worker owns.
-type Job = Box<dyn FnOnce(&ID3D12GraphicsCommandList) -> Result<(), GpuError> + Send>;
+type Job = Box<dyn FnOnce(&CommandRecorder<'_>) -> Result<(), GpuError> + Send>;
 
 /// What a worker sends back: a closed list with the allocator that must outlive its execution,
 /// or the error that replaced both.
@@ -118,6 +223,24 @@ impl Recorder {
     /// Queues an ordinary job and returns the handle that waits for it. The job runs on a worker,
     /// never on the caller's thread. Any spine created on the same device may execute the
     /// recording.
+    ///
+    /// The job receives a [`CommandRecorder`], never the worker's `ID3D12GraphicsCommandList`, so
+    /// it cannot keep or clone the list.
+    ///
+    /// ```compile_fail,E0308
+    /// use emax_gpu::ownership::QueueKind;
+    /// use emax_gpu::submit::Recorder;
+    /// use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList;
+    ///
+    /// fn keep(_: &ID3D12GraphicsCommandList) {}
+    ///
+    /// fn job_keeps_the_list(recorder: &Recorder) {
+    ///     recorder.record(QueueKind::Direct, Box::new(|list| {
+    ///         keep(list);
+    ///         Ok(())
+    ///     }));
+    /// }
+    /// ```
     pub fn record(&self, queue: QueueKind, job: Job) -> Recorded {
         self.enqueue(queue, None, false, job)
     }
@@ -488,9 +611,10 @@ fn run(request: Request, pools: &Pools) {
         }
     };
     let list = allocator.list().clone();
+    let recorder = CommandRecorder::new(&list);
     // The job is never reused after a panic and its pair is reset before it is handed out
     // again, so nothing a panic leaves half-done can cross this boundary.
-    let recorded = catch_unwind(AssertUnwindSafe(|| job(&list)));
+    let recorded = catch_unwind(AssertUnwindSafe(|| job(&recorder)));
     // Closed exactly once, whatever the job did: a list left in the recording state keeps its
     // allocator from being reset, so a failed or panicking job still gets its pair back.
     // SAFETY: the list is in the recording state, and only this worker has touched it.

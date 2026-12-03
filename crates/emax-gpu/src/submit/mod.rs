@@ -28,7 +28,7 @@ use crate::ownership::{QUEUES, QueueKind, Values};
 
 pub use completion::SubmissionTicket;
 pub use queues::TitleFence;
-pub use record::{Recorded, Recorder};
+pub use record::{CommandRecorder, Recorded, Recorder};
 pub use spine::{Item, Spine, SubmissionId, WATCHDOG};
 
 /// How many record workers a recorder starts when the profile does not say otherwise.

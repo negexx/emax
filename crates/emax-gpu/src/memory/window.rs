@@ -18,7 +18,7 @@ use windows::Win32::Foundation::{E_POINTER, HANDLE};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
     D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device, ID3D12Device3,
-    ID3D12Device13, ID3D12GraphicsCommandList, ID3D12Heap, ID3D12Resource,
+    ID3D12Device13, ID3D12Heap, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use windows::Win32::System::Memory::{
@@ -33,7 +33,7 @@ use super::{Backing, TitleMemory, TitleRange, WindowKind};
 use crate::device::GpuDevice;
 use crate::error::GpuError;
 use crate::ownership::QueueKind;
-use crate::submit::{Recorded, Spine};
+use crate::submit::{CommandRecorder, Recorded, Spine};
 
 /// At most this many windows may be held at once — each reserved open, open window and closing
 /// window counts once — which is XCL's widest aperture.
@@ -80,13 +80,13 @@ impl WindowPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WindowId(pub u32);
 
-/// A recording admitted through [`WindowTable::record_window`]: it records with the command list
-/// and the window's placed buffer.
+/// A recording admitted through [`WindowTable::record_window`]: it records with the worker's
+/// [`CommandRecorder`] and the window's placed buffer.
 ///
 /// The buffer is valid while the job runs and, once the recording is submitted, until its queue
 /// has passed the submission's private fence. The shipping path obtains it only here.
 pub type WindowRecordJob =
-    Box<dyn FnOnce(&ID3D12GraphicsCommandList, &ID3D12Resource) -> Result<(), GpuError> + Send>;
+    Box<dyn FnOnce(&CommandRecorder<'_>, &ID3D12Resource) -> Result<(), GpuError> + Send>;
 
 /// An admitted recording together with the window reference its buffer is borrowed from.
 ///
@@ -100,9 +100,9 @@ struct BoundJob {
 }
 
 impl BoundJob {
-    fn run(self, list: &ID3D12GraphicsCommandList) -> Result<(), GpuError> {
+    fn run(self, recorder: &CommandRecorder<'_>) -> Result<(), GpuError> {
         let Self { job, window } = self;
-        job(list, window.buffer())
+        job(recorder, window.buffer())
     }
 }
 
@@ -811,7 +811,7 @@ impl WindowTable {
             job,
             window: Arc::clone(&window),
         };
-        let job = Box::new(move |list: &ID3D12GraphicsCommandList| bound.run(list));
+        let job = Box::new(move |recorder: &CommandRecorder<'_>| bound.run(recorder));
         Ok(spine
             .recorder()
             .record_holding(queue, Box::new(window), job))
