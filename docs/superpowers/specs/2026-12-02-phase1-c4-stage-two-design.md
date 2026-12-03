@@ -1,7 +1,7 @@
 # Phase 1 C4 stage two: per-lane structuring without loops
 
 **Date** 2026-12-02
-**Status** Approved in design discussion with the owner on 2026-12-02. ADR 0008, written in task 1, needs the owner's acceptance before the branch merges.
+**Status** Approved in design discussion with the owner on 2026-12-02. ADR 0008, written in task 1, was accepted by the owner on 2026-12-03.
 **Baseline** `origin/main` at `ddc7d8a` (C4 stage one merged in #27).
 **Builds on** `2026-12-02-phase1-c4-structurizer-design.md` (stage one, rules P1–P12) and ADR 0007.
 
@@ -181,7 +181,7 @@ All inputs are synthetic programs built with the encoder in the test. The oracle
   The existing `c4_*` tests stay unchanged.
 - **IR `insta` snapshots** change only where intended. Agents never accept snapshots.
 
-## ADR 0008 (written in task 1, Proposed)
+## ADR 0008 (written in task 1, Accepted 2026-12-03)
 
 ADR 0008 narrows ADR 0007's stage list:
 - **Stage two:** takes bitwise wave64 `_b64` mask pairs and VCC/SGPR compare results as mask sources.
@@ -210,7 +210,7 @@ The reason: per invocation, a bitwise mask operation is width-independent, so wi
 - Every Q rule has a named negative control, and at least one control per rule is exclusive to it, so disabling the rule makes that control fail. Q8's is `q8_scc_branch_in_a_divergent_block_is_unsupported`; the `q8_salu_…` control is also refused by Q13(a) when Q8 is disabled. The task report lists the controls an earlier rule also refuses.
 - The new differential and validator cases pass, and every existing `c4_*` case is unchanged and green.
 - The hand-path and generic instruction counts are recorded above and pinned. Generic is larger at both widths (25 vs 22), so `recognize_exec` and `build_exec` stay routed only for the canonical EXEC `if/else`, and the three-instruction gap is recorded as a follow-up.
-- ADR 0008 is Proposed.
+- ADR 0008 is Accepted (owner, 2026-12-03).
 
 ## Left to the builder
 

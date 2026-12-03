@@ -1,7 +1,7 @@
 # ADR 0008 — C4 stage two narrows stage four
 
-**Status:** Proposed
-**Date:** 2026-12-02
+**Status:** Accepted
+**Date:** 2026-12-02 (accepted 2026-12-03)
 
 ## Context
 
