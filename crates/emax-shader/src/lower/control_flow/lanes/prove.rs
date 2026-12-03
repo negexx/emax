@@ -49,9 +49,8 @@ pub(super) fn prove(
     // Q4: the mask domain.
     let mut masks = Masks::new(MASK_NODE_CAP);
     let mask_map = mask_domain(function, &mut masks)?;
-    let uniform = ir::uniformity(function);
     // Q5: no whole-wave observation.
-    whole_wave_readers(function, &mask_map, &uniform)?;
+    whole_wave_readers(function, &mask_map)?;
     // Q6: compares.
     compares(function)?;
     // Q7: acyclic divergence.
@@ -59,7 +58,7 @@ pub(super) fn prove(
     // Q8: scalars in divergent blocks.
     let post_dominators = post_dominators(function);
     let divergent = divergent_blocks(function, &post_dominators);
-    divergent_scalars(function, &divergent, &uniform)?;
+    divergent_scalars(function, &divergent, &mask_map)?;
 
     let execz = execz_bits(function, &mask_map)?;
     let conditions = path_conditions(function, &mut masks, &execz)?;
@@ -145,6 +144,19 @@ fn mask_producer(inst: &ir::Inst) -> bool {
     is_compare(inst) || is_saveexec(inst) || is_wrexec(inst) || is_bitwise(inst.name())
 }
 
+/// Whether the instruction takes a VCC/EXEC operand as a mask: a saveexec, a wrexec, a VCC or
+/// EXEC branch, or a plain bitwise operation of the mask algebra. A compare reading VCC or EXEC
+/// as an operand reads it as data; its own mask read is the implicit `exec_mask`.
+fn consumes_mask(inst: &ir::Inst) -> bool {
+    is_saveexec(inst)
+        || is_wrexec(inst)
+        || matches!(
+            inst.name(),
+            "s_cbranch_execz" | "s_cbranch_execnz" | "s_cbranch_vccz" | "s_cbranch_vccnz"
+        )
+        || is_bitwise(inst.name())
+}
+
 /// A register-naming scalar operand, by the code [`Reg::S`] uses.
 fn operand_register(operand: Operand) -> Option<u8> {
     match operand {
@@ -176,13 +188,15 @@ fn source_operands(inst: &ir::Inst) -> Result<Vec<Operand>, ShaderError> {
 }
 
 /// Q2: no read or write of a system register. VCC and EXEC are mask registers: a write to one
-/// is a mask use only for a mask producer, and Q5 judges every read by its consumer.
+/// is a mask use only for a mask producer, and a read of one only for an instruction that takes
+/// it as a mask. A compare's operand is data; its own mask read is the implicit `exec_mask`.
 fn registers(function: &ir::Function) -> Result<(), ShaderError> {
     for block in &function.blocks {
         for inst in &block.insts {
             let producer = mask_producer(inst);
+            let operand_mask = consumes_mask(inst);
             for &(reg, _) in &inst.reads {
-                if is_system_register(reg) {
+                if is_system_register(reg) || (is_mask_register(reg) && !operand_mask) {
                     return Err(unsupported(inst));
                 }
             }
@@ -327,22 +341,26 @@ fn check_mask_sources(inst: &ir::Inst, map: &MaskMap, saveexec: bool) -> Result<
     Ok(())
 }
 
-/// Q5: a mask value read by anything other than a mask operation or an `exec_mask` is a
-/// whole-wave observation. The uniformity analysis names the per-lane scalar values, so all of
-/// them — a saved mask, a compare result, a mask-derived scalar, a mask operation's SCC and its
-/// phi — are refused at a scalar reader that is not a mask operation.
-fn whole_wave_readers(
-    function: &ir::Function,
-    map: &MaskMap,
-    uniform: &ir::Uniformity,
-) -> Result<(), ShaderError> {
+/// Q5: no whole-wave observation. A mask value read as data is refused at its reader, as is a
+/// VCC/EXEC read outside a mask use, the SCC a mask operation or saveexec writes (carried through
+/// SCC phis), and the VALU/DS forms that permute or read across lanes whatever their operands
+/// are. The uniformity analysis is not consulted: a scalar it cannot bootstrap (a loop-carried
+/// induction variable) is ordinary scalar work, not a mask.
+fn whole_wave_readers(function: &ir::Function, map: &MaskMap) -> Result<(), ShaderError> {
+    let scc = mask_derived_scc(function, map);
     for block in &function.blocks {
         for inst in &block.insts {
+            if is_cross_lane(inst) {
+                return Err(unsupported(inst));
+            }
             if is_mask_consumer(inst, map) {
                 continue;
             }
             for &(reg, value) in &inst.reads {
-                if matches!(reg, Reg::S(_) | Reg::Scc) && !uniform.is_uniform(value) {
+                if is_mask_register(reg)
+                    || bit(map, value).is_some()
+                    || (reg == Reg::Scc && scc.contains(&value))
+                {
                     return Err(unsupported(inst));
                 }
             }
@@ -351,18 +369,67 @@ fn whole_wave_readers(
     Ok(())
 }
 
-/// The mask operations Q5 exempts: compares, saveexecs and wrexec forms, every VCC/EXEC branch,
-/// and a plain bitwise operation that operates on a mask.
+/// The mask operations Q5 exempts: saveexecs, wrexec forms, every VCC/EXEC branch, and a plain
+/// bitwise operation that operates on a mask.
 fn is_mask_consumer(inst: &ir::Inst, map: &MaskMap) -> bool {
     let name = inst.name();
-    is_compare(inst)
-        || is_saveexec(inst)
+    is_saveexec(inst)
         || is_wrexec(inst)
         || matches!(
             name,
             "s_cbranch_execz" | "s_cbranch_execnz" | "s_cbranch_vccz" | "s_cbranch_vccnz"
         )
         || (is_bitwise(name) && touches_mask(inst, map))
+}
+
+/// The VALU and DS forms that read or permute across lanes. They observe the whole wave whatever
+/// their operands are, so stage two refuses them at the instruction.
+fn is_cross_lane(inst: &ir::Inst) -> bool {
+    matches!(
+        inst.instr.encoding,
+        Encoding::Vop1VopDpp8
+            | Encoding::Vop1VopDpp16
+            | Encoding::Vop2VopDpp8
+            | Encoding::Vop2VopDpp16
+    ) || matches!(
+        inst.name(),
+        "v_readlane_b32"
+            | "v_readfirstlane_b32"
+            | "ds_swizzle_b32"
+            | "ds_permute_b32"
+            | "ds_bpermute_b32"
+    )
+}
+
+/// The SCC values a mask operation or saveexec writes, plus any SCC phi an incoming edge carries
+/// one through. Reading one is a whole-wave "any lane set" observation.
+fn mask_derived_scc(function: &ir::Function, map: &MaskMap) -> HashSet<Value> {
+    let mut derived = HashSet::new();
+    for block in &function.blocks {
+        for inst in &block.insts {
+            if let Some(value) = inst.write(Reg::Scc)
+                && (is_saveexec(inst)
+                    || is_wrexec(inst)
+                    || (is_bitwise(inst.name()) && touches_mask(inst, map)))
+            {
+                derived.insert(value);
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        for block in &function.blocks {
+            for phi in &block.phis {
+                if phi.reg == Reg::Scc && phi.args.iter().any(|arg| derived.contains(arg)) {
+                    changed |= derived.insert(phi.value);
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    derived
 }
 
 /// Q6: only `v_cmp`/`v_cmpx` with `eq, ne, lt, le, gt, ge` on `u32` or `i32`, in VOPC or VOP3
@@ -429,17 +496,16 @@ fn acyclic(function: &ir::Function, map: &MaskMap) -> Result<(), ShaderError> {
     Ok(())
 }
 
-/// Whether the instruction writes a mask value: a compare, a saveexec or wrexec, or a plain
-/// bitwise operation whose written value the evaluator classified as a mask.
+/// Whether the instruction writes a mask value: a compare, a saveexec or wrexec, a write to
+/// VCC/EXEC, or any written value the evaluator classified as a mask.
 fn is_mask_write(inst: &ir::Inst, map: &MaskMap) -> bool {
     is_compare(inst)
         || is_saveexec(inst)
         || is_wrexec(inst)
-        || (is_bitwise(inst.name())
-            && inst
-                .writes
-                .iter()
-                .any(|&(_, value)| bit(map, value).is_some()))
+        || inst
+            .writes
+            .iter()
+            .any(|&(reg, value)| is_mask_register(reg) || bit(map, value).is_some())
 }
 
 /// Whether block `start` lies on a cycle: one of its successors reaches it again.
@@ -583,7 +649,7 @@ fn divergent_blocks(function: &ir::Function, post_dominators: &[Option<usize>]) 
 fn divergent_scalars(
     function: &ir::Function,
     divergent: &HashSet<usize>,
-    uniform: &ir::Uniformity,
+    map: &MaskMap,
 ) -> Result<(), ShaderError> {
     let mut outside: HashSet<Value> = HashSet::new();
     for (b, block) in function.blocks.iter().enumerate() {
@@ -629,7 +695,7 @@ fn divergent_scalars(
             if matches!(inst.name(), "s_cbranch_scc0" | "s_cbranch_scc1") {
                 return Err(unsupported(inst));
             }
-            if !is_scalar_or_smem(inst) || is_mask_operation(inst, uniform) {
+            if !is_scalar_or_smem(inst) || is_mask_operation(inst, map) {
                 continue;
             }
             if inst
@@ -659,22 +725,14 @@ fn is_scalar_or_smem(inst: &ir::Inst) -> bool {
     )
 }
 
-/// A mask operation for Q8's exemption: a compare, a saveexec or wrexec, or an instruction
-/// whose every written scalar value the uniformity analysis calls per-lane.
-fn is_mask_operation(inst: &ir::Inst, uniform: &ir::Uniformity) -> bool {
-    if is_compare(inst) || is_saveexec(inst) || is_wrexec(inst) {
-        return true;
-    }
-    let mut scalar_writes = false;
-    for &(reg, value) in &inst.writes {
-        if matches!(reg, Reg::S(_) | Reg::Scc) {
-            scalar_writes = true;
-            if uniform.is_uniform(value) {
-                return false;
-            }
-        }
-    }
-    scalar_writes
+/// A mask operation for Q8's exemption: a compare, a saveexec or wrexec, or a plain bitwise
+/// operation that touches a mask. Other SALU work stays subject to the rule even when the
+/// uniformity analysis calls its result per-lane.
+fn is_mask_operation(inst: &ir::Inst, map: &MaskMap) -> bool {
+    is_compare(inst)
+        || is_saveexec(inst)
+        || is_wrexec(inst)
+        || (is_bitwise(inst.name()) && touches_mask(inst, map))
 }
 
 /// The bit of the EXEC mask an `s_cbranch_execz` reads, per branch block.
@@ -1032,6 +1090,27 @@ mod tests {
     }
 
     #[test]
+    fn q2_vcc_as_data_is_unsupported() {
+        for (program, mnemonic) in [
+            (
+                vec![crate::lower::test_support::mov_v(1, 106), end()],
+                "v_mov_b32",
+            ),
+            (vec![sop2(Opcode::SAddU32, 6, 106, 0), end()], "s_add_u32"),
+            (
+                vec![vopc_compare(Opcode::VCmpEqU32, 106, 1), end()],
+                "v_cmp_eq_u32",
+            ),
+        ] {
+            assert_eq!(
+                refusal(&program, &iface()),
+                ShaderError::Unsupported { pc: 0, mnemonic },
+                "{mnemonic} reads VCC as data"
+            );
+        }
+    }
+
+    #[test]
     fn q3_execnz_is_unsupported() {
         let items = diamond_items();
         let pc = item_pc(&items, branch_index(&items, Opcode::SCbranchScc1));
@@ -1186,6 +1265,103 @@ mod tests {
     }
 
     #[test]
+    fn q5_a_compare_on_a_mask_is_unsupported() {
+        // `v_cmp_eq_u32 vcc, s8, v1` reads a saveexec result as data. The compare's own EXEC is
+        // the implicit `exec_mask`, not an operand, so it stays allowed.
+        let program = [
+            vopc_compare(Opcode::VCmpEqU32, 128, 1),
+            with(Opcode::SAndSaveexecB32, &[("SDST", 8), ("SSRC0", 106)]),
+            vopc_compare(Opcode::VCmpEqU32, 8, 1),
+            end(),
+        ];
+        assert_eq!(
+            refusal(&program, &iface()),
+            ShaderError::Unsupported {
+                pc: 2,
+                mnemonic: "v_cmp_eq_u32",
+            }
+        );
+    }
+
+    #[test]
+    fn q5_a_dpp_move_is_unsupported() {
+        // `v_mov_b32 v1, v0 dpp16` permutes across lanes: a whole-wave observation even though
+        // no mask reaches it.
+        let mut dpp = Instr::new(Opcode::VMovB32, Encoding::Vop1VopDpp16);
+        assert!(dpp.fields.set("SRC0", 0xfa));
+        assert!(dpp.fields.set("VSRC0", 0));
+        assert!(dpp.fields.set("VDST", 1));
+        assert_eq!(
+            refusal(&[dpp, end()], &iface()),
+            ShaderError::Unsupported {
+                pc: 0,
+                mnemonic: "v_mov_b32",
+            }
+        );
+    }
+
+    #[test]
+    fn q5_v_readlane_is_unsupported() {
+        let readlane = with(
+            Opcode::VReadlaneB32,
+            &[("VDST", 5), ("SRC0", 256), ("SRC1", 0)],
+        );
+        assert_eq!(
+            refusal(&[readlane, end()], &iface()),
+            ShaderError::Unsupported {
+                pc: 0,
+                mnemonic: "v_readlane_b32",
+            }
+        );
+    }
+
+    #[test]
+    fn q5_v_readfirstlane_is_unsupported() {
+        let readfirst = with(Opcode::VReadfirstlaneB32, &[("VDST", 5), ("SRC0", 256)]);
+        assert_eq!(
+            refusal(&[readfirst, end()], &iface()),
+            ShaderError::Unsupported {
+                pc: 0,
+                mnemonic: "v_readfirstlane_b32",
+            }
+        );
+    }
+
+    #[test]
+    fn q5_ds_swizzle_is_unsupported() {
+        let swizzle = with(Opcode::DsSwizzleB32, &[("ADDR", 0), ("VDST", 1)]);
+        assert_eq!(
+            refusal(&[swizzle, end()], &iface()),
+            ShaderError::Unsupported {
+                pc: 0,
+                mnemonic: "ds_swizzle_b32",
+            }
+        );
+    }
+
+    /// A counted loop whose induction variable is a loop-carried scalar: no mask is involved,
+    /// so stage two must prove it even though the uniformity analysis cannot bootstrap the phi.
+    #[test]
+    fn a_mask_free_uniform_loop_is_proved() {
+        let items = vec![
+            Item::Inst(mov_s(6, 0)),
+            Item::Label("header"),
+            Item::Inst(cmp_eq(6, 1)),
+            Item::Branch(Opcode::SCbranchScc1, "exit"),
+            Item::Inst(sop2(Opcode::SAddU32, 6, 6, 0)),
+            Item::Branch(Opcode::SBranch, "header"),
+            Item::Label("exit"),
+            Item::Inst(crate::lower::test_support::mov_v(2, 128)),
+            Item::Inst(end()),
+        ];
+        let function = function(&assemble(&items), &iface());
+        assert!(
+            prove(&function, &iface()).is_ok(),
+            "a mask-free counted loop is not a whole-wave observation"
+        );
+    }
+
+    #[test]
     fn q6_lt_f32_compare_is_unsupported() {
         assert_eq!(
             refusal(&[vopc_compare(Opcode::VCmpLtF32, 128, 1), end()], &iface()),
@@ -1241,6 +1417,30 @@ mod tests {
     }
 
     #[test]
+    fn q7_a_data_write_to_exec_on_a_cycle_is_unsupported() {
+        // `s_mov_b32 exec_lo, s0` puts an entry scalar into the mask inside a loop.
+        let items = vec![
+            Item::Branch(Opcode::SBranch, "header"),
+            Item::Label("header"),
+            Item::Inst(with(Opcode::SMovB32, &[("SDST", 126), ("SSRC0", 0)])),
+            Item::Inst(cmp_eq(0, 1)),
+            Item::Branch(Opcode::SCbranchScc1, "exit"),
+            Item::Branch(Opcode::SBranch, "header"),
+            Item::Label("exit"),
+            Item::Inst(crate::lower::test_support::mov_v(2, 128)),
+            Item::Inst(end()),
+        ];
+        let pc = item_pc(&items, 2);
+        assert_eq!(
+            refusal(&assemble(&items), &iface()),
+            ShaderError::Unsupported {
+                pc,
+                mnemonic: "s_mov_b32",
+            }
+        );
+    }
+
+    #[test]
     fn q8_salu_in_a_divergent_block_read_after_the_join_is_unsupported() {
         let items = vec![
             Item::Inst(vopc_compare(Opcode::VCmpEqU32, 128, 1)),
@@ -1290,6 +1490,33 @@ mod tests {
                 pc,
                 mnemonic: "s_cbranch_scc1",
             }
+        );
+    }
+
+    #[test]
+    fn q8_a_mask_op_in_a_divergent_block_is_exempt() {
+        // The `s_and_b32` writes a mask value the join reads, but it is a mask operation, not
+        // whole-wave scalar work. Both arms leave `s8` as the same canonical mask, so the join
+        // is valid.
+        let items = vec![
+            Item::Inst(vopc_compare(Opcode::VCmpEqU32, 128, 1)),
+            Item::Inst(with(Opcode::SMovB32, &[("SDST", 8), ("SSRC0", 106)])),
+            Item::Branch(Opcode::SCbranchExecz, "T"),
+            Item::Inst(with(
+                Opcode::SAndB32,
+                &[("SDST", 8), ("SSRC0", 106), ("SSRC1", 106)],
+            )),
+            Item::Branch(Opcode::SBranch, "J"),
+            Item::Label("T"),
+            Item::Branch(Opcode::SBranch, "J"),
+            Item::Label("J"),
+            Item::Inst(with(Opcode::SAndSaveexecB32, &[("SDST", 9), ("SSRC0", 8)])),
+            Item::Inst(end()),
+        ];
+        let function = function(&assemble(&items), &iface());
+        assert!(
+            prove(&function, &iface()).is_ok(),
+            "a mask operation in a divergent block is exempt from Q8"
         );
     }
 }
