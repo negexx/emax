@@ -11,11 +11,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// Re-exported so the loader can build a [`TitleModule`] without depending on `emax-core` itself.
+/// Re-exported so callers of [`TitleModule`] name the same address type it stores.
 pub use emax_core::TitleVa;
 
 /// The title's mapped image range and the absolute path of its EXE.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` prints the range but never the path, so a `{:?}` in a log or panic cannot leak the operator's local title
+/// path.
+#[derive(Clone, PartialEq, Eq)]
 pub struct TitleModule {
     base: TitleVa,
     size: u64,
@@ -43,15 +46,25 @@ impl TitleModule {
     /// Whether `address` lies inside the mapped image. Windows' own module lookups (`RtlPcToFileHeader`, which
     /// `_CxxThrowException` uses) do not know the hand-mapped title, so HLE code that needs "which image holds this
     /// address" asks here.
-    pub fn contains(&self, address: u64) -> bool {
+    pub fn contains(&self, address: TitleVa) -> bool {
         address
-            .checked_sub(self.base.get())
+            .checked_sub(self.base)
             .is_some_and(|offset| offset < self.size)
     }
 
     /// The absolute path of the title EXE.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+impl std::fmt::Debug for TitleModule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TitleModule")
+            .field("base", &self.base)
+            .field("size", &self.size)
+            .field("path", &"<local title path>")
+            .finish()
     }
 }
 
@@ -139,13 +152,26 @@ mod tests {
             Path::new(r"C:\t\game.exe"),
         );
         assert_eq!(module.size(), 0x2000);
-        assert!(!module.contains(0x1_3FFF_FFFF));
-        assert!(module.contains(0x1_4000_0000));
-        assert!(module.contains(0x1_4000_1FFF));
-        assert!(!module.contains(0x1_4000_2000));
-        assert!(!module.contains(0));
+        assert!(!module.contains(TitleVa::new(0x1_3FFF_FFFF)));
+        assert!(module.contains(TitleVa::new(0x1_4000_0000)));
+        assert!(module.contains(TitleVa::new(0x1_4000_1FFF)));
+        assert!(!module.contains(TitleVa::new(0x1_4000_2000)));
+        assert!(!module.contains(TitleVa::new(0)));
         assert!(
-            !TitleModule::new(TitleVa::new(u64::MAX - 1), 0x10, Path::new("a.exe")).contains(0)
+            !TitleModule::new(TitleVa::new(u64::MAX - 1), 0x10, Path::new("a.exe"))
+                .contains(TitleVa::new(0))
         );
+    }
+
+    #[test]
+    fn debug_never_prints_the_path() {
+        let module = TitleModule::new(
+            TitleVa::new(0x1000),
+            0x2000,
+            Path::new(r"C:\secret\game.exe"),
+        );
+        let text = format!("{module:?}");
+        assert!(!text.contains("secret"), "{text}");
+        assert!(!text.contains("game.exe"), "{text}");
     }
 }

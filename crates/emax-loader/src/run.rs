@@ -312,11 +312,15 @@ pub unsafe fn boot_with_channels_and_overlay(
     // The title shares this process, so Windows' own module answers describe the host. Publish the title's identity for
     // the HLE entry points that must answer for it, before any title callback or entry can run. `BOOT_ATTEMPTED` makes
     // this the process's only publication.
-    emax_hle::title::publish(emax_hle::title::TitleModule::new(
+    let published = emax_hle::title::publish(emax_hle::title::TitleModule::new(
         emax_hle::title::TitleVa::new(runnable.image.base().get()),
         runnable.image.size() as u64,
         image_path,
     ));
+    debug_assert!(
+        published,
+        "BOOT_ATTEMPTED admits one boot, so the identity is published once"
+    );
     // `Runnable` is only built after preparation validated, bound, protected and checked the image; its `run` never
     // returns.
     runnable.run(sink, channels)
