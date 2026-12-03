@@ -42,14 +42,15 @@ use crate::isa::Operand;
 
 use super::{Built, ComputeInterface, Kind, Lowerer, Typed, unsupported};
 
-/// Lowers a multi-block program: the canonical EXEC `if/else` with its own proof, or any
-/// uniform CFG through the generic path. Returns `None` for the C3 single-block `End` program
-/// that [`super::build`] handles itself.
+/// Lowers a multi-block program: the canonical EXEC `if/else` with its own proof, a proved
+/// per-lane program through C4 stage two, or any uniform CFG through the generic path. Returns
+/// `None` for the C3 single-block `End` program that [`super::build`] handles itself.
 pub(super) fn try_build(
     function: &ir::Function,
     iface: &ComputeInterface,
 ) -> Result<Option<Built>, ShaderError> {
-    if function.blocks.len() == 1 && matches!(function.blocks[0].exit, Exit::End) {
+    let stage_two = needs_stage_two(function);
+    if function.blocks.len() == 1 && matches!(function.blocks[0].exit, Exit::End) && !stage_two {
         return Ok(None);
     }
     if function.blocks.is_empty() {
@@ -89,22 +90,68 @@ pub(super) fn try_build(
             });
         }
     }
-    // The canonical region saves EXEC and predicates with `v_cmpx_eq_u32`; every other
-    // multi-block program is uniform and goes through the generic lowering, whose `build` runs
-    // the P1–P12 proof itself.
-    let exec = function.blocks[0]
-        .insts
-        .last()
-        .is_some_and(|inst| inst.name() == "s_cbranch_execz");
-    if exec {
-        let diamond = recognize_exec(function, iface)?;
-        return build_exec(function, iface, &diamond)
+    if stage_two {
+        // The canonical EXEC region keeps its own proof until task 9 retires it, so its
+        // instruction counts stay comparable. Any other first-block `s_cbranch_execz` is not
+        // the hand shape: recognition falls through to the general proof instead of returning
+        // the recognizer's error.
+        let exec = function.blocks[0]
+            .insts
+            .last()
+            .is_some_and(|inst| inst.name() == "s_cbranch_execz");
+        if exec && let Ok(diamond) = recognize_exec(function, iface) {
+            return build_exec(function, iface, &diamond)
+                .and_then(Lowerer::finish)
+                .map(Some);
+        }
+        return lanes::lower(function, iface)
             .and_then(Lowerer::finish)
             .map(Some);
     }
+    // A program with no mask activity and no `v0` read is uniform; the generic lowering's
+    // `build` runs the P1–P12 proof itself.
     uniform::build(function, iface)
         .and_then(Lowerer::finish)
         .map(Some)
+}
+
+/// Whether a program needs C4 stage two: it reads or writes a mask beyond the entry EXEC input,
+/// branches on EXEC, or reads `v0`.
+///
+/// The entry EXEC input is the implicit `exec_mask` of every VALU instruction and so is not
+/// activity on its own. A mask-derived SGPR is activity too, but its producer is always one of
+/// the forms below: a compare, a `saveexec`/`wrexec`, an EXEC/VCC access, or a bitwise
+/// operation of one, so the producer alone decides.
+fn needs_stage_two(function: &ir::Function) -> bool {
+    // `v0` is stage one's unhandled input only when a program reads the *entry* X. A program
+    // that writes `v0` first and reads its own value is ordinary C3 vector work.
+    let entry_x = function
+        .inputs
+        .iter()
+        .find(|&&(reg, _)| reg == Reg::V(0))
+        .map(|&(_, value)| value);
+    let reads_entry_x = |value: ir::Value| entry_x == Some(value);
+    function.blocks.iter().any(|block| {
+        block
+            .phis
+            .iter()
+            .any(|phi| phi.args.iter().any(|&arg| reads_entry_x(arg)))
+            || block.insts.iter().any(|inst| {
+                let name = inst.name();
+                name.starts_with("v_cmp")
+                    || name.contains("saveexec")
+                    || name.contains("wrexec")
+                    || matches!(name, "s_cbranch_execz" | "s_cbranch_execnz")
+                    || inst.reads.iter().any(|&(reg, _)| is_mask_register(reg))
+                    || inst.writes.iter().any(|&(reg, _)| is_mask_register(reg))
+                    || inst.reads.iter().any(|&(_, value)| reads_entry_x(value))
+            })
+    })
+}
+
+/// VCC (106/107) and EXEC (126/127), the registers that hold a lane mask.
+fn is_mask_register(reg: Reg) -> bool {
+    matches!(reg, Reg::S(code) if matches!(code, 106 | 107 | 126 | 127))
 }
 
 /// The values a program reads through phis: every instruction's operands, plus the arguments of
@@ -1733,6 +1780,27 @@ mod tests {
         }
     }
 
+    /// The refusal the canonical EXEC recognizer and emitter give. A first-block
+    /// `s_cbranch_execz` that is not the hand shape now falls through to stage two in
+    /// `try_build`, so the hand path's controls call its proof directly until task 9 retires it.
+    fn recognition_refusal(function: &ir::Function, iface: &ComputeInterface) -> ShaderError {
+        let recognized = super::recognize_exec(function, iface)
+            .and_then(|diamond| super::build_exec(function, iface, &diamond).map(|_| ()));
+        match recognized {
+            Err(error) => error,
+            Ok(()) => panic!("the EXEC shape lowered, expected a refusal"),
+        }
+    }
+
+    /// The refusal `uniform::build` gives for a mask-carrying program the routing sends to stage
+    /// two; the uniform proof's P8 stays a safety net and keeps its controls.
+    fn uniform_refusal(function: &ir::Function, iface: &ComputeInterface) -> ShaderError {
+        match super::uniform::build(function, iface) {
+            Err(error) => error,
+            Ok(_) => panic!("the uniform program lowered, expected a refusal"),
+        }
+    }
+
     /// The uniform diamond with a computed entry prefix: `s4 = 5` before the compare.
     fn prefixed_diamond() -> Vec<Instr> {
         vec![
@@ -1765,7 +1833,7 @@ mod tests {
             let mut arm = diamond(Opcode::SCbranchScc1);
             arm[2] = mask.clone();
             assert_eq!(
-                refusal(&function(&arm, &iface())),
+                uniform_refusal(&function(&arm, &iface()), &iface()),
                 ShaderError::Unsupported {
                     pc: 2,
                     mnemonic: name
@@ -1776,7 +1844,7 @@ mod tests {
             let mut prefix = prefixed_diamond();
             prefix[0] = mask;
             assert_eq!(
-                refusal(&function(&prefix, &iface())),
+                uniform_refusal(&function(&prefix, &iface()), &iface()),
                 ShaderError::Unsupported {
                     pc: 0,
                     mnemonic: name
@@ -2202,7 +2270,7 @@ mod tests {
         let mut wave64 = exec_iface();
         wave64.wave64 = true;
         assert_eq!(
-            refusal_with(
+            recognition_refusal(
                 &function(&assemble(&exec_items(false, false)), &wave64),
                 &wave64
             ),
@@ -2213,10 +2281,10 @@ mod tests {
         );
         // b64 bookkeeping in a wave32 program.
         assert_eq!(
-            exec_refusal(&function(
-                &assemble(&exec_items(true, false)),
+            recognition_refusal(
+                &function(&assemble(&exec_items(true, false)), &exec_iface()),
                 &exec_iface()
-            )),
+            ),
             ShaderError::Unsupported {
                 pc: 2,
                 mnemonic: "s_mov_b64",
@@ -2246,7 +2314,7 @@ mod tests {
         items.insert(at, Item::Inst(mov_v(4, 8)));
         let pc = item_pc(&items, at);
         assert_eq!(
-            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            recognition_refusal(&function(&assemble(&items), &exec_iface()), &exec_iface()),
             ShaderError::Unsupported {
                 pc,
                 mnemonic: "v_mov_b32",
@@ -2261,7 +2329,7 @@ mod tests {
         items.insert(at, Item::Inst(mov_s(8, 128)));
         let pc = item_pc(&items, at);
         assert_eq!(
-            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            recognition_refusal(&function(&assemble(&items), &exec_iface()), &exec_iface()),
             ShaderError::Unsupported {
                 pc,
                 mnemonic: "s_mov_b32",
@@ -2276,7 +2344,7 @@ mod tests {
         let at = item_index(&items, "v_cmpx_eq_u32", 0);
         set_field(&mut items, at, "NEG", 1);
         assert_eq!(
-            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            recognition_refusal(&function(&assemble(&items), &exec_iface()), &exec_iface()),
             ShaderError::Unsupported {
                 pc: 6,
                 mnemonic: "v_cmpx_eq_u32",
@@ -2362,7 +2430,7 @@ mod tests {
         let at = label_index(&items, "B");
         items.insert(at + 1, Item::Inst(mov_s(4, 128)));
         assert_eq!(
-            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            recognition_refusal(&function(&assemble(&items), &exec_iface()), &exec_iface()),
             ShaderError::Unsupported {
                 pc: 8,
                 mnemonic: "s_mov_b32",
@@ -2375,7 +2443,7 @@ mod tests {
         let mut function = function(&assemble(&exec_items(false, false)), &exec_iface());
         function.blocks[2].preds.push(4);
         assert_eq!(
-            refusal(&function),
+            recognition_refusal(&function, &iface()),
             ShaderError::Unsupported {
                 pc: 15,
                 mnemonic: "s_cbranch_execz",
@@ -2389,7 +2457,7 @@ mod tests {
         let at = item_index(&items, "global_store_dword", 2);
         set_field(&mut items, at, "DATA", 7);
         assert_eq!(
-            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            recognition_refusal(&function(&assemble(&items), &exec_iface()), &exec_iface()),
             ShaderError::Unsupported {
                 pc: 22,
                 mnemonic: "global_store_dword",
@@ -2557,7 +2625,7 @@ mod tests {
             Item::Inst(Instr::canonical(Opcode::SEndpgm)),
         ];
         assert_eq!(
-            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            recognition_refusal(&function(&assemble(&items), &exec_iface()), &exec_iface()),
             ShaderError::Unsupported {
                 pc: 0,
                 mnemonic: "s_cbranch_execz",
@@ -2573,7 +2641,7 @@ mod tests {
         items.insert(at, Item::Inst(mov_s(9, 126)));
         let pc = item_pc(&items, at);
         assert_eq!(
-            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            recognition_refusal(&function(&assemble(&items), &exec_iface()), &exec_iface()),
             ShaderError::Unsupported {
                 pc,
                 mnemonic: "s_mov_b32",
@@ -2591,7 +2659,7 @@ mod tests {
         let compare = item_index(&items, "v_cmpx_eq_u32", 0);
         let pc = item_pc(&items, compare);
         assert_eq!(
-            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            recognition_refusal(&function(&assemble(&items), &exec_iface()), &exec_iface()),
             ShaderError::Unsupported {
                 pc,
                 mnemonic: "v_cmpx_eq_u32",
@@ -2608,7 +2676,7 @@ mod tests {
         items.remove(at);
         let pc = item_pc(&items, at);
         assert_eq!(
-            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            recognition_refusal(&function(&assemble(&items), &exec_iface()), &exec_iface()),
             ShaderError::Unsupported {
                 pc,
                 mnemonic: "s_cbranch_execz",
@@ -2625,7 +2693,7 @@ mod tests {
         items.remove(at);
         let pc = item_pc(&items, at);
         assert_eq!(
-            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            recognition_refusal(&function(&assemble(&items), &exec_iface()), &exec_iface()),
             ShaderError::Unsupported {
                 pc,
                 mnemonic: "v_mov_b32",
@@ -2638,7 +2706,7 @@ mod tests {
         let at = label_index(&items, "E");
         items.drain(at + 1..at + 4);
         assert_eq!(
-            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            recognition_refusal(&function(&assemble(&items), &exec_iface()), &exec_iface()),
             ShaderError::Unsupported {
                 pc: item_pc(&items, at),
                 mnemonic: "s_endpgm",
@@ -2651,7 +2719,7 @@ mod tests {
         let mut function = function(&assemble(&exec_items(false, false)), &exec_iface());
         function.blocks[4].insts.clear();
         assert_eq!(
-            refusal(&function),
+            recognition_refusal(&function, &exec_iface()),
             ShaderError::Malformed {
                 pc: function.blocks[4].pc,
                 what: "a join without instructions",
@@ -2665,7 +2733,7 @@ mod tests {
         let at = label_index(&items, "B");
         items.insert(at + 1, Item::Inst(mov_s(126, 128)));
         assert_eq!(
-            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            recognition_refusal(&function(&assemble(&items), &exec_iface()), &exec_iface()),
             ShaderError::Unsupported {
                 pc: 8,
                 mnemonic: "s_mov_b32",
@@ -2675,7 +2743,7 @@ mod tests {
         let mut items = exec_items(false, false);
         items.insert(2, Item::Inst(sop2(Opcode::SAndB32, 126, 0, 1)));
         assert_eq!(
-            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            recognition_refusal(&function(&assemble(&items), &exec_iface()), &exec_iface()),
             ShaderError::Unsupported {
                 pc: 2,
                 mnemonic: "s_and_b32",
@@ -2688,7 +2756,7 @@ mod tests {
         let at = label_index(&items, "D");
         items.insert(at + 1, Item::Inst(global(Opcode::GlobalLoadDword, 2, 7)));
         assert_eq!(
-            exec_refusal(&function(&assemble(&items), &exec_iface())),
+            recognition_refusal(&function(&assemble(&items), &exec_iface()), &exec_iface()),
             ShaderError::Unsupported {
                 pc: 16,
                 mnemonic: "global_load_dword",
@@ -2819,6 +2887,46 @@ mod tests {
             [wave32, wave64],
             [22, 22],
             "the hand EXEC path's emitted instruction counts (wave32, wave64)"
+        );
+    }
+
+    #[test]
+    fn uniform_programs_still_take_stage_one() {
+        let function = function(&diamond(Opcode::SCbranchScc1), &iface());
+        let routed = super::try_build(&function, &iface())
+            .expect("the uniform diamond lowers")
+            .expect("the uniform diamond is not the C3 path");
+        let stage_one = super::uniform::build(&function, &iface())
+            .and_then(Lowerer::finish)
+            .expect("stage one lowers the uniform diamond");
+        assert_eq!(
+            crate::dxil::write_bitcode(&routed.module).expect("the routed module writes"),
+            crate::dxil::write_bitcode(&stage_one.module).expect("the stage one module writes"),
+            "a uniform program with no mask activity keeps stage one's lowering"
+        );
+        assert_eq!(
+            routed.instruction_count, stage_one.instruction_count,
+            "the routed count is stage one's"
+        );
+    }
+
+    #[test]
+    fn a_v0_program_without_masks_routes_to_stage_two() {
+        let instrs = vec![
+            vop2(Opcode::VLshlrevB32, 2, 130, 0), // v2 = 4 * v0
+            mov_v(3, 129),                        // window 1
+            mov_v(1, 133),                        // v1 = 5
+            global(Opcode::GlobalStoreDword, 2, 1),
+            Instr::canonical(Opcode::SEndpgm),
+        ];
+        let function = function(&instrs, &iface());
+        let built = super::try_build(&function, &iface())
+            .expect("the v0 program lowers")
+            .expect("the v0 program is not the C3 path");
+        assert_eq!(
+            calls(&built.module, "dx.op.threadIdInGroup.i32").len(),
+            1,
+            "stage two materializes v0 as the group-local invocation X"
         );
     }
 }

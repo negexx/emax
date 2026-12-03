@@ -801,3 +801,561 @@ fn a_spin_beside_an_end_is_refused() {
         }
     );
 }
+
+// --- C4 stage two: per-lane control flow ---
+
+/// A VOPC compare writing VCC (`v_cmpx` writes EXEC instead).
+fn vcc_compare(opcode: Opcode, src0: u32, src1: u8) -> Instr {
+    let mut instr = Instr::new(opcode, Encoding::Vopc);
+    assert!(instr.fields.set("SRC0", src0));
+    assert!(instr.fields.set("VSRC1", u32::from(src1)));
+    instr
+}
+
+/// `s_and_saveexec_b{32,64} sD, vcc`: save the old EXEC and narrow it with VCC.
+fn saveexec(dst: u8, wave64: bool) -> Instr {
+    instr(
+        if wave64 {
+            Opcode::SAndSaveexecB64
+        } else {
+            Opcode::SAndSaveexecB32
+        },
+        &[("SDST", u32::from(dst)), ("SSRC0", 106)],
+    )
+}
+
+/// `s_or_b{32,64} exec, exec, sSaved`: restore the saved mask.
+fn restore(saved: u8, wave64: bool) -> Instr {
+    instr(
+        if wave64 {
+            Opcode::SOrB64
+        } else {
+            Opcode::SOrB32
+        },
+        &[("SDST", 126), ("SSRC0", 126), ("SSRC1", u32::from(saved))],
+    )
+}
+
+/// `s_andn2_b{32,64} exec, sSaved, exec`: the complementary lanes for the else arm.
+fn andn2(saved: u8, wave64: bool) -> Instr {
+    instr(
+        if wave64 {
+            Opcode::SAndn2B64
+        } else {
+            Opcode::SAndn2B32
+        },
+        &[("SDST", 126), ("SSRC0", u32::from(saved)), ("SSRC1", 126)],
+    )
+}
+
+/// `s_mov_b{32,64} dst, src`: a mask copy.
+fn mov_mask(dst: u8, src: u32, wave64: bool) -> Instr {
+    instr(
+        if wave64 {
+            Opcode::SMovB64
+        } else {
+            Opcode::SMovB32
+        },
+        &[("SDST", u32::from(dst)), ("SSRC0", src)],
+    )
+}
+
+/// `s_xor_b{32,64} sSaved, exec, sSaved`: the LLVM idiom's else mask.
+fn xor_exec(saved: u8, wave64: bool) -> Instr {
+    instr(
+        if wave64 {
+            Opcode::SXorB64
+        } else {
+            Opcode::SXorB32
+        },
+        &[
+            ("SDST", u32::from(saved)),
+            ("SSRC0", 126),
+            ("SSRC1", u32::from(saved)),
+        ],
+    )
+}
+
+fn stage_two_iface(wave64: bool) -> ComputeInterface {
+    ComputeInterface {
+        wave64,
+        vgprs: 8,
+        user_sgprs: 4,
+        threads: [64, 1, 1],
+    }
+}
+
+fn width_name(wave64: bool) -> &'static str {
+    if wave64 { "wave64" } else { "wave32" }
+}
+
+fn translate_stage_two(
+    instrs: &[Instr],
+    wave64: bool,
+    what: &str,
+) -> emax_shader::lower::Translated {
+    let code: Vec<u32> = instrs.iter().flat_map(encode).collect();
+    translate_compute(&code, &stage_two_iface(wave64))
+        .unwrap_or_else(|error| panic!("{what}: the program translates: {error}"))
+}
+
+fn validates_stage_two(instrs: &[Instr], wave64: bool, what: &str) {
+    let translated = translate_stage_two(instrs, wave64, what);
+    assert_eq!(&translated.dxil[..4], b"DXBC", "{what}: a container");
+    if let Err(error) = validate(&translated.dxil) {
+        panic!("{what}: the pinned dxil.dll rejected the module: {error}");
+    }
+}
+
+fn refuses_stage_two(instrs: &[Instr], wave64: bool, what: &str) -> ShaderError {
+    let code: Vec<u32> = instrs.iter().flat_map(encode).collect();
+    translate_compute(&code, &stage_two_iface(wave64))
+        .err()
+        .unwrap_or_else(|| panic!("{what}: the program lowered, expected a refusal"))
+}
+
+fn pc_at(instrs: &[Instr], index: usize) -> usize {
+    instrs[..index]
+        .iter()
+        .map(|inst| usize::from(inst.len))
+        .sum()
+}
+
+fn index_of(instrs: &[Instr], mnemonic: &str, nth: usize) -> usize {
+    instrs
+        .iter()
+        .enumerate()
+        .filter(|(_, inst)| inst.opcode.mnemonic() == mnemonic)
+        .nth(nth)
+        .map(|(index, _)| index)
+        .unwrap_or_else(|| panic!("the fixture has a `{mnemonic}`"))
+}
+
+#[test]
+fn stage_two_skipped_if_else_validates() {
+    for wave64 in [false, true] {
+        let what = width_name(wave64);
+        let mut asm = Asm::default();
+        let mut labels = HashMap::new();
+        asm.push(vop2(Opcode::VLshlrevB32, 2, 130, 0)); // v2 = 4 * local X
+        asm.push(mov_v(1, 130)); // v1 = 2
+        asm.push(mov_v(4, 129)); // v4 = 1, the predicate input
+        asm.push(vcc_compare(Opcode::VCmpEqU32, 128, 4)); // p = (0 == v4)
+        asm.push(saveexec(4, wave64));
+        asm.branch(Opcode::SCbranchExecz, "ELSE");
+        asm.push(mov_v(1, 133)); // then: v1 = 5
+        labels.insert("ELSE", asm.instrs.len());
+        asm.push(andn2(4, wave64));
+        asm.branch(Opcode::SCbranchExecz, "JOIN");
+        asm.push(mov_v(1, 131)); // else: v1 = 3
+        labels.insert("JOIN", asm.instrs.len());
+        asm.push(restore(4, wave64));
+        asm.push(mov_v(3, 129)); // window 1
+        asm.push(global_offset(Opcode::GlobalStoreDword, 2, 1, 64));
+        asm.push(end());
+        let instrs = asm.finish(&labels);
+        validates_stage_two(&instrs, wave64, &format!("{what} skipped if/else"));
+    }
+}
+
+#[test]
+fn stage_two_skipless_if_validates() {
+    for wave64 in [false, true] {
+        let what = width_name(wave64);
+        let mut asm = Asm::default();
+        let instrs = {
+            asm.push(vop2(Opcode::VLshlrevB32, 3, 130, 0)); // v3 = 4 * local X
+            asm.push(mov_v(4, 129)); // window 1
+            asm.push(mov_v(1, 133)); // v1 = 5
+            asm.push(mov_v(2, 129)); // v2 = 1
+            asm.push(mov_mask(4, 126, wave64)); // s4 = exec
+            asm.push(vcc_compare(Opcode::VCmpxEqU32, 128, 0)); // EXEC = e & p
+            asm.push(vop1(Opcode::VMovB32, 1, 256 + 2)); // v1 = v2 under the narrowed EXEC
+            asm.push(mov_mask(126, 4, wave64)); // restore EXEC
+            asm.push(global(Opcode::GlobalStoreDword, 3, 1));
+            asm.push(end());
+            asm.finish(&HashMap::new())
+        };
+        validates_stage_two(&instrs, wave64, &format!("{what} skipless if"));
+    }
+}
+
+#[test]
+fn stage_two_nested_ifs_validate() {
+    for wave64 in [false, true] {
+        let what = width_name(wave64);
+        let mut asm = Asm::default();
+        let mut labels = HashMap::new();
+        asm.push(vop2(Opcode::VLshlrevB32, 2, 130, 0)); // v2 = 4 * local X
+        asm.push(mov_v(1, 130)); // v1 = 2
+        asm.push(mov_v(4, 129)); // v4 = 1, the predicate input
+        asm.push(vcc_compare(Opcode::VCmpEqU32, 128, 4)); // p1 = (0 == v4)
+        asm.push(saveexec(4, wave64));
+        asm.branch(Opcode::SCbranchExecz, "OUTER");
+        asm.push(vcc_compare(Opcode::VCmpEqU32, 129, 4)); // p2 = (1 == v4)
+        asm.push(saveexec(8, wave64));
+        asm.branch(Opcode::SCbranchExecz, "INNER");
+        asm.push(mov_v(1, 133)); // inner then: v1 = 5
+        labels.insert("INNER", asm.instrs.len());
+        asm.push(restore(8, wave64));
+        labels.insert("OUTER", asm.instrs.len());
+        asm.push(restore(4, wave64));
+        asm.push(mov_v(3, 129)); // window 1
+        asm.push(global_offset(Opcode::GlobalStoreDword, 2, 1, 64));
+        asm.push(end());
+        let instrs = asm.finish(&labels);
+        validates_stage_two(&instrs, wave64, &format!("{what} nested ifs"));
+    }
+}
+
+#[test]
+fn stage_two_vcc_sourced_saveexec_validates() {
+    for wave64 in [false, true] {
+        let what = width_name(wave64);
+        let mut asm = Asm::default();
+        let instrs = {
+            asm.push(vop2(Opcode::VLshlrevB32, 2, 130, 0)); // v2 = 4 * local X
+            asm.push(mov_v(3, 129)); // window 1
+            asm.push(mov_v(1, 133)); // v1 = 5
+            asm.push(vcc_compare(Opcode::VCmpEqU32, 128, 0)); // p = (0 == v0)
+            asm.push(saveexec(8, wave64));
+            asm.push(global(Opcode::GlobalStoreDword, 2, 1));
+            asm.push(restore(8, wave64));
+            asm.push(end());
+            asm.finish(&HashMap::new())
+        };
+        validates_stage_two(&instrs, wave64, &format!("{what} VCC-sourced saveexec"));
+    }
+}
+
+#[test]
+fn stage_two_llvm_if_else_idiom_validates() {
+    for wave64 in [false, true] {
+        let what = width_name(wave64);
+        let mut asm = Asm::default();
+        let mut labels = HashMap::new();
+        asm.push(vop2(Opcode::VLshlrevB32, 2, 130, 0)); // v2 = 4 * local X
+        asm.push(mov_v(3, 129)); // window 1
+        asm.push(mov_v(1, 133)); // v1 = 5
+        asm.push(vcc_compare(Opcode::VCmpEqU32, 128, 0)); // p = (0 == v0)
+        asm.push(saveexec(4, wave64));
+        asm.push(xor_exec(4, wave64)); // s4 = exec & ~p
+        asm.branch(Opcode::SCbranchExecz, "END");
+        asm.push(mov_v(1, 129)); // then: v1 = 1
+        labels.insert("END", asm.instrs.len());
+        asm.push(restore(4, wave64));
+        asm.push(global_offset(Opcode::GlobalStoreDword, 2, 1, 64));
+        asm.push(end());
+        let instrs = asm.finish(&labels);
+        validates_stage_two(&instrs, wave64, &format!("{what} LLVM if/else idiom"));
+    }
+}
+
+#[test]
+fn stage_two_early_out_execz_validates() {
+    for wave64 in [false, true] {
+        let what = width_name(wave64);
+        let mut asm = Asm::default();
+        let mut labels = HashMap::new();
+        asm.push(vop2(Opcode::VLshlrevB32, 2, 130, 0)); // v2 = 4 * local X
+        asm.push(mov_v(3, 129)); // window 1
+        asm.push(mov_v(1, 133)); // v1 = 5
+        asm.push(vcc_compare(Opcode::VCmpEqU32, 128, 0)); // p = (0 == v0)
+        asm.push(saveexec(4, wave64));
+        asm.branch(Opcode::SCbranchExecz, "END");
+        asm.push(global(Opcode::GlobalStoreDword, 2, 1));
+        labels.insert("END", asm.instrs.len());
+        asm.push(end());
+        let instrs = asm.finish(&labels);
+        validates_stage_two(&instrs, wave64, &format!("{what} early-out execz"));
+    }
+}
+
+#[test]
+fn stage_two_guarded_v_add_u32_validates() {
+    for wave64 in [false, true] {
+        let what = width_name(wave64);
+        let mut asm = Asm::default();
+        let instrs = {
+            asm.push(mov_v(1, 133)); // v1 = 5
+            asm.push(mov_v(2, 129)); // v2 = 1
+            asm.push(vop2(Opcode::VLshlrevB32, 3, 130, 0)); // v3 = 4 * local X
+            asm.push(mov_v(4, 129)); // window 1
+            asm.push(vcc_compare(Opcode::VCmpEqU32, 128, 0)); // p = (0 == v0)
+            asm.push(saveexec(4, wave64));
+            asm.push(vop2(Opcode::VAddNcU32, 1, 256 + 1, 2)); // v1 = v1 + v2 under p
+            asm.push(restore(4, wave64));
+            asm.push(global(Opcode::GlobalStoreDword, 3, 1));
+            asm.push(end());
+            asm.finish(&HashMap::new())
+        };
+        validates_stage_two(&instrs, wave64, &format!("{what} guarded v_add_u32"));
+    }
+}
+
+#[test]
+fn stage_two_signed_lt_i32_validates() {
+    for wave64 in [false, true] {
+        let what = width_name(wave64);
+        let mut asm = Asm::default();
+        let instrs = {
+            asm.push(mov_v(1, 133)); // v1 = 5
+            asm.push(vop2(Opcode::VLshlrevB32, 2, 130, 0)); // v2 = 4 * local X
+            asm.push(mov_v(3, 129)); // window 1
+            asm.push(mov_v(4, 128)); // v4 = 0, the guarded move's reaching value
+            asm.push(vcc_compare(Opcode::VCmpLtI32, 193, 1)); // -1 < v1, signed
+            asm.push(saveexec(4, wave64));
+            asm.push(vop1(Opcode::VMovB32, 4, 256 + 1)); // v4 = v1 under the mask
+            asm.push(restore(4, wave64));
+            asm.push(global(Opcode::GlobalStoreDword, 2, 4));
+            asm.push(end());
+            asm.finish(&HashMap::new())
+        };
+        validates_stage_two(&instrs, wave64, &format!("{what} signed lt_i32"));
+    }
+}
+
+#[test]
+fn stage_two_guarded_load_and_store_validate() {
+    for wave64 in [false, true] {
+        let what = width_name(wave64);
+        let mut asm = Asm::default();
+        let instrs = {
+            asm.push(vop2(Opcode::VLshlrevB32, 2, 130, 0)); // v2 = 4 * local X
+            asm.push(mov_v(3, 128)); // window 0 for the load
+            asm.push(vop2(Opcode::VAddNcU32, 4, 192, 2)); // v4 = 64 + 4 * local X
+            asm.push(mov_v(5, 129)); // window 1 for the store
+            asm.push(mov_v(1, 133)); // v1 = 5, the load's preserved value
+            asm.push(vcc_compare(Opcode::VCmpEqU32, 128, 0)); // p = (0 == v0)
+            asm.push(saveexec(4, wave64));
+            asm.push(global(Opcode::GlobalLoadDword, 2, 1));
+            asm.push(global(Opcode::GlobalStoreDword, 4, 1));
+            asm.push(restore(4, wave64));
+            asm.push(end());
+            asm.finish(&HashMap::new())
+        };
+        validates_stage_two(&instrs, wave64, &format!("{what} guarded load and store"));
+    }
+}
+
+#[test]
+fn stage_two_a_mask_in_a_cycle_is_refused() {
+    for wave64 in [false, true] {
+        let what = width_name(wave64);
+        let mut asm = Asm::default();
+        let mut labels = HashMap::new();
+        asm.push(mov_s(6, 128)); // s6 = 0
+        labels.insert("H", asm.instrs.len());
+        asm.push(s_cmp_eq_u32(6, 1));
+        asm.branch(Opcode::SCbranchScc1, "EXIT");
+        asm.push(vcc_compare(Opcode::VCmpEqU32, 128, 0));
+        asm.branch(Opcode::SBranch, "H");
+        labels.insert("EXIT", asm.instrs.len());
+        asm.push(mov_v(2, 128));
+        asm.push(end());
+        let instrs = asm.finish(&labels);
+        assert_eq!(
+            refuses_stage_two(&instrs, wave64, &format!("{what} mask in a cycle")),
+            ShaderError::Unsupported {
+                pc: pc_at(&instrs, index_of(&instrs, "v_cmp_eq_u32", 0)),
+                mnemonic: "v_cmp_eq_u32",
+            }
+        );
+    }
+}
+
+/// A uniform SCC diamond with the branch form replaced: the compare and the two arms keep the
+/// CFG valid so the branch form itself is the refusal.
+fn uniform_branch_diamond(branch: Opcode) -> Vec<Instr> {
+    let mut asm = Asm::default();
+    let mut labels = HashMap::new();
+    asm.push(s_cmp_eq_u32(0, 1));
+    asm.branch(branch, "T");
+    asm.push(mov_v(2, 128));
+    asm.branch(Opcode::SBranch, "J");
+    labels.insert("T", asm.instrs.len());
+    asm.push(mov_v(2, 129));
+    labels.insert("J", asm.instrs.len());
+    asm.push(end());
+    asm.finish(&labels)
+}
+
+#[test]
+fn stage_two_vccz_is_refused() {
+    for wave64 in [false, true] {
+        let what = width_name(wave64);
+        let instrs = uniform_branch_diamond(Opcode::SCbranchVccz);
+        assert_eq!(
+            refuses_stage_two(&instrs, wave64, &format!("{what} vccz")),
+            ShaderError::Unsupported {
+                pc: pc_at(&instrs, index_of(&instrs, "s_cbranch_vccz", 0)),
+                mnemonic: "s_cbranch_vccz",
+            }
+        );
+    }
+}
+
+#[test]
+fn stage_two_execnz_is_refused() {
+    for wave64 in [false, true] {
+        let what = width_name(wave64);
+        let instrs = uniform_branch_diamond(Opcode::SCbranchExecnz);
+        assert_eq!(
+            refuses_stage_two(&instrs, wave64, &format!("{what} execnz")),
+            ShaderError::Unsupported {
+                pc: pc_at(&instrs, index_of(&instrs, "s_cbranch_execnz", 0)),
+                mnemonic: "s_cbranch_execnz",
+            }
+        );
+    }
+}
+
+#[test]
+fn stage_two_wrexec_is_refused() {
+    for wave64 in [false, true] {
+        let what = width_name(wave64);
+        let instrs = vec![
+            instr(
+                if wave64 {
+                    Opcode::SAndn1WrexecB64
+                } else {
+                    Opcode::SAndn1WrexecB32
+                },
+                &[("SDST", 8), ("SSRC0", 5)],
+            ),
+            end(),
+        ];
+        assert_eq!(
+            refuses_stage_two(&instrs, wave64, &format!("{what} wrexec")),
+            ShaderError::Unsupported {
+                pc: 0,
+                mnemonic: if wave64 {
+                    "s_andn1_wrexec_b64"
+                } else {
+                    "s_andn1_wrexec_b32"
+                },
+            }
+        );
+    }
+}
+
+#[test]
+fn stage_two_s_bcnt1_of_exec_is_refused() {
+    for wave64 in [false, true] {
+        let what = width_name(wave64);
+        let instrs = vec![
+            instr(Opcode::SBcnt1I32B32, &[("SDST", 5), ("SSRC0", 126)]),
+            end(),
+        ];
+        assert_eq!(
+            refuses_stage_two(&instrs, wave64, &format!("{what} s_bcnt1 of EXEC")),
+            ShaderError::Unsupported {
+                pc: 0,
+                mnemonic: "s_bcnt1_i32_b32",
+            }
+        );
+    }
+}
+
+#[test]
+fn stage_two_s_cselect_on_saveexec_scc_is_refused() {
+    for wave64 in [false, true] {
+        let what = width_name(wave64);
+        let instrs = vec![
+            vcc_compare(Opcode::VCmpEqU32, 128, 1),
+            saveexec(4, wave64),
+            instr(
+                Opcode::SCselectB32,
+                &[("SDST", 9), ("SSRC0", 0), ("SSRC1", 1)],
+            ),
+            end(),
+        ];
+        assert_eq!(
+            refuses_stage_two(
+                &instrs,
+                wave64,
+                &format!("{what} s_cselect on saveexec SCC")
+            ),
+            ShaderError::Unsupported {
+                pc: pc_at(&instrs, index_of(&instrs, "s_cselect_b32", 0)),
+                mnemonic: "s_cselect_b32",
+            }
+        );
+    }
+}
+
+#[test]
+fn stage_two_exec_widened_before_the_execz_target_is_refused() {
+    for wave64 in [false, true] {
+        let what = width_name(wave64);
+        let mut asm = Asm::default();
+        let mut labels = HashMap::new();
+        asm.push(vcc_compare(Opcode::VCmpEqU32, 128, 1));
+        asm.push(saveexec(4, wave64));
+        asm.branch(Opcode::SCbranchExecz, "END");
+        asm.push(mov_v(1, 133));
+        asm.push(mov_mask(126, 4, wave64)); // EXEC widened before the target
+        labels.insert("END", asm.instrs.len());
+        asm.push(end());
+        let instrs = asm.finish(&labels);
+        assert_eq!(
+            refuses_stage_two(&instrs, wave64, &format!("{what} EXEC widened early")),
+            ShaderError::Unsupported {
+                pc: pc_at(&instrs, index_of(&instrs, "s_cbranch_execz", 0)),
+                mnemonic: "s_cbranch_execz",
+            }
+        );
+    }
+}
+
+#[test]
+fn stage_two_unequal_wave64_halves_are_refused() {
+    let mut asm = Asm::default();
+    let mut labels = HashMap::new();
+    asm.push(vcc_compare(Opcode::VCmpEqU32, 128, 1));
+    asm.push(s_cmp_eq_u32(0, 1));
+    asm.branch(Opcode::SCbranchScc1, "T");
+    asm.push(saveexec(8, true));
+    asm.branch(Opcode::SBranch, "J");
+    labels.insert("T", asm.instrs.len());
+    asm.push(mov_s(8, 128)); // one half of the pair set, the other stale
+    asm.branch(Opcode::SBranch, "J");
+    labels.insert("J", asm.instrs.len());
+    asm.push(mov_v(2, 128));
+    asm.push(end());
+    let instrs = asm.finish(&labels);
+    assert_eq!(
+        refuses_stage_two(&instrs, true, "wave64 unequal halves"),
+        ShaderError::Unsupported {
+            pc: pc_at(&instrs, index_of(&instrs, "v_mov_b32", 0)),
+            mnemonic: "v_mov_b32",
+        }
+    );
+}
+
+#[test]
+fn stage_two_a_shared_store_address_is_refused() {
+    for wave64 in [false, true] {
+        let what = width_name(wave64);
+        let mut asm = Asm::default();
+        let mut labels = HashMap::new();
+        asm.push(vcc_compare(Opcode::VCmpEqU32, 128, 1));
+        asm.push(saveexec(4, wave64));
+        asm.branch(Opcode::SCbranchExecz, "END");
+        asm.push(mov_v(1, 128));
+        asm.push(mov_v(2, 128));
+        asm.push(mov_v(3, 129));
+        asm.push(global(Opcode::GlobalStoreDword, 2, 1));
+        labels.insert("END", asm.instrs.len());
+        asm.push(restore(4, wave64));
+        asm.push(end());
+        let instrs = asm.finish(&labels);
+        assert_eq!(
+            refuses_stage_two(&instrs, wave64, &format!("{what} shared store address")),
+            ShaderError::Unsupported {
+                pc: pc_at(&instrs, index_of(&instrs, "global_store_dword", 0)),
+                mnemonic: "global_store_dword",
+            }
+        );
+    }
+}
