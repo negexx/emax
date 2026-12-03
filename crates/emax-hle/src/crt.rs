@@ -311,9 +311,11 @@ fn process_command_line() -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::CStr;
     use std::path::Path;
 
-    use super::{build_argv, title_args, to_narrow};
+    use super::{EINVAL, build_argv, configure_narrow_argv, p_argc, p_argv, title_args, to_narrow};
+    use crate::title::{self, TitleModule, TitleVa};
 
     fn utf16(text: &str) -> Vec<u16> {
         text.encode_utf16().collect()
@@ -378,5 +380,74 @@ mod tests {
             "argv starts with the title path and carries its parsed arguments"
         );
         assert!(!lossy, "the arguments are representable");
+    }
+
+    #[test]
+    fn p_argc_and_p_argv_read_zero_and_null_before_configuration() {
+        let argc = p_argc();
+        assert!(!argc.is_null(), "the argc cell has a stable address");
+        // SAFETY: `p_argc` returns the address of the process-lifetime argc cell; this test process has not called
+        // `configure_narrow_argv`, so the cell still holds its initial zero.
+        assert_eq!(unsafe { *argc }, 0);
+
+        let argv = p_argv();
+        assert!(!argv.is_null(), "the argv cell has a stable address");
+        // SAFETY: `p_argv` returns the address of the process-lifetime argv cell; nothing has configured it in this
+        // test process, so it still holds the initial null pointer.
+        assert!(unsafe { *argv }.is_null());
+    }
+
+    #[test]
+    fn configure_without_a_published_title_returns_einval() {
+        // SAFETY: the entry point only reads process state and writes the process-lifetime cells, and this test
+        // process stands in for the title's single-threaded CRT startup.
+        assert_eq!(unsafe { configure_narrow_argv(1) }, EINVAL);
+        assert_eq!(EINVAL, 22);
+        // SAFETY: the failed call published no arguments, so the cells still hold their initial values.
+        assert_eq!(unsafe { *p_argc() }, 0);
+        // SAFETY: as above: the argv cell is still the initial null pointer.
+        assert!(unsafe { *p_argv() }.is_null());
+    }
+
+    #[test]
+    fn configure_publishes_the_title_argv_and_a_second_call_reuses_it() {
+        let path = Path::new(r"C:\titles\a\game.exe");
+        assert!(
+            title::publish(TitleModule::new(TitleVa::new(0x1_4000_0000), 0x2000, path)),
+            "this test process starts with an empty title slot"
+        );
+
+        // SAFETY: the entry point only reads the process line and the published title and writes the
+        // process-lifetime cells; this test process stands in for the title's single-threaded CRT startup.
+        assert_eq!(unsafe { configure_narrow_argv(1) }, 0);
+
+        let argc = p_argc();
+        let argv = p_argv();
+        assert!(!argc.is_null(), "the argc cell has a stable address");
+        assert!(!argv.is_null(), "the argv cell has a stable address");
+        // SAFETY: `argc` is the process-lifetime cell the call above just wrote.
+        let count = unsafe { *argc };
+        assert!(count >= 1, "argv[0] is the title path");
+
+        // SAFETY: the call above published a `char**` array whose last element is a null pointer.
+        let array = unsafe { *argv };
+        assert!(!array.is_null(), "the title's argv array is published");
+        let mut observed = 0i32;
+        // SAFETY: the array is null-terminated, so the scan stops at or before the trailing null.
+        while !unsafe { *array.add(observed as usize) }.is_null() {
+            observed += 1;
+        }
+        assert_eq!(observed, count, "argc counts exactly the array's strings");
+
+        // SAFETY: `argv[0]` is a live NUL-terminated string the process owns.
+        let first = unsafe { CStr::from_ptr(*array) };
+        assert_eq!(first.to_bytes(), br"C:\titles\a\game.exe");
+
+        // SAFETY: as the first call: the entry point reads process state and writes the same cells.
+        assert_eq!(unsafe { configure_narrow_argv(0) }, 0);
+        assert_eq!(p_argc(), argc, "the argc cell keeps its address");
+        assert_eq!(p_argv(), argv, "the argv cell keeps its address");
+        // SAFETY: the second call returned without rebuilding, so the cell still holds the count read above.
+        assert_eq!(unsafe { *argc }, count);
     }
 }
