@@ -19,6 +19,7 @@
   - `crates/emax-gpu/src/synthetic_replay.rs` and `crates/emax-gpu/examples/synthetic_replay.rs`
   - `crates/emax-gpu/src/presentation.rs` (`submit_clear` only)
   - `crates/emax-gpu/src/{lib.rs,error.rs}`
+  - `crates/emax-gpu/src/probe/start_failure.rs`, only for the one `GpuError::TimerSetup { .. } => "timers"` match arm (amended 2026-12-03)
   - the new `crates/emax-gpu/tests/frame_log.rs`
   - `g1_spine.rs` and `g1_windows.rs`, only for `..SpineConfig::default()`
   - `g1_gate.rs`, only to add one test
@@ -138,6 +139,7 @@
 **Files:**
 - Create: `crates/emax-gpu/src/submit/timers.rs`
 - Modify: `crates/emax-gpu/src/submit/{spine.rs,completion.rs,queues.rs,frame_log.rs}`, `crates/emax-gpu/src/error.rs`
+- Modify: `crates/emax-gpu/src/probe/start_failure.rs`, only for the one `GpuError::TimerSetup { .. } => "timers"` match arm (amended 2026-12-03)
 
 **Interfaces:**
 - Produces: `pub(crate) struct QueueTimers`, one per queue when logging is on, holding:

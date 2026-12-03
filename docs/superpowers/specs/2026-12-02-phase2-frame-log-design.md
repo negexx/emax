@@ -151,6 +151,7 @@ One JSON object per line. Durations are `u64` nanoseconds. Queue keys are always
   - `crates/emax-gpu/src/synthetic_replay.rs` and its example
   - `crates/emax-gpu/src/presentation.rs` (`submit_clear` only)
   - `crates/emax-gpu/src/{lib.rs,error.rs}`
+  - `crates/emax-gpu/src/probe/start_failure.rs`, only for the one `GpuError::TimerSetup { .. } => "timers"` match arm (amended 2026-12-03)
   - new tests
   - minimal edits to `g1_spine.rs`, `g1_windows.rs` and `g1_gate.rs`, as stated above
   - both crates' `Cargo.toml`, and `Cargo.lock` as a result
