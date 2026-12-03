@@ -1573,7 +1573,7 @@ mod tests {
     }
 
     #[test]
-    fn the_row_cap_is_inclusive_and_checked_before_any_allocation() {
+    fn the_row_cap_is_inclusive_and_past_it_no_work_is_charged() {
         let bytes = valid_unwind_image();
         let image = PeImage::parse(&bytes).expect("the fixture parses");
 

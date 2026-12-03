@@ -722,13 +722,50 @@ mod tests {
         assert_eq!((tall.first_tail_mip, tall.size), (2, 262_144));
     }
 
-    /// `ComputeThinBlockDimension` in addrlib (MIT, `gfx10addrlib.cpp` as
-    /// shipped in Mesa): `widthPrecedent = (log2Samples & 1) == 0 ||
-    /// (log2Block & 1) != 0`, `log2Width = (log2NumEle + widthPrecedent) / 2`.
-    /// Multisampled layouts are sized but never addressed, so the block is the
-    /// only observable part of the thin dimension rule.
+    /// `ComputeThinBlockDimension` in addrlib (MIT): `Lib::ComputeThinBlockDimension`
+    /// in Mesa's `src/amd/addrlib/src/core/addrlib2.cpp`, shared by GFX9 and
+    /// later (older trees carry the same code in `gfx10addrlib.cpp`). It sets
+    /// `log2NumEle = log2(block bytes) - log2(element bytes) - log2(samples)`,
+    /// `widthPrecedent = (log2Samples & 1) == 0 || (log2Block & 1) != 0`, and
+    /// `log2Width = (log2NumEle + widthPrecedent) / 2`. Multisampled layouts
+    /// are sized but never addressed, so the block is the only observable part
+    /// of the thin dimension rule. Only 4 KiB and 64 KiB blocks can be
+    /// multisampled: `ValidateSwModeParams` requires the block to hold at
+    /// least one 256-byte pipe interleave per sample, so a 256-byte block is
+    /// single-sample.
     #[test]
     fn msaa_block_dimensions_match_addrlib() {
+        // Literal block dimensions worked through by hand from the addrlib
+        // formula above, not recomputed with the production expression, so a
+        // transcription error shared by the code and the coverage loop below
+        // still fails here.
+        // 4 KiB block, 1-byte elements, 4x: 12 - 0 - 2 = 10 elements; log2
+        // samples 2 is even, so widthPrecedent; (10 + 1) / 2 = 5 -> [32, 32].
+        // 64 KiB block, 2-byte elements, 2x: 16 - 1 - 1 = 14 elements; log2
+        // samples 1 is odd and log2 block 16 is even, so no precedent;
+        // 14 / 2 = 7 -> [128, 128].
+        // 4 KiB block, 16-byte elements, 2x: 12 - 4 - 1 = 7 elements; no
+        // precedent; 7 / 2 = 3 -> [8, 16].
+        // 64 KiB block, 4-byte elements, 8x: 16 - 2 - 3 = 11 elements; no
+        // precedent; 11 / 2 = 5 -> [32, 64].
+        for (swizzle, element_bytes, samples, expected) in [
+            (Swizzle::SW_4KB_S, 1, 4, [32, 32, 1]),
+            (Swizzle::SW_64KB_S_X, 2, 2, [128, 128, 1]),
+            (Swizzle::SW_4KB_D, 16, 2, [8, 16, 1]),
+            (Swizzle::SW_64KB_S, 4, 8, [32, 64, 1]),
+        ] {
+            let layout = Layout::new(&Desc {
+                samples,
+                swizzle,
+                ..desc(64, 64, 1, element_bytes, swizzle)
+            })
+            .unwrap();
+            assert_eq!(
+                layout.block, expected,
+                "{swizzle:?}, {element_bytes}-byte element, {samples} samples"
+            );
+        }
+
         for (block, swizzle) in [(12u32, Swizzle::SW_4KB_S), (16u32, Swizzle::SW_64KB_S_X)] {
             // Elements with an odd log2 make the half-width rounding visible:
             // with an even count of elements the `+ widthPrecedent` step never
@@ -778,9 +815,10 @@ mod tests {
         assert_eq!((four_kib.first_tail_mip, four_kib.size), (5, 704_512));
         assert_eq!((four_kib.mips[5].pitch, four_kib.mips[5].rows), (8, 8));
 
-        // 64 KiB block, log2 = 16: tail max [16, 32, 16] ([32, 32, 16] with
-        // width halved). The 16x16 mip is the first that fits; without the
-        // halving the 32x32 mip would fit first.
+        // 64 KiB block, log2 = 16: block [32, 32, 16], with GetMipTailDim
+        // halving the width to the tail max [16, 32, 16]. The 16x16 mip is
+        // the first that fits; without the halving the 32x32 mip would fit
+        // first.
         let sixty_four_kib = Layout::new(&Desc {
             dimension: Dimension::Tex3d,
             depth: 16,
