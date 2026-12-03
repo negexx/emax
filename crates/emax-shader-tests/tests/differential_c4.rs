@@ -1,6 +1,6 @@
-//! The C4 differential tests: a uniform SCC diamond and the canonical EXEC `if/else`, run on
-//! WARP against hand-written HLSL that shares no region recognition, instruction translation or
-//! SSA with the lowering.
+//! The C4 differential tests: stage two's per-lane shapes, a uniform SCC diamond and the
+//! canonical EXEC `if/else`, run on WARP against hand-written HLSL that shares no region
+//! recognition, instruction translation or SSA with the lowering.
 //!
 //! Every program is built with our own encoder; no program comes from a title. The oracle's
 //! HLSL is compiled at test time with the pinned DXC and the translated container is validated

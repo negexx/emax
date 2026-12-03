@@ -1,4 +1,4 @@
-//! The C3 lowering's containers are accepted by the same `dxil.dll` validator D3D12 uses.
+//! The C3 and C4 lowerings' containers are accepted by the same `dxil.dll` validator D3D12 uses.
 //!
 //! Every program is written with our own encoder, translated by [`translate_compute`], never
 //! compiled by DXC and never taken from a title. The pinned validator reads the finished
@@ -1025,6 +1025,47 @@ fn stage_two_vcc_sourced_saveexec_validates() {
             asm.finish(&HashMap::new())
         };
         validates_stage_two(&instrs, wave64, &format!("{what} VCC-sourced saveexec"));
+    }
+}
+
+#[test]
+fn stage_two_vop3_compare_sgpr_pair_mask_validates() {
+    // A VOP3 compare writes its mask to the SGPR pair (s8 in wave32, s8:s9 in wave64); the
+    // `s_and_saveexec` reads that pair as its mask source. This is the end-to-end form of the
+    // evaluator's VOP3 SGPR destination and `_b64` pair handling.
+    for wave64 in [false, true] {
+        let what = width_name(wave64);
+        let mut asm = Asm::default();
+        let instrs = {
+            asm.push(vop2(Opcode::VLshlrevB32, 2, 130, 0)); // v2 = 4 * local X
+            asm.push(mov_v(3, 129)); // window 1
+            asm.push(mov_v(1, 133)); // v1 = 5
+            let mut compare = Instr::new(Opcode::VCmpEqU32, Encoding::Vop3);
+            assert!(compare.fields.set("VDST", 8), "the SGPR pair's first dword");
+            assert!(
+                compare.fields.set("SRC0", 256),
+                "v0, the compare's lane value"
+            );
+            assert!(compare.fields.set("SRC1", 128), "the constant 0");
+            asm.push(compare);
+            asm.push(instr(
+                if wave64 {
+                    Opcode::SAndSaveexecB64
+                } else {
+                    Opcode::SAndSaveexecB32
+                },
+                &[("SDST", 4), ("SSRC0", 8)],
+            ));
+            asm.push(global(Opcode::GlobalStoreDword, 2, 1));
+            asm.push(restore(4, wave64));
+            asm.push(end());
+            asm.finish(&HashMap::new())
+        };
+        validates_stage_two(
+            &instrs,
+            wave64,
+            &format!("{what} VOP3 compare mask in an SGPR pair"),
+        );
     }
 }
 
