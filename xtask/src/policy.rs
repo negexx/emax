@@ -199,8 +199,9 @@ fn check_run_ignored(path: &Path, bytes: &[u8]) -> Vec<Finding> {
 /// A workflow line with its YAML comment removed. A block scalar's content lines also have their
 /// shell comment removed, and `shell_comment` records that one started there: in a folded block
 /// the shell comment runs to the end of the folded line, which covers the following lines.
-/// `continuation` reads the raw line, before trimming or comment removal, because a shell
-/// continuation marker only continues the line when nothing follows it.
+/// `continuation` reads the shell-visible line: the comment-stripped text before trimming, so a
+/// marker inside a comment or followed by whitespace ends the command instead of joining the
+/// next line.
 struct WorkflowLine<'a> {
     text: &'a str,
     shell_comment: bool,
@@ -221,7 +222,7 @@ fn workflow_lines(text: &str) -> Vec<WorkflowLine<'_>> {
                 lines.push(WorkflowLine {
                     text: stripped,
                     shell_comment: stripped.len() != line.len(),
-                    continuation: ends_with_continuation(line),
+                    continuation: ends_with_continuation(stripped),
                 });
                 continue;
             }
@@ -240,11 +241,22 @@ fn workflow_lines(text: &str) -> Vec<WorkflowLine<'_>> {
     lines
 }
 
-/// True when the raw line ends in a shell continuation marker: a bash backslash or a PowerShell
-/// backtick as its final byte. Whitespace or a comment after the marker means it escapes that
-/// character instead of the newline, so the command ends on this line.
+/// True when the shell-visible line ends in a continuation marker: a bash backslash or a
+/// PowerShell backtick as its final byte, in an odd number, because a doubled marker escapes
+/// itself instead of the newline. Pass the line with its shell comment removed and its trailing
+/// whitespace intact: whitespace or a comment after the marker ends the command, and a marker
+/// inside a comment is comment text.
 fn ends_with_continuation(line: &str) -> bool {
-    line.ends_with(['\\', '`'])
+    let marker = match line.as_bytes().last() {
+        Some(&marker) if matches!(marker, b'\\' | b'`') => marker,
+        _ => return false,
+    };
+    let trailing = line
+        .bytes()
+        .rev()
+        .take_while(|&byte| byte == marker)
+        .count();
+    trailing % 2 == 1
 }
 
 /// True when a YAML line's value starts with a block-scalar indicator (`|` or `>`, with optional
@@ -3403,6 +3415,53 @@ jobs:
                 unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
                 vec![2],
                 "a {continuation:?} joins the comment line, which ends the command; the -E below is a new command"
+            );
+        }
+    }
+
+    #[test]
+    fn a_continuation_marker_inside_a_shell_comment_ends_a_literal_command() {
+        for marker in ['\\', '`'] {
+            let text = format!(
+                "\
+      - run: |
+          cargo nextest run --workspace --run-ignored only # trailing {marker}
+            -E 'test(/test_title/)'
+"
+            );
+            assert_eq!(
+                unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+                vec![2],
+                "a {marker:?} inside a shell comment is comment text, so the command ends at the newline"
+            );
+        }
+    }
+
+    #[test]
+    fn continuation_markers_follow_escape_parity() {
+        for marker in ['\\', '`'] {
+            let even = format!(
+                "\
+      - run: |
+          cargo nextest run --workspace --run-ignored only {marker}{marker}
+            -E 'test(/test_title/)'
+"
+            );
+            assert_eq!(
+                unfiltered_findings(".github/workflows/gpu-amd.yml", even.as_bytes()),
+                vec![2],
+                "the first {marker:?} escapes the second, so the command ends at the newline"
+            );
+            let odd = format!(
+                "\
+      - run: |
+          cargo nextest run --workspace --run-ignored only {marker}{marker}{marker}
+            -E 'test(/test_title/)'
+"
+            );
+            assert!(
+                unfiltered_findings(".github/workflows/gpu-amd.yml", odd.as_bytes()).is_empty(),
+                "an odd run of {marker:?} ends in an unescaped marker, so the -E continues the command"
             );
         }
     }
