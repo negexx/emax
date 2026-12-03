@@ -128,6 +128,7 @@ fn rule_name(kind: &FindingKind) -> &'static str {
         FindingKind::PrivateSchemaKey(_) => "private-schema",
         FindingKind::TitleSnapshotDll => "title-snapshot",
         FindingKind::UserPath => "user-path",
+        FindingKind::SelfHostedGuardrail(_) => "self-hosted",
     }
 }
 

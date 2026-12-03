@@ -65,6 +65,7 @@ pub enum FindingKind {
     PrivateSchemaKey(&'static str),
     TitleSnapshotDll,
     UserPath,
+    SelfHostedGuardrail(String),
 }
 
 /// A hex literal that may sit in a table: `0x`/`0X` with 1-16 digits, `\x` with 2,
@@ -84,25 +85,28 @@ pub fn check_file(path: &Path, bytes: &[u8]) -> Vec<Finding> {
     findings.extend(check_probe_gate(path, bytes));
     findings.extend(check_shader_oracle(path, bytes));
     findings.extend(check_run_ignored(path, bytes));
+    findings.extend(check_self_hosted_workflow(path, bytes));
     findings
+}
+
+fn is_workflow_file(path: &Path) -> bool {
+    display_path(path)
+        .strip_prefix(".github/workflows/")
+        .is_some_and(|rest| {
+            !rest.contains('/') && (rest.ends_with(".yml") || rest.ends_with(".yaml"))
+        })
 }
 
 /// A workflow line that runs ignored tests must carry an `-E` filter naming `test_title` or
 /// `game_data_`: ignored tests include ones that leak commit until reboot and ones that need game
 /// data, and a filter such as `all()` selects both.
 fn check_run_ignored(path: &Path, bytes: &[u8]) -> Vec<Finding> {
-    let display = display_path(path);
-    let is_workflow = display
-        .strip_prefix(".github/workflows/")
-        .is_some_and(|rest| {
-            !rest.contains('/') && (rest.ends_with(".yml") || rest.ends_with(".yaml"))
-        });
+    if !is_workflow_file(path) {
+        return Vec::new();
+    }
     let Ok(text) = std::str::from_utf8(bytes) else {
         return Vec::new();
     };
-    if !is_workflow {
-        return Vec::new();
-    }
     text.lines()
         .enumerate()
         .filter(|(_, line)| line.contains("--run-ignored") && !run_ignored_is_filtered(line))
@@ -120,6 +124,209 @@ fn run_ignored_is_filtered(line: &str) -> bool {
         }
     }
     false
+}
+
+/// Rules for a workflow that runs on a self-hosted runner: that machine holds a copy of the
+/// game, so the workflow may not upload artifacts or caches and may not be triggered from a fork
+/// (`pull_request`) or an issue comment. Only `push` to `main`, `schedule` and `workflow_dispatch`
+/// are allowed.
+fn check_self_hosted_workflow(path: &Path, bytes: &[u8]) -> Vec<Finding> {
+    if !is_workflow_file(path) {
+        return Vec::new();
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = text.lines().map(strip_yaml_comment).collect();
+    if !lines.iter().any(|line| line.contains("self-hosted")) {
+        return Vec::new();
+    }
+    let mut findings = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("upload-artifact") {
+            findings.push(finding(
+                path,
+                Some(index + 1),
+                FindingKind::SelfHostedGuardrail("uploads artifacts".to_owned()),
+            ));
+        }
+        if lower.contains("actions/cache") || lower.contains("rust-cache") {
+            findings.push(finding(
+                path,
+                Some(index + 1),
+                FindingKind::SelfHostedGuardrail("caches dependencies".to_owned()),
+            ));
+        }
+    }
+    findings.extend(check_self_hosted_triggers(path, &lines));
+    findings
+}
+
+fn check_self_hosted_triggers(path: &Path, lines: &[&str]) -> Vec<Finding> {
+    let Some((start, end)) = workflow_on_block(lines) else {
+        return Vec::new();
+    };
+    let head = lines[start].trim_start();
+    let value = head
+        .strip_prefix("on:")
+        .or_else(|| head.strip_prefix("\"on\":"))
+        .or_else(|| head.strip_prefix("'on':"))
+        .unwrap_or_default()
+        .trim();
+    let mut findings = Vec::new();
+    if !value.is_empty() {
+        for trigger in inline_list(value) {
+            match trigger.as_str() {
+                "schedule" | "workflow_dispatch" => {}
+                "push" => findings.push(finding(
+                    path,
+                    Some(start + 1),
+                    FindingKind::SelfHostedGuardrail("push is not restricted to main".to_owned()),
+                )),
+                other => findings.push(finding(
+                    path,
+                    Some(start + 1),
+                    FindingKind::SelfHostedGuardrail(format!("trigger `{other}`")),
+                )),
+            }
+        }
+        return findings;
+    }
+    let base = lines[start + 1..end]
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| yaml_indent(line))
+        .min()
+        .unwrap_or(0);
+    let mut index = start + 1;
+    while index < end {
+        let line = lines[index];
+        if line.trim().is_empty() || yaml_indent(line) != base {
+            index += 1;
+            continue;
+        }
+        if let Some(key) = trigger_key(line) {
+            match key.as_str() {
+                "schedule" | "workflow_dispatch" => {}
+                "push" => {
+                    if !push_is_main_only(lines, index, end) {
+                        findings.push(finding(
+                            path,
+                            Some(index + 1),
+                            FindingKind::SelfHostedGuardrail(
+                                "push is not restricted to main".to_owned(),
+                            ),
+                        ));
+                    }
+                }
+                other => findings.push(finding(
+                    path,
+                    Some(index + 1),
+                    FindingKind::SelfHostedGuardrail(format!("trigger `{other}`")),
+                )),
+            }
+        }
+        index += 1;
+    }
+    findings
+}
+
+/// The top-level `on:` block: the line index and the index one past its last child.
+fn workflow_on_block(lines: &[&str]) -> Option<(usize, usize)> {
+    let start = lines.iter().position(|line| {
+        let trimmed = line.trim_start();
+        yaml_indent(line) == 0
+            && (trimmed.starts_with("on:")
+                || trimmed.starts_with("\"on\":")
+                || trimmed.starts_with("'on':"))
+    })?;
+    let end = lines[start + 1..]
+        .iter()
+        .position(|line| !line.trim().is_empty() && yaml_indent(line) == 0)
+        .map_or(lines.len(), |offset| start + 1 + offset);
+    Some((start, end))
+}
+
+fn trigger_key(line: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    let (key, _) = trimmed.split_once(':')?;
+    let key = key.trim().trim_matches(['"', '\'']);
+    (!key.is_empty()
+        && key
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
+    .then(|| key.to_owned())
+}
+
+fn push_is_main_only(lines: &[&str], key_index: usize, end: usize) -> bool {
+    let indent = yaml_indent(lines[key_index]);
+    let block_end = lines[key_index + 1..end]
+        .iter()
+        .position(|line| !line.trim().is_empty() && yaml_indent(line) <= indent)
+        .map_or(end, |offset| key_index + 1 + offset);
+    let mut branches: Option<Vec<String>> = None;
+    let mut index = key_index + 1;
+    while index < block_end {
+        let trimmed = lines[index].trim_start();
+        if let Some(rest) = trimmed.strip_prefix("branches:") {
+            let rest = rest.trim();
+            if rest.is_empty() {
+                let mut names = Vec::new();
+                for child in &lines[index + 1..block_end] {
+                    let child = child.trim();
+                    if child.is_empty() {
+                        continue;
+                    }
+                    if let Some(item) = child.strip_prefix('-') {
+                        names.push(strip_quotes(item.trim()).to_owned());
+                    } else {
+                        break;
+                    }
+                }
+                branches = Some(names);
+            } else {
+                branches = Some(inline_list(rest));
+            }
+        }
+        index += 1;
+    }
+    branches.as_deref().is_some_and(|names| names == ["main"])
+}
+
+fn inline_list(value: &str) -> Vec<String> {
+    let value = value.trim();
+    let Some(inner) = value
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    else {
+        return vec![strip_quotes(value).to_owned()];
+    };
+    inner
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(|item| strip_quotes(item).to_owned())
+        .collect()
+}
+
+fn strip_quotes(value: &str) -> &str {
+    value.trim_matches(['"', '\''])
+}
+
+/// YAML comments start at `#` when it is the first character or follows whitespace.
+fn strip_yaml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'#' && (index == 0 || bytes[index - 1].is_ascii_whitespace()) {
+            return &line[..index];
+        }
+    }
+    line
+}
+
+fn yaml_indent(line: &str) -> usize {
+    line.len() - line.trim_start().len()
 }
 
 const PROBE_FEATURE: &str = "probe-shaders";
@@ -1085,6 +1292,10 @@ impl fmt::Display for FindingKind {
             Self::TitleSnapshotDll => write!(
                 f,
                 "snapshot names a DLL outside the synthetic test title (never snapshot a real title's imports)"
+            ),
+            Self::SelfHostedGuardrail(reason) => write!(
+                f,
+                "self-hosted workflow {reason} (the runner holds a copy of the game)"
             ),
         }
     }
@@ -2254,6 +2465,107 @@ mod tests {
                 "{expression} selects the right ignored tests"
             );
         }
+    }
+
+    #[test]
+    fn allows_a_self_hosted_workflow_with_main_only_triggers_and_no_uploads() {
+        let text = "\
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: \"0 3 * * *\"
+  workflow_dispatch:
+jobs:
+  amd:
+    runs-on: [self-hosted, windows, amd-gpu]
+    steps:
+      - uses: actions/checkout@v4
+";
+        assert!(kinds(".github/workflows/gpu-amd.yml", text.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn flags_uploads_and_caches_in_a_self_hosted_workflow() {
+        let text = "\
+on:
+  push:
+    branches: [main]
+jobs:
+  amd:
+    runs-on: [self-hosted, windows, amd-gpu]
+    steps:
+      - uses: actions/upload-artifact@v4
+      - uses: actions/cache@v4
+      - uses: Swatinem/rust-cache@v2
+";
+        assert_eq!(
+            kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![
+                FindingKind::SelfHostedGuardrail("uploads artifacts".to_owned()),
+                FindingKind::SelfHostedGuardrail("caches dependencies".to_owned()),
+                FindingKind::SelfHostedGuardrail("caches dependencies".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn flags_a_self_hosted_workflow_with_a_pull_request_trigger() {
+        let text = "\
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  amd:
+    runs-on: self-hosted
+";
+        assert_eq!(
+            kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![FindingKind::SelfHostedGuardrail(
+                "trigger `pull_request`".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn flags_a_self_hosted_workflow_with_a_bare_push_trigger() {
+        let text = "\
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  amd:
+    runs-on: [self-hosted, windows]
+";
+        assert_eq!(
+            kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![FindingKind::SelfHostedGuardrail(
+                "push is not restricted to main".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn self_hosted_rule_ignores_comments_and_hosted_workflows() {
+        let text = "\
+# The self-hosted AMD runner is never used here.
+on:
+  push:
+  pull_request:
+jobs:
+  hosted:
+    runs-on: windows-latest
+    steps:
+      - uses: Swatinem/rust-cache@v2
+";
+        assert!(kinds(".github/workflows/ci.yml", text.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn self_hosted_rule_reads_only_workflow_files() {
+        let text = "runs-on: [self-hosted]\n";
+        assert!(kinds("docs/runner.md", text.as_bytes()).is_empty());
     }
 
     #[test]
