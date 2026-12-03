@@ -1898,9 +1898,13 @@ mod tests {
 
     #[test]
     fn q8_scc_branch_in_a_divergent_block_is_unsupported() {
+        // The EXEC write makes the branch bit true, so Q13 needs no guard on the scalar work
+        // in the skipped region. The execz target is the join, its block's immediate
+        // post-dominator, so Q13(a) passes and Q13(b) exempts the control-flow branches;
+        // only Q8 refuses the SCC branch.
         let items = vec![
-            Item::Inst(vopc_compare(Opcode::VCmpEqU32, 128, 1)),
-            Item::Branch(Opcode::SCbranchExecz, "T"),
+            Item::Inst(mov_s(126, 193)),
+            Item::Branch(Opcode::SCbranchExecz, "J"),
             Item::Branch(Opcode::SBranch, "M"),
             Item::Label("M"),
             Item::Inst(cmp_eq(0, 1)),
@@ -1908,8 +1912,6 @@ mod tests {
             Item::Label("Y"),
             Item::Branch(Opcode::SBranch, "J"),
             Item::Label("X"),
-            Item::Branch(Opcode::SBranch, "J"),
-            Item::Label("T"),
             Item::Branch(Opcode::SBranch, "J"),
             Item::Label("J"),
             Item::Inst(end()),
