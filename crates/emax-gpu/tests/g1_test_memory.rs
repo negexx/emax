@@ -2,6 +2,8 @@
 
 #![allow(clippy::expect_used)]
 
+#[cfg(not(debug_assertions))]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::time::Duration;
 
@@ -158,10 +160,12 @@ fn a_pinned_section_keeps_its_handle_and_checked_view() {
 
     // SAFETY: `range` is the acquire above and this is its one release.
     unsafe { memory.unpin(&range) };
-    // SAFETY: the same byte through the same live view, which the release left mapped.
+    let released_byte = {
+        // SAFETY: the same byte through the same live view, which the release left mapped.
+        unsafe { std::ptr::read_volatile(second.get() as usize as *const u8) }
+    };
     assert_eq!(
-        unsafe { std::ptr::read_volatile(second.get() as usize as *const u8) },
-        0x5A,
+        released_byte, 0x5A,
         "the pin must keep the section's pages valid through its release"
     );
     assert!(
@@ -309,11 +313,11 @@ fn a_reserved_section_commits_its_view() {
     // stays mapped until `memory` drops; writing one byte proves the SEC_RESERVE path
     // committed the page instead of leaving it reserved.
     unsafe { std::ptr::write_volatile(view.get() as usize as *mut u8, 0x5A) };
-    // SAFETY: as above; the same byte is read back through the same live view.
-    assert_eq!(
-        unsafe { std::ptr::read_volatile(view.get() as usize as *const u8) },
-        0x5A
-    );
+    let read_back = {
+        // SAFETY: as above; the same byte is read back through the same live view.
+        unsafe { std::ptr::read_volatile(view.get() as usize as *const u8) }
+    };
+    assert_eq!(read_back, 0x5A);
 }
 
 #[test]
@@ -346,4 +350,27 @@ fn allocations_refuse_without_headroom_and_commit_nothing() {
     memory
         .alloc_whole(MIB)
         .expect("the override must restore the system's headroom");
+}
+
+/// In a release build the double must leak, not free, an allocation a live pin still names:
+/// freeing it would end the range under the pin. The probe makes the leak observable without
+/// touching the freed memory.
+#[cfg(not(debug_assertions))]
+#[test]
+fn drop_leaks_instead_of_freeing_a_pinned_range_in_release() {
+    let memory = TestTitleMemory::new();
+    let whole = memory.alloc_whole(MIB).expect("a whole allocation");
+    let _range = memory
+        .try_pin(whole, MIB)
+        .expect("the allocated range must pin");
+    let probe = memory.leak_probe_for_test();
+
+    // Deliberately break the trait contract: drop the provider while the pin is still out. The
+    // drop must leak its state; the range is then meaningless and is never used or released.
+    drop(memory);
+    assert_eq!(
+        probe.load(Ordering::SeqCst),
+        1,
+        "the drop must leak a range a live pin still names"
+    );
 }
