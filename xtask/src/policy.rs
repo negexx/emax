@@ -115,26 +115,33 @@ fn check_game_data_test_names(path: &Path, bytes: &[u8]) -> Vec<Finding> {
         .unwrap_or_default()
 }
 
-/// Declared `fn` or `mod` names with their 1-based line number, in source order. Line comments
-/// are dropped so a comment that mentions a name is not taken for a declaration.
+/// Declared `fn` or `mod` names with their 1-based line number, in source order. Every
+/// declaration on a line is returned, and line comments are dropped so a comment that mentions a
+/// name is not taken for a declaration.
 fn declared_names<'a>(
     text: &'a str,
     keyword: &'static str,
 ) -> impl Iterator<Item = (usize, &'a str)> + 'a {
-    text.lines().enumerate().filter_map(move |(index, line)| {
+    text.lines().enumerate().flat_map(move |(index, line)| {
         let code = line.split("//").next().unwrap_or_default();
+        let mut names = Vec::new();
         let mut words = code.split_whitespace();
         while let Some(word) = words.next() {
-            if word == keyword {
-                let name = words.next()?;
-                let name = name
-                    .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
-                    .next()
-                    .unwrap_or_default();
-                return Some((index + 1, name));
+            if word != keyword {
+                continue;
+            }
+            let Some(name) = words.next() else {
+                break;
+            };
+            let name = name
+                .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                .next()
+                .unwrap_or_default();
+            if !name.is_empty() {
+                names.push((index + 1, name));
             }
         }
-        None
+        names
     })
 }
 
@@ -146,10 +153,12 @@ fn is_workflow_file(path: &Path) -> bool {
         })
 }
 
-/// A workflow line that runs ignored tests must carry an `-E` filter naming `test_title` or
-/// `game_data_`: ignored tests include ones that leak commit until reboot and ones that need game
-/// data, and a filter such as `all()` selects both. `--run-ignored all` is rejected even with a
-/// filter, and the marker must sit inside a positive `test(...)` expression.
+/// A workflow line that runs ignored tests must sit in a command that carries an `-E` filter
+/// naming `test_title` or `game_data_`: ignored tests include ones that leak commit until reboot
+/// and ones that need game data, and a filter such as `all()` selects both. `--run-ignored all`
+/// is rejected even with a filter, and the marker must sit inside a positive `test(...)`
+/// expression. The filter is taken from the command that holds the `--run-ignored`, never from
+/// another command in the same `run:` block.
 fn check_run_ignored(path: &Path, bytes: &[u8]) -> Vec<Finding> {
     if !is_workflow_file(path) {
         return Vec::new();
@@ -158,44 +167,179 @@ fn check_run_ignored(path: &Path, bytes: &[u8]) -> Vec<Finding> {
         return Vec::new();
     };
     let lines: Vec<&str> = text.lines().map(strip_yaml_comment).collect();
-    lines
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| line.contains("--run-ignored"))
-        .filter(|(index, _)| !run_ignored_is_filtered(&run_block(&lines, *index)))
-        .map(|(index, _)| finding(path, Some(index + 1), FindingKind::UnfilteredRunIgnored))
-        .collect()
+    let mut findings = Vec::new();
+    let mut checked = vec![false; lines.len()];
+    for (index, line) in lines.iter().enumerate() {
+        if checked[index] || !line.contains("--run-ignored") {
+            continue;
+        }
+        let block = run_block(&lines, index);
+        for (line_index, _) in &block.lines {
+            checked[*line_index] = true;
+        }
+        for (line_index, span) in &block.lines {
+            if !lines[*line_index].contains("--run-ignored") {
+                continue;
+            }
+            let Some(offset) = block.text[span.clone()].find("--run-ignored") else {
+                continue;
+            };
+            let at = span.start + offset;
+            let filtered =
+                command_at(&block.text, block.style, at).is_some_and(run_ignored_is_filtered);
+            if !filtered {
+                findings.push(finding(
+                    path,
+                    Some(line_index + 1),
+                    FindingKind::UnfilteredRunIgnored,
+                ));
+            }
+        }
+    }
+    findings
 }
 
-/// The command a `--run-ignored` line belongs to. A folded or literal `run:` block puts the
-/// filter on a later line, so the whole block is matched together.
-fn run_block(lines: &[&str], index: usize) -> String {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunStyle {
+    Literal,
+    Folded,
+}
+
+/// A `run:` scalar and the line spans that produced its text, so a `--run-ignored` maps back to
+/// the command that holds it.
+struct RunBlock {
+    style: RunStyle,
+    text: String,
+    lines: Vec<(usize, Range<usize>)>,
+}
+
+impl RunBlock {
+    fn single(index: usize, line: &str) -> Self {
+        let line = line.trim();
+        Self {
+            style: RunStyle::Folded,
+            text: line.to_owned(),
+            lines: vec![(index, 0..line.len())],
+        }
+    }
+
+    fn push_line(&mut self, index: usize, line: &str) {
+        let start = self.text.len();
+        self.text.push_str(line);
+        self.lines.push((index, start..self.text.len()));
+    }
+}
+
+/// The commands of the `run:` block holding `index`. A literal `|` block starts a new command at
+/// each newline unless the previous line continues with `\` or a PowerShell backtick; a folded
+/// `>` or plain scalar folds its lines into one. Both kinds also start new commands at `;`, `&&`
+/// and `||`.
+fn run_block(lines: &[&str], index: usize) -> RunBlock {
     let indent = yaml_indent(lines[index]);
     let parent = (0..index).rev().find(|&previous| {
         !lines[previous].trim().is_empty() && yaml_indent(lines[previous]) < indent
     });
     let Some(parent) = parent.filter(|&parent| lines[parent].contains("run:")) else {
-        return lines[index].to_owned();
+        return RunBlock::single(index, lines[index]);
     };
     let parent_indent = yaml_indent(lines[parent]);
     let end = lines[parent + 1..]
         .iter()
         .position(|line| !line.trim().is_empty() && yaml_indent(line) <= parent_indent)
         .map_or(lines.len(), |offset| parent + 1 + offset);
-    lines[parent..end].join(" ")
+    let header = lines[parent];
+    let Some(run_at) = header.find("run:") else {
+        return RunBlock::single(index, lines[index]);
+    };
+    let after = header[run_at + "run:".len()..].trim();
+    let style = if after.starts_with('|') {
+        RunStyle::Literal
+    } else {
+        RunStyle::Folded
+    };
+    let mut block = RunBlock {
+        style,
+        text: String::new(),
+        lines: Vec::new(),
+    };
+    let block_scalar = after.starts_with('|') || after.starts_with('>');
+    if !block_scalar && !after.is_empty() {
+        block.push_line(parent, after);
+    }
+    let mut continued = false;
+    for (offset, line) in lines[parent + 1..end].iter().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !block.text.is_empty() {
+            if style == RunStyle::Literal && !continued {
+                block.text.push('\n');
+            } else {
+                block.text.push(' ');
+            }
+        }
+        block.push_line(parent + 1 + offset, line);
+        continued = line.ends_with('\\') || line.ends_with('`');
+    }
+    block
 }
 
-/// A run block joined into one command is filtered only when it holds exactly one
-/// `--run-ignored`: with several, the block's first `-E` may belong to a different command than
-/// the occurrence.
+/// The shell command around byte `at`: separators inside quotes do not split.
+fn command_at(text: &str, style: RunStyle, at: usize) -> Option<&str> {
+    shell_commands(text, style)
+        .into_iter()
+        .find(|range| range.contains(&at))
+        .map(|range| text[range].trim())
+}
+
+fn shell_commands(text: &str, style: RunStyle) -> Vec<Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut commands = Vec::new();
+    let mut start = 0;
+    let mut index = 0;
+    let mut quote: Option<u8> = None;
+    while index < bytes.len() {
+        if let Some(open) = quote {
+            if bytes[index] == open {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        let separator = match bytes[index] {
+            b'\'' | b'"' => {
+                quote = Some(bytes[index]);
+                index += 1;
+                continue;
+            }
+            b';' => 1,
+            b'&' if bytes.get(index + 1) == Some(&b'&') => 2,
+            b'|' if bytes.get(index + 1) == Some(&b'|') => 2,
+            b'\n' if style == RunStyle::Literal => 1,
+            _ => {
+                index += 1;
+                continue;
+            }
+        };
+        commands.push(start..index);
+        index += separator;
+        start = index;
+    }
+    commands.push(start..bytes.len());
+    commands.retain(|range| !text[range.clone()].trim().is_empty());
+    commands
+}
+
+/// A command is filtered only when it holds exactly one `--run-ignored`, that mode is `only`,
+/// and its own `-E` expression is a positive `test(...)` filter.
 fn run_ignored_is_filtered(command: &str) -> bool {
     command.matches("--run-ignored").count() == 1
         && run_ignored_mode_is_only(command)
         && filter_expression(command).is_some_and(is_positive_test_filter)
 }
 
-/// Every `--run-ignored` in a run block must be `only`: the block is matched as one command, and
-/// a filtered command does not license an unfiltered one after it.
+/// Every `--run-ignored` in the command uses the `only` mode.
 fn run_ignored_mode_is_only(command: &str) -> bool {
     let mut words = command.split_whitespace();
     let mut seen = false;
@@ -257,6 +401,9 @@ fn is_positive_test_filter(expression: &str) -> bool {
         && (inner.contains("test_title") || inner.contains("game_data_"))
 }
 
+/// Runner labels that select the machine holding a copy of the game.
+const SELF_HOSTED_LABELS: &[&str] = &["self-hosted", "amd-gpu"];
+
 /// Rules for a workflow that runs on a self-hosted runner: that machine holds a copy of the
 /// game, so the workflow may not upload artifacts or caches and may not be triggered from a fork
 /// (`pull_request`) or an issue comment. Only `push` to `main`, `schedule` and `workflow_dispatch`
@@ -269,7 +416,10 @@ fn check_self_hosted_workflow(path: &Path, bytes: &[u8]) -> Vec<Finding> {
         return Vec::new();
     };
     let lines: Vec<&str> = text.lines().map(strip_yaml_comment).collect();
-    if !lines.iter().any(|line| line.contains("self-hosted")) {
+    if !lines
+        .iter()
+        .any(|line| SELF_HOSTED_LABELS.iter().any(|label| line.contains(label)))
+    {
         return Vec::new();
     }
     let mut findings = Vec::new();
@@ -2806,19 +2956,12 @@ jobs:
                 Path::new(".github/workflows/test-title.yml"),
                 text.as_bytes()
             ),
-            vec![
-                Finding {
-                    path: PathBuf::from(".github/workflows/test-title.yml"),
-                    line: Some(2),
-                    kind: FindingKind::UnfilteredRunIgnored,
-                },
-                Finding {
-                    path: PathBuf::from(".github/workflows/test-title.yml"),
-                    line: Some(4),
-                    kind: FindingKind::UnfilteredRunIgnored,
-                },
-            ],
-            "the literal block form has the same bypass"
+            vec![Finding {
+                path: PathBuf::from(".github/workflows/test-title.yml"),
+                line: Some(4),
+                kind: FindingKind::UnfilteredRunIgnored,
+            }],
+            "only the command without the filter is flagged"
         );
     }
 
@@ -2834,20 +2977,67 @@ jobs:
                 Path::new(".github/workflows/test-title.yml"),
                 text.as_bytes()
             ),
-            vec![
-                Finding {
-                    path: PathBuf::from(".github/workflows/test-title.yml"),
-                    line: Some(2),
-                    kind: FindingKind::UnfilteredRunIgnored,
-                },
-                Finding {
-                    path: PathBuf::from(".github/workflows/test-title.yml"),
-                    line: Some(3),
-                    kind: FindingKind::UnfilteredRunIgnored,
-                },
-            ],
+            vec![Finding {
+                path: PathBuf::from(".github/workflows/test-title.yml"),
+                line: Some(2),
+                kind: FindingKind::UnfilteredRunIgnored,
+            }],
             "the second command's filter must not license the first"
         );
+    }
+
+    #[test]
+    fn flags_an_ignored_command_that_borrows_a_filter_from_an_earlier_literal_command() {
+        let text = "\
+      - run: |
+          cargo nextest run --workspace -E 'test(/test_title/)' --no-run
+          cargo nextest run --workspace --run-ignored only
+";
+        assert_eq!(
+            check_file(
+                Path::new(".github/workflows/test-title.yml"),
+                text.as_bytes()
+            ),
+            vec![Finding {
+                path: PathBuf::from(".github/workflows/test-title.yml"),
+                line: Some(3),
+                kind: FindingKind::UnfilteredRunIgnored,
+            }],
+            "the -E on the first command must not license the ignored run"
+        );
+    }
+
+    #[test]
+    fn flags_an_ignored_command_that_borrows_a_filter_across_a_folded_separator() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace -E 'test(/test_title/)' ; cargo nextest run --workspace --run-ignored only
+";
+        assert_eq!(
+            check_file(
+                Path::new(".github/workflows/test-title.yml"),
+                text.as_bytes()
+            ),
+            vec![Finding {
+                path: PathBuf::from(".github/workflows/test-title.yml"),
+                line: Some(2),
+                kind: FindingKind::UnfilteredRunIgnored,
+            }],
+            "the -E before the semicolon must not license the ignored run"
+        );
+    }
+
+    #[test]
+    fn allows_a_filtered_ignored_run_in_a_compound_command() {
+        for text in [
+            "      - run: cargo fmt --check && cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)'\n",
+            "      - run: >-\n          cargo fmt --check ; cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)'\n",
+        ] {
+            assert!(
+                kinds(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
+                "the filter sits in the same command as --run-ignored: {text:?}"
+            );
+        }
     }
 
     #[test]
@@ -2878,6 +3068,23 @@ jobs:
                 line: Some(3),
                 kind: FindingKind::GameDataTestNamed,
             }]
+        );
+    }
+
+    #[test]
+    fn flags_a_game_data_test_declared_after_another_declaration_on_its_line() {
+        let text = "#[test] fn helper() {} #[test] fn game_data_test_title_overlay() {}\n";
+        assert_eq!(
+            check_file(
+                Path::new("crates/emax-loader/tests/overlay.rs"),
+                text.as_bytes()
+            ),
+            vec![Finding {
+                path: PathBuf::from("crates/emax-loader/tests/overlay.rs"),
+                line: Some(1),
+                kind: FindingKind::GameDataTestNamed,
+            }],
+            "the scan must see every declaration on the line"
         );
     }
 
@@ -2997,6 +3204,27 @@ jobs:
                 FindingKind::SelfHostedGuardrail("caches dependencies".to_owned()),
                 FindingKind::SelfHostedGuardrail("caches dependencies".to_owned()),
             ]
+        );
+    }
+
+    #[test]
+    fn flags_uploads_in_a_workflow_that_targets_the_amd_gpu_label() {
+        let text = "\
+on:
+  push:
+    branches: [main]
+jobs:
+  amd:
+    runs-on: [windows, amd-gpu]
+    steps:
+      - uses: actions/upload-artifact@v4
+";
+        assert_eq!(
+            kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![FindingKind::SelfHostedGuardrail(
+                "uploads artifacts".to_owned()
+            )],
+            "the amd-gpu label reaches the runner that holds the game"
         );
     }
 
