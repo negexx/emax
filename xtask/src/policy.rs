@@ -95,6 +95,9 @@ pub fn check_file(path: &Path, bytes: &[u8]) -> Vec<Finding> {
 /// (`EMAX_GAME_DIR`, never hosted) must not carry that marker in its nextest path or name. The
 /// scanned path is the file path; the name is the declared function, and a `test_title` module
 /// declaration also puts the marker in every test name inside it. Comments are not declarations.
+/// A `#[path = "..."] mod name;` declaration is not resolved, so a module pointing at a file whose
+/// path carries `test_title` is missed. Accepted limitation: resolving it would need a module-tree
+/// walk the policy does not have.
 fn check_game_data_test_names(path: &Path, bytes: &[u8]) -> Vec<Finding> {
     let display = display_path(path);
     // The policy's own tests embed the marker in fixtures, so only that source is exempt.
@@ -515,6 +518,14 @@ fn ends_with_continuation(line: &str) -> bool {
     trailing % 2 == 1
 }
 
+/// True when the line's final byte is an unescaped backslash. A PowerShell backtick is not treated
+/// as this kind of continuation: in bash it opens a command substitution instead of joining the
+/// lines, so a filter on the next line would not reach nextest.
+fn ends_with_backslash(line: &str) -> bool {
+    let trailing = line.bytes().rev().take_while(|&byte| byte == b'\\').count();
+    trailing % 2 == 1
+}
+
 /// True when a YAML line's value starts with a block-scalar indicator (`|` or `>`, with optional
 /// chomping and indentation modifiers), as in `run: |`, `run: >-` or `- run: |2`. An anchor or tag
 /// may sit between the key and the indicator.
@@ -658,6 +669,7 @@ fn run_block(lines: &[WorkflowLine<'_>], index: usize) -> RunBlock {
         block.push_line(parent, after);
     }
     let mut continued = false;
+    let mut backslash_continued = false;
     let mut paragraph_break = false;
     // strip_shell_comment tracks quotes per physical line: a quote opened on one folded line or
     // an escaped quote is not modelled, so a `#` after one may be read as a comment start.
@@ -701,15 +713,23 @@ fn run_block(lines: &[WorkflowLine<'_>], index: usize) -> RunBlock {
             continue;
         }
         if !block.text.is_empty() {
-            let preserve = paragraph_break
+            // A trailing backslash joins the next physical line no matter how YAML indented it: a
+            // folded block preserves the break around a more-indented line, but bash collapses it,
+            // so the text folds it with a space here. A blank or comment line resets `continued`,
+            // which is what keeps a later line a separate command. A PowerShell backtick is not
+            // joined across a preserved break, because in bash it opens a command substitution and
+            // the filter would never reach nextest.
+            let preserve = (paragraph_break
                 || more_indented
                 || more
-                || (style == RunStyle::Literal && !continued);
+                || (style == RunStyle::Literal && !continued))
+                && !(style == RunStyle::Folded && continued && backslash_continued);
             block.text.push(if preserve { '\n' } else { ' ' });
         }
         paragraph_break = false;
         block.push_line(parent + 1 + offset, text);
         continued = line.continuation;
+        backslash_continued = ends_with_backslash(line.text);
         more_indented = more;
         commented = style == RunStyle::Folded && line.shell_comment && !more;
     }
@@ -998,7 +1018,10 @@ fn short_filter(token: &str) -> Option<&str> {
 }
 
 /// A single `test(...)` atom whose regular expression names the selected tests. Compound or
-/// negated expressions are rejected rather than parsed, so a new shape fails closed.
+/// negated expressions are rejected rather than parsed, so a new shape fails closed. Only the
+/// regex form `test(/.../)` is accepted; nextest's exact and substring forms are not. A marker
+/// inside an alternation or beside a wildcard (`test(/game_data_|.)`) names the marker but still
+/// selects every ignored test, so the regex may hold only the literal marker and anchors.
 fn is_positive_test_filter(expression: &str) -> bool {
     let expression = expression.trim();
     let Some(inner) = expression
@@ -1007,18 +1030,56 @@ fn is_positive_test_filter(expression: &str) -> bool {
     else {
         return false;
     };
-    !inner.contains('(')
-        && !inner.contains(')')
-        && (inner.contains("test_title") || inner.contains("game_data_"))
+    let Some(body) = inner
+        .strip_prefix('/')
+        .and_then(|rest| rest.strip_suffix('/'))
+    else {
+        return false;
+    };
+    (body.contains("test_title") || body.contains("game_data_")) && is_literal_filter_regex(body)
 }
 
-/// Runner labels that select the machine holding a copy of the game.
+/// True when a filter regex adds no construct that can select text the literal marker does not.
+/// `^` and `$` are anchors and only narrow the selection; a backslash may escape punctuation.
+/// Classes, groups, repetition and alternation all widen it, and `\d`-style escapes stand for a
+/// whole class, so both are rejected.
+fn is_literal_filter_regex(body: &str) -> bool {
+    let bytes = body.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => {
+                let Some(&escaped) = bytes.get(index + 1) else {
+                    return false;
+                };
+                if escaped.is_ascii_alphanumeric() {
+                    return false;
+                }
+                index += 2;
+            }
+            b'^' | b'$' => index += 1,
+            b'|' | b'.' | b'*' | b'+' | b'?' | b'(' | b')' | b'[' | b']' | b'{' | b'}' => {
+                return false;
+            }
+            _ => index += 1,
+        }
+    }
+    true
+}
+
+/// Runner labels that select the machine holding a copy of the game. GitHub compares runner
+/// labels case-insensitively, so every comparison lowercases the workflow line first.
 const SELF_HOSTED_LABELS: &[&str] = &["self-hosted", "amd-gpu"];
 
+fn line_mentions_self_hosted(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    SELF_HOSTED_LABELS.iter().any(|label| lower.contains(label))
+}
+
 /// Rules for a workflow that runs on a self-hosted runner: that machine holds a copy of the
-/// game, so the workflow may not upload artifacts or caches and may not be triggered from a fork
-/// (`pull_request`) or an issue comment. Only `push` to `main`, `schedule` and `workflow_dispatch`
-/// are allowed.
+/// game, so the workflow may not upload artifacts or caches, may not be triggered from a fork
+/// (`pull_request`) or an issue comment, and every self-hosted job carries the repository guard.
+/// Only `push` to `main`, `schedule` and `workflow_dispatch` are allowed.
 fn check_self_hosted_workflow(path: &Path, bytes: &[u8]) -> Vec<Finding> {
     if !is_workflow_file(path) {
         return Vec::new();
@@ -1027,10 +1088,7 @@ fn check_self_hosted_workflow(path: &Path, bytes: &[u8]) -> Vec<Finding> {
         return Vec::new();
     };
     let lines: Vec<&str> = text.lines().map(strip_yaml_comment).collect();
-    if !lines
-        .iter()
-        .any(|line| SELF_HOSTED_LABELS.iter().any(|label| line.contains(label)))
-    {
+    if !lines.iter().any(|line| line_mentions_self_hosted(line)) {
         return Vec::new();
     }
     let mut findings = Vec::new();
@@ -1052,7 +1110,14 @@ fn check_self_hosted_workflow(path: &Path, bytes: &[u8]) -> Vec<Finding> {
         }
     }
     findings.extend(check_self_hosted_triggers(path, &lines));
+    findings.extend(check_self_hosted_job_guards(path, &lines));
     findings
+}
+
+/// One `on:` event, with whether a `push` is restricted to `main` and no tags.
+struct TriggerEntry {
+    name: String,
+    main_only_push: bool,
 }
 
 fn check_self_hosted_triggers(path: &Path, lines: &[&str]) -> Vec<Finding> {
@@ -1063,6 +1128,40 @@ fn check_self_hosted_triggers(path: &Path, lines: &[&str]) -> Vec<Finding> {
             FindingKind::SelfHostedGuardrail("has no on: trigger block".to_owned()),
         )];
     };
+    let Some(triggers) = on_block_triggers(lines, start, end) else {
+        return vec![finding(
+            path,
+            Some(start + 1),
+            FindingKind::SelfHostedGuardrail("has an unparsable trigger block".to_owned()),
+        )];
+    };
+    triggers
+        .into_iter()
+        .filter_map(|(trigger, line)| match trigger.name.as_str() {
+            "schedule" | "workflow_dispatch" => None,
+            "push" if trigger.main_only_push => None,
+            "push" => Some(finding(
+                path,
+                Some(line + 1),
+                FindingKind::SelfHostedGuardrail("push is not restricted to main".to_owned()),
+            )),
+            other => Some(finding(
+                path,
+                Some(line + 1),
+                FindingKind::SelfHostedGuardrail(format!("trigger `{other}`")),
+            )),
+        })
+        .collect()
+}
+
+/// Every trigger of the top-level `on:` node, whatever YAML shape it takes: an inline or following
+/// flow sequence or mapping, a block sequence, a block mapping, or a plain scalar. `None` when a
+/// shape cannot be read, so the caller fails closed instead of silently missing a trigger.
+fn on_block_triggers(
+    lines: &[&str],
+    start: usize,
+    end: usize,
+) -> Option<Vec<(TriggerEntry, usize)>> {
     let head = lines[start].trim_start();
     let value = head
         .strip_prefix("on:")
@@ -1070,62 +1169,256 @@ fn check_self_hosted_triggers(path: &Path, lines: &[&str]) -> Vec<Finding> {
         .or_else(|| head.strip_prefix("'on':"))
         .unwrap_or_default()
         .trim();
-    let mut findings = Vec::new();
     if !value.is_empty() {
-        for trigger in inline_list(value) {
-            match trigger.as_str() {
-                "schedule" | "workflow_dispatch" => {}
-                "push" => findings.push(finding(
-                    path,
-                    Some(start + 1),
-                    FindingKind::SelfHostedGuardrail("push is not restricted to main".to_owned()),
-                )),
-                other => findings.push(finding(
-                    path,
-                    Some(start + 1),
-                    FindingKind::SelfHostedGuardrail(format!("trigger `{other}`")),
-                )),
-            }
-        }
-        return findings;
+        let entries = flow_or_scalar_triggers(value)?;
+        return Some(entries.into_iter().map(|entry| (entry, start)).collect());
     }
     let base = lines[start + 1..end]
         .iter()
         .filter(|line| !line.trim().is_empty())
         .map(|line| yaml_indent(line))
-        .min()
-        .unwrap_or(0);
-    let mut index = start + 1;
-    while index < end {
-        let line = lines[index];
-        if line.trim().is_empty() || yaml_indent(line) != base {
-            index += 1;
+        .min()?;
+    let children: Vec<(usize, &str)> = lines[start + 1..end]
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty() && yaml_indent(line) == base)
+        .map(|(offset, line)| (start + 1 + offset, line.trim_start()))
+        .collect();
+    let line = children.first()?.0;
+    let first = children.first()?.1;
+    if first.starts_with('-') {
+        block_sequence_triggers(&children)
+    } else if first.starts_with('[') || first.starts_with('{') {
+        // A flow collection may continue on indented lines, which YAML folds with spaces.
+        let joined = lines[start + 1..end]
+            .iter()
+            .map(|line| line.trim())
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let entries = flow_or_scalar_triggers(&joined)?;
+        Some(entries.into_iter().map(|entry| (entry, line)).collect())
+    } else if first.contains(':') {
+        block_mapping_triggers(lines, &children, end)
+    } else {
+        plain_scalar_triggers(lines, start, end)
+    }
+}
+
+fn block_mapping_triggers(
+    lines: &[&str],
+    children: &[(usize, &str)],
+    end: usize,
+) -> Option<Vec<(TriggerEntry, usize)>> {
+    let mut triggers = Vec::new();
+    for &(index, text) in children {
+        let name = trigger_key(text)?;
+        let main_only_push = name == "push" && push_is_main_only(lines, index, end);
+        triggers.push((
+            TriggerEntry {
+                name,
+                main_only_push,
+            },
+            index,
+        ));
+    }
+    (!triggers.is_empty()).then_some(triggers)
+}
+
+fn block_sequence_triggers(children: &[(usize, &str)]) -> Option<Vec<(TriggerEntry, usize)>> {
+    let mut triggers = Vec::new();
+    for &(index, text) in children {
+        let item = text.strip_prefix('-')?.trim();
+        if item.is_empty() {
+            return None;
+        }
+        let (name, value) = match item.split_once(':') {
+            Some((name, value)) => (name.trim(), value.trim()),
+            None => (item, ""),
+        };
+        let name = strip_quotes(name).to_owned();
+        if !is_event_name(&name) {
+            return None;
+        }
+        triggers.push((
+            TriggerEntry {
+                main_only_push: name == "push" && push_flow_is_main_only(value),
+                name,
+            },
+            index,
+        ));
+    }
+    (!triggers.is_empty()).then_some(triggers)
+}
+
+fn plain_scalar_triggers(
+    lines: &[&str],
+    start: usize,
+    end: usize,
+) -> Option<Vec<(TriggerEntry, usize)>> {
+    let mut first = None;
+    let mut folded = Vec::new();
+    for (offset, line) in lines[start + 1..end].iter().enumerate() {
+        if line.trim().is_empty() {
             continue;
         }
-        if let Some(key) = trigger_key(line) {
-            match key.as_str() {
-                "schedule" | "workflow_dispatch" => {}
-                "push" => {
-                    if !push_is_main_only(lines, index, end) {
-                        findings.push(finding(
-                            path,
-                            Some(index + 1),
-                            FindingKind::SelfHostedGuardrail(
-                                "push is not restricted to main".to_owned(),
-                            ),
-                        ));
-                    }
-                }
-                other => findings.push(finding(
-                    path,
-                    Some(index + 1),
-                    FindingKind::SelfHostedGuardrail(format!("trigger `{other}`")),
-                )),
+        first.get_or_insert(start + 1 + offset);
+        folded.push(line.trim());
+    }
+    let name = strip_quotes(&folded.join(" ")).to_owned();
+    is_event_name(&name).then(|| {
+        vec![(
+            TriggerEntry {
+                name,
+                main_only_push: false,
+            },
+            first.unwrap_or(start),
+        )]
+    })
+}
+
+fn flow_or_scalar_triggers(value: &str) -> Option<Vec<TriggerEntry>> {
+    let value = value.trim();
+    if let Some(inner) = value
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        let mut triggers = Vec::new();
+        for field in split_flow_fields(inner, ',')? {
+            let name = strip_quotes(field.trim()).to_owned();
+            if !is_event_name(&name) {
+                return None;
             }
+            triggers.push(TriggerEntry {
+                name,
+                main_only_push: false,
+            });
+        }
+        return (!triggers.is_empty()).then_some(triggers);
+    }
+    if let Some(inner) = value
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+    {
+        let mut triggers = Vec::new();
+        for field in split_flow_fields(inner, ',')? {
+            let field = field.trim();
+            if field.is_empty() {
+                continue;
+            }
+            let (name, value) = field.split_once(':')?;
+            let name = strip_quotes(name.trim()).to_owned();
+            if !is_event_name(&name) {
+                return None;
+            }
+            triggers.push(TriggerEntry {
+                main_only_push: name == "push" && push_flow_is_main_only(value.trim()),
+                name,
+            });
+        }
+        return (!triggers.is_empty()).then_some(triggers);
+    }
+    let name = strip_quotes(value).to_owned();
+    is_event_name(&name).then(|| {
+        vec![TriggerEntry {
+            name,
+            main_only_push: false,
+        }]
+    })
+}
+
+fn is_event_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// Split a flow collection's contents at top-level separators, respecting nested brackets and
+/// quotes. `None` means the node is unbalanced, so the caller fails closed.
+fn split_flow_fields(text: &str, separator: char) -> Option<Vec<&str>> {
+    let bytes = text.as_bytes();
+    let mut fields = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match quote {
+            Some(open) if byte == open => quote = None,
+            Some(open) if byte == b'\\' && open == b'"' => index += 1,
+            Some(_) => {}
+            None => match byte {
+                b'\'' | b'"' => quote = Some(byte),
+                b'[' | b'{' => depth += 1,
+                b']' | b'}' => depth = depth.checked_sub(1)?,
+                _ if depth == 0 && byte == separator as u8 => {
+                    fields.push(&text[start..index]);
+                    start = index + 1;
+                }
+                _ => {}
+            },
         }
         index += 1;
     }
-    findings
+    if quote.is_some() || depth != 0 {
+        return None;
+    }
+    fields.push(&text[start..]);
+    Some(fields)
+}
+
+/// A `push` filter inside a flow mapping is main-only when it names `branches: [main]` and no
+/// `tags`/`tags-ignore`. Every other shape (empty, plain, unterminated) is not main-only.
+fn push_flow_is_main_only(value: &str) -> bool {
+    let value = value.trim();
+    let Some(inner) = value
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+    else {
+        return false;
+    };
+    let Some(fields) = split_flow_fields(inner, ',') else {
+        return false;
+    };
+    let mut branches: Option<Vec<String>> = None;
+    for field in fields {
+        let field = field.trim();
+        if field.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = field.split_once(':') else {
+            return false;
+        };
+        match strip_quotes(key.trim()) {
+            "branches" => branches = Some(flow_list(value)),
+            "tags" | "tags-ignore" => return false,
+            _ => {}
+        }
+    }
+    branches.as_deref().is_some_and(|names| names == ["main"])
+}
+
+fn flow_list(value: &str) -> Vec<String> {
+    let value = value.trim();
+    let Some(inner) = value
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    else {
+        let name = strip_quotes(value);
+        return if name.is_empty() {
+            Vec::new()
+        } else {
+            vec![name.to_owned()]
+        };
+    };
+    split_flow_fields(inner, ',')
+        .unwrap_or_default()
+        .into_iter()
+        .map(|item| strip_quotes(item.trim()).to_owned())
+        .filter(|item| !item.is_empty())
+        .collect()
 }
 
 /// The top-level `on:` block: the line index and the index one past its last child.
@@ -1156,6 +1449,17 @@ fn trigger_key(line: &str) -> Option<String> {
 }
 
 fn push_is_main_only(lines: &[&str], key_index: usize, end: usize) -> bool {
+    let trimmed = lines[key_index].trim_start();
+    let Some((key, value)) = trimmed.split_once(':') else {
+        return false;
+    };
+    if strip_quotes(key.trim()) != "push" {
+        return false;
+    }
+    let value = value.trim();
+    if !value.is_empty() {
+        return push_flow_is_main_only(value);
+    }
     let indent = yaml_indent(lines[key_index]);
     let block_end = lines[key_index + 1..end]
         .iter()
@@ -1194,6 +1498,73 @@ fn push_is_main_only(lines: &[&str], key_index: usize, end: usize) -> bool {
         index += 1;
     }
     !has_tags && branches.as_deref().is_some_and(|names| names == ["main"])
+}
+
+/// Every self-hosted job carries `if: github.repository == '<owner>/emax' &&
+/// github.event_name != 'pull_request'` as a second guard (`.claude/rules/ci-workflows.md`). The
+/// owner half is read as the expression, not a fixed name, so the check holds for a fork.
+fn check_self_hosted_job_guards(path: &Path, lines: &[&str]) -> Vec<Finding> {
+    let Some(jobs) = lines
+        .iter()
+        .position(|line| yaml_indent(line) == 0 && line.trim_start().starts_with("jobs:"))
+    else {
+        return Vec::new();
+    };
+    let jobs_end = lines[jobs + 1..]
+        .iter()
+        .position(|line| !line.trim().is_empty() && yaml_indent(line) == 0)
+        .map_or(lines.len(), |offset| jobs + 1 + offset);
+    let Some(job_indent) = lines[jobs + 1..jobs_end]
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| yaml_indent(line))
+        .min()
+    else {
+        return Vec::new();
+    };
+    let starts: Vec<usize> = (jobs + 1..jobs_end)
+        .filter(|&index| !lines[index].trim().is_empty() && yaml_indent(lines[index]) == job_indent)
+        .collect();
+    let mut findings = Vec::new();
+    for (position, &start) in starts.iter().enumerate() {
+        let end = starts.get(position + 1).copied().unwrap_or(jobs_end);
+        let block = &lines[start..end];
+        if !block.iter().any(|line| line_mentions_self_hosted(line)) {
+            continue;
+        }
+        let child_indent = block[1..]
+            .iter()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| yaml_indent(line))
+            .min()
+            .unwrap_or(job_indent + 1);
+        if block
+            .iter()
+            .any(|line| yaml_indent(line) == child_indent && line_has_repository_guard(line))
+        {
+            continue;
+        }
+        let name = strip_quotes(lines[start].trim_start().trim_end_matches(':').trim());
+        findings.push(finding(
+            path,
+            Some(start + 1),
+            FindingKind::SelfHostedGuardrail(format!(
+                "job `{name}` has no repository and pull_request guard"
+            )),
+        ));
+    }
+    findings
+}
+
+fn line_has_repository_guard(line: &str) -> bool {
+    let Some(value) = line.trim_start().strip_prefix("if:") else {
+        return false;
+    };
+    let compact: String = value
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && !matches!(ch, '"' | '\''))
+        .collect();
+    compact.contains("github.repository==") && compact.contains("github.event_name!=pull_request")
 }
 
 fn inline_list(value: &str) -> Vec<String> {
@@ -1437,6 +1808,9 @@ pub fn check_content(path: &Path, bytes: &[u8]) -> Vec<Finding> {
     claimed.sort_by_key(|span| span.start);
     let json = is_json_data(path);
     let snap = is_snapshot(path);
+    // An insta `.snap` wraps its JSON in YAML metadata, so the JSON schema keys are checked only
+    // in `.json`/`.jsonl` files. Accepted limitation: a `.snap` still gets the DLL-name rule
+    // below, but not the private schema-key rule.
     if json
         && text.contains("\"dll\"")
         && text.contains("\"import\"")
@@ -3436,6 +3810,37 @@ mod tests {
     }
 
     #[test]
+    fn flags_run_ignored_filters_with_alternation() {
+        for expression in ["'test(/game_data_|.)'", "'test(/test_title|slow/)'"] {
+            let text =
+                format!("      - run: cargo nextest run --run-ignored only -E {expression}\n");
+            assert_eq!(
+                kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+                vec![FindingKind::UnfilteredRunIgnored],
+                "{expression} names a marker but its alternation selects every test"
+            );
+        }
+    }
+
+    #[test]
+    fn flags_run_ignored_filters_with_wildcards() {
+        for expression in [
+            "'test(/test_title?/)'",
+            "'test(/test.title/)'",
+            "'test(/game_data_.*/)'",
+            "'test(/(test_title|game_data_)/)'",
+        ] {
+            let text =
+                format!("      - run: cargo nextest run --run-ignored only -E {expression}\n");
+            assert_eq!(
+                kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+                vec![FindingKind::UnfilteredRunIgnored],
+                "{expression} adds a construct that widens the marker"
+            );
+        }
+    }
+
+    #[test]
     fn flags_a_non_marker_filterset_or_attached_filter_alone() {
         for option in ["--filterset 'all()'", "-Eall()"] {
             let text =
@@ -4269,6 +4674,34 @@ jobs:
     }
 
     #[test]
+    fn allows_a_folded_backslash_continuation_into_a_more_indented_line() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only \\
+            -E 'test(/test_title/)'
+";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            Vec::<usize>::new(),
+            "the unescaped backslash joins the preserved break, so the filter belongs to the command"
+        );
+    }
+
+    #[test]
+    fn a_folded_backtick_break_is_not_a_bash_continuation() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only `
+            -E 'test(/test_title/)'
+";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![2],
+            "a backtick opens a command substitution in bash, so the filter is a separate command"
+        );
+    }
+
+    #[test]
     fn a_more_indented_command_is_a_separate_shell_line() {
         let text = "\
       - run: >-
@@ -4650,10 +5083,28 @@ on:
 jobs:
   amd:
     runs-on: [self-hosted, windows, amd-gpu]
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
     steps:
       - uses: actions/checkout@v4
 ";
         assert!(kinds(".github/workflows/gpu-amd.yml", text.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn allows_an_inline_push_branches_filter_in_a_block_mapping_on() {
+        let text = "\
+on:
+  push: {branches: [main]}
+  workflow_dispatch:
+jobs:
+  amd:
+    runs-on: [self-hosted, windows, amd-gpu]
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
+";
+        assert!(
+            kinds(".github/workflows/gpu-amd.yml", text.as_bytes()).is_empty(),
+            "a flow-mapping push value still names branches: [main]"
+        );
     }
 
     #[test]
@@ -4665,6 +5116,7 @@ on:
 jobs:
   amd:
     runs-on: [self-hosted, windows, amd-gpu]
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
     steps:
       - uses: actions/upload-artifact@v4
       - uses: actions/cache@v4
@@ -4689,6 +5141,7 @@ on:
 jobs:
   amd:
     runs-on: [windows, amd-gpu]
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
     steps:
       - uses: actions/upload-artifact@v4
 ";
@@ -4711,6 +5164,7 @@ on:
 jobs:
   amd:
     runs-on: self-hosted
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
 ";
         assert_eq!(
             kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
@@ -4718,6 +5172,161 @@ jobs:
                 "trigger `pull_request`".to_owned()
             )]
         );
+    }
+
+    #[test]
+    fn flags_a_pull_request_trigger_in_a_block_sequence_on() {
+        let text = "\
+on:
+  - pull_request
+jobs:
+  amd:
+    runs-on: [self-hosted, windows, amd-gpu]
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
+";
+        assert_eq!(
+            kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![FindingKind::SelfHostedGuardrail(
+                "trigger `pull_request`".to_owned()
+            )],
+            "a block sequence on: names triggers just like a block mapping"
+        );
+    }
+
+    #[test]
+    fn flags_a_trigger_in_a_flow_sequence_on() {
+        let text = "\
+on:
+  [push, pull_request]
+jobs:
+  amd:
+    runs-on: [self-hosted, windows, amd-gpu]
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
+";
+        assert_eq!(
+            kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![
+                FindingKind::SelfHostedGuardrail("push is not restricted to main".to_owned()),
+                FindingKind::SelfHostedGuardrail("trigger `pull_request`".to_owned()),
+            ],
+            "a flow sequence cannot restrict push to main"
+        );
+    }
+
+    #[test]
+    fn flags_a_pull_request_trigger_in_a_plain_scalar_on() {
+        let text = "\
+on:
+  pull_request
+jobs:
+  amd:
+    runs-on: [self-hosted, windows, amd-gpu]
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
+";
+        assert_eq!(
+            kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![FindingKind::SelfHostedGuardrail(
+                "trigger `pull_request`".to_owned()
+            )],
+            "a plain scalar on: names a trigger"
+        );
+    }
+
+    #[test]
+    fn flags_a_pull_request_trigger_in_a_flow_mapping_on() {
+        let text = "\
+on:
+  {push: {branches: [main]}, pull_request: {}}
+jobs:
+  amd:
+    runs-on: [self-hosted, windows, amd-gpu]
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
+";
+        assert_eq!(
+            kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![FindingKind::SelfHostedGuardrail(
+                "trigger `pull_request`".to_owned()
+            )],
+            "the flow mapping's push is restricted to main, so only pull_request is a finding"
+        );
+    }
+
+    #[test]
+    fn flags_an_unparsable_on_block() {
+        let text = "\
+on:
+  [push, pull_request
+jobs:
+  amd:
+    runs-on: [self-hosted, windows, amd-gpu]
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
+";
+        assert_eq!(
+            kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![FindingKind::SelfHostedGuardrail(
+                "has an unparsable trigger block".to_owned()
+            )],
+            "an unparsable trigger block must fail closed"
+        );
+    }
+
+    #[test]
+    fn flags_uploads_under_an_uppercase_self_hosted_label() {
+        for label in [
+            "[SELF-HOSTED, windows]",
+            "Self-Hosted",
+            "[windows, AMD-GPU]",
+        ] {
+            let text = format!(
+                "\
+on:
+  push:
+    branches: [main]
+jobs:
+  amd:
+    runs-on: {label}
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
+    steps:
+      - uses: actions/upload-artifact@v4
+"
+            );
+            assert_eq!(
+                kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+                vec![FindingKind::SelfHostedGuardrail(
+                    "uploads artifacts".to_owned()
+                )],
+                "GitHub matches runner labels case-insensitively: {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn flags_a_pull_request_trigger_under_a_mixed_case_self_hosted_label() {
+        for label in [
+            "[SELF-HOSTED, windows]",
+            "Self-Hosted",
+            "[windows, AMD-GPU]",
+        ] {
+            let text = format!(
+                "\
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  amd:
+    runs-on: {label}
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
+"
+            );
+            assert_eq!(
+                kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+                vec![FindingKind::SelfHostedGuardrail(
+                    "trigger `pull_request`".to_owned()
+                )],
+                "GitHub matches runner labels case-insensitively: {label}"
+            );
+        }
     }
 
     #[test]
@@ -4729,6 +5338,7 @@ on:
 jobs:
   amd:
     runs-on: [self-hosted, windows]
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
 ";
         assert_eq!(
             kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
@@ -4749,6 +5359,7 @@ on:
 jobs:
   amd:
     runs-on: [self-hosted, windows, amd-gpu]
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
 ";
         assert_eq!(
             kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
@@ -4770,6 +5381,7 @@ on:
 jobs:
   amd:
     runs-on: [self-hosted, windows, amd-gpu]
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
 ";
         assert_eq!(
             kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
@@ -4791,6 +5403,7 @@ on:
 jobs:
   amd:
     runs-on: [self-hosted, windows, amd-gpu]
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
 ";
         assert_eq!(
             kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
@@ -4811,6 +5424,7 @@ on:
 jobs:
   amd:
     runs-on: [self-hosted, windows, amd-gpu]
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
 ";
         assert_eq!(
             kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
@@ -4827,6 +5441,7 @@ name: gpu-amd
 jobs:
   amd:
     runs-on: [self-hosted, windows, amd-gpu]
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
 ";
         assert_eq!(
             kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
@@ -4834,6 +5449,51 @@ jobs:
                 "has no on: trigger block".to_owned()
             )],
             "a missing trigger block must fail closed"
+        );
+    }
+
+    #[test]
+    fn flags_a_self_hosted_job_without_the_repository_and_pull_request_guard() {
+        for guard in [
+            "",
+            "    if: github.event_name != 'pull_request'\n",
+            "    if: github.repository == 'owner/emax'\n",
+        ] {
+            let text = format!(
+                "\
+on:
+  push:
+    branches: [main]
+jobs:
+  amd:
+    runs-on: [self-hosted, windows, amd-gpu]
+{guard}"
+            );
+            assert_eq!(
+                kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+                vec![FindingKind::SelfHostedGuardrail(
+                    "job `amd` has no repository and pull_request guard".to_owned()
+                )],
+                "the guard {guard:?} is missing a clause"
+            );
+        }
+        let step_if = "\
+on:
+  push:
+    branches: [main]
+jobs:
+  amd:
+    runs-on: [self-hosted, windows, amd-gpu]
+    steps:
+      - name: test
+        if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
+";
+        assert_eq!(
+            kinds(".github/workflows/gpu-amd.yml", step_if.as_bytes()),
+            vec![FindingKind::SelfHostedGuardrail(
+                "job `amd` has no repository and pull_request guard".to_owned()
+            )],
+            "a step-level if: is not the job's second guard"
         );
     }
 

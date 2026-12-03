@@ -38,7 +38,7 @@
 - Self-hosted jobs: `runs-on: [self-hosted, windows, amd-gpu]`, triggers `push` (branches: `main`), `schedule`, `workflow_dispatch` only.
 - Second guard on each such job: `if: github.event_name != 'pull_request' && github.repository == '<owner>/emax'`.
 - `permissions: contents: read`; no secrets passed to self-hosted jobs.
-- No `actions/upload-artifact`, `actions/cache` or `insta` snapshot writes from game-data runs; results are numbers written to the job summary.
+- No `actions/upload-artifact`, `actions/cache` or `rust-cache` steps, and no `insta` snapshot writes from game-data runs; results are numbers written to the job summary.
 - Third-party actions pinned to a full commit SHA.
 
 ## Checklist before first run
