@@ -73,7 +73,7 @@ pub(super) static ROWS: RuleTable = RuleTable(&[
         rule: Rule::Stub { ret: 0 },
     },
     // Plain Win32 forwards appended after the boot rows above. They are generic HLE entries available to any title;
-    // appending rather than folding them in keeps the table's original order and the deliberately missing synthetic
+    // appending rather than folding them in keeps this file's original order and the deliberately missing synthetic
     // ordinals out of the boot block. The synthetic fixture is only their first caller.
     ImportRule {
         dll: "kernelx",

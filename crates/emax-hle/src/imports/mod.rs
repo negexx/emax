@@ -105,7 +105,9 @@ mod msvc_runtime;
 mod platform;
 
 /// Every family's rows. One file per census family, so slices that grow different families never edit the same
-/// file; `lookup` searches them all, and `no_two_rows_share_a_dll_and_key_pair` keeps that search order-free.
+/// file; `lookup` searches them all, and `no_two_rows_share_a_dll_and_key_pair` keeps that search order-free. The
+/// census bucket `api_set_other` (an `api-ms-*` contract that is neither core nor crt) has no file yet: the first
+/// slice that binds one adds it here, because no existing family's ownership rule accepts it.
 static FAMILIES: [&RuleTable; 5] = [
     &platform::ROWS,
     &api_core::ROWS,
@@ -293,10 +295,9 @@ mod tests {
             .any(|prefix| dll.starts_with(prefix))
     }
 
-    #[test]
-    fn family_ownership_every_row_sits_in_its_census_family_file() {
-        // Each family file owns exactly the DLLs of its census bucket, so a row cannot be added to another slice's file.
-        let families: [Family; 5] = [
+    /// Each family file with the DLLs it owns: exactly the DLLs of its census bucket.
+    fn families() -> [Family; 5] {
+        [
             ("platform", &platform::ROWS, |dll| {
                 !is_api_set(dll) && !is_msvc_runtime(dll)
             }),
@@ -310,7 +311,13 @@ mod tests {
             ("ext_ms", &ext_ms::ROWS, |dll| {
                 dll.to_ascii_lowercase().starts_with("ext-ms-")
             }),
-        ];
+        ]
+    }
+
+    #[test]
+    fn family_ownership_every_row_sits_in_its_census_family_file() {
+        // A row cannot be added to another slice's file.
+        let families = families();
         for (name, table, owns) in families {
             for row in table.0 {
                 assert!(
@@ -326,16 +333,30 @@ mod tests {
     }
 
     #[test]
-    fn family_ownership_rejects_a_row_from_another_family() {
-        // The predicates themselves: each sample DLL is owned by exactly the family named next to it.
-        assert!(is_api_set("api-ms-win-core-synch-l1-1-0"));
-        assert!(is_api_set("EXT-MS-win-foo-l1-1-0"));
-        assert!(!is_api_set("kernelx"));
-        assert!(is_msvc_runtime("VCRUNTIME140"));
-        assert!(is_msvc_runtime("msvcp140_atomic_wait"));
-        assert!(is_msvc_runtime("ucrtbase"));
-        assert!(!is_msvc_runtime("xgameruntime"));
-        assert!(!is_msvc_runtime("api-ms-win-crt-heap-l1-1-0"));
+    fn family_ownership_gives_each_dll_exactly_one_family() {
+        // The ownership rules themselves: each sample DLL is owned by exactly the family named next to it, and an
+        // `api-ms-*` contract outside core and crt (the census's `api_set_other`) has no family file yet.
+        for (dll, owner) in [
+            ("kernelx", Some("platform")),
+            ("xgameruntime", Some("platform")),
+            ("d3d12_xs.dll", Some("platform")),
+            ("api-ms-win-core-synch-l1-1-0", Some("api_core")),
+            ("API-MS-WIN-CORE-SYNCH-L1-1-0.DLL", Some("api_core")),
+            ("api-ms-win-crt-heap-l1-1-0", Some("api_crt")),
+            ("VCRUNTIME140", Some("msvc_runtime")),
+            ("msvcp140_atomic_wait", Some("msvc_runtime")),
+            ("ucrtbase", Some("msvc_runtime")),
+            ("concrt140", Some("msvc_runtime")),
+            ("EXT-MS-win-foo-l1-1-0", Some("ext_ms")),
+            ("api-ms-win-eventing-provider-l1-1-0", None),
+        ] {
+            let owners: Vec<&str> = families()
+                .into_iter()
+                .filter(|(_, _, owns)| owns(dll))
+                .map(|(name, _, _)| name)
+                .collect();
+            assert_eq!(owners, owner.into_iter().collect::<Vec<_>>(), "{dll}");
+        }
     }
 
     fn as_import_key(key: &Key) -> ImportKey<'_> {
