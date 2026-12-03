@@ -24,8 +24,11 @@
 //!
 //! Wave64 masks are two SSA dwords. Each dword gets its own expression, and a pair is valid
 //! only when the halves are canonically equal at the definition and on every incoming edge of
-//! the two dword phis. A `_b32` operation on one half of a wave64 mask is marked invalid, and
-//! [`first_invalid_read`] exposes the first such use to Q4, which refuses it.
+//! the two dword phis. The width rule is symmetric: a mask-touching `_b32` form is valid only
+//! in wave32 and a mask-touching `_b64` form only in wave64, because only wave64 has a second
+//! half; a mismatch has no single bit and is marked invalid. A `_b64` data operation that never
+//! touches a mask stays an ordinary scalar in wave32. [`first_invalid_read`] exposes the first
+//! invalid use to Q4, which refuses it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -715,7 +718,7 @@ impl<'a> Evaluator<'a> {
     fn saveexec(&mut self, inst: &ir::Inst) -> Result<(), ShaderError> {
         let name = inst.name();
         let wide = name.ends_with("_b64");
-        if self.function.wave64 && !wide {
+        if wide != self.function.wave64 {
             self.reject(inst);
             return Ok(());
         }
@@ -818,7 +821,9 @@ impl<'a> Evaluator<'a> {
                 return Ok(());
             }
         }
-        if self.function.wave64 && !wide {
+        if wide != self.function.wave64 {
+            // A mask-touching `_b64` form is a wave64 pair and a mask-touching `_b32` form a
+            // wave32 mask; a mismatch has no single bit, so it is invalid rather than a pair.
             self.reject(inst);
             return Ok(());
         }
@@ -1864,6 +1869,48 @@ mod tests {
             (invalid.pc, invalid.name()),
             (1, "s_and_b32"),
             "the half-width mask op is invalid at the bitwise instruction"
+        );
+    }
+
+    #[test]
+    fn a_b64_mask_op_in_wave32_is_invalid() {
+        let instrs = vec![
+            vopc_compare(Opcode::VCmpEqU32, 128, 1),
+            with(Opcode::SMovB64, &[("SDST", 8), ("SSRC0", 106)]),
+            with(Opcode::SAndSaveexecB32, &[("SDST", 4), ("SSRC0", 9)]),
+            end(),
+        ];
+        let function = function_of(&instrs, false);
+        let mut masks = Masks::new(MASK_NODE_CAP);
+        let map = evaluate(&function, &mut masks)
+            .expect("classification does not refuse a _b64 mask op in wave32");
+        let invalid = first_invalid_read(&map, &function)
+            .expect("a _b64 mask op in wave32 is an invalid mask");
+        assert_eq!(
+            (invalid.pc, invalid.name()),
+            (1, "s_mov_b64"),
+            "the width mismatch is charged to the _b64 instruction"
+        );
+    }
+
+    #[test]
+    fn a_b64_data_op_in_wave32_is_not_a_mask() {
+        let instrs = vec![
+            with(Opcode::SAndB64, &[("SDST", 5), ("SSRC0", 0), ("SSRC1", 1)]),
+            end(),
+        ];
+        let function = function_of(&instrs, false);
+        let mut masks = Masks::new(MASK_NODE_CAP);
+        let map = evaluate(&function, &mut masks).expect("an ordinary scalar pair does not refuse");
+        assert_eq!(
+            first_invalid_read(&map, &function).map(|inst| inst.pc),
+            None,
+            "a plain _b64 data operation is not a mask"
+        );
+        assert_eq!(
+            bit(&map, write(&function, 0, 0, 5)),
+            None,
+            "the written dword is not a mask value"
         );
     }
 
