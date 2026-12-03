@@ -1,0 +1,43 @@
+[package]
+name = "emax-fuzz"
+description = "cargo-fuzz targets for the pure parsers: emax-pe and emax-formats."
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+emax-pe = { path = "../crates/emax-pe" }
+emax-formats = { path = "../crates/emax-formats" }
+zlib-rs = { version = "0.6", default-features = false, features = ["std"] }
+
+# Its own workspace: cargo-fuzz needs nightly and sanitizer flags, which the main workspace
+# must never pick up.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "pe_parse"
+path = "fuzz_targets/pe_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zlib_inflate"
+path = "fuzz_targets/zlib_inflate.rs"
+test = false
+doc = false
+bench = false
+
+# Writes the synthetic seed corpus; see src/bin/seeds.rs.
+[[bin]]
+name = "seeds"
+path = "src/bin/seeds.rs"
+test = false
+doc = false
+bench = false

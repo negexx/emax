@@ -34,3 +34,33 @@ jobs:
 
       - name: cargo deny check
         run: cargo deny check
+
+  # emax-pe and emax-formats make no OS calls, so they fuzz on Linux. Each target runs for about
+  # 60 s from a seed corpus generated from constants (fuzz/src/bin/seeds.rs). The grown corpus and
+  # any crash input stay on the runner: nothing is uploaded.
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # rust-toolchain.toml pins stable; cargo-fuzz needs nightly for its sanitizer flags.
+      RUSTUP_TOOLCHAIN: nightly
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # pinned action commit
+        with:
+          toolchain: nightly
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Generate the synthetic seed corpus
+        run: cargo run --manifest-path fuzz/Cargo.toml --bin seeds -- fuzz/corpus
+
+      - name: Fuzz pe_parse (60 s)
+        run: cargo fuzz run pe_parse fuzz/corpus/pe_parse -- -max_total_time=60
+
+      - name: Fuzz zlib_inflate (60 s)
+        run: cargo fuzz run zlib_inflate fuzz/corpus/zlib_inflate -- -max_total_time=60
