@@ -583,16 +583,37 @@ fn translate_stays_inside_one_window() {
         .alloc_whole(TEST_WINDOW_BYTES)
         .expect("a whole allocation");
     let table = WindowTable::new(&dev, memory.clone(), WindowPolicy::SHIPPING);
+    let spine = Spine::new(&dev, SpineConfig::default()).expect("the spine must start");
     let id = table
         .open(va, TEST_WINDOW_BYTES)
         .expect("a whole window must open");
-    let buffer = table.buffer(id).expect("the window must have a buffer");
-    let gpu_va = buffer.gpu_va();
 
-    assert_eq!(table.translate(va, 4096), Some(gpu_va));
+    // The managed job is the only shipping path to the window's GPU base.
+    let (captured, captured_rx) = mpsc::channel();
+    let recording = table
+        .record_window(
+            &spine,
+            id,
+            QueueKind::Direct,
+            Box::new(move |_list, _buffer, gpu_va| {
+                let _ = captured.send(gpu_va);
+                Ok(())
+            }),
+        )
+        .expect("the open window must admit a recording");
+    let ticket = spine
+        .submit(QueueKind::Direct, vec![Item::Lists(vec![recording])])
+        .expect("the recording must be accepted");
+    let captured_job_base = captured_rx
+        .recv_timeout(WAIT)
+        .expect("the recording job must run");
+    ticket.wait(WAIT).expect("the recording must complete");
+    assert_ne!(captured_job_base, 0, "the job must receive the GPU base");
+
+    assert_eq!(table.translate(va, 4096), Some(captured_job_base));
     assert_eq!(
         table.translate(TitleVa::new(va.get() + TEST_WINDOW_BYTES - 4096), 4096),
-        Some(gpu_va + TEST_WINDOW_BYTES - 4096)
+        Some(captured_job_base + TEST_WINDOW_BYTES - 4096)
     );
     assert_eq!(
         table.translate(TitleVa::new(va.get() + TEST_WINDOW_BYTES - 4096), 8192),
@@ -605,8 +626,8 @@ fn translate_stays_inside_one_window() {
         "a range before the window is outside it"
     );
 
-    drop(buffer);
-    table.close_without_spine_for_test(id);
+    table.close(id, &spine);
+    drop(spine);
     drop(table);
     let errors = dev
         .validation_errors()
@@ -1354,9 +1375,8 @@ fn a_held_lease_keeps_the_range_pinned_past_close() {
     let buffer = table
         .buffer(id)
         .expect("the open window must have a buffer");
-    assert_ne!(
-        buffer.gpu_va(),
-        0,
+    assert!(
+        table.translate(va, MIB).is_some_and(|base| base != 0),
         "the placed buffer must have a GPU address"
     );
     assert_eq!(
@@ -1460,7 +1480,7 @@ fn managed_window_record_outlives_close() {
             &spine,
             id,
             QueueKind::Direct,
-            Box::new(move |list, buffer| {
+            Box::new(move |list, buffer, _gpu_va| {
                 let _ = started.send(());
                 let _ = gate_rx.recv_timeout(WAIT);
                 // SAFETY: the list is recording, `buffer` is the window's live placed buffer,
@@ -1491,7 +1511,7 @@ fn managed_window_record_outlives_close() {
         None,
         "a closed window translates no range"
     );
-    match table.record_window(&spine, id, QueueKind::Direct, Box::new(|_, _| Ok(()))) {
+    match table.record_window(&spine, id, QueueKind::Direct, Box::new(|_, _, _| Ok(()))) {
         Err(GpuError::UnknownWindow { id: unknown }) => assert_eq!(unknown, id),
         Err(other) => panic!("a closed window must report UnknownWindow, got {other:?}"),
         Ok(_) => panic!("a closed window must not admit a recording"),
@@ -1569,7 +1589,7 @@ fn managed_window_releases_after_abandoned_recording() {
             &spine,
             id,
             QueueKind::Copy,
-            Box::new(move |_list, _buffer| {
+            Box::new(move |_list, _buffer, _gpu_va| {
                 let _ = started.send(());
                 let _ = gate_rx.recv_timeout(WAIT);
                 Ok(())
@@ -1604,7 +1624,7 @@ fn managed_window_releases_after_abandoned_recording() {
             &spine,
             id2,
             QueueKind::Direct,
-            Box::new(|_list, _buffer| {
+            Box::new(|_list, _buffer, _gpu_va| {
                 Err(GpuError::Record("intentional managed failure".to_owned()))
             }),
         )
@@ -1639,7 +1659,7 @@ fn managed_window_releases_after_abandoned_recording() {
             &spine,
             id3,
             QueueKind::Direct,
-            Box::new(|_list, _buffer| Ok(())),
+            Box::new(|_list, _buffer, _gpu_va| Ok(())),
         )
         .expect("the open window must admit a recording");
     match spine.submit(QueueKind::Compute, vec![Item::Lists(vec![wrong])]) {
@@ -1759,7 +1779,7 @@ fn managed_window_job_keeps_the_window_through_request_cleanup() {
                     spine,
                     id,
                     QueueKind::Direct,
-                    Box::new(move |_list, _buffer| {
+                    Box::new(move |_list, _buffer, _gpu_va| {
                         // The recorder is disconnected, so this job never runs; moving the probe
                         // into it leaves the request's drop as the probe's only cleanup.
                         drop(probe);
@@ -1854,7 +1874,7 @@ fn managed_window_rejects_foreign_spine() {
             &first,
             id,
             QueueKind::Direct,
-            Box::new(|_list, _buffer| Ok(())),
+            Box::new(|_list, _buffer, _gpu_va| Ok(())),
         )
         .expect("the open window must admit a recording");
     match second.submit(QueueKind::Direct, vec![Item::Lists(vec![foreign])]) {
@@ -1885,7 +1905,7 @@ fn managed_window_rejects_foreign_spine() {
             &first,
             id,
             QueueKind::Compute,
-            Box::new(|_list, _buffer| Ok(())),
+            Box::new(|_list, _buffer, _gpu_va| Ok(())),
         )
         .expect("the open window must admit a recording");
     match second.submit(QueueKind::Direct, vec![Item::Lists(vec![both])]) {
@@ -1921,7 +1941,7 @@ fn managed_window_rejects_foreign_spine() {
             &other_spine,
             id,
             QueueKind::Direct,
-            Box::new(move |_list, _buffer| {
+            Box::new(move |_list, _buffer, _gpu_va| {
                 counted.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }),
@@ -1968,7 +1988,7 @@ fn managed_window_retains_pin_on_fatal() {
             &spine,
             id,
             QueueKind::Direct,
-            Box::new(|_list, _buffer| Ok(())),
+            Box::new(|_list, _buffer, _gpu_va| Ok(())),
         )
         .expect("the open window must admit a recording");
     spine
@@ -2034,7 +2054,7 @@ fn managed_window_retains_pin_on_mixed_failure() {
             &spine,
             id,
             QueueKind::Direct,
-            Box::new(|_list, _buffer| {
+            Box::new(|_list, _buffer, _gpu_va| {
                 Err(GpuError::Record("intentional mixed failure".to_owned()))
             }),
         )
@@ -2045,7 +2065,7 @@ fn managed_window_retains_pin_on_mixed_failure() {
             &spine,
             id,
             QueueKind::Direct,
-            Box::new(move |list, buffer| {
+            Box::new(move |list, buffer, _gpu_va| {
                 // SAFETY: the list is recording, `buffer` is the window's live placed buffer,
                 // and `job_upload` is a live upload buffer the test keeps until the fence below.
                 unsafe { list.CopyBufferRegion(buffer, 0, &job_upload, 0, COPY_BYTES as u64) };
@@ -2120,7 +2140,7 @@ fn managed_window_retains_pin_on_mixed_failure() {
             &spine,
             id2,
             QueueKind::Direct,
-            Box::new(move |_list, _buffer| {
+            Box::new(move |_list, _buffer, _gpu_va| {
                 let _ = started.send(());
                 let _ = gate_rx.recv_timeout(WAIT);
                 Ok(())
@@ -2200,7 +2220,7 @@ fn managed_window_counts_closing_entries_until_release() {
             &spine,
             ids[0],
             QueueKind::Copy,
-            Box::new(move |_list, _buffer| {
+            Box::new(move |_list, _buffer, _gpu_va| {
                 let _ = started.send(());
                 let _ = gate_rx.recv_timeout(WAIT);
                 Ok(())

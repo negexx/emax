@@ -81,12 +81,14 @@ impl WindowPolicy {
 pub struct WindowId(pub u32);
 
 /// A recording admitted through [`WindowTable::record_window`]: it records with the worker's
-/// [`CommandRecorder`] and the window's placed buffer.
+/// [`CommandRecorder`], the window's placed buffer, and the window's GPU base address.
 ///
 /// The buffer is valid while the job runs and, once the recording is submitted, until its queue
-/// has passed the submission's private fence. The shipping path obtains it only here.
+/// has passed the submission's private fence. The GPU base is valid for the same window lifetime:
+/// a job adds the window offset a title address maps to. The shipping path obtains either only
+/// here.
 pub type WindowRecordJob =
-    Box<dyn FnOnce(&CommandRecorder<'_>, &ID3D12Resource) -> Result<(), GpuError> + Send>;
+    Box<dyn FnOnce(&CommandRecorder<'_>, &ID3D12Resource, u64) -> Result<(), GpuError> + Send>;
 
 /// An admitted recording together with the window reference its buffer is borrowed from.
 ///
@@ -102,7 +104,7 @@ struct BoundJob {
 impl BoundJob {
     fn run(self, recorder: &CommandRecorder<'_>) -> Result<(), GpuError> {
         let Self { job, window } = self;
-        job(recorder, window.buffer())
+        job(recorder, window.buffer(), window.gpu_va)
     }
 }
 
@@ -231,7 +233,7 @@ pub(crate) struct Window {
     buffer: ManuallyDrop<ID3D12Resource>,
     /// A COM clone of the device, so teardown can check why it went away, as the probes do.
     device: ID3D12Device,
-    /// The window's GPU base, exposed by its buffer leases and the test translation helper.
+    /// The window's GPU base: the managed recording job and the test translation helper expose it.
     gpu_va: u64,
     /// The pin share drops after the window releases the buffer, heap and view.
     pin: Arc<RangePin>,
@@ -317,7 +319,6 @@ impl Window {
     fn lease(&self) -> BufferLease {
         BufferLease {
             resource: self.buffer().clone(),
-            gpu_va: self.gpu_va,
             pin: Arc::clone(&self.pin),
         }
     }
@@ -371,26 +372,34 @@ impl Drop for Window {
 ///
 /// It owns one COM reference to the resource and one share of the window's range pin, and it is
 /// not `Clone`: a caller can take another lease through [`WindowTable::buffer`], never duplicate
-/// the one it holds. A shipping build exposes only [`BufferLease::gpu_va`]. A `test-memory` build
-/// also lends the resource through `BufferLease::with_resource`, so tests and the G1
-/// measurements can record a copy; any recording that names it must be submitted before
-/// [`WindowTable::close`], under the window's retirement rule.
+/// the one it holds. A `test-memory` build lends the resource through
+/// `BufferLease::with_resource`, so tests and the G1 measurements can record a copy; any
+/// recording that names it must be submitted before [`WindowTable::close`], under the window's
+/// retirement rule.
 ///
 /// The fields drop in declaration order, so the resource reference is released before the pin
 /// share: the backing cannot be unpinned while a resource reference the lease owns is alive.
 ///
 /// A lease held past [`WindowTable::close`] still keeps the title range pinned, but the window's
 /// heap is released once its retirement passes: the range stays valid, the placed buffer does not.
+///
+/// A lease exposes no GPU address. The only way to obtain one is the third argument of a
+/// [`WindowRecordJob`], whose recording keeps the window alive until its queue passes the private
+/// fence.
+///
+/// ```compile_fail,E0599
+/// use emax_gpu::memory::BufferLease;
+///
+/// fn leak(lease: &BufferLease) -> u64 {
+///     lease.gpu_va()
+/// }
+/// ```
 pub struct BufferLease {
     #[cfg_attr(
         not(feature = "test-memory"),
-        expect(
-            dead_code,
-            reason = "held for its Drop: a shipping build exposes only the GPU address"
-        )
+        expect(dead_code, reason = "held for its Drop: the pin keeps the range alive")
     )]
     resource: ID3D12Resource,
-    gpu_va: u64,
     #[expect(
         dead_code,
         reason = "held for its Drop: the last share releases the range"
@@ -409,11 +418,6 @@ impl BufferLease {
     #[doc(hidden)]
     pub fn with_resource(&self, f: impl FnOnce(&ID3D12Resource)) {
         f(&self.resource);
-    }
-
-    /// The GPU virtual address the placed buffer starts at.
-    pub fn gpu_va(&self) -> u64 {
-        self.gpu_va
     }
 }
 
@@ -842,9 +846,9 @@ impl WindowTable {
 
     /// A lease on the buffer placed over the window's whole heap, if the window is still open.
     ///
-    /// The lease owns a COM reference and a share of the range's pin. A shipping build exposes
-    /// the GPU address through the lease. Test and measurement code can also borrow the
-    /// resource and must submit recordings made through the lease before closing the window.
+    /// The lease owns a COM reference and a share of the range's pin. Test and measurement code
+    /// can also borrow the resource; only a managed recording job receives the GPU address. Any
+    /// recording made through the lease must be submitted before closing the window.
     pub fn buffer(&self, id: WindowId) -> Option<BufferLease> {
         self.shared
             .lock()

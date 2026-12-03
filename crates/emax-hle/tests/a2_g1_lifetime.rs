@@ -256,7 +256,7 @@ fn title_mutations_wait_for_window_retirement() {
             &spine,
             id,
             QueueKind::Direct,
-            Box::new(move |list, buffer| {
+            Box::new(move |list, buffer, _gpu_va| {
                 // SAFETY: the list is recording, `buffer` is the window's live placed buffer, and
                 // `job_staging` is a clone of the 64 KiB upload source the fixture retires against
                 // the Direct submission as soon as it is accepted, so the source outlives the
