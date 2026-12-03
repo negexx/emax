@@ -80,7 +80,7 @@ One JSON object per line. Durations are `u64` nanoseconds. Queue keys are always
 - **`wait_ahead_ns`** is the title-thread time inside `wait_frames_ahead` that is attributed to the frame being ended next.
 - **`dropped_records`** is the number of records the writer dropped since the last written record, because its queue was full.
 - **`error`** is `null`, or `"device_removed"` / `"spine_failed"` on the last record written after a failure. After a failure, exactly one error record is always written:
-  - **Which frame it belongs to:** the oldest frame that has ended but is not yet complete. If there is none, it belongs to the open frame, and its `frame` is the number the next `end_frame` would have returned.
+  - **Which frame it belongs to:** the oldest ended frame whose record has not been written yet. That frame may already be complete when the final pass has not sent it: its notices cannot be read after a failure (no timer slot is safe), and after a removal every fence reads complete, so the final pass does not flush frames ahead of the error record. If there is none, it belongs to the open frame, and its `frame` is the number the next `end_frame` would have returned.
   - **What it carries:** whatever totals were complete when the failure happened.
   - **Afterwards:** no further records are written.
 

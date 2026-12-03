@@ -180,8 +180,10 @@ impl FrameAssembly {
 
     /// Writes the one record a failure leaves behind and stops: nothing after it is sent.
     ///
-    /// The record belongs to the oldest ended-but-incomplete frame; when every ended frame has
-    /// finished, it belongs to the open frame, numbered as the next `end_frame` would be and
+    /// The record belongs to the oldest ended frame not yet written, which may already be complete:
+    /// a failure reads no further notices, and a removal makes every fence read complete, so no
+    /// frame is flushed ahead of it. When every ended frame has finished, it belongs to the open
+    /// frame, numbered as the next `end_frame` would be and
     /// bounded by the highest issued notice. It carries the totals recorded up to the chosen
     /// frame's values, plus the dispatched submissions in `unread`. No timer slot is read after
     /// a failure, so an unread batch counts untimed instead of reporting a guessed duration.
@@ -226,7 +228,7 @@ impl FrameAssembly {
         self.stopped = true;
     }
 
-    /// The number of frames the log did not write: every ended-but-incomplete frame, plus the
+    /// The number of frames the log did not write: every ended frame not yet written, plus the
     /// open frame when work was submitted after the last `end_frame`.
     pub(super) fn unfinished(&self, issued: &Values) -> usize {
         let open = usize::from((0..QUEUES).any(|index| issued[index] > self.last_values[index]));
@@ -246,8 +248,10 @@ impl FrameAssembly {
                 let Some(contribution) = self.contributions[index].pop_front() else {
                     break;
                 };
-                batches += contribution.batches;
-                copy_bytes += contribution.copy_bytes;
+                // `copy_bytes` is declared by the submitter, so a sum that would overflow saturates
+                // instead of panicking the completion thread in a debug build.
+                batches = u64::saturating_add(batches, contribution.batches);
+                copy_bytes = u64::saturating_add(copy_bytes, contribution.copy_bytes);
                 timed.extend(contribution.timed);
             }
             *queue_totals = timed_totals(batches, &timed, self.frequencies[index]);

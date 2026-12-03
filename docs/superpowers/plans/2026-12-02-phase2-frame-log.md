@@ -49,7 +49,7 @@
 2. **`end_frame` called with no submissions since the last frame.** It must write a record with zero counts, not `null` and not skipped. Pinned in task 3.
 3. **A `Lists` item whose recordings all failed.** It adds to `cpu.submits` but to no queue's `submissions`, and consumes no timer slot. Pinned in task 4.
 4. **A full writer channel during a long stall.** Records are dropped and counted in the next written record's `dropped_records`, and no GPU thread blocks. Pinned in task 2.
-5. **Device removed mid-frame.** Exactly one record with `"device_removed"`, for the oldest ended-but-incomplete frame, and nothing after it. Pinned in task 6.
+5. **Device removed mid-frame.** Exactly one record with `"device_removed"`, for the oldest ended frame not yet written, and nothing after it. Pinned in task 6.
 
 ---
 
@@ -187,15 +187,17 @@
 **Interfaces:**
 - On device removal or spine failure, the completion thread sends exactly one record with `error: Some(DeviceRemoved | SpineFailed)`.
 
-  The record belongs to the oldest ended-but-incomplete frame. If there is none, it belongs to the open frame, numbered as the next `end_frame` would have returned. It carries whatever totals were complete.
+  The record belongs to the oldest ended frame whose record has not been written yet (it may already be complete; see the spec). If there is none, it belongs to the open frame, numbered as the next `end_frame` would have returned. It carries whatever totals were complete.
 
   After that record, nothing more is sent.
 
 - The `Spine::drop` order is:
-  1. the existing queue drain;
-  2. the completion thread's final pass (finish every complete frame and send it);
-  3. joining the completion thread;
-  4. dropping the sink, which joins the writer and flushes the file.
+  1. joining the submit thread;
+  2. stopping the completion loop, so work that finishes during the drain is seen only by the final pass;
+  3. the existing queue drain;
+  4. signalling the completion thread's final pass (finish every complete frame and send it, or write the one error record after a failure or a removal that surfaced late);
+  5. joining the completion thread;
+  6. dropping the sink, which joins the writer and flushes the file.
 
   Unfinished frames and work submitted after the last `end_frame` are not written. Their count goes to `tracing::info!`.
 
@@ -227,7 +229,7 @@
   - exactly 3 lines, with frames in increasing order;
   - each direct queue has `timed ≥ 1` and `busy_ns > 0`;
   - `copy_bytes` equals the device's `GetCopyableFootprints` total for the readback, which is 268 bytes for the 3×2 RGBA8 fixture (a 256-byte first row plus the last row's 12 used bytes), not the row pitch rounded up to a whole number of rows;
-  - the copy queue matches support, as in task 5.
+  - the copy queue ran nothing (`submissions` and `timed` are 0): the replay records its readback copy on the direct queue, so this test does not exercise copy-queue support; task 5's tests cover that.
 - [ ] **Step 2:** Run `cargo nextest run -p emax-gpu --features synthetic-replay --test frame_log`. Expected: FAIL.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4:** Run `cargo nextest run -p emax-gpu --features synthetic-replay`. Expected: PASS, with the existing replay tests unchanged.

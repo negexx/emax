@@ -1,0 +1,5 @@
+---
+source: crates/emax-diag/src/frame_log/record.rs
+expression: json
+---
+{"schema":1,"frame":3,"cpu":{"submit_ns":41200,"submits":5,"wait_ahead_ns":0},"queues":{"direct":{"submissions":4,"timed":4,"untimed":0,"busy_ns":182000,"span_ns":240500},"compute":{"submissions":0,"timed":0,"untimed":0,"busy_ns":0,"span_ns":0},"copy":{"submissions":2,"timed":0,"untimed":2,"busy_ns":null,"span_ns":null}},"copy_bytes":262144,"dropped_records":0,"error":null}
