@@ -19,8 +19,8 @@ use crate::census::{
     self, CENSUS_DETAIL_FILE_NAME, CENSUS_SCHEMA_VERSION, CensusDetail, CensusError,
 };
 use crate::inspect::{self, InspectError};
-use crate::run::{self, DEFAULT_TIMEOUT, RunError, RunReport};
-use crate::summary::{self, SummaryError};
+use crate::run::{self, DEFAULT_TIMEOUT, RunError, RunReport, file_name_only};
+use crate::summary::{self, ModuleBucket, SummaryError};
 
 const USAGE: &str = "usage: emax-launcher inspect <title-dir> [--out <path>]\n       \
 emax-launcher run <title-dir> [--exe <file>] [--out <path>] [--require-preferred] [--timeout <seconds>] [--relocate] [--overlay <absolute-dir>] [-- <title args...>]\n       \
@@ -75,7 +75,9 @@ impl fmt::Display for CliError {
             Self::Run(err) => write!(f, "{err}"),
             Self::Census(err) => write!(f, "{err}"),
             Self::Summarize(err) => write!(f, "{err}"),
-            Self::Write { path, source } => write!(f, "cannot write {}: {source}", path.display()),
+            Self::Write { path, source } => {
+                write!(f, "cannot write {}: {source}", file_name_only(path))
+            }
             Self::Stdout(source) => write!(f, "cannot write output: {source}"),
             Self::Serialize(err) => write!(f, "cannot serialise report: {err}"),
         }
@@ -222,7 +224,7 @@ fn check_summary_alias(input: &Path, out: &Path) -> Result<(), CliError> {
 fn summary_alias_error(out: &Path) -> CliError {
     CliError::Usage(format!(
         "refusing to overwrite the input report: {}",
-        out.display()
+        file_name_only(out)
     ))
 }
 
@@ -299,7 +301,7 @@ fn inspect_title<W: Write>(title_dir: &Path, out: &Path, stdout: &mut W) -> Resu
     if !title_dir.is_dir() {
         return Err(CliError::Usage(format!(
             "not a title folder: {}",
-            title_dir.display()
+            file_name_only(title_dir)
         )));
     }
     check_out(title_dir, out)?;
@@ -327,7 +329,7 @@ fn census_title<W: Write>(
     if !title_dir.is_dir() {
         return Err(CliError::Usage(format!(
             "not a title folder: {}",
-            title_dir.display()
+            file_name_only(title_dir)
         )));
     }
     check_out(title_dir, out)?;
@@ -342,7 +344,7 @@ fn census_title<W: Write>(
     if is_link_or_reparse(&metadata) {
         return Err(CliError::Usage(format!(
             "refusing to census a symbolic link or reparse point image: {}",
-            image.display()
+            file_name_only(&image)
         )));
     }
     let census = census::census_image(&image).map_err(CliError::Census)?;
@@ -392,7 +394,7 @@ fn check_census_alias(out: &Path, detail: &Path) -> Result<(), CliError> {
     }
     Err(CliError::Usage(format!(
         "refusing to write the census summary and the detail listing to the same file: {}",
-        detail.display()
+        file_name_only(detail)
     )))
 }
 
@@ -408,7 +410,7 @@ fn run_title<W: Write, E: Write>(
     if !title_dir.is_dir() {
         return Err(CliError::Usage(format!(
             "not a title folder: {}",
-            title_dir.display()
+            file_name_only(title_dir)
         )));
     }
     check_out(title_dir, out)?;
@@ -430,13 +432,13 @@ fn resolve_overlay_root(root: &Path) -> Result<PathBuf, CliError> {
     if !root.is_absolute() {
         return Err(CliError::Usage(format!(
             "--overlay must be absolute: {}",
-            root.display()
+            file_name_only(root)
         )));
     }
     if !root.is_dir() {
         return Err(CliError::Usage(format!(
             "--overlay is not an existing directory: {}",
-            root.display()
+            file_name_only(root)
         )));
     }
     Ok(root.to_path_buf())
@@ -459,23 +461,23 @@ fn check_overlay_paths(out: &Path, overlay: &Path, scratch: &Path) -> Result<(),
     if path_is_within(&out_path, &root) {
         return Err(CliError::Usage(format!(
             "refusing to write the run report {} inside the overlay {}",
-            out.display(),
-            overlay.display()
+            file_name_only(out),
+            file_name_only(overlay)
         )));
     }
     let scratch_path = run::canonicalize_allow_missing(scratch).map_err(CliError::Run)?;
     if path_is_within(&scratch_path, &root) {
         return Err(CliError::Usage(format!(
             "refusing to use the run scratch directory {} inside the overlay {}",
-            scratch.display(),
-            overlay.display()
+            file_name_only(scratch),
+            file_name_only(overlay)
         )));
     }
     if path_is_within(&root, &scratch_path) {
         return Err(CliError::Usage(format!(
             "refusing to use the overlay {} inside the run scratch directory {}",
-            overlay.display(),
-            scratch.display()
+            file_name_only(overlay),
+            file_name_only(scratch)
         )));
     }
     Ok(())
@@ -525,18 +527,19 @@ fn finish_run_with_budget<W: Write, E: Write>(
     budget: u64,
 ) -> Result<u32, CliError> {
     let persisted = write_run_report_with_budget(out, &report, budget)?;
+    // The title's identity, its import names and the trap text stay in `run-report.json`; the terminal line carries
+    // only fixed tokens, counts and the fixed module bucket, like the census line. Audit A-3, decision D3(a).
     if let Some(limit) = persisted.over_budget {
         writeln!(
             stdout,
-            "{}: {} exit {:#04x}, report over its {limit} byte budget; wrote the incomplete report",
-            report.title_exe, report.outcome, persisted.code,
+            "run: {} exit {:#04x}, report over its {limit} byte budget; wrote the incomplete report",
+            report.outcome, persisted.code,
         )
         .map_err(CliError::Stdout)?;
     } else {
         writeln!(
             stdout,
-            "{}: {} exit {:#04x}, {} imports, {} stub imports called, {} traps",
-            report.title_exe,
+            "run: {} exit {:#04x}, {} imports, {} stub imports called, {} traps",
             report.outcome,
             persisted.code,
             report.imports.len(),
@@ -545,8 +548,14 @@ fn finish_run_with_budget<W: Write, E: Write>(
         )
         .map_err(CliError::Stdout)?;
     }
-    for trap in &report.traps {
-        writeln!(stdout, "trap: {trap}").map_err(CliError::Stdout)?;
+    if let Some(trap) = &report.first_trap {
+        writeln!(
+            stdout,
+            "trap: {} in {}",
+            trap.kind,
+            ModuleBucket::classify(&trap.dll).as_str()
+        )
+        .map_err(CliError::Stdout)?;
     }
     // The host's one-line diagnostic is repeated on the launcher's stderr, including for a run that was not
     // confirmed; the report keeps the same bounded line.
@@ -1113,7 +1122,7 @@ fn check_out(title_dir: &Path, out: &Path) -> Result<(), CliError> {
     if fs::symlink_metadata(out).is_ok_and(|meta| is_link_or_reparse(&meta)) {
         return Err(CliError::Usage(format!(
             "refusing to write through a symbolic link or reparse point: {}",
-            out.display()
+            file_name_only(out)
         )));
     }
     let root = fs::canonicalize(title_dir).map_err(|source| {
@@ -1134,7 +1143,7 @@ fn check_out(title_dir: &Path, out: &Path) -> Result<(), CliError> {
     if parent.starts_with(&root) || existing.is_some_and(|target| target.starts_with(&root)) {
         return Err(CliError::Usage(format!(
             "refusing to write {} inside the title folder",
-            out.display()
+            file_name_only(out)
         )));
     }
     Ok(())
@@ -2342,5 +2351,316 @@ mod tests {
             String::from_utf8(stderr).expect("stderr is UTF-8"),
             "emax-host: cannot parse the image\n"
         );
+    }
+
+    /// Walks an error and every source, asserting none of their rendered messages carries `marker`.
+    fn assert_chain_without(error: &dyn std::error::Error, marker: &str, what: &str) {
+        let mut current = Some(error);
+        while let Some(error) = current {
+            let shown = error.to_string();
+            assert!(!shown.contains(marker), "{what} leaked the marker: {shown}");
+            current = error.source();
+        }
+    }
+
+    #[test]
+    fn launcher_errors_show_operator_paths_by_file_name_only() {
+        use crate::boot::BootError;
+        use crate::inspect::InspectError;
+
+        const MARKER: &str = "zzsecret";
+        let dir = ScratchDir::new("zzsecret-paths");
+        let title = dir.path().join("title");
+        dir.write("title/a.exe", b"MZ");
+        dir.write("title/b.exe", b"MZ");
+        dir.write("single/only.exe", b"MZ");
+        let missing = dir.path().join("missing");
+        let secret_file = dir.path().join("reports").join("run-report.json");
+        let not_found = || std::io::Error::from(std::io::ErrorKind::NotFound);
+
+        let variants: Vec<(&str, CliError)> = vec![
+            (
+                "write",
+                CliError::Write {
+                    path: secret_file.clone(),
+                    source: not_found(),
+                },
+            ),
+            (
+                "run io",
+                CliError::Run(RunError::Io {
+                    path: secret_file.clone(),
+                    source: not_found(),
+                }),
+            ),
+            (
+                "scratch inside title",
+                CliError::Run(RunError::ScratchInsideTitle {
+                    path: title.join("scratch"),
+                }),
+            ),
+            (
+                "image",
+                CliError::Run(RunError::Image {
+                    dir: title.clone(),
+                    message: "it holds no .exe to run".to_owned(),
+                }),
+            ),
+            (
+                "inspect io",
+                CliError::Inspect(InspectError::Io {
+                    path: secret_file.clone(),
+                    source: not_found(),
+                }),
+            ),
+            (
+                "boot io",
+                CliError::Run(RunError::Boot(BootError::Io {
+                    path: secret_file.clone(),
+                    source: not_found(),
+                })),
+            ),
+            (
+                "boot relative",
+                CliError::Run(RunError::Boot(BootError::Relative {
+                    what: "image",
+                    path: secret_file.clone(),
+                })),
+            ),
+        ];
+        for (what, error) in &variants {
+            assert_chain_without(error, MARKER, what);
+        }
+
+        let overlay = dir.path().join("overlay");
+        std::fs::create_dir_all(&overlay).expect("create the overlay root");
+        let mut generated: Vec<(&str, Box<dyn std::error::Error>)> = vec![
+            (
+                "inspect title",
+                Box::new(
+                    inspect_title(&missing, Path::new("report.json"), &mut Vec::new())
+                        .expect_err("a missing title folder is refused"),
+                ),
+            ),
+            (
+                "census title",
+                Box::new(
+                    census_title(
+                        &missing,
+                        None,
+                        Path::new("census.json"),
+                        None,
+                        &mut Vec::new(),
+                    )
+                    .expect_err("a missing title folder is refused"),
+                ),
+            ),
+            (
+                "overlay root",
+                Box::new(
+                    resolve_overlay_root(&missing).expect_err("a missing overlay root is refused"),
+                ),
+            ),
+            (
+                "out inside title",
+                Box::new(
+                    check_out(&title, &title.join("report.json"))
+                        .expect_err("an --out inside the title folder is refused"),
+                ),
+            ),
+            (
+                "out inside overlay",
+                Box::new(
+                    check_overlay_paths(
+                        &overlay.join("report.json"),
+                        &overlay,
+                        &dir.path().join("run"),
+                    )
+                    .expect_err("a report inside the overlay is refused"),
+                ),
+            ),
+            (
+                "census alias",
+                Box::new(
+                    check_census_alias(
+                        &dir.path().join("census-detail.json"),
+                        &dir.path().join("census-detail.json"),
+                    )
+                    .expect_err("one path for both outputs is refused"),
+                ),
+            ),
+            ("summary alias", Box::new(summary_alias_error(&secret_file))),
+            (
+                "run title",
+                Box::new(
+                    run_title(
+                        &missing,
+                        None,
+                        Path::new("run-report.json"),
+                        run::RunOptions::default(),
+                        None,
+                        &mut Vec::new(),
+                        &mut Vec::new(),
+                    )
+                    .expect_err("a missing title folder is refused"),
+                ),
+            ),
+            ("run at the site", {
+                let error = run::run_title(
+                    &dir.path().join("single"),
+                    None,
+                    Path::new("emax-host.exe"),
+                    &dir.path().join("single").join("scratch"),
+                    run::RunOptions::default(),
+                )
+                .expect_err("a scratch inside the title folder is refused");
+                assert!(
+                    matches!(error, RunError::ScratchInsideTitle { .. }),
+                    "the case must exercise the scratch guard: {error:?}"
+                );
+                Box::new(error)
+            }),
+            (
+                "inspect io at the site",
+                Box::new(
+                    crate::inspect::inspect_dir(&missing).expect_err("a missing root is fatal"),
+                ),
+            ),
+        ];
+        let named = run::resolve_image(&title, Some("zzsecret\\outside\\a.exe"))
+            .expect_err("an --exe with a directory part is refused");
+        let named_shown = named.to_string();
+        generated.push(("named image", Box::new(named)));
+        for (what, error) in &generated {
+            assert_chain_without(&**error, MARKER, what);
+        }
+        assert!(
+            named_shown.contains("bare file name"),
+            "the refusal must state the rule: {named_shown}"
+        );
+
+        // The several-exe refusal names the count, not every image in the title folder.
+        let several = run::resolve_image(&title, None).expect_err("two exes need a name");
+        assert_chain_without(&several, MARKER, "several exes");
+        let shown = several.to_string();
+        assert!(shown.contains("2"), "{shown}");
+        assert!(
+            !shown.contains("a.exe") && !shown.contains("b.exe"),
+            "the refusal lists the title's image names: {shown}"
+        );
+    }
+
+    #[test]
+    fn inspect_stdout_lists_relative_image_names_only() {
+        // Inspect is the diagnostic command that describes the title folder; its per-image line and report keep the
+        // folder's relative names and never an absolute path. This locks that shape down (audit table entry).
+        let dir = ScratchDir::new("zzsecret-inspect-stdout");
+        let title = dir.path().join("title");
+        dir.write(
+            "title/sub/packed.dll",
+            &pe32plus_with_export_dir(0x5000, 0x40),
+        );
+        let out = dir.path().join("report.json");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let code = run_with(
+            &[
+                OsString::from("inspect"),
+                title.into_os_string(),
+                OsString::from("--out"),
+                out.clone().into_os_string(),
+            ],
+            &mut stdout,
+            &mut stderr,
+        )
+        .expect("inspect succeeds");
+
+        assert_eq!(code, 0);
+        assert!(stderr.is_empty(), "{}", String::from_utf8_lossy(&stderr));
+        let printed = String::from_utf8(stdout).expect("stdout is UTF-8");
+        assert_eq!(
+            printed,
+            "sub/packed.dll: ok, 1 sections, 0 import modules, failed: exports\n"
+        );
+        assert!(!printed.contains("zzsecret"), "{printed}");
+        assert!(!printed.contains('\\'), "{printed}");
+        let persisted = std::fs::read_to_string(&out).expect("report.json is written");
+        assert!(!persisted.contains("zzsecret"), "{persisted}");
+        assert!(
+            persisted.contains("\"path\": \"sub/packed.dll\""),
+            "{persisted}"
+        );
+    }
+
+    #[test]
+    fn run_stdout_keeps_title_names_out_of_the_terminal() {
+        let dir = ScratchDir::new("run-names");
+        let out = dir.path().join("run-report.json");
+        let mut report = sample_report();
+        report.title_exe = "zzsecret-title.exe".to_owned();
+        report.imports = vec![run::ImportRow {
+            id: 0,
+            dll: "kernelx.dll".to_owned(),
+            import: "ZzSecretImp".to_owned(),
+            rule: "trap".to_owned(),
+            calls: 0,
+        }];
+        report.first_trap = Some(run::TrapRow {
+            kind: "unresolved_import".to_owned(),
+            import: 0,
+            dll: "kernelx.dll".to_owned(),
+            name: "ZzSecretImp".to_owned(),
+        });
+        report.traps = vec!["kernelx.dll!ZzSecretImp (unresolved_import)".to_owned()];
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        finish_run(report, &out, &mut stdout, &mut stderr).expect("the report is written");
+
+        let printed = String::from_utf8(stdout).expect("stdout is UTF-8");
+        for marker in ["zzsecret", "ZzSecretImp"] {
+            assert!(
+                !printed.contains(marker),
+                "{marker} leaked into stdout: {printed}"
+            );
+        }
+        assert!(printed.contains("run: returned exit 0x45"), "{printed}");
+        assert!(printed.contains("1 imports"), "{printed}");
+        assert!(printed.contains("1 traps"), "{printed}");
+        assert!(
+            printed.contains("trap: unresolved_import in kernelx.dll"),
+            "{printed}"
+        );
+        let persisted = std::fs::read_to_string(&out).expect("the report is written");
+        assert!(
+            persisted.contains("zzsecret-title.exe"),
+            "the report keeps the title's identity"
+        );
+        assert!(
+            persisted.contains("ZzSecretImp"),
+            "the report keeps the import names"
+        );
+    }
+
+    #[test]
+    fn a_scrubbed_host_diagnostic_stays_out_of_run_report_json_and_stderr() {
+        let dir = ScratchDir::new("zzsecret-a2-report");
+        let out = dir.path().join("run-report.json");
+        let raw = br"emax-host: cannot use C:\Users\someone\AppData\Local\Temp\zzsecret-run\emax-boot.json: not found
+usage: emax-host --image <abs path> --scratch <abs dir> [--relocate]";
+        let mut report = sample_report();
+        report.host_diagnostic = Some(run::host_message(raw));
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        finish_run(report, &out, &mut stdout, &mut stderr).expect("the report is written");
+
+        let printed = String::from_utf8(stderr).expect("stderr is UTF-8");
+        assert!(!printed.contains("zzsecret"), "{printed}");
+        assert!(printed.contains("<path>"), "{printed}");
+        let persisted = std::fs::read_to_string(&out).expect("the report is written");
+        assert!(!persisted.contains("zzsecret"), "{persisted}");
+        assert!(persisted.contains("<path>"), "{persisted}");
     }
 }

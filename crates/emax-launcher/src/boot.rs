@@ -16,6 +16,8 @@ use std::fmt;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use crate::run::file_name_only;
+
 /// The one registered launch-protocol variable: the path to this run's descriptor. The host deletes it before native code.
 pub const BOOTSTRAP_VARIABLE: &str = emax_core::switches::BOOT;
 /// The descriptor's file name inside the run's private scratch directory.
@@ -234,7 +236,9 @@ pub enum BootError {
 impl fmt::Display for BootError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io { path, source } => write!(f, "cannot use {}: {source}", path.display()),
+            Self::Io { path, source } => {
+                write!(f, "cannot use {}: {source}", file_name_only(path))
+            }
             Self::OverBudget { size, limit } => {
                 write!(f, "the bootstrap descriptor is {size} bytes, over {limit}")
             }
@@ -251,7 +255,7 @@ impl fmt::Display for BootError {
                 write!(
                     f,
                     "the bootstrap {what} is not absolute: {}",
-                    path.display()
+                    file_name_only(path)
                 )
             }
             Self::NotUnicode { what } => {
@@ -570,6 +574,35 @@ mod tests {
             BootDescriptor::read(&oversized),
             Err(BootError::OverBudget { .. })
         ));
+    }
+
+    #[test]
+    fn descriptor_io_and_relative_errors_name_the_file_not_its_directory() {
+        let dir = ScratchDir::new("zzsecret-boot-error");
+        let missing = dir.path().join("emax-boot.json");
+        let source =
+            std::fs::File::open(&missing).expect_err("the fixture descriptor does not exist");
+        let io = BootError::Io {
+            path: missing.clone(),
+            source,
+        };
+        let shown = io.to_string();
+        assert!(shown.contains("emax-boot.json"), "{shown}");
+        assert!(
+            !shown.contains("zzsecret"),
+            "the descriptor's directory leaked: {shown}"
+        );
+
+        let relative = BootError::Relative {
+            what: "image",
+            path: dir.path().join("nested").join("basic.exe"),
+        };
+        let shown = relative.to_string();
+        assert!(shown.contains("basic.exe"), "{shown}");
+        assert!(
+            !shown.contains("zzsecret"),
+            "the relative path's directory leaked: {shown}"
+        );
     }
 
     #[test]
