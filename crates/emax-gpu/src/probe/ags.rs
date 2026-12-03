@@ -293,7 +293,9 @@ impl AgsError {
 }
 
 /// An initialised AGS context. Dropping it calls `agsDeInitialize`; every [`AgsDevice`]
-/// borrows it, so devices are destroyed first.
+/// borrows it, so devices are destroyed first. A device that must outlive its leaked D3D12
+/// children is leaked together with the context: `agsDeInitialize` must not run while a device
+/// created from it is alive, and the device keeps the context pointer.
 pub(crate) struct Ags {
     _library: Library,
     context: *mut AgsContext,
@@ -481,9 +483,12 @@ impl AgsDevice<'_> {
     /// Every clone, and every object created from the device that holds it, must be dropped
     /// before this `AgsDevice` is destroyed: AGS releases its reference and frees its per-device
     /// state in `DestroyDevice`, and a clone that outlives that is a device whose extension
-    /// state is gone. The borrow checker does not enforce this; the probe drops its `GpuDevice`
-    /// first.
-    pub(crate) fn device(&self) -> ID3D12Device {
+    /// state is gone.
+    ///
+    /// # Safety
+    /// Every clone returned here, and every object created from it that holds a reference, is
+    /// dropped before this `AgsDevice` is destroyed. The borrow checker does not enforce this.
+    pub(crate) unsafe fn device(&self) -> ID3D12Device {
         (*self.device).clone()
     }
 

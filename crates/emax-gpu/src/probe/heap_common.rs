@@ -29,6 +29,7 @@ use super::context::{
     Halt, InjectedOom, ProbeContext, alive, commit_headroom, halt_from_gpu_error, physical_free,
     record_commit_snapshot, step,
 };
+use super::memory::MappedView;
 use super::outcome::{MeasuredValue, Measurements, Record, Verdict, hresult_hex};
 use super::stress_copy::{STRESS_CHUNK_BYTES, StressReport, chunked_copy, stress_mismatch};
 use crate::device::{GpuDevice, OwnedEvent};
@@ -67,7 +68,7 @@ pub(super) trait HeapSource {
 
     /// The backing memory as the CPU sees it, for verifying what the GPU wrote. Empty when the
     /// source has no CPU view.
-    fn view(backing: &Self::Backing) -> &[u8];
+    fn view(backing: &Self::Backing) -> MappedView<'_>;
 }
 
 /// An opened heap together with the memory behind it. Dropping it releases the heap first, then
@@ -100,7 +101,7 @@ impl<'d, S: HeapSource> OpenHeap<'d, S> {
         &self.heap
     }
 
-    fn view(&self) -> &[u8] {
+    fn view(&self) -> MappedView<'_> {
         S::view(&self.backing)
     }
 
@@ -152,6 +153,17 @@ impl<'d, S: HeapSource> OpenHeap<'d, S> {
     /// GPU-copies `bytes` into this heap and verifies them through the CPU view.
     fn copy_check(&self, bytes: u64, wait_ms: u32) -> Result<CopyReport, CopyFailure> {
         copy_and_verify(self.dev, self.heap(), self.view(), bytes, wait_ms)
+    }
+
+    /// Test seam: the chunked stress copy over an arbitrary plan, for the deliberate-overlap
+    /// test.
+    #[cfg(test)]
+    pub(super) fn chunked_copy_check_with_plan(
+        &self,
+        plan: &[super::stress_copy::Chunk],
+        report: &mut StressReport,
+    ) -> Result<(), CopyFailure> {
+        super::stress_copy::chunked_copy_with_plan(self.dev, self.heap(), self.view(), plan, report)
     }
 
     /// Ends a failed copy check: leaks everything if the GPU may still be using the memory,
@@ -694,7 +706,7 @@ struct CopyReport {
 fn copy_and_verify(
     dev: &GpuDevice,
     heap: &ID3D12Heap,
-    view: &[u8],
+    view: MappedView<'_>,
     bytes: u64,
     wait_ms: u32,
 ) -> Result<CopyReport, CopyFailure> {
@@ -794,12 +806,15 @@ fn copy_and_verify(
         dev.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)
     })?;
     let event = step(dev, "create_event", OwnedEvent::new())?;
-    // SAFETY: `fence` and `event.0` are live; the guard closes the handle on every path except
-    // the timeout path, which leaks it on purpose (the GPU may still signal it).
+    let command_list = step(dev, "cast_list", list.cast::<ID3D12CommandList>())?;
+    // SAFETY: `fence` and `event.0` are live. This is the last fallible step before submission,
+    // so if it fails nothing was submitted and the guard may close the handle; every failure
+    // after submission leaks the event because the runtime may still signal it. No fault seam
+    // makes `Signal`, `SetEventOnCompletion` or `WaitForSingleObject` fail, so this ordering is
+    // the only testable guarantee.
     step(dev, "set_event", unsafe {
         fence.SetEventOnCompletion(1, event.0)
     })?;
-    let command_list = step(dev, "cast_list", list.cast::<ID3D12CommandList>())?;
 
     // When the GPU may still be using what was submitted, nothing it touches may be released:
     // forget every object (the event too, since the GPU may still signal it).
@@ -840,6 +855,9 @@ fn copy_and_verify(
     // The fence has completed, so the GPU is idle even if the device was lost afterwards.
     alive(dev)?;
 
+    // SAFETY: the fence above has completed, so every GPU write to this heap is done, and this
+    // function submits no work after the verification.
+    let view = unsafe { view.bytes_after_fence() };
     let verified = view[..bytes as usize]
         .as_chunks::<4>()
         .0

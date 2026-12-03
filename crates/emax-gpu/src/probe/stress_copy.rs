@@ -6,6 +6,7 @@
 //! `ExecuteCommandLists` plus fence wait, so no single submission runs long. Verification reads
 //! back small samples of every chunk, never the whole heap.
 
+use std::mem::ManuallyDrop;
 use std::time::Instant;
 
 use windows::Win32::Foundation::{E_POINTER, WAIT_OBJECT_0};
@@ -28,6 +29,7 @@ use super::context::{Halt, alive, step};
 use super::heap_common::{
     CopyFailure, MIB, WaitStages, buffer_desc, expected_word, wait_failure_halt,
 };
+use super::memory::MappedView;
 use crate::device::{GpuDevice, OwnedEvent};
 
 /// Size of the one upload buffer the stress copy streams through.
@@ -114,25 +116,33 @@ fn heap_props(kind: D3D12_HEAP_TYPE) -> D3D12_HEAP_PROPERTIES {
     }
 }
 
-fn transition(
+fn resource_barrier(
+    list: &ID3D12GraphicsCommandList,
     resource: &ID3D12Resource,
     before: D3D12_RESOURCE_STATES,
     after: D3D12_RESOURCE_STATES,
-) -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
+) {
+    let mut barrier = D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                // SAFETY: a bitwise copy of the interface pointer into a `ManuallyDrop` field
-                // that is never dropped, so no reference is released; the caller keeps
-                // `resource` alive for as long as the barrier is used.
-                pResource: unsafe { std::mem::transmute_copy(resource) },
+            Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: ManuallyDrop::new(Some(resource.clone())),
                 Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                 StateBefore: before,
                 StateAfter: after,
             }),
         },
+    };
+    // SAFETY: the list is recording and the barrier names a live resource moving from `before`
+    // to the state the recorded work next needs.
+    unsafe { list.ResourceBarrier(std::slice::from_ref(&barrier)) };
+    // SAFETY: the call has returned, so nothing reads the barrier; its nested `ManuallyDrop`
+    // resource field is the barrier's only owner, and releasing it here keeps the cloned COM
+    // reference balanced.
+    unsafe {
+        let transition = &mut *barrier.Anonymous.Transition;
+        ManuallyDrop::drop(&mut transition.pResource);
     }
 }
 
@@ -257,17 +267,29 @@ fn create_chunk_buffer(
 pub(super) fn chunked_copy(
     dev: &GpuDevice,
     heap: &ID3D12Heap,
-    view: &[u8],
+    view: MappedView<'_>,
     total: u64,
     chunk_bytes: u64,
     report: &mut StressReport,
 ) -> Result<(), CopyFailure> {
     let plan = chunk_plan(total, chunk_bytes);
+    chunked_copy_with_plan(dev, heap, view, &plan, report)
+}
+
+/// [`chunked_copy`] over an explicit chunk plan. A plan whose chunks overlap is legal here: the
+/// overlap test uses it to prove the final CPU pass notices a later write.
+pub(super) fn chunked_copy_with_plan(
+    dev: &GpuDevice,
+    heap: &ID3D12Heap,
+    view: MappedView<'_>,
+    plan: &[Chunk],
+    report: &mut StressReport,
+) -> Result<(), CopyFailure> {
     report.chunks_planned = plan.len() as u32;
     let Some(first) = plan.first() else {
         return Ok(());
     };
-    let source_bytes = first.bytes;
+    let source_bytes = plan.iter().map(|chunk| chunk.bytes).max().unwrap_or(0);
 
     let upload = create_buffer(
         dev,
@@ -353,16 +375,21 @@ pub(super) fn chunked_copy(
         }
         let placed = create_chunk_buffer(dev, heap, chunk)?;
         let samples = sample_ranges(chunk.bytes);
-        // SAFETY: all resources are live; `placed` is in COPY_DEST (set at creation, restored
-        // below after the readback), `upload` in GENERIC_READ, `readback` in COPY_DEST; every
-        // range lies inside its buffer; the list is recording.
+        // SAFETY: all resources are live; `placed` is in COPY_DEST (set at creation), `upload`
+        // in GENERIC_READ, `readback` in COPY_DEST; every range lies inside its buffer; the list
+        // is recording.
         unsafe {
             list.CopyBufferRegion(&placed, 0, &upload, 0, chunk.bytes);
-            list.ResourceBarrier(&[transition(
-                &placed,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
+        }
+        resource_barrier(
+            &list,
+            &placed,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        );
+        // SAFETY: `placed` was transitioned to COPY_SOURCE just above; every sample range lies
+        // inside both `placed` and its readback slot; the list is recording.
+        unsafe {
             for (slot, (offset, len)) in samples.iter().enumerate() {
                 list.CopyBufferRegion(
                     &readback,
@@ -372,12 +399,13 @@ pub(super) fn chunked_copy(
                     *len,
                 );
             }
-            list.ResourceBarrier(&[transition(
-                &placed,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            )]);
         }
+        resource_barrier(
+            &list,
+            &placed,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
         // SAFETY: the list is in the recording state.
         step(dev, "stress_close_list", unsafe { list.Close() })?;
 
@@ -451,7 +479,11 @@ pub(super) fn chunked_copy(
         if readback_ok {
             report.verified_chunks += 1;
         }
-        if view_chunk_ok(view, chunk) {
+        // SAFETY: this chunk's fence has completed, so the GPU is not writing the heap, and the
+        // slice ends before the next chunk is submitted. The whole view is passed because
+        // `view_chunk_ok` adds `chunk.offset` itself.
+        let view_ok = view_chunk_ok(unsafe { view.bytes_after_fence() }, chunk);
+        if view_ok {
             report.view_verified_chunks += 1;
         }
 
@@ -467,7 +499,10 @@ pub(super) fn chunked_copy(
     // Final pass, CPU reads only: every chunk's samples once more, now that all chunks have
     // been written, so a later chunk overwriting an earlier one would show.
     if !view.is_empty() {
-        report.final_view_verified_chunks = view_verified_chunks(view, &plan);
+        // SAFETY: the loop has waited out every chunk's fence, no GPU work is in flight, and
+        // nothing is submitted after this point.
+        let bytes = unsafe { view.bytes_after_fence() };
+        report.final_view_verified_chunks = view_verified_chunks(bytes, plan);
     }
     Ok(())
 }
@@ -507,6 +542,54 @@ mod tests {
         assert_eq!(report.copied_bytes, total);
         assert!(!stress_mismatch(&report, true));
         assert!(report.max_chunk_ms <= report.total_ms);
+        assert_eq!(
+            dev.validation_errors().expect("info queue"),
+            Vec::<String>::new()
+        );
+        open.close().expect("close");
+    }
+
+    /// A later chunk is deliberately written at chunk 0's offset, so the final CPU pass must
+    /// see that chunk 0 no longer holds its pattern. This is the GPU-path stand-in for the
+    /// optimiser hazard a failing test cannot show.
+    #[test]
+    fn an_overlapping_chunk_fails_the_final_view_pass() {
+        let adapter = TestAdapter::from_env().expect("EMAX_TEST_ADAPTER must be valid");
+        let dev = crate::create_device(adapter).expect("device");
+        let device3 = dev.device.cast::<ID3D12Device3>().expect("ID3D12Device3");
+        let chunk = MIB;
+        let backing = VirtualRegion::commit((2 * MIB) as usize).expect("commit");
+        let open = OpenHeap::<AddressSource>::open(&dev, &device3, backing).expect("open heap");
+
+        let plan = [
+            Chunk {
+                index: 0,
+                offset: 0,
+                bytes: chunk,
+            },
+            Chunk {
+                index: 1,
+                offset: 0,
+                bytes: chunk,
+            },
+        ];
+        dev.clear_validation_messages().expect("info queue");
+        let mut report = StressReport::default();
+        open.chunked_copy_check_with_plan(&plan, &mut report)
+            .unwrap_or_else(|failure| panic!("chunked copy failed: {:?}", failure.halt));
+
+        assert_eq!(report.chunks_planned, 2);
+        assert_eq!(report.chunks_done, 2);
+        assert_eq!(report.verified_chunks, 2, "each chunk's own readback");
+        assert_eq!(
+            report.view_verified_chunks, 2,
+            "each chunk right after its fence"
+        );
+        assert_eq!(
+            report.final_view_verified_chunks, 1,
+            "the overlapping chunk must fail the final pass"
+        );
+        assert!(stress_mismatch(&report, true));
         assert_eq!(
             dev.validation_errors().expect("info queue"),
             Vec::<String>::new()

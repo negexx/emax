@@ -213,15 +213,31 @@ fn probe(ctx: &ProbeContext, dev: &GpuDevice, m: &mut Measurements) -> Result<Ve
         ));
     }
 
-    // From here on every D3D12 object belongs to the AGS-created device. `gpu` holds one extra
-    // reference to it; it and everything made from it are dropped before the device is
-    // destroyed (see `AgsDevice::device`).
+    // From here on every D3D12 object belongs to the AGS-created device. On the normal path
+    // `gpu` and everything made from it are dropped before the device is destroyed. If
+    // `check_load` leaks objects after submission, the device is leaked instead: the forgotten
+    // objects still hold references to it (see `AgsDevice::device`).
+    // SAFETY: on the normal path `gpu` is dropped below, before `ags_device.destroy()`, and
+    // every object `check_load` made from it is dropped. On the busy path `check_load` leaks
+    // those objects, so `ags_device` and the AGS context are forgotten and never destroyed. No
+    // clone outlives a destroyed device, and `agsDeInitialize` never runs under a live device.
+    let ags_device_ref = unsafe { ags_device.device() };
     let gpu = GpuDevice {
-        device: ags_device.device(),
+        device: ags_device_ref,
         adapter_desc: dev.adapter().clone(),
     };
-    let verdict = check_load(ctx, &gpu, m);
+    let mut gpu_busy = false;
+    let verdict = check_load(ctx, &gpu, m, &mut gpu_busy);
     drop(gpu);
+    if gpu_busy {
+        // Deliberate one-shot leak: the forgotten objects still hold references to this device,
+        // so destroying it would free state they still depend on. The context is leaked with it:
+        // AGS asks for `agsDeInitialize` after the device is destroyed, and the device keeps the
+        // context pointer.
+        std::mem::forget(ags_device);
+        std::mem::forget(ags);
+        return verdict;
+    }
     m.record(
         "ags_device_refs_after_destroy",
         MeasuredValue::U64(u64::from(ags_device.destroy())),
@@ -230,7 +246,14 @@ fn probe(ctx: &ProbeContext, dev: &GpuDevice, m: &mut Measurements) -> Result<Ve
 }
 
 /// Compiles the load shader, runs it once on the AGS device `gpu` and compares what it loaded.
-fn check_load(ctx: &ProbeContext, gpu: &GpuDevice, m: &mut Measurements) -> Result<Verdict, Halt> {
+/// Sets `gpu_busy` when a post-submission failure left D3D12 objects alive; the caller must then
+/// leak the device those objects were created from instead of destroying it.
+fn check_load(
+    ctx: &ProbeContext,
+    gpu: &GpuDevice,
+    m: &mut Measurements,
+    gpu_busy: &mut bool,
+) -> Result<Verdict, Halt> {
     alive(gpu)?;
     let exe = std::env::current_exe().unwrap_or_default();
     let Some(include_dir) = include_dir(&ctx.tool_dirs, &exe) else {
@@ -283,6 +306,9 @@ fn check_load(ctx: &ProbeContext, gpu: &GpuDevice, m: &mut Measurements) -> Resu
         // The shader reads `source` through its GPU address, which D3D12 does not track as a
         // reference, so freeing it while the GPU may still run would be a use after free.
         std::mem::forget(source);
+        // `run_once` has already leaked the rest of the dispatch; the caller must leak the
+        // device these objects reference rather than destroy it.
+        *gpu_busy = true;
     }
     if ctx.debug_layer {
         m.record(
