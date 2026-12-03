@@ -393,6 +393,7 @@ mod tests {
     const SECRET_MODULE: &str = "zzsecret-module-4f1a.dll";
     const SECRET_API_SET: &str = "api-ms-win-core-zzsecret-4f1a.dll";
     const SECRET_IMPORT: &str = "ZzSecretImport4f1a";
+    const SECRET_DIR: &str = "zzsecret-root-4f1a";
     const FORBIDDEN: [&str; 3] = [SECRET_MODULE, SECRET_API_SET, SECRET_IMPORT];
 
     /// Walks `error`'s `Display`, its `Debug` and every `source()` node's `Display` and `Debug`, asserting that none of
@@ -724,13 +725,28 @@ mod tests {
             SummaryError::Schema(SchemaFault::MissingVersion),
             SummaryError::Oversize { limit: 1 },
             SummaryError::Overflow,
-            // `Output` names the file the operator asked the summarizer to write, which its Display shows by design.
-            SummaryError::Output {
-                path: "summary.json".into(),
-                source: io::Error::other("access denied"),
-            },
         ] {
             assert_chain_hides(&error, &FORBIDDEN);
         }
+
+        let output = SummaryError::Output {
+            path: format!(r"C:\{SECRET_DIR}\summary.json").into(),
+            source: io::Error::other("access denied"),
+        };
+        assert_chain_hides(&output, &FORBIDDEN);
+        assert_chain_hides(&output, &[SECRET_DIR]);
+        assert!(
+            output.to_string().contains("summary.json"),
+            "the output's file name stays in the message: {output}"
+        );
+        assert!(
+            format!("{output:?}").contains("summary.json"),
+            "the output's file name stays in the debug: {output:?}"
+        );
+        assert!(
+            matches!(&output, SummaryError::Output { path, .. }
+                if path.to_string_lossy().contains(SECRET_DIR)),
+            "the value keeps the full path for callers"
+        );
     }
 }

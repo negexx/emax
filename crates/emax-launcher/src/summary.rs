@@ -404,7 +404,9 @@ impl A5Summary {
 
 /// Why a run report could not be summarized. Every payload is a fixed token, a number or an OS error: report content is
 /// never carried into a diagnostic. A JSON parse failure keeps only its fixed category and numeric position.
-#[derive(Debug)]
+///
+/// `Output` keeps the full destination path in its field, but neither `Display` nor `Debug` repeats its directory
+/// components: a diagnostic names the file, not where the operator keeps it.
 pub enum SummaryError {
     /// Reading the stored report failed.
     Read(io::Error),
@@ -418,6 +420,26 @@ pub enum SummaryError {
     Overflow,
     /// Writing the summary failed.
     Output { path: PathBuf, source: io::Error },
+}
+
+impl fmt::Debug for SummaryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read(source) => f.debug_tuple("Read").field(source).finish(),
+            Self::Parse(fault) => f.debug_tuple("Parse").field(fault).finish(),
+            Self::Schema(fault) => f.debug_tuple("Schema").field(fault).finish(),
+            Self::Oversize { limit } => f.debug_struct("Oversize").field("limit", limit).finish(),
+            Self::Overflow => f.write_str("Overflow"),
+            Self::Output { path, source } => f
+                .debug_struct("Output")
+                .field(
+                    "path",
+                    &Path::new(path.file_name().unwrap_or(path.as_os_str())),
+                )
+                .field("source", source)
+                .finish(),
+        }
+    }
 }
 
 /// A JSON parse failure reduced to a fixed category and numeric position, so serde's message cannot echo input text.
@@ -525,7 +547,10 @@ impl fmt::Display for SummaryError {
                 )
             }
             Self::Overflow => f.write_str("a summary count left the u64 range"),
-            Self::Output { path, source } => write!(f, "cannot write {}: {source}", path.display()),
+            Self::Output { path, source } => {
+                let named = path.file_name().unwrap_or(path.as_os_str());
+                write!(f, "cannot write {}: {source}", Path::new(named).display())
+            }
         }
     }
 }
