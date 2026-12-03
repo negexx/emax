@@ -7,7 +7,7 @@
 
 ## Intent
 
-Stage one compiles any reducible CFG whose branches are uniform. Real shaders branch per lane: lanes of one RDNA wave take different sides of an `if`, and the hardware runs both sides under a narrowed EXEC mask. Today only one hand-proved 5-block EXEC `if/else` compiles. Stage two replaces that hand-written proof with one general pass for acyclic per-lane control flow. That is the next step toward compiling real compute shaders, which Phase 1's shader track needs.
+Stage one compiles any reducible CFG whose branches are uniform. Real shaders branch per lane: lanes of one RDNA wave take different sides of an `if`, and the hardware runs both sides under a narrowed EXEC mask. Today only one hand-proved 5-block EXEC `if/else` compiles. Stage two adds one general proof and lowering for acyclic per-lane control flow; the canonical EXEC `if/else` keeps its hand lowering only while the generic path is larger (see "Instruction counts"). That is the next step toward compiling real compute shaders, which Phase 1's shader track needs.
 
 ## The idea
 
@@ -41,9 +41,9 @@ The width only matters to operations that look at the whole wave (`s_bcnt1`, `s_
    - wave32 and wave64.
 2. **Compares.** `v_cmp`/`v_cmpx` grow from `eq_u32` to `eq, ne, lt, le, gt, ge` × `u32, i32`, in both VOPC and VOP3 encodings, producing masks.
 3. **`v0`** is the group-local invocation X (`dx.op.threadIdInGroup`, already used by the EXEC path) and the first per-lane value source.
-4. **Retire the hand-written EXEC path.** Delete `recognize_exec`, `build_exec` and their helpers once the generic path's instruction counts for the existing wave32 and wave64 EXEC `if/else` fixtures are measured to be no larger. Record both counts in this spec, and pin the new ones in a test.
+4. **Retire the hand-written EXEC path where the generic path is no larger.** Measure both counts on the existing wave32 and wave64 EXEC `if/else` fixtures and delete `recognize_exec`, `build_exec` and their helpers if generic ≤ hand. The measurement is 25 vs 22 at both widths, so the canonical EXEC `if/else` keeps the hand path for now and closing the three-instruction gap is a follow-up (below). Both counts are recorded in this spec and pinned in a test.
 5. **Keep everything green.** Every existing `c4_*` differential test stays unchanged and green, and stage one's uniform programs still take stage one's path with unchanged instruction counts.
-6. **Negative controls.** Every new proof rule gets a named negative control that fails when the rule is removed.
+6. **Negative controls.** Every new proof rule gets a named negative control, and at least one control per rule is exclusive to it: disabling the rule makes that control fail. A few `q<n>_` controls are also refused by an earlier rule; the task report lists those overlaps instead of claiming every control isolates its rule.
 7. **ADR 0008:** it narrows ADR 0007's stage four (below).
 
 ## Non-goals
@@ -69,7 +69,7 @@ The width only matters to operations that look at the whole wave (`s_bcnt1`, `s_
 Two scope choices were made by the owner in the discussion:
 
 - **Skip-branch and skipless regions are both accepted.** Accepting only regions entered through skips would refuse much of real compiler output.
-- **Wave64 bitwise mask pairs are handled now**, so the old EXEC path is deleted completely. The cost is ADR 0008.
+- **Wave64 bitwise mask pairs are handled now**, so one general path covers both widths; the hand EXEC path survives only for the canonical `if/else`, where it is three instructions smaller. The cost is ADR 0008.
 
 ## Contract
 
@@ -92,7 +92,9 @@ Masks are evaluated symbolically into a canonical boolean form over leaves, so t
 
 **Who refuses (amended 2026-12-03).** `mask::evaluate` classifies; it does not refuse domain violations. It returns `Err` only for the node cap. A lane-indexed constant used as a mask, a `_b32` operation on one half of a wave64 mask, and unequal wave64 halves where a single bit is required are recorded in the `MaskMap` as invalid, with the instruction that produced them. Q4, at its place in the rule order, refuses at the first such instruction that is read as a mask. This keeps Q1–Q3 refusing first, and makes Q4 load-bearing: disabling Q4 makes its `q4_…` controls fail.
 
-**Uniformity (builder-check call).** `ir/uniformity.rs` today reports every `S0..105` value as uniform, including saveexec destinations and VOP3 compare results written to SGPRs. Stage two fixes it: any SGPR value that the mask evaluator classifies as a mask, and any value computed from one, is per-lane. The Q5 and Q8 checks use this analysis, so a per-lane SGPR can never feed a scalar branch, address or arithmetic as if it were uniform. Stage one's results must not change for programs without masks (pinned by its existing tests).
+**Uniformity (amended 2026-12-03 after the branch review).** `ir/uniformity.rs` today reports every `S0..105` value as uniform, including saveexec destinations and VOP3 compare results written to SGPRs. Stage two fixes it: any SGPR value that the mask evaluator classifies as a mask, and any value computed from one, is per-lane. Stage one's results must not change for programs without masks (pinned by its existing tests).
+
+The proof does **not** consult this analysis. Q5 and Q8 use the mask map's direct mask classification: Q5 refuses a mask value read by a non-mask consumer and the SCC of a mask operation; Q8 exempts only actual mask operations. The uniformity analysis remains the Task 3 contract — mask-derived SGPRs and SCC are per-lane — but it is a must-analysis that cannot bootstrap loop-carried scalars and would refuse valid uniform loops, such as a counted loop with a scalar induction variable. The direct mask map is sound and is what the proof uses.
 
 **`ir::without_skips`** is left alone: stage two neither calls nor changes it, since any change would touch `ir/mod.rs`.
 
@@ -118,7 +120,7 @@ Stage two's proof runs these rules in this order before anything is emitted. Sta
 
 ### Emission
 
-- **Layout.** Stage one's back end does the layout: reverse postorder, phis, shared return. Root inputs and `v0` are materialized in the entry (`dominate_inputs` with `local = true` where `v0` is read).
+- **Layout.** Stage one's back end does the layout: reverse postorder, phis, shared return. Root inputs and `v0` are materialized in the entry (`dominate_inputs` with `local = true` where `v0` is read). A VGPR live-in that only a masked-lane `preserved` read requests has no value at shader start; it is materialized as `undef` in the entry.
 - **Liveness (corrected after the builder check).** Stage two computes its own phi liveness, in which a phi is live when read through `reads`, `exec_mask` (as a mask) or `preserved` / the reaching definition (as a `select` else-value or a skip-edge phi). Mask phis become `i1` phis; data phis stay `i32`. Stage one's `live_phis`, and its pinned test `a_phi_read_only_as_a_preserved_value_is_not_materialized`, are untouched.
 - **Branches.** An execz exit becomes `CondBr(¬bit, taken, not_taken)`. (`s_cbranch_execnz` is refused by Q3, so it never reaches emission.) Taking the not-taken edge of an execz adds the bit to the target's path condition.
 - **Mask operations** lower to `i1` operations. Masks are never materialized as integers.
@@ -128,7 +130,7 @@ Stage two's proof runs these rules in this order before anything is emitted. Sta
 
 ### Instruction counts
 
-Task order measures the hand path's optimized instruction count for the existing wave32 and wave64 EXEC `if/else` fixtures before any routing changes, and writes it here. After routing, the generic path must be no larger. Both pairs are pinned in `stage_two_instruction_counts_are_pinned`.
+Task order measures the hand path's optimized instruction count for the existing wave32 and wave64 EXEC `if/else` fixtures before any routing changes, and writes it here. The generic path is then measured on the same fixtures, and both pairs are pinned in `stage_two_instruction_counts_are_pinned`.
 
 **If the generic path is larger (owner decision, 2026-12-02: pick the best-performing outcome).** The owner pre-approves changes to `crates/emax-shader/src/dxil/opt.rs` only, limited to passes that shrink the generic path's output: folding empty or pass-through blocks, merging a block into its single predecessor, removing trivial phis (all incoming equal) and folding a `CondBr` on a constant. Each pass gets its own unit test, must keep every existing `c4_*` count no larger and every `dxil.dll` validation green, and is pinned by the count test. If the generic path is still larger after that, `recognize_exec`/`build_exec` stay, routed only for the exact shape where they are smaller, and the gap is recorded here as a follow-up. The slice never ships the larger code for a shape. Other files under `dxil/**` still need approval.
 
@@ -137,7 +139,9 @@ Task order measures the hand path's optimized instruction count for the existing
 | EXEC `if/else`, wave32 | 22 | 25 |
 | EXEC `if/else`, wave64 | 22 | 25 |
 
-The generic path is three instructions larger at both widths: it emits the negated execz condition and the two transition-mask instructions the hand path drops, and none of the pre-approved passes removes them. `recognize_exec`/`build_exec` therefore stay, routed only for this shape; closing the gap is a follow-up.
+The generic path is three instructions larger at both widths: it emits the negated execz condition and the transition select/xor, and none of the four pre-approved passes removes them. `recognize_exec`/`build_exec` therefore stay, routed only for this shape, and a `try_build` test pins the routed count at 22 for both widths so a regression to the generic 25 fails. Closing the gap is a follow-up.
+
+While the hand path stays, its mask vocabulary and its separate hand `prove_memory` are duplicated in stage two's mask evaluator and `guarded_memory`. A future mask-opcode or address-shape fix must update both paths until the hand path retires.
 
 ## Tests
 
@@ -174,10 +178,11 @@ All inputs are synthetic programs built with the encoder in the test. The oracle
 ## ADR 0008 (written in task 1, Proposed)
 
 ADR 0008 narrows ADR 0007's stage list:
-- **Stage two:** takes bitwise wave64 `_b64` mask pairs and VCC/SGPR compare results as mask sources, and retires the EXEC hand path for both widths.
+- **Stage two:** takes bitwise wave64 `_b64` mask pairs and VCC/SGPR compare results as mask sources.
+- **Canonical EXEC `if/else`:** keeps the hand-written path at both widths while it is three instructions smaller (22 vs 25: the execz negation plus the transition select/xor); closing the gap is a follow-up.
 - **Stage four, with C6:** keeps VCC branches, whole-wave observations, width classification and `[WaveSize(64)]`, irreducible input, and multiple exits inside loops.
 
-The reason: per invocation, a bitwise mask operation is width-independent, so width only matters to whole-wave observations, which stay refused. ADR 0007 is not edited.
+The reason: per invocation, a bitwise mask operation is width-independent, so width only matters to whole-wave observations, which stay refused. The hand path stays because no pre-approved pass closes its three-instruction gap; that is a recorded follow-up, not a second general path. ADR 0007 is not edited.
 
 ## Constraints
 
@@ -196,9 +201,9 @@ The reason: per invocation, a bitwise mask operation is width-independent, so wi
 ## Acceptance
 
 - The done gate is green, plus the `shader-oracle` nextest and clippy runs.
-- Every Q rule has a named negative control, and the task report records that disabling each rule makes its control fail.
+- Every Q rule has a named negative control, and at least one control per rule is exclusive to it, so disabling the rule makes that control fail. The task report lists the controls an earlier rule also refuses.
 - The new differential and validator cases pass, and every existing `c4_*` case is unchanged and green.
-- The hand-path and generic instruction counts are recorded above and pinned, with generic ≤ hand, and `recognize_exec` and `build_exec` are deleted. Or, if the approved `opt.rs` passes can't close the gap, they stay only for the shape where they are smaller, and the gap is recorded as a follow-up.
+- The hand-path and generic instruction counts are recorded above and pinned. Generic is larger at both widths (25 vs 22), so `recognize_exec` and `build_exec` stay routed only for the canonical EXEC `if/else`, and the three-instruction gap is recorded as a follow-up.
 - ADR 0008 is Proposed.
 
 ## Left to the builder

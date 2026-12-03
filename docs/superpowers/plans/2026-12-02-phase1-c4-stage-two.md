@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** One proof (rules Q1–Q13) and one lowering for acyclic per-lane control flow in RDNA2 compute shaders, replacing the hand-written EXEC `if/else` path.
+**Goal:** One proof (rules Q1–Q13) and one lowering for acyclic per-lane control flow in RDNA2 compute shaders; the canonical EXEC `if/else` keeps its smaller hand lowering until the recorded three-instruction gap closes.
 
 **Architecture:** Each DXIL invocation tracks only its own bit of every lane mask. A symbolic mask evaluator gives every mask value a canonical boolean form. A proof pass checks Q1–Q13 before anything is emitted. The emitter reuses stage one's layout (reverse postorder, phis, shared return), lowers `s_cbranch_execz` to `CondBr` on the invocation's bit, and guards skipless work with `select` (VALU) or a split `if` block (memory).
 
@@ -15,13 +15,13 @@
 - Baseline is `origin/main` at `ddc7d8a`.
 - Errors are typed `ShaderError` (`Unsupported { pc, mnemonic }`, `Malformed { pc, what }`, `Internal { what }`) with a dword PC. Nothing is emitted on refusal.
 - No new dependency and no `EMAX_*` switch.
-- Files are limited to `crates/emax-shader/src/lower/**`, `crates/emax-shader/src/ir/uniformity.rs`, `crates/emax-shader/tests/**`, `crates/emax-shader-tests/**`, the spec, this plan and `.claude/docs/decisions/0008-*`.
+- Files are limited to `crates/emax-shader/src/lower/**`, `crates/emax-shader/src/ir/uniformity.rs`, `crates/emax-shader/tests/**`, `crates/emax-shader-tests/**`, the spec, this plan, this slice's `docs/superpowers/plans/2026-12-02-phase1-c4-stage-two-opencode-prompt.md` (the launch copies and commits it) and `.claude/docs/decisions/0008-*`.
 - `crates/emax-shader/src/dxil/opt.rs` may change only in task 9, only for the four pre-approved size passes. Every other file under `dxil/**`, and `ir/mod.rs`, is off limits. If a task seems to need them, stop and report.
 - Never touch `emax-launcher`, `emax-core`, `xtask`, `docs/runbooks`, `tools`, `emax-diag` or `emax-gpu`. Parallel slices own them.
 - Every `unsafe` block has a `// SAFETY:` comment. None are expected here.
 - Never accept `insta` snapshots. Leave `.snap.new` files for the owner.
 - The existing `c4_*` tests, `uniform_instruction_counts_are_pinned` and `a_phi_read_only_as_a_preserved_value_is_not_materialized` stay unchanged and green.
-- Every rule's negative control is named `q<n>_…`. The task report records that disabling the rule makes its control fail.
+- Every rule's negative control is named `q<n>_…`, and every rule has at least one control exclusive to it. The task report records that disabling the rule makes that control fail, and lists the few controls an earlier rule also refuses (`q4_unequal` by Q9; `q5_s_bcnt1` and `q5_a_mask_as_store_data` by Q2; `q9_an_exec` by Q4). The controls themselves are not weakened.
 - Use conventional commits.
 
 ## Review Focus
@@ -91,7 +91,9 @@
 
 **Interfaces:**
 - Consumes: none. The rule is syntactic, so the analysis must not depend on `lower`.
-- Produces: SGPR values written by `v_cmp*` (VOP3 SGPR destination), any `s_*_saveexec` destination, a bitwise op with such a value as a source, and anything computed from them, including SCC written by those ops, are reported as non-uniform. Use the analysis's existing query function for this. Q5 and Q8 call it.
+- Produces: SGPR values written by `v_cmp*` (VOP3 SGPR destination), any `s_*_saveexec` destination, a bitwise op with such a value as a source, and anything computed from them, including SCC written by those ops, are reported as non-uniform. Use the analysis's existing query function for this.
+
+  The uniformity analysis is the Task 3 contract only (amended 2026-12-03 after the branch review): it must report mask-derived SGPRs and SCC as per-lane, but Q5 and Q8 do not call it. The proof uses the mask map's direct classification instead, because the uniformity analysis is a must-analysis that cannot bootstrap loop-carried scalars and would refuse valid uniform loops.
 
 - [ ] **Step 1: Write failing tests:**
   - `a_saveexec_destination_is_per_lane`;
@@ -111,7 +113,7 @@
 - Modify: `crates/emax-shader/src/lower/control_flow/uniform.rs`, only to expose P1–P7 and P12 as `pub(super)` checks that both stages call.
 
 **Interfaces:**
-- Consumes: `evaluate` and `bit` from task 2, and the uniformity query from task 3.
+- Consumes: `evaluate` and `bit` from task 2, plus task 3's uniformity contract for stage one's tests. Q5 and Q8 use the mask map's direct classification, not the uniformity query (amended 2026-12-03).
 - Produces: `pub(super) fn prove(function: &ir::Function, iface: &ComputeInterface) -> Result<Proof, ShaderError>`, where `Proof` holds the `MaskMap`, each block's path condition, each instruction's guard, the set of divergent blocks and each block's immediate post-dominator. Rules run in spec order. This task adds Q1–Q8. Q9–Q13 come in task 5.
 
 - [ ] **Step 1: Write the failing negative controls,** each asserting the exact `ShaderError` and pc:
@@ -134,7 +136,7 @@
 - Modify: `crates/emax-shader/src/lower/control_flow/lanes/prove.rs`
 
 **Interfaces:**
-- Produces: `pub(super) fn live_lane_phis(function: &ir::Function) -> HashSet<ir::Value>`. A phi is live when read through `reads`, `exec_mask` or `preserved`, or as the reaching definition of a guarded destination. `prove` then also runs Q9–Q13. Q10's lane-private range check generalizes `prove_memory` and moves it into `prove.rs`, without deleting the old one until task 9.
+- Produces: `pub(super) fn live_lane_phis(function: &ir::Function) -> HashSet<ir::Value>`. A phi is live when read through `reads`, `exec_mask` or `preserved`, or as the reaching definition of a guarded destination. `prove` then also runs Q9–Q13. Q10's lane-private range check generalizes `prove_memory` and moves it into `prove.rs`, without deleting the old one until task 9. Q9–Q13 also use the mask map's direct classification; none consult `ir::uniformity` (amended 2026-12-03).
 
 - [ ] **Step 1: Write the failing controls:**
   - `q9_a_join_with_unequal_mask_edges_is_unsupported`, `q9_absorbed_restore_is_accepted`, `q9_an_exec_phi_read_only_by_exec_mask_is_checked` (it must not be skipped as dead);
@@ -192,7 +194,7 @@
 
   It routes to `uniform::build` only when the program writes no mask beyond the entry EXEC input, has no execz/execnz branch, and does not read `v0`.
 
-  The existing EXEC hand path stays routed before stage two for now, so counts stay comparable. Task 9 removes it.
+  The existing EXEC hand path stays routed before stage two for now, so counts stay comparable. Task 9 measures both and keeps it where it is smaller.
 
   Everything else multi-block, or single-block with narrowed instructions, goes to `lanes::prove` then `lanes::build`.
 
@@ -254,7 +256,7 @@
 - Modify: the spec's "Instruction counts" table
 
 **Interfaces:**
-- Produces: `stage_two_instruction_counts_are_pinned`, which pins the hand count (from task 1) and the generic count for both widths, and asserts generic ≤ hand for each.
+- Produces: `stage_two_instruction_counts_are_pinned`, which pins the hand count (from task 1) and the generic count for both widths. The measured generic path is larger (25 vs hand 22), so the test records the gap and the hand route stays for this shape.
 
 - [ ] **Step 1:** Measure the generic path's count on the task 1 fixtures, routed through `lanes` (temporarily bypassing the hand path in the test). Record both columns.
 - [ ] **Step 2:** If generic ≤ hand for both widths, skip to step 4.
