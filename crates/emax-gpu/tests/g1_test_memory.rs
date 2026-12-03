@@ -160,8 +160,10 @@ fn a_pinned_section_keeps_its_handle_and_checked_view() {
 
     // SAFETY: `range` is the acquire above and this is its one release.
     unsafe { memory.unpin(&range) };
-    // SAFETY: the same byte through the same live view, which the release left mapped.
-    let released_byte = unsafe { std::ptr::read_volatile(second.get() as usize as *const u8) };
+    let released_byte = {
+        // SAFETY: the same byte through the same live view, which the release left mapped.
+        unsafe { std::ptr::read_volatile(second.get() as usize as *const u8) }
+    };
     assert_eq!(
         released_byte, 0x5A,
         "the pin must keep the section's pages valid through its release"
@@ -311,8 +313,10 @@ fn a_reserved_section_commits_its_view() {
     // stays mapped until `memory` drops; writing one byte proves the SEC_RESERVE path
     // committed the page instead of leaving it reserved.
     unsafe { std::ptr::write_volatile(view.get() as usize as *mut u8, 0x5A) };
-    // SAFETY: as above; the same byte is read back through the same live view.
-    let read_back = unsafe { std::ptr::read_volatile(view.get() as usize as *const u8) };
+    let read_back = {
+        // SAFETY: as above; the same byte is read back through the same live view.
+        unsafe { std::ptr::read_volatile(view.get() as usize as *const u8) }
+    };
     assert_eq!(read_back, 0x5A);
 }
 
