@@ -617,11 +617,20 @@ mod tests {
     use super::*;
 
     use std::ffi::CString;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use windows::Win32::Foundation::GetLastError;
 
     use crate::title::TitleVa;
+
+    /// Removes a file the test created when the test ends, including on a panicking assertion.
+    struct RemoveFileOnDrop(PathBuf);
+
+    impl Drop for RemoveFileOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
 
     fn title() -> TitleModule {
         TitleModule::new(
@@ -752,16 +761,67 @@ mod tests {
     }
 
     #[test]
+    fn load_library_refuses_an_absolute_system32_path_win32_would_load() {
+        // A bare LoadLibraryExW would load this path; the HLE refuses every path-qualified name instead.
+        let system_root = std::env::var("SystemRoot").expect("SystemRoot is set on Windows");
+        let path = wide(&format!(r"{system_root}\System32\version.dll"));
+        // SAFETY: `path` is NUL-terminated and outlives the call; the file handle is null and no flags are set.
+        let loaded = unsafe { load_library_ex_w_for(None, path.as_ptr(), ptr::null_mut(), 0) };
+        assert!(
+            loaded.is_null(),
+            "an absolute System32 path Win32 would load is refused"
+        );
+        assert_eq!(last_error(), ERROR_MOD_NOT_FOUND);
+    }
+
+    #[test]
+    fn load_library_does_not_search_the_application_directory() {
+        // A copy beside the test executable is what Win32's default search would find; the rewritten flags must not.
+        let system_root = std::env::var("SystemRoot").expect("SystemRoot is set on Windows");
+        let source = Path::new(&system_root).join("System32").join("version.dll");
+        let executable = std::env::current_exe().expect("the test executable has a path");
+        let directory = executable
+            .parent()
+            .expect("the test executable has a directory");
+        let name = format!("emax_beside_{}.dll", std::process::id());
+        let copy = directory.join(&name);
+        let _cleanup = RemoveFileOnDrop(copy.clone());
+        std::fs::copy(&source, &copy)
+            .expect("a loadable System32 module copies beside the executable");
+
+        let name = wide(&name);
+        // SAFETY: `name` is NUL-terminated and outlives the call; the file handle is null and no flags are set.
+        let loaded = unsafe { load_library_ex_w_for(None, name.as_ptr(), ptr::null_mut(), 0) };
+        if !loaded.is_null() {
+            // SAFETY: `loaded` is the non-null handle just returned by the HLE, which counted it.
+            unsafe { free_library_for(None, loaded) };
+        }
+        assert!(
+            loaded.is_null(),
+            "a module beside the test executable is not searched"
+        );
+        assert_eq!(last_error(), ERROR_MOD_NOT_FOUND);
+    }
+
+    #[test]
     fn free_library_never_drops_a_handle_it_did_not_issue() {
         let name = wide("kernel32.dll");
         // SAFETY: `name` is NUL-terminated and outlives the call; no title is published.
         let kernel32 = unsafe { get_module_handle_w_for(None, name.as_ptr()) };
         assert!(!kernel32.is_null());
+        assert!(
+            !lock_loaded().release(kernel32 as usize),
+            "GetModuleHandle does not issue the handle"
+        );
 
         // SAFETY: `kernel32` is the handle just returned; the HLE never counted it because GetModuleHandle did not
         // load it, so this must not reach Win32's FreeLibrary.
         let freed = unsafe { free_library_for(None, kernel32) };
         assert_ne!(freed, 0);
+        assert!(
+            !lock_loaded().release(kernel32 as usize),
+            "FreeLibrary leaves the issued set untouched"
+        );
         // SAFETY: as above; a second lookup still finds the host's kernel32.
         assert!(!unsafe { get_module_handle_w_for(None, name.as_ptr()) }.is_null());
 
