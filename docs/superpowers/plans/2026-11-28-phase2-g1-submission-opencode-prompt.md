@@ -5,7 +5,7 @@ Copy the block below into OpenCode.
 ```text
 Act as the OpenCode coordinator for emax. Implement the approved Phase 2 G1 submission outcomes and queue-validation slice in its dedicated Git worktree.
 
-Worktree: C:\Users\dagda\.codex\worktrees\g1-submission-outcomes\emax
+Worktree: <checkout>
 Branch: codex/phase2-g1-submission-outcomes
 Base: 8afcbcf (the committed S3 pin change)
 

@@ -24,15 +24,17 @@ const MAX_READ_BYTES: u64 = 2 * 1024 * 1024;
 /// The inspect and run reports and the A5a boot descriptor carry private title details, and
 /// `census-detail.json` carries row-level DLL and import names and is local only. `census.json` and
 /// `a5-summary.json` hold only fixed labels and numbers and are shareable at the operator's discretion,
-/// but every name here is still rejected so evidence stays out of the tree. The names are the
-/// launcher's defaults, matched case-insensitively by file name at any depth.
-const PRIVATE_ARTIFACT_NAMES: &[&str] = &[
-    "report.json",
-    "run-report.json",
-    "a5-summary.json",
-    "emax-boot.json",
-    "census.json",
-    "census-detail.json",
+/// but every name here is still rejected so evidence stays out of the tree. Each entry is a
+/// `<prefix>*<suffix>` file-name pattern, matched case-insensitively at any depth, which also covers
+/// timestamped variants the launcher or an operator may write.
+const PRIVATE_ARTIFACT_PATTERNS: &[(&str, &str)] = &[
+    ("report", ".json"),
+    ("run-report", ""),
+    ("census-detail", ""),
+    ("census", ".json"),
+    ("a5-summary", ""),
+    ("emax-boot", ""),
+    (".emax-summary-", ".tmp"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +62,11 @@ pub enum FindingKind {
     ShaderTestsPublishEnabled,
     UnfilteredRunIgnored,
     LocalA5Artifact(String),
+    PrivateSchemaKey(&'static str),
+    TitleSnapshotDll,
+    UserPath,
+    SelfHostedGuardrail(String),
+    GameDataTestNamed,
 }
 
 /// A hex literal that may sit in a table: `0x`/`0X` with 1-16 digits, `\x` with 2,
@@ -79,29 +86,1595 @@ pub fn check_file(path: &Path, bytes: &[u8]) -> Vec<Finding> {
     findings.extend(check_probe_gate(path, bytes));
     findings.extend(check_shader_oracle(path, bytes));
     findings.extend(check_run_ignored(path, bytes));
+    findings.extend(check_self_hosted_workflow(path, bytes));
+    findings.extend(check_game_data_test_names(path, bytes));
     findings
 }
 
-/// A workflow line that runs ignored tests must carry a `-E` filter: ignored tests include ones
-/// that leak commit until reboot and ones that need game data.
-fn check_run_ignored(path: &Path, bytes: &[u8]) -> Vec<Finding> {
+/// The hosted CI selects ignored tests with `test(/test_title/)` alone, so a game-data test
+/// (`EMAX_GAME_DIR`, never hosted) must not carry that marker in its nextest path or name. The
+/// scanned path is the file path; the name is the declared function, and a `test_title` module
+/// declaration also puts the marker in every test name inside it. Comments are not declarations.
+/// A `#[path = "..."] mod name;` declaration is not resolved, so a module pointing at a file whose
+/// path carries `test_title` is missed. Accepted limitation: resolving it would need a module-tree
+/// walk the policy does not have.
+fn check_game_data_test_names(path: &Path, bytes: &[u8]) -> Vec<Finding> {
     let display = display_path(path);
-    let is_workflow = display
-        .strip_prefix(".github/workflows/")
-        .is_some_and(|rest| !rest.contains('/') && rest.ends_with(".yml"));
+    // The policy's own tests embed the marker in fixtures, so only that source is exempt.
+    if !display.ends_with(".rs") || display == "xtask/src/policy.rs" {
+        return Vec::new();
+    }
     let Ok(text) = std::str::from_utf8(bytes) else {
         return Vec::new();
     };
-    if !is_workflow {
+    let in_test_title_path = display.contains("test_title");
+    let has_test_title_module =
+        declared_names(text, "mod").any(|(_, name)| name.contains("test_title"));
+    declared_names(text, "fn")
+        .find(|(_, name)| {
+            name.contains("game_data_")
+                && (in_test_title_path || has_test_title_module || name.contains("test_title"))
+        })
+        .map(|(line, _)| vec![finding(path, Some(line), FindingKind::GameDataTestNamed)])
+        .unwrap_or_default()
+}
+
+/// Declared `fn` or `mod` names with their 1-based line number, in source order. Every
+/// declaration on a line is returned, and line comments are dropped so a comment that mentions a
+/// name is not taken for a declaration.
+fn declared_names<'a>(
+    text: &'a str,
+    keyword: &'static str,
+) -> impl Iterator<Item = (usize, &'a str)> + 'a {
+    text.lines().enumerate().flat_map(move |(index, line)| {
+        let code = line.split("//").next().unwrap_or_default();
+        let mut names = Vec::new();
+        let mut words = code.split_whitespace();
+        while let Some(word) = words.next() {
+            if word != keyword {
+                continue;
+            }
+            let Some(name) = words.next() else {
+                break;
+            };
+            let name = name
+                .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                .next()
+                .unwrap_or_default();
+            if !name.is_empty() {
+                names.push((index + 1, name));
+            }
+        }
+        names
+    })
+}
+
+fn is_workflow_file(path: &Path) -> bool {
+    display_path(path)
+        .strip_prefix(".github/workflows/")
+        .is_some_and(|rest| {
+            !rest.contains('/') && (rest.ends_with(".yml") || rest.ends_with(".yaml"))
+        })
+}
+
+/// A workflow line that runs ignored tests must sit in a command whose every `-E`/`--filterset`
+/// expression is a positive `test(...)` naming `test_title` or `game_data_`: ignored tests
+/// include ones that leak commit until reboot and ones that need game data, and nextest unions
+/// repeated filters, so one `all()` beside a valid filter still selects everything.
+/// `--run-ignored all`, `--include-ignored` and a missing filter are rejected. The filter is
+/// taken from the command that holds the ignored-test flag, never from another command in the
+/// same `run:` block.
+///
+/// A nested wrapper shell (`bash -c '...'`, `pwsh -Command '...'`) is not inspected: its whole
+/// command is one quoted word, and the rule accepts that trade-off. Both markers are accepted
+/// on either runner: a `game_data_` filter on hosted selects nothing (those tests skip without
+/// `EMAX_GAME_DIR`), and `check_game_data_test_names` keeps the `test_title` marker off every
+/// game-data test, so the hosted/self-hosted split needs no separate rule.
+fn check_run_ignored(path: &Path, bytes: &[u8]) -> Vec<Finding> {
+    if !is_workflow_file(path) {
         return Vec::new();
     }
-    text.lines()
-        .enumerate()
-        .filter(|(_, line)| {
-            line.contains("--run-ignored") && !line.split_whitespace().any(|word| word == "-E")
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    let lines = workflow_lines(text);
+    let mut findings = Vec::new();
+    let mut checked = vec![false; lines.len()];
+    for (index, line) in lines.iter().enumerate() {
+        if checked[index] || !mentions_ignored_flag(line.text) {
+            continue;
+        }
+        let block = run_block(&lines, index);
+        checked[block.covered.clone()].fill(true);
+        for range in shell_commands(&block.text) {
+            let raw = &block.text[range.clone()];
+            // Only an inline quoted YAML scalar loses its outer quotes before the shell sees the
+            // command; block-scalar content keeps every shell quote. Decode its escapes and strip
+            // the shell comments the decoded text now carries, keeping a byte map back to the
+            // block text so a finding lands on its source line.
+            let (command, map): (String, Vec<usize>) = match block.scalar {
+                ScalarStyle::InlineQuoted => match unquote_scalar(raw) {
+                    Some((offset, quote, value)) => {
+                        let (decoded, decoded_map) = decode_quoted_scalar(value, quote);
+                        let (stripped, stripped_map) = strip_shell_comments(&decoded);
+                        let map = stripped_map
+                            .iter()
+                            .map(|&at| range.start + offset + decoded_map[at])
+                            .collect();
+                        (stripped, map)
+                    }
+                    // An unbalanced scalar is not valid YAML; parse it as plain shell text.
+                    None => (raw.to_owned(), range.clone().collect()),
+                },
+                ScalarStyle::ShellText => (raw.to_owned(), range.clone().collect()),
+            };
+            // A quoted YAML scalar's semicolons and `&&` are shell separators, not YAML text.
+            for inner in shell_commands(&command) {
+                let tokens = shell_tokens(&command[inner.clone()]);
+                let flags = ignored_flags(&tokens);
+                if flags.is_empty() || run_ignored_is_filtered(&tokens) {
+                    continue;
+                }
+                for flag in flags {
+                    let at = map[inner.start + flag];
+                    if let Some((line_index, _)) =
+                        block.lines.iter().find(|(_, span)| span.contains(&at))
+                    {
+                        findings.push(finding(
+                            path,
+                            Some(line_index + 1),
+                            FindingKind::UnfilteredRunIgnored,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    findings
+}
+
+/// True when a workflow line names any ignored-test flag. A quoted mention is re-checked as a
+/// shell word before it can produce a finding.
+fn mentions_ignored_flag(line: &str) -> bool {
+    line.contains("--run-ignored")
+        || line.contains("--ignored")
+        || line.contains("--include-ignored")
+}
+
+/// A YAML scalar's own quotes are syntax, not shell quoting: a `run: "..."` value reaches the
+/// shell without them. Strip one matching outer pair when it wraps the whole command, returning
+/// the quote character and the byte offset of the content in `command`.
+fn unquote_scalar(command: &str) -> Option<(usize, u8, &str)> {
+    let trimmed = command.trim();
+    let quote = match trimmed.as_bytes().first()? {
+        b'\'' => b'\'',
+        b'"' => b'"',
+        _ => return None,
+    };
+    if trimmed.len() <= 1 || !trimmed.ends_with(quote as char) {
+        return None;
+    }
+    let leading = command.len() - command.trim_start().len();
+    Some((leading + 1, quote, &trimmed[1..trimmed.len() - 1]))
+}
+
+/// The bytes the shell sees after YAML unquotes an inline scalar, with the YAML escapes decoded:
+/// `\n`, `\t`, `\r`, `\\`, `\"`, `\/`, `\xXX`, `\uXXXX`, `\UXXXXXXXX` and the named line and
+/// space escapes. A single-quoted scalar's doubled quote becomes one quote. The map gives each
+/// output byte's offset in `value`.
+fn decode_quoted_scalar(value: &str, quote: u8) -> (String, Vec<usize>) {
+    let bytes = value.as_bytes();
+    let mut out = Vec::new();
+    let mut map = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if quote == b'\'' && bytes[index] == b'\'' && bytes.get(index + 1) == Some(&b'\'') {
+            out.push(b'\'');
+            map.push(index);
+            index += 2;
+            continue;
+        }
+        if quote == b'"'
+            && bytes[index] == b'\\'
+            && let Some((decoded, next)) = decode_yaml_escape(bytes, index)
+        {
+            let mut buffer = [0u8; 4];
+            for &byte in decoded.encode_utf8(&mut buffer).as_bytes() {
+                out.push(byte);
+                map.push(index);
+            }
+            index = next;
+            continue;
+        }
+        out.push(bytes[index]);
+        map.push(index);
+        index += 1;
+    }
+    (String::from_utf8_lossy(&out).into_owned(), map)
+}
+
+/// One YAML double-quoted escape starting at the backslash at `index`: the decoded character and
+/// the index just past the escape. `None` when the escape is unknown or malformed, leaving the
+/// caller to keep the bytes literally.
+fn decode_yaml_escape(bytes: &[u8], index: usize) -> Option<(char, usize)> {
+    let escaped = *bytes.get(index + 1)?;
+    let (decoded, next) = match escaped {
+        b'0' => ('\0', index + 2),
+        b'a' => ('\x07', index + 2),
+        b'b' => ('\x08', index + 2),
+        b't' => ('\t', index + 2),
+        b'n' => ('\n', index + 2),
+        b'v' => ('\x0b', index + 2),
+        b'f' => ('\x0c', index + 2),
+        b'r' => ('\r', index + 2),
+        b'e' => ('\x1b', index + 2),
+        b' ' => (' ', index + 2),
+        b'"' => ('"', index + 2),
+        b'/' => ('/', index + 2),
+        b'\\' => ('\\', index + 2),
+        b'N' | b'L' | b'P' => ('\n', index + 2),
+        b'_' => (' ', index + 2),
+        b'x' => (hex_escape(bytes, index + 2, 2)?, index + 4),
+        b'u' => (hex_escape(bytes, index + 2, 4)?, index + 6),
+        b'U' => (hex_escape(bytes, index + 2, 8)?, index + 10),
+        _ => return None,
+    };
+    Some((decoded, next))
+}
+
+/// The character a `\xXX`, `\uXXXX` or `\UXXXXXXXX` escape's hex digits encode. An invalid code
+/// point becomes a newline, which can only split commands and so fails closed.
+fn hex_escape(bytes: &[u8], start: usize, width: usize) -> Option<char> {
+    let digits = bytes.get(start..start + width)?;
+    let value = digits.iter().try_fold(0u32, |value, &digit| {
+        char::from(digit)
+            .to_digit(16)
+            .map(|digit| value * 16 + digit)
+    })?;
+    Some(char::from_u32(value).unwrap_or('\n'))
+}
+
+/// The decoded scalar with shell comments removed: a `#` starts a comment at a word boundary
+/// outside shell quotes and runs to the end of its line. The map gives each kept byte's offset in
+/// `text`.
+fn strip_shell_comments(text: &str) -> (String, Vec<usize>) {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut map = Vec::new();
+    let mut index = 0;
+    let mut quote: Option<u8> = None;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if let Some(open) = quote {
+            if byte == open {
+                quote = None;
+            }
+            out.push(byte);
+            map.push(index);
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'\'' | b'"' => {
+                quote = Some(byte);
+                out.push(byte);
+                map.push(index);
+                index += 1;
+            }
+            b'#' if index == 0
+                || bytes[index - 1].is_ascii_whitespace()
+                || matches!(bytes[index - 1], b';' | b'&' | b'|' | b'(') =>
+            {
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+            }
+            _ => {
+                out.push(byte);
+                map.push(index);
+                index += 1;
+            }
+        }
+    }
+    (String::from_utf8_lossy(&out).into_owned(), map)
+}
+
+/// A workflow line with its YAML comment removed. A block scalar's content lines also have their
+/// shell comment removed, and `shell_comment` records that one started there: in a folded block
+/// the shell comment runs to the end of the folded line, which covers the following same-indent
+/// lines but not a more-indented one. `continuation` reads the shell-visible line: the
+/// comment-stripped text before trimming, so a marker inside a comment or followed by whitespace
+/// ends the command instead of joining the next line.
+struct WorkflowLine<'a> {
+    text: &'a str,
+    shell_comment: bool,
+    continuation: bool,
+}
+
+/// Workflow lines with YAML comments removed. A `#` inside a block scalar's content is literal
+/// command text, not a comment, so those lines get only their shell comment stripped. A `#`
+/// inside an inline quoted scalar is literal too, and the scalar may span lines, so its
+/// continuation lines are kept verbatim until the closing quote.
+fn workflow_lines(text: &str) -> Vec<WorkflowLine<'_>> {
+    let mut lines = Vec::new();
+    let mut block: Option<BlockState> = None;
+    let mut quoted: Option<u8> = None;
+    for line in text.lines() {
+        if let Some(quote) = quoted {
+            let end = closing_quote(line, quote);
+            lines.push(WorkflowLine {
+                text: end.map_or(line, |end| &line[..=end]),
+                shell_comment: false,
+                continuation: false,
+            });
+            if end.is_some() {
+                quoted = None;
+            }
+            continue;
+        }
+        if let Some(state) = &mut block {
+            if line.trim().is_empty() || block_line_continues(state, line) {
+                let stripped = strip_shell_comment(line);
+                lines.push(WorkflowLine {
+                    text: stripped,
+                    shell_comment: stripped.len() != line.len(),
+                    continuation: ends_with_continuation(stripped),
+                });
+                continue;
+            }
+            block = None;
+        }
+        let stripped = strip_yaml_comment(line);
+        if starts_block_scalar(stripped) {
+            block = Some(BlockState {
+                key_column: key_column(line),
+                base: block_scalar_indent(stripped),
+            });
+        } else if let Some(quote) = unclosed_run_quote(stripped) {
+            quoted = Some(quote);
+        }
+        lines.push(WorkflowLine {
+            text: stripped,
+            shell_comment: false,
+            continuation: false,
+        });
+    }
+    lines
+}
+
+/// A block scalar's content base: the explicit indicator's indentation, or the first content
+/// line's indentation once one appears. Both are absolute columns.
+struct BlockState {
+    key_column: usize,
+    base: Option<usize>,
+}
+
+/// True when a line belongs to the current block scalar, recording the first content line's
+/// indentation as the block's base. A non-empty line at or past the base is content; a line
+/// before it ends the block.
+fn block_line_continues(state: &mut BlockState, line: &str) -> bool {
+    let indent = yaml_indent(line);
+    match state.base {
+        Some(base) => indent >= base,
+        None if indent > state.key_column => {
+            state.base = Some(indent);
+            true
+        }
+        None => false,
+    }
+}
+
+/// The byte index of the closing quote of a YAML flow scalar, scanning from inside the scalar. A
+/// doubled single quote escapes itself; a backslash escapes the next character in a double-quoted
+/// scalar.
+fn closing_quote(text: &str, quote: u8) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' && quote == b'"' {
+            index += 2;
+            continue;
+        }
+        if bytes[index] == quote {
+            if quote == b'\'' && bytes.get(index + 1) == Some(&b'\'') {
+                index += 2;
+                continue;
+            }
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// The quote character of a `run:` value that opens a flow scalar it does not close on the same
+/// line. The scalar's continuation lines are content, not YAML comments.
+fn unclosed_run_quote(line: &str) -> Option<u8> {
+    let run_at = run_key_at(line)?;
+    let value = strip_node_prefix(line[run_at + "run:".len()..].trim_start());
+    let quote = match value.as_bytes().first()? {
+        b'\'' => b'\'',
+        b'"' => b'"',
+        _ => return None,
+    };
+    closing_quote(&value[1..], quote).is_none().then_some(quote)
+}
+
+/// True when the shell-visible line ends in a continuation marker: a bash backslash or a
+/// PowerShell backtick as its final byte, in an odd number, because a doubled marker escapes
+/// itself instead of the newline. Pass the line with its shell comment removed and its trailing
+/// whitespace intact: whitespace or a comment after the marker ends the command, and a marker
+/// inside a comment is comment text.
+fn ends_with_continuation(line: &str) -> bool {
+    let marker = match line.as_bytes().last() {
+        Some(&marker) if matches!(marker, b'\\' | b'`') => marker,
+        _ => return false,
+    };
+    let trailing = line
+        .bytes()
+        .rev()
+        .take_while(|&byte| byte == marker)
+        .count();
+    trailing % 2 == 1
+}
+
+/// True when a YAML line's value starts with a block-scalar indicator (`|` or `>`, with optional
+/// chomping and indentation modifiers), as in `run: |`, `run: >-` or `- run: |2`. An anchor or tag
+/// may sit between the key and the indicator.
+fn starts_block_scalar(line: &str) -> bool {
+    block_scalar_value(line).is_some()
+}
+
+/// The value of a line that carries a block-scalar indicator, after any leading anchor or tag.
+fn block_scalar_value(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    let rest = trimmed.strip_prefix("- ").map_or(trimmed, str::trim_start);
+    let value = match rest.split_once(':') {
+        Some((_, value)) => value.trim_start(),
+        None if matches!(rest.chars().next(), Some('|' | '>')) => rest,
+        None => return None,
+    };
+    let value = strip_node_prefix(value);
+    matches!(value.chars().next(), Some('|' | '>')).then_some(value)
+}
+
+/// The absolute content indentation an explicit block-scalar indicator declares (`|2`, `>2`,
+/// including after a chomping indicator), measured from the key column as YAML does.
+fn block_scalar_indent(line: &str) -> Option<usize> {
+    let indicator = &block_scalar_value(line)?[1..];
+    let digit = indicator
+        .chars()
+        .find_map(|ch| ch.to_digit(10))
+        .filter(|digit| (1..=9).contains(digit))?;
+    Some(key_column(line) + digit as usize)
+}
+
+/// The value after any leading YAML anchors (`&name`) and tags (`!tag`).
+fn strip_node_prefix(value: &str) -> &str {
+    let mut rest = value.trim_start();
+    while let Some(stripped) = rest.strip_prefix(['&', '!']) {
+        let end = stripped.find(char::is_whitespace).unwrap_or(stripped.len());
+        rest = stripped[end..].trim_start();
+    }
+    rest
+}
+
+/// Where a workflow line's block scalar must end: the key offset (`run:` in `- run: |`), or the
+/// first key character of any other syntax line.
+fn key_column(line: &str) -> usize {
+    run_key_at(line).unwrap_or_else(|| {
+        let trimmed = line.trim_start();
+        let after_dash = trimmed.strip_prefix("- ").map_or(trimmed, str::trim_start);
+        line.len() - after_dash.len()
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunStyle {
+    Literal,
+    Folded,
+}
+
+/// How the quotes around a `run:` value are to be read. An inline quoted scalar's outer pair is
+/// YAML syntax and never reaches the shell; block-scalar content and plain scalars carry only
+/// shell quoting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScalarStyle {
+    InlineQuoted,
+    ShellText,
+}
+
+/// A `run:` scalar and the line spans that produced its text, so a `--run-ignored` maps back to
+/// the command that holds it. `covered` is every line the block consumed, including commented or
+/// blank lines that never produced text, so the caller does not scan them again as block starts.
+struct RunBlock {
+    text: String,
+    lines: Vec<(usize, Range<usize>)>,
+    covered: Range<usize>,
+    scalar: ScalarStyle,
+}
+
+impl RunBlock {
+    fn single(index: usize, line: &str) -> Self {
+        let line = strip_shell_comment(line).trim();
+        Self {
+            text: line.to_owned(),
+            lines: vec![(index, 0..line.len())],
+            covered: index..index + 1,
+            scalar: ScalarStyle::ShellText,
+        }
+    }
+
+    fn push_line(&mut self, index: usize, line: &str) {
+        let start = self.text.len();
+        self.text.push_str(line);
+        self.lines.push((index, start..self.text.len()));
+    }
+}
+
+/// The commands of the `run:` block holding `index`. A literal `|` block starts a new command at
+/// each newline unless the previous line continues with `\` or a PowerShell backtick; an empty or
+/// comment-only line ends that continuation. A folded `>` or plain scalar folds its lines into
+/// one, except that a blank line is a paragraph break and stays a shell newline; a shell comment
+/// started on a folded line covers the lines after it up to such a break. Both kinds also start
+/// new commands at `;`, `&&`, `||`, `|` and `&`.
+fn run_block(lines: &[WorkflowLine<'_>], index: usize) -> RunBlock {
+    let indent = yaml_indent(lines[index].text);
+    let parent = (0..index).rev().find(|&previous| {
+        !lines[previous].text.trim().is_empty()
+            && yaml_indent(lines[previous].text) < indent
+            && run_key_at(lines[previous].text).is_some()
+    });
+    // Without a parent block, an inline `run:` line is its own header: a plain scalar may be
+    // continued on the following lines, which YAML folds into the same command.
+    let Some(parent) = parent.or_else(|| run_key_at(lines[index].text).map(|_| index)) else {
+        return RunBlock::single(index, lines[index].text);
+    };
+    let header = lines[parent].text;
+    let Some(run_at) = run_key_at(header) else {
+        return RunBlock::single(index, lines[index].text);
+    };
+    let inline = header[run_at + "run:".len()..].trim();
+    let after = strip_node_prefix(inline).trim();
+    let (base, end) = block_extent(lines, parent, after);
+    if end <= index {
+        return RunBlock::single(index, lines[index].text);
+    }
+    let style = if after.starts_with('|') {
+        RunStyle::Literal
+    } else {
+        RunStyle::Folded
+    };
+    let block_scalar = after.starts_with('|') || after.starts_with('>');
+    let scalar = if !block_scalar && after.starts_with(['\'', '"']) {
+        ScalarStyle::InlineQuoted
+    } else {
+        ScalarStyle::ShellText
+    };
+    let mut block = RunBlock {
+        text: String::new(),
+        lines: Vec::new(),
+        covered: parent..end,
+        scalar,
+    };
+    if !block_scalar && !after.is_empty() {
+        block.push_line(parent, after);
+    }
+    let mut paragraph_break = false;
+    // strip_shell_comment tracks quotes per physical line: a quote opened on one folded line or
+    // an escaped quote is not modelled, so a `#` after one may be read as a comment start.
+    // Accepted limitation.
+    let mut commented = false;
+    let mut more_indented = false;
+    // The marker that ended the previous content line, when that marker was an unescaped line
+    // continuation, and which kind of line has replaced its break since. YAML folds the break into
+    // a space only when it preserves none; otherwise it keeps one break per blank line, and one
+    // more when the marker line or the next content line is more-indented. A comment line
+    // survives in both styles and blocks the join.
+    let mut previous_marker: Option<u8> = None;
+    let mut marker_more_indented = false;
+    let mut skipped_comment = false;
+    let mut skipped_blank = 0usize;
+    // In a folded block, YAML does not fold a line indented past the block's base into the
+    // previous line: the break before and after it stays a newline, so the shell sees a separate
+    // command. A plain or quoted scalar folds every continuation line, whatever its indent.
+    let preserve_more = block_scalar && style == RunStyle::Folded;
+    for (offset, line) in lines[parent + 1..end].iter().enumerate() {
+        let indent = yaml_indent(line.text);
+        let more = preserve_more && indent > base;
+        let text = line.text.trim();
+        if text.is_empty() {
+            if line.shell_comment {
+                skipped_comment = true;
+            } else {
+                skipped_blank += 1;
+            }
+            if style == RunStyle::Literal {
+                if !line.shell_comment {
+                    paragraph_break = !block.text.is_empty();
+                    commented = false;
+                }
+            } else if line.shell_comment {
+                if more {
+                    paragraph_break = !block.text.is_empty();
+                    commented = false;
+                    more_indented = true;
+                } else {
+                    commented = true;
+                    more_indented = false;
+                }
+            } else {
+                paragraph_break = !block.text.is_empty();
+                commented = false;
+                more_indented = false;
+            }
+            continue;
+        }
+        // A comment on a base-indent folded line covers the same-indent lines folded after it,
+        // but the preserved break before a more-indented line ends that comment.
+        if commented && !more {
+            continue;
+        }
+        if !block.text.is_empty() {
+            // YAML turns the break after a trailing marker into a space unless it preserves the
+            // break (a literal block, a more-indented folded line or a paragraph break). Bash
+            // keeps a backslash-escaped space inside the word but removes a backslash-newline
+            // pair, so a preserved break after a marker is a continuation and the marker goes;
+            // an escaped space keeps the marker, which the shell tokenizer reads as text. A
+            // backtick only continues in a `|` block: in `>` bash opens a command substitution.
+            let preserve = style == RunStyle::Literal || paragraph_break || more_indented || more;
+            if preserve {
+                let continues = match (style, previous_marker) {
+                    (RunStyle::Literal, Some(_)) => !skipped_comment && skipped_blank == 0,
+                    (RunStyle::Folded, Some(b'\\')) => {
+                        !skipped_comment
+                            && skipped_blank + usize::from(marker_more_indented || more) == 1
+                    }
+                    _ => false,
+                };
+                if continues {
+                    block.text.pop();
+                    if let Some((_, span)) = block.lines.last_mut() {
+                        span.end = block.text.len();
+                    }
+                    block.text.push(' ');
+                } else {
+                    block.text.push('\n');
+                }
+            } else {
+                block.text.push(' ');
+            }
+        }
+        paragraph_break = false;
+        block.push_line(parent + 1 + offset, text);
+        previous_marker = if line.continuation {
+            line.text.as_bytes().last().copied()
+        } else {
+            None
+        };
+        marker_more_indented = more && previous_marker.is_some();
+        skipped_comment = false;
+        skipped_blank = 0;
+        more_indented = more;
+        commented = style == RunStyle::Folded && line.shell_comment && !more;
+    }
+    block
+}
+
+/// The content base and exclusive end of the `run:` block under `parent`. A block scalar's base is
+/// its explicit indicator or its first content line's indentation; a plain or quoted scalar folds
+/// lines indented past the key, and its base is the first continuation line.
+fn block_extent(lines: &[WorkflowLine<'_>], parent: usize, after: &str) -> (usize, usize) {
+    let key_column = key_column(lines[parent].text);
+    let explicit = if after.starts_with(['|', '>']) {
+        block_scalar_indent(lines[parent].text)
+    } else {
+        None
+    };
+    let mut base = explicit;
+    let mut end = lines.len();
+    for (offset, line) in lines[parent + 1..].iter().enumerate() {
+        // A block scalar's `# note` line is content, not a blank line, even though its shell
+        // comment left no command text; it still fixes the block's base indentation.
+        if line.text.trim().is_empty() && !line.shell_comment {
+            continue;
+        }
+        let indent = yaml_indent(line.text);
+        match base {
+            Some(base) if indent >= base => {}
+            Some(_) => {
+                end = parent + 1 + offset;
+                break;
+            }
+            None if indent > key_column => base = Some(indent),
+            None => {
+                end = parent + 1 + offset;
+                break;
+            }
+        }
+    }
+    (base.unwrap_or(key_column + 1), end)
+}
+
+/// Byte offset of the `run:` key in a workflow line, if the line carries one, including the
+/// `- run:` sequence-item form.
+fn run_key_at(line: &str) -> Option<usize> {
+    let trimmed = line.trim_start();
+    let after_dash = trimmed.strip_prefix("- ").map_or(trimmed, str::trim_start);
+    let key_start = line.len() - after_dash.len();
+    after_dash.starts_with("run:").then_some(key_start)
+}
+
+/// The shell commands in a run block: separators inside quotes do not split, and a newline is
+/// always a separator (a literal block's line break or a folded block's paragraph break).
+fn shell_commands(text: &str) -> Vec<Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut commands = Vec::new();
+    let mut start = 0;
+    let mut index = 0;
+    let mut quote: Option<u8> = None;
+    while index < bytes.len() {
+        if let Some(open) = quote {
+            if bytes[index] == open {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        let separator = match bytes[index] {
+            b'\'' | b'"' => {
+                quote = Some(bytes[index]);
+                index += 1;
+                continue;
+            }
+            b';' => 1,
+            b'&' if bytes.get(index + 1) == Some(&b'&') => 2,
+            b'|' if bytes.get(index + 1) == Some(&b'|') => 2,
+            b'&' if is_redirection_ampersand(bytes, index) => {
+                index += 1;
+                continue;
+            }
+            b'&' | b'|' => 1,
+            b'\n' => 1,
+            _ => {
+                index += 1;
+                continue;
+            }
+        };
+        commands.push(start..index);
+        index += separator;
+        start = index;
+    }
+    commands.push(start..bytes.len());
+    commands.retain(|range| !text[range.clone()].trim().is_empty());
+    commands
+}
+
+/// True when `&` belongs to a redirection rather than a background separator: `2>&1`, `>&2`,
+/// `<&0` and `&> file` are one shell word, not a command boundary.
+fn is_redirection_ampersand(bytes: &[u8], index: usize) -> bool {
+    bytes.get(index + 1) == Some(&b'>') || (index > 0 && matches!(bytes[index - 1], b'>' | b'<'))
+}
+
+/// A shell word: its quoting removed, with the byte offset where it starts in the command.
+struct ShellToken {
+    value: String,
+    start: usize,
+}
+
+/// Split a command into shell words. Quotes group whitespace and are removed, and a backslash or
+/// backtick escapes the next character. A marker followed by a newline is a continuation and the
+/// pair is removed; one followed by any other whitespace keeps the whitespace literally, which is
+/// what the space YAML folds after a trailing marker becomes.
+fn shell_tokens(command: &str) -> Vec<ShellToken> {
+    let mut tokens = Vec::new();
+    let mut chars = command.char_indices().peekable();
+    while let Some(&(start, ch)) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        let mut value = String::new();
+        while let Some(&(_, ch)) = chars.peek() {
+            match ch {
+                '\'' => {
+                    chars.next();
+                    for (_, quoted) in chars.by_ref() {
+                        if quoted == '\'' {
+                            break;
+                        }
+                        value.push(quoted);
+                    }
+                }
+                '"' => {
+                    chars.next();
+                    while let Some((_, quoted)) = chars.next() {
+                        match quoted {
+                            '"' => break,
+                            '\\' | '`' => {
+                                if let Some((_, escaped)) = chars.next()
+                                    && !escaped.is_whitespace()
+                                {
+                                    value.push(escaped);
+                                }
+                            }
+                            other => value.push(other),
+                        }
+                    }
+                }
+                '\\' | '`' => {
+                    chars.next();
+                    match chars.next() {
+                        Some((_, '\n')) => break,
+                        Some((_, escaped)) => value.push(escaped),
+                        None => {}
+                    }
+                }
+                other if other.is_whitespace() => break,
+                other => {
+                    value.push(other);
+                    chars.next();
+                }
+            }
+        }
+        tokens.push(ShellToken { value, start });
+    }
+    tokens
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IgnoredMode {
+    Default,
+    Only,
+    All,
+}
+
+/// The ignored-test mode a command requests. `None` when the command names no ignored-test flag
+/// or when its flags are malformed, duplicated or contradictory, so the caller fails closed.
+/// `--ignored` and `--include-ignored` are nextest's documented libtest-style arguments,
+/// equivalent to `--run-ignored ignored-only` and `--run-ignored all`; 0.9.152's clap parser
+/// only accepts them after `--`, but the policy scans them wherever the shell would, so a later
+/// version cannot open a bypass.
+fn ignored_mode(tokens: &[ShellToken]) -> Option<IgnoredMode> {
+    let mut mode: Option<IgnoredMode> = None;
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = tokens[index].value.as_str();
+        let requested = if token == "--run-ignored" {
+            index += 1;
+            parse_ignored_mode(tokens.get(index)?.value.as_str())?
+        } else if let Some(value) = token.strip_prefix("--run-ignored=") {
+            parse_ignored_mode(value)?
+        } else if token == "--ignored" {
+            IgnoredMode::Only
+        } else if token == "--include-ignored" {
+            IgnoredMode::All
+        } else {
+            index += 1;
+            continue;
+        };
+        if mode.replace(requested).is_some() {
+            return None;
+        }
+        index += 1;
+    }
+    mode
+}
+
+/// Nextest's `--run-ignored` values; `ignored-only` is the alias its help names for `--ignored`.
+fn parse_ignored_mode(value: &str) -> Option<IgnoredMode> {
+    match value {
+        "default" => Some(IgnoredMode::Default),
+        "only" | "ignored-only" => Some(IgnoredMode::Only),
+        "all" => Some(IgnoredMode::All),
+        _ => None,
+    }
+}
+
+/// The byte offsets of every token that names an ignored-test mode, however it is spelled.
+fn ignored_flags(tokens: &[ShellToken]) -> Vec<usize> {
+    tokens
+        .iter()
+        .filter(|token| {
+            token.value == "--ignored"
+                || token.value == "--include-ignored"
+                || token.value == "--run-ignored"
+                || token.value.starts_with("--run-ignored=")
         })
-        .map(|(index, _)| finding(path, Some(index + 1), FindingKind::UnfilteredRunIgnored))
+        .map(|token| token.start)
         .collect()
+}
+
+/// A command is filtered only when every ignored-test flag selects the `only` mode and every
+/// `-E`/`--filterset` expression is a positive `test(...)` naming the selected tests.
+fn run_ignored_is_filtered(tokens: &[ShellToken]) -> bool {
+    ignored_mode(tokens) == Some(IgnoredMode::Only)
+        && filter_expressions(tokens).is_some_and(|filters| {
+            filters
+                .iter()
+                .all(|expression| is_positive_test_filter(expression))
+        })
+}
+
+/// Every `-E`/`--filterset` expression before a `--` in a command, with shell quotes removed.
+/// Nextest rejects filters after `--` (exit 96), so they cannot have selected tests. `None` when
+/// an option is missing its value or the command carries no filter.
+fn filter_expressions(tokens: &[ShellToken]) -> Option<Vec<&str>> {
+    let mut filters = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = tokens[index].value.as_str();
+        if token == "--" {
+            break;
+        }
+        let expression = if token == "-E" || token == "--filterset" {
+            index += 1;
+            tokens.get(index)?.value.as_str()
+        } else if let Some(expression) = token.strip_prefix("--filterset=") {
+            expression
+        } else if let Some(expression) = token.strip_prefix("-E") {
+            expression.strip_prefix('=').unwrap_or(expression)
+        } else if let Some(expression) = short_filter(token) {
+            if expression.is_empty() {
+                index += 1;
+                tokens.get(index)?.value.as_str()
+            } else {
+                expression
+            }
+        } else {
+            index += 1;
+            continue;
+        };
+        filters.push(expression);
+        index += 1;
+    }
+    (!filters.is_empty()).then_some(filters)
+}
+
+/// The attached value of a single-dash short-option cluster containing `E` (`-rE expr`,
+/// `-rEall()`), or an empty slice when the value is the next token. Nextest's only `E` short
+/// option is `-E`/`--filterset`.
+fn short_filter(token: &str) -> Option<&str> {
+    if token.starts_with("--") {
+        return None;
+    }
+    let cluster = token.strip_prefix('-')?;
+    let (_, expression) = cluster.split_once('E')?;
+    Some(expression.strip_prefix('=').unwrap_or(expression))
+}
+
+/// A single `test(...)` atom whose regular expression names the selected tests. Compound or
+/// negated expressions are rejected rather than parsed, so a new shape fails closed. Only the
+/// regex form `test(/.../)` is accepted; nextest's exact and substring forms are not. A marker
+/// inside an alternation or beside a wildcard (`test(/game_data_|.)`) names the marker but still
+/// selects every ignored test, so the regex may hold only the literal marker and anchors.
+fn is_positive_test_filter(expression: &str) -> bool {
+    let expression = expression.trim();
+    let Some(inner) = expression
+        .strip_prefix("test(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    else {
+        return false;
+    };
+    let Some(body) = inner
+        .strip_prefix('/')
+        .and_then(|rest| rest.strip_suffix('/'))
+    else {
+        return false;
+    };
+    (body.contains("test_title") || body.contains("game_data_")) && is_literal_filter_regex(body)
+}
+
+/// True when a filter regex adds no construct that can select text the literal marker does not.
+/// `^` and `$` are anchors and only narrow the selection; a backslash may escape punctuation.
+/// Classes, groups, repetition and alternation all widen it, and `\d`-style escapes stand for a
+/// whole class, so both are rejected.
+fn is_literal_filter_regex(body: &str) -> bool {
+    let bytes = body.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => {
+                let Some(&escaped) = bytes.get(index + 1) else {
+                    return false;
+                };
+                if escaped.is_ascii_alphanumeric() {
+                    return false;
+                }
+                index += 2;
+            }
+            b'^' | b'$' => index += 1,
+            b'|' | b'.' | b'*' | b'+' | b'?' | b'(' | b')' | b'[' | b']' | b'{' | b'}' => {
+                return false;
+            }
+            _ => index += 1,
+        }
+    }
+    true
+}
+
+/// Runner labels that select the machine holding a copy of the game. GitHub compares runner
+/// labels case-insensitively, so every comparison lowercases the workflow line first.
+const SELF_HOSTED_LABELS: &[&str] = &["self-hosted", "amd-gpu"];
+
+fn line_mentions_self_hosted(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    SELF_HOSTED_LABELS.iter().any(|label| lower.contains(label))
+}
+
+/// Rules for a workflow that runs on a self-hosted runner: that machine holds a copy of the
+/// game, so the workflow may not upload artifacts or caches, may not be triggered from a fork
+/// (`pull_request`) or an issue comment, and every self-hosted job carries the repository guard.
+/// Only `push` to `main`, `schedule` and `workflow_dispatch` are allowed.
+fn check_self_hosted_workflow(path: &Path, bytes: &[u8]) -> Vec<Finding> {
+    if !is_workflow_file(path) {
+        return Vec::new();
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = text.lines().map(strip_yaml_comment).collect();
+    if !lines.iter().any(|line| line_mentions_self_hosted(line)) {
+        return Vec::new();
+    }
+    let mut findings = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("upload-artifact") {
+            findings.push(finding(
+                path,
+                Some(index + 1),
+                FindingKind::SelfHostedGuardrail("uploads artifacts".to_owned()),
+            ));
+        }
+        if lower.contains("actions/cache") || lower.contains("rust-cache") {
+            findings.push(finding(
+                path,
+                Some(index + 1),
+                FindingKind::SelfHostedGuardrail("caches dependencies".to_owned()),
+            ));
+        }
+    }
+    findings.extend(check_self_hosted_triggers(path, &lines));
+    findings.extend(check_self_hosted_job_guards(path, &lines));
+    findings
+}
+
+/// One `on:` event, with whether a `push` is restricted to `main` and no tags.
+struct TriggerEntry {
+    name: String,
+    main_only_push: bool,
+}
+
+fn check_self_hosted_triggers(path: &Path, lines: &[&str]) -> Vec<Finding> {
+    let Some((start, end)) = workflow_on_block(lines) else {
+        return vec![finding(
+            path,
+            None,
+            FindingKind::SelfHostedGuardrail("has no on: trigger block".to_owned()),
+        )];
+    };
+    let Some(triggers) = on_block_triggers(lines, start, end) else {
+        return vec![finding(
+            path,
+            Some(start + 1),
+            FindingKind::SelfHostedGuardrail("has an unparsable trigger block".to_owned()),
+        )];
+    };
+    triggers
+        .into_iter()
+        .filter_map(|(trigger, line)| match trigger.name.as_str() {
+            "schedule" | "workflow_dispatch" => None,
+            "push" if trigger.main_only_push => None,
+            "push" => Some(finding(
+                path,
+                Some(line + 1),
+                FindingKind::SelfHostedGuardrail("push is not restricted to main".to_owned()),
+            )),
+            other => Some(finding(
+                path,
+                Some(line + 1),
+                FindingKind::SelfHostedGuardrail(format!("trigger `{other}`")),
+            )),
+        })
+        .collect()
+}
+
+/// Every trigger of the top-level `on:` node, whatever YAML shape it takes: an inline or following
+/// flow sequence or mapping, a block sequence, a block mapping, or a plain scalar. `None` when a
+/// shape cannot be read, so the caller fails closed instead of silently missing a trigger.
+fn on_block_triggers(
+    lines: &[&str],
+    start: usize,
+    end: usize,
+) -> Option<Vec<(TriggerEntry, usize)>> {
+    let head = lines[start].trim_start();
+    let value = head
+        .strip_prefix("on:")
+        .or_else(|| head.strip_prefix("\"on\":"))
+        .or_else(|| head.strip_prefix("'on':"))
+        .unwrap_or_default()
+        .trim();
+    if !value.is_empty() {
+        let entries = flow_or_scalar_triggers(value)?;
+        return Some(entries.into_iter().map(|entry| (entry, start)).collect());
+    }
+    let base = lines[start + 1..end]
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| yaml_indent(line))
+        .min()?;
+    let children: Vec<(usize, &str)> = lines[start + 1..end]
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty() && yaml_indent(line) == base)
+        .map(|(offset, line)| (start + 1 + offset, line.trim_start()))
+        .collect();
+    let line = children.first()?.0;
+    let first = children.first()?.1;
+    if first.starts_with('-') {
+        block_sequence_triggers(&children)
+    } else if first.starts_with('[') || first.starts_with('{') {
+        // A flow collection may continue on indented lines, which YAML folds with spaces.
+        let joined = lines[start + 1..end]
+            .iter()
+            .map(|line| line.trim())
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let entries = flow_or_scalar_triggers(&joined)?;
+        Some(entries.into_iter().map(|entry| (entry, line)).collect())
+    } else if first.contains(':') {
+        block_mapping_triggers(lines, &children, end)
+    } else {
+        plain_scalar_triggers(lines, start, end)
+    }
+}
+
+fn block_mapping_triggers(
+    lines: &[&str],
+    children: &[(usize, &str)],
+    end: usize,
+) -> Option<Vec<(TriggerEntry, usize)>> {
+    let mut triggers = Vec::new();
+    for &(index, text) in children {
+        let name = trigger_key(text)?;
+        let main_only_push = name == "push" && push_is_main_only(lines, index, end);
+        triggers.push((
+            TriggerEntry {
+                name,
+                main_only_push,
+            },
+            index,
+        ));
+    }
+    (!triggers.is_empty()).then_some(triggers)
+}
+
+/// The supported form is the inline mapping on the item (`- push: {branches: [main]}`); a
+/// nested `branches:` block under a sequence-item `push:` is fail-closed (not main-only).
+fn block_sequence_triggers(children: &[(usize, &str)]) -> Option<Vec<(TriggerEntry, usize)>> {
+    let mut triggers = Vec::new();
+    for &(index, text) in children {
+        let item = text.strip_prefix('-')?.trim();
+        if item.is_empty() {
+            return None;
+        }
+        let (name, value) = match item.split_once(':') {
+            Some((name, value)) => (name.trim(), value.trim()),
+            None => (item, ""),
+        };
+        let name = strip_quotes(name).to_owned();
+        if !is_event_name(&name) {
+            return None;
+        }
+        triggers.push((
+            TriggerEntry {
+                main_only_push: name == "push" && push_flow_is_main_only(value),
+                name,
+            },
+            index,
+        ));
+    }
+    (!triggers.is_empty()).then_some(triggers)
+}
+
+fn plain_scalar_triggers(
+    lines: &[&str],
+    start: usize,
+    end: usize,
+) -> Option<Vec<(TriggerEntry, usize)>> {
+    let mut first = None;
+    let mut folded = Vec::new();
+    for (offset, line) in lines[start + 1..end].iter().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        first.get_or_insert(start + 1 + offset);
+        folded.push(line.trim());
+    }
+    let name = strip_quotes(&folded.join(" ")).to_owned();
+    is_event_name(&name).then(|| {
+        vec![(
+            TriggerEntry {
+                name,
+                main_only_push: false,
+            },
+            first.unwrap_or(start),
+        )]
+    })
+}
+
+fn flow_or_scalar_triggers(value: &str) -> Option<Vec<TriggerEntry>> {
+    let value = value.trim();
+    if let Some(inner) = value
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        let mut triggers = Vec::new();
+        for field in split_flow_fields(inner, ',')? {
+            let name = strip_quotes(field.trim()).to_owned();
+            if !is_event_name(&name) {
+                return None;
+            }
+            triggers.push(TriggerEntry {
+                name,
+                main_only_push: false,
+            });
+        }
+        return (!triggers.is_empty()).then_some(triggers);
+    }
+    if let Some(inner) = value
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+    {
+        let mut triggers = Vec::new();
+        for field in split_flow_fields(inner, ',')? {
+            let field = field.trim();
+            if field.is_empty() {
+                continue;
+            }
+            let (name, value) = field.split_once(':')?;
+            let name = strip_quotes(name.trim()).to_owned();
+            if !is_event_name(&name) {
+                return None;
+            }
+            triggers.push(TriggerEntry {
+                main_only_push: name == "push" && push_flow_is_main_only(value.trim()),
+                name,
+            });
+        }
+        return (!triggers.is_empty()).then_some(triggers);
+    }
+    let name = strip_quotes(value).to_owned();
+    is_event_name(&name).then(|| {
+        vec![TriggerEntry {
+            name,
+            main_only_push: false,
+        }]
+    })
+}
+
+fn is_event_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// Split a flow collection's contents at top-level separators, respecting nested brackets and
+/// quotes. `None` means the node is unbalanced, so the caller fails closed.
+fn split_flow_fields(text: &str, separator: char) -> Option<Vec<&str>> {
+    let bytes = text.as_bytes();
+    let mut fields = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match quote {
+            Some(open) if byte == open => quote = None,
+            Some(open) if byte == b'\\' && open == b'"' => index += 1,
+            Some(_) => {}
+            None => match byte {
+                b'\'' | b'"' => quote = Some(byte),
+                b'[' | b'{' => depth += 1,
+                b']' | b'}' => depth = depth.checked_sub(1)?,
+                _ if depth == 0 && byte == separator as u8 => {
+                    fields.push(&text[start..index]);
+                    start = index + 1;
+                }
+                _ => {}
+            },
+        }
+        index += 1;
+    }
+    if quote.is_some() || depth != 0 {
+        return None;
+    }
+    fields.push(&text[start..]);
+    Some(fields)
+}
+
+/// A `push` filter inside a flow mapping is main-only when it names `branches: [main]` and no
+/// `tags`/`tags-ignore`. Every other shape (empty, plain, unterminated) is not main-only.
+fn push_flow_is_main_only(value: &str) -> bool {
+    let value = value.trim();
+    let Some(inner) = value
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+    else {
+        return false;
+    };
+    let Some(fields) = split_flow_fields(inner, ',') else {
+        return false;
+    };
+    let mut branches: Option<Vec<String>> = None;
+    for field in fields {
+        let field = field.trim();
+        if field.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = field.split_once(':') else {
+            return false;
+        };
+        match strip_quotes(key.trim()) {
+            "branches" => branches = Some(flow_list(value)),
+            "tags" | "tags-ignore" => return false,
+            _ => {}
+        }
+    }
+    branches.as_deref().is_some_and(|names| names == ["main"])
+}
+
+fn flow_list(value: &str) -> Vec<String> {
+    let value = value.trim();
+    let Some(inner) = value
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    else {
+        let name = strip_quotes(value);
+        return if name.is_empty() {
+            Vec::new()
+        } else {
+            vec![name.to_owned()]
+        };
+    };
+    split_flow_fields(inner, ',')
+        .unwrap_or_default()
+        .into_iter()
+        .map(|item| strip_quotes(item.trim()).to_owned())
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
+/// The top-level `on:` block: the line index and the index one past its last child.
+fn workflow_on_block(lines: &[&str]) -> Option<(usize, usize)> {
+    let start = lines.iter().position(|line| {
+        let trimmed = line.trim_start();
+        yaml_indent(line) == 0
+            && (trimmed.starts_with("on:")
+                || trimmed.starts_with("\"on\":")
+                || trimmed.starts_with("'on':"))
+    })?;
+    let end = lines[start + 1..]
+        .iter()
+        .position(|line| !line.trim().is_empty() && yaml_indent(line) == 0)
+        .map_or(lines.len(), |offset| start + 1 + offset);
+    Some((start, end))
+}
+
+fn trigger_key(line: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    let (key, _) = trimmed.split_once(':')?;
+    let key = key.trim().trim_matches(['"', '\'']);
+    (!key.is_empty()
+        && key
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
+    .then(|| key.to_owned())
+}
+
+fn push_is_main_only(lines: &[&str], key_index: usize, end: usize) -> bool {
+    let trimmed = lines[key_index].trim_start();
+    let Some((key, value)) = trimmed.split_once(':') else {
+        return false;
+    };
+    if strip_quotes(key.trim()) != "push" {
+        return false;
+    }
+    let value = value.trim();
+    if !value.is_empty() {
+        return push_flow_is_main_only(value);
+    }
+    let indent = yaml_indent(lines[key_index]);
+    let block_end = lines[key_index + 1..end]
+        .iter()
+        .position(|line| !line.trim().is_empty() && yaml_indent(line) <= indent)
+        .map_or(end, |offset| key_index + 1 + offset);
+    let mut branches: Option<Vec<String>> = None;
+    let mut has_tags = false;
+    let mut index = key_index + 1;
+    while index < block_end {
+        let trimmed = lines[index].trim_start();
+        if let Some((key, _)) = trimmed.split_once(':')
+            && matches!(strip_quotes(key.trim()), "tags" | "tags-ignore")
+        {
+            has_tags = true;
+        }
+        if let Some(rest) = trimmed.strip_prefix("branches:") {
+            let rest = rest.trim();
+            if rest.is_empty() {
+                let mut names = Vec::new();
+                for child in &lines[index + 1..block_end] {
+                    let child = child.trim();
+                    if child.is_empty() {
+                        continue;
+                    }
+                    if let Some(item) = child.strip_prefix('-') {
+                        names.push(strip_quotes(item.trim()).to_owned());
+                    } else {
+                        break;
+                    }
+                }
+                branches = Some(names);
+            } else {
+                branches = Some(inline_list(rest));
+            }
+        }
+        index += 1;
+    }
+    !has_tags && branches.as_deref().is_some_and(|names| names == ["main"])
+}
+
+/// Every self-hosted job carries `if: github.repository == '<owner>/emax' &&
+/// github.event_name != 'pull_request'` as a second guard (`.claude/rules/ci-workflows.md`). The
+/// owner half is read as the expression, not a fixed name, so the check holds for a fork.
+fn check_self_hosted_job_guards(path: &Path, lines: &[&str]) -> Vec<Finding> {
+    let Some(jobs) = lines
+        .iter()
+        .position(|line| yaml_indent(line) == 0 && line.trim_start().starts_with("jobs:"))
+    else {
+        return Vec::new();
+    };
+    let jobs_end = lines[jobs + 1..]
+        .iter()
+        .position(|line| !line.trim().is_empty() && yaml_indent(line) == 0)
+        .map_or(lines.len(), |offset| jobs + 1 + offset);
+    let Some(job_indent) = lines[jobs + 1..jobs_end]
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| yaml_indent(line))
+        .min()
+    else {
+        return Vec::new();
+    };
+    let starts: Vec<usize> = (jobs + 1..jobs_end)
+        .filter(|&index| !lines[index].trim().is_empty() && yaml_indent(lines[index]) == job_indent)
+        .collect();
+    let mut findings = Vec::new();
+    for (position, &start) in starts.iter().enumerate() {
+        let end = starts.get(position + 1).copied().unwrap_or(jobs_end);
+        let block = &lines[start..end];
+        if !block.iter().any(|line| line_mentions_self_hosted(line)) {
+            continue;
+        }
+        let child_indent = block[1..]
+            .iter()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| yaml_indent(line))
+            .min()
+            .unwrap_or(job_indent + 1);
+        if block
+            .iter()
+            .any(|line| yaml_indent(line) == child_indent && line_has_repository_guard(line))
+        {
+            continue;
+        }
+        let name = strip_quotes(lines[start].trim_start().trim_end_matches(':').trim());
+        findings.push(finding(
+            path,
+            Some(start + 1),
+            FindingKind::SelfHostedGuardrail(format!(
+                "job `{name}` has no repository and pull_request guard"
+            )),
+        ));
+    }
+    findings
+}
+
+/// Presence-only, not semantic: any `if:` that names both expressions passes, even one with the
+/// opposite meaning. The independent trigger check (only `push` to `main`, `schedule` and
+/// `workflow_dispatch`) is the real guard.
+fn line_has_repository_guard(line: &str) -> bool {
+    let Some(value) = line.trim_start().strip_prefix("if:") else {
+        return false;
+    };
+    let compact: String = value
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && !matches!(ch, '"' | '\''))
+        .collect();
+    compact.contains("github.repository==") && compact.contains("github.event_name!=pull_request")
+}
+
+fn inline_list(value: &str) -> Vec<String> {
+    let value = value.trim();
+    let Some(inner) = value
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    else {
+        return vec![strip_quotes(value).to_owned()];
+    };
+    inner
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(|item| strip_quotes(item).to_owned())
+        .collect()
+}
+
+fn strip_quotes(value: &str) -> &str {
+    value.trim_matches(['"', '\''])
+}
+
+/// YAML comments start at `#` when it is the first character or follows whitespace, outside any
+/// quoted scalar. Inside a double-quoted scalar a backslash escapes the next character, and inside
+/// a single-quoted one a doubled quote escapes itself, so neither closes the scalar.
+fn strip_yaml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match quote {
+            Some(b'"') if byte == b'\\' => {
+                index += 2;
+                continue;
+            }
+            Some(b'\'') if byte == b'\'' && bytes.get(index + 1) == Some(&b'\'') => {
+                index += 2;
+                continue;
+            }
+            Some(open) if byte == open => quote = None,
+            Some(_) => {}
+            None if matches!(byte, b'\'' | b'"') => quote = Some(byte),
+            None if byte == b'#' && (index == 0 || bytes[index - 1].is_ascii_whitespace()) => {
+                return &line[..index];
+            }
+            None => {}
+        }
+        index += 1;
+    }
+    line
+}
+
+/// Shell comments start at an unquoted `#` that begins a word; a `#` inside single or double
+/// quotes is command text. A comment runs to the end of its line, so the rest of a block's
+/// command stream ends there.
+fn strip_shell_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (index, byte) in bytes.iter().enumerate() {
+        match quote {
+            Some(open) if *byte == open => quote = None,
+            Some(_) => {}
+            None if matches!(byte, b'\'' | b'"') => quote = Some(*byte),
+            None if *byte == b'#'
+                && (index == 0
+                    || bytes[index - 1].is_ascii_whitespace()
+                    || matches!(bytes[index - 1], b';' | b'&' | b'|' | b'(')) =>
+            {
+                return &line[..index];
+            }
+            None => {}
+        }
+    }
+    line
+}
+
+fn yaml_indent(line: &str) -> usize {
+    line.len() - line.trim_start().len()
 }
 
 const PROBE_FEATURE: &str = "probe-shaders";
@@ -244,24 +1817,27 @@ fn check_name(path: &Path) -> Vec<Finding> {
         findings.push(finding(path, None, FindingKind::BcpackTable));
     }
     if let Some(artifact) = a5_artifact_name(path) {
-        findings.push(finding(
-            path,
-            None,
-            FindingKind::LocalA5Artifact(artifact.to_owned()),
-        ));
+        findings.push(finding(path, None, FindingKind::LocalA5Artifact(artifact)));
     }
     findings
 }
 
-fn a5_artifact_name(path: &Path) -> Option<&'static str> {
+fn a5_artifact_name(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
-    PRIVATE_ARTIFACT_NAMES
+    PRIVATE_ARTIFACT_PATTERNS
         .iter()
-        .copied()
-        .find(|artifact| *artifact == name)
+        .any(|(prefix, suffix)| {
+            name.len() >= prefix.len() + suffix.len()
+                && name.starts_with(prefix)
+                && name.ends_with(suffix)
+        })
+        .then_some(name)
 }
 
 pub fn check_content(path: &Path, bytes: &[u8]) -> Vec<Finding> {
+    if has_executable_magic(bytes) {
+        return vec![finding(path, None, FindingKind::Binary)];
+    }
     let text = match std::str::from_utf8(bytes) {
         Ok(text) if !bytes.contains(&0) => text,
         _ => return vec![finding(path, None, FindingKind::Binary)],
@@ -273,12 +1849,213 @@ pub fn check_content(path: &Path, bytes: &[u8]) -> Vec<Finding> {
     let mut claimed = literal_spans;
     claimed.extend(group_spans);
     claimed.sort_by_key(|span| span.start);
+    let json = is_json_data(path);
+    let snap = is_snapshot(path);
+    // An insta `.snap` wraps its JSON in YAML metadata, so the JSON schema keys are checked only
+    // in `.json`/`.jsonl` files. Accepted limitation: a `.snap` still gets the DLL-name rule
+    // below, but not the private schema-key rule.
+    if json
+        && text.contains("\"dll\"")
+        && text.contains("\"import\"")
+        && let Some(position) = text.find("\"imports\"")
+    {
+        findings.push(finding(
+            path,
+            Some(line_of(&newlines, position)),
+            FindingKind::PrivateSchemaKey("imports"),
+        ));
+    }
     let mut offset = 0;
     for (index, line) in text.split('\n').enumerate() {
-        scan_line(path, index + 1, offset, line, &claimed, &mut findings);
+        let number = index + 1;
+        scan_line(path, number, offset, line, &claimed, &mut findings);
+        if line_has_user_path(line) {
+            findings.push(finding(path, Some(number), FindingKind::UserPath));
+        }
+        if json {
+            if line.contains("\"host_diagnostic\"") {
+                findings.push(finding(
+                    path,
+                    Some(number),
+                    FindingKind::PrivateSchemaKey("host_diagnostic"),
+                ));
+            }
+            if line_has_true_key(line, "local_only") {
+                findings.push(finding(
+                    path,
+                    Some(number),
+                    FindingKind::PrivateSchemaKey("local_only"),
+                ));
+            }
+        }
+        if snap
+            && let Some(dll) = line_dll_name(line)
+            && !is_synthetic_title_dll(dll)
+        {
+            findings.push(finding(path, Some(number), FindingKind::TitleSnapshotDll));
+        }
         offset += line.len() + 1;
     }
     findings
+}
+
+fn is_snapshot(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("snap"))
+}
+
+/// The DLLs the generated test title imports. A snapshot may name only these (or a redacted
+/// placeholder): anything else is evidence of a real title's import table.
+const SYNTHETIC_TITLE_DLLS: &[&str] = &["kernelx.dll", "xgameruntime.dll", "xaudio2_9.dll"];
+
+fn is_synthetic_title_dll(dll: &str) -> bool {
+    let dll = dll.to_ascii_lowercase();
+    dll.starts_with("emax_synthetic_")
+        || dll == "[redacted]"
+        || SYNTHETIC_TITLE_DLLS.contains(&dll.as_str())
+}
+
+fn line_dll_name(line: &str) -> Option<&str> {
+    let start = line.find("\"dll\"")?;
+    let rest = line[start + "\"dll\"".len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+fn is_json_data(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("json") || extension.eq_ignore_ascii_case("jsonl")
+        })
+}
+
+fn line_has_true_key(line: &str, key: &str) -> bool {
+    let needle = format!("\"{key}\"");
+    let Some(start) = line.find(&needle) else {
+        return false;
+    };
+    let rest = line[start + needle.len()..].trim_start();
+    let Some(rest) = rest.strip_prefix(':') else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let Some(after) = rest.strip_prefix("true") else {
+        return false;
+    };
+    after
+        .chars()
+        .next()
+        .is_none_or(|ch| !ch.is_ascii_alphanumeric())
+}
+
+/// Account segments that stand for a person rather than naming one, so they may appear in
+/// examples. A real account name is never allowed.
+const PLACEHOLDER_ACCOUNTS: &[&str] = &[
+    "someone",
+    "example-user",
+    "runneradmin",
+    "runner",
+    "public",
+    "<user>",
+    "<name>",
+    "<account>",
+    "<username>",
+];
+
+/// Windows' built-in profile folders, not people: allowed after `C:\Users\`, but a Linux home
+/// directory named `default` is still an account name.
+const WINDOWS_PROFILE_FOLDERS: &[&str] = &["default", "all users"];
+
+fn line_has_user_path(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    (0..bytes.len()).any(|at| {
+        if is_users_at(bytes, at) {
+            return drive_before_users(bytes, at)
+                && user_account_after_users(bytes, at + 5).is_some_and(|start| {
+                    account_at(bytes, start).is_some() && !is_placeholder_at(bytes, start)
+                });
+        }
+        if bytes[at..].starts_with(b"/home/") {
+            return account_at(bytes, at + 6).is_some_and(|name| !is_placeholder(name));
+        }
+        false
+    })
+}
+
+/// One or two separators may sit on either side of `Users`: a single one is a path, and a
+/// doubled one is the same path inside an ordinary Rust, JSON or TOML string literal.
+fn drive_before_users(bytes: &[u8], users_at: usize) -> bool {
+    let mut index = users_at;
+    let mut separators = 0;
+    while separators < 2 && index > 0 && matches!(bytes[index - 1], b'\\' | b'/') {
+        separators += 1;
+        index -= 1;
+    }
+    if separators == 0 || index < 2 {
+        return false;
+    }
+    bytes[index - 1] == b':'
+        && bytes[index - 2].is_ascii_alphabetic()
+        && (index < 3 || !bytes[index - 3].is_ascii_alphanumeric())
+}
+
+/// The byte just past one or two separators that follow `Users`, if there are any.
+fn user_account_after_users(bytes: &[u8], start: usize) -> Option<usize> {
+    if !matches!(bytes.get(start), Some(b'\\' | b'/')) {
+        return None;
+    }
+    let mut index = start + 1;
+    if matches!(bytes.get(index), Some(b'\\' | b'/')) {
+        index += 1;
+    }
+    Some(index)
+}
+
+/// A placeholder may contain a space (`all users`), so it is matched against the raw bytes and
+/// must end at a non-account byte.
+fn is_placeholder_at(bytes: &[u8], start: usize) -> bool {
+    PLACEHOLDER_ACCOUNTS
+        .iter()
+        .chain(WINDOWS_PROFILE_FOLDERS)
+        .any(|account| {
+            let account = account.as_bytes();
+            bytes
+                .get(start..start + account.len())
+                .is_some_and(|window| window.eq_ignore_ascii_case(account))
+                && bytes
+                    .get(start + account.len())
+                    .is_none_or(|byte| !is_account_byte(*byte))
+        })
+}
+
+fn is_users_at(bytes: &[u8], at: usize) -> bool {
+    bytes
+        .get(at..at + 5)
+        .is_some_and(|window| window.eq_ignore_ascii_case(b"users"))
+}
+
+fn account_at(bytes: &[u8], start: usize) -> Option<&[u8]> {
+    let rest = bytes.get(start..)?;
+    let end = rest
+        .iter()
+        .position(|byte| !is_account_byte(*byte))
+        .unwrap_or(rest.len());
+    (end > 0).then_some(&rest[..end])
+}
+
+fn is_account_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(byte, b'_' | b'-' | b'.' | b'%' | b'$' | b'*' | b'<' | b'>')
+}
+
+fn is_placeholder(name: &[u8]) -> bool {
+    PLACEHOLDER_ACCOUNTS
+        .iter()
+        .any(|account| account.as_bytes().eq_ignore_ascii_case(name))
 }
 
 pub fn scan(root: &Path) -> io::Result<Vec<Finding>> {
@@ -337,6 +2114,12 @@ fn scan_entry(root: &Path, relative: &Path) -> io::Result<Vec<Finding>> {
         )]);
     }
     Ok(check_file(relative, &bytes))
+}
+
+/// A text-valid file that starts with executable magic is a renaming of an image that lost its
+/// NUL bytes, not source text.
+fn has_executable_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"MZ") || bytes.starts_with(b"\x7fELF")
 }
 
 fn read_capped(path: &Path) -> io::Result<Vec<u8>> {
@@ -834,7 +2617,10 @@ impl fmt::Display for Finding {
 impl fmt::Display for FindingKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Binary => write!(f, "binary content (NUL byte, or not UTF-8)"),
+            Self::Binary => write!(
+                f,
+                "binary content (NUL byte, not UTF-8, or executable magic)"
+            ),
             Self::ForbiddenExtension(extension) => {
                 write!(f, "game or console file extension .{extension}")
             }
@@ -886,11 +2672,31 @@ impl fmt::Display for FindingKind {
             ),
             Self::UnfilteredRunIgnored => write!(
                 f,
-                "--run-ignored without an -E filter (ignored tests leak commit or need game data)"
+                "ignored-test run whose filters do not all select only test_title or game_data_ (ignored tests leak commit or need game data)"
             ),
             Self::LocalA5Artifact(name) => write!(
                 f,
                 "local A5 evidence artifact {name} (reports and the boot descriptor stay outside the repository)"
+            ),
+            Self::UserPath => write!(
+                f,
+                "absolute user path (a real account name; use a placeholder or <checkout>)"
+            ),
+            Self::PrivateSchemaKey(key) => write!(
+                f,
+                "launcher-private JSON schema key {key} (title details stay in local reports)"
+            ),
+            Self::TitleSnapshotDll => write!(
+                f,
+                "snapshot names a DLL outside the synthetic test title (never snapshot a real title's imports)"
+            ),
+            Self::SelfHostedGuardrail(reason) => write!(
+                f,
+                "self-hosted workflow {reason} (the runner holds a copy of the game)"
+            ),
+            Self::GameDataTestNamed => write!(
+                f,
+                "game_data_ test also carries test_title (the hosted test_title filter would select it)"
             ),
         }
     }
@@ -1528,11 +3334,17 @@ mod tests {
     fn local_a5_artifact_names_are_rejected_at_any_depth() {
         let artifacts = [
             "report.json",
+            "report-2026-11-28.json",
             "run-report.json",
+            "run-report-2026-11-28.txt",
             "a5-summary.json",
+            "a5-summary-2026-11-28.md",
             "emax-boot.json",
+            "emax-boot-2026-11-28.log",
             "census.json",
+            "census-2026-11-28.json",
             "census-detail.json",
+            "census-detail-2026-11-28.jsonl",
         ];
         for name in artifacts {
             assert_eq!(
@@ -1556,12 +3368,10 @@ mod tests {
             "my-report.json",
             "report.json.bak",
             "summary.json",
-            "a5-summary.jsonl",
-            "emax-boot.json.txt",
             "notes/report.json.md",
             "census.json.md",
             "my-census.json",
-            "census-detail.jsonl",
+            "reports.md",
         ] {
             assert!(
                 kinds(benign, b"{}").is_empty(),
@@ -1574,9 +3384,13 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         fs::copy(root.join(".gitignore"), dir.join(".gitignore")).expect("copy .gitignore");
         let forced = [
+            "evidence/.emax-summary-2026-11-28.tmp",
             "evidence/2026-11-28/report.json",
+            "evidence/report-2026-11-28.json",
             "evidence/run-report.json",
-            "evidence/a5-summary.json",
+            "evidence/run-report-2026-11-28.txt",
+            "evidence/a5-summary-2026-11-28.md",
+            "evidence/census-2026-11-28.json",
             "evidence/Nested/EMAX-BOOT.JSON",
         ];
         for path in forced {
@@ -1587,11 +3401,16 @@ mod tests {
             git(&dir, &["add", "-f", path]);
         }
         fs::create_dir_all(dir.join("evidence").join("ignored")).expect("create ignored directory");
-        fs::write(
-            dir.join("evidence").join("ignored").join("run-report.json"),
-            b"{}",
-        )
-        .expect("write ignored artifact");
+        for name in [
+            "run-report.json",
+            "report-2026-11-28.json",
+            "census-detail-2026-11-28.jsonl",
+            "emax-boot-2026.log",
+            ".emax-summary-9999.tmp",
+        ] {
+            fs::write(dir.join("evidence").join("ignored").join(name), b"{}")
+                .expect("write ignored artifact");
+        }
         fs::create_dir_all(dir.join("target").join("a5")).expect("create target directory");
         fs::write(dir.join("target").join("a5").join("a5-summary.json"), b"{}")
             .expect("write synthetic artifact under target");
@@ -1601,10 +3420,18 @@ mod tests {
             listed.contains(&PathBuf::from("evidence/2026-11-28/report.json")),
             "a force-added artifact stays visible to the policy listing"
         );
-        assert!(
-            !listed.contains(&PathBuf::from("evidence/ignored/run-report.json")),
-            "the ignore rules keep untracked artifacts out of the listing"
-        );
+        for name in [
+            "run-report.json",
+            "report-2026-11-28.json",
+            "census-detail-2026-11-28.jsonl",
+            "emax-boot-2026.log",
+            ".emax-summary-9999.tmp",
+        ] {
+            assert!(
+                !listed.contains(&PathBuf::from("evidence").join("ignored").join(name)),
+                "the ignore rules keep untracked {name} out of the listing"
+            );
+        }
         assert!(
             !listed.contains(&PathBuf::from("target/a5/a5-summary.json")),
             "the target exclusion covers synthetic artifacts"
@@ -1619,6 +3446,10 @@ mod tests {
             flagged,
             vec![
                 (
+                    PathBuf::from("evidence/.emax-summary-2026-11-28.tmp"),
+                    FindingKind::LocalA5Artifact(".emax-summary-2026-11-28.tmp".to_owned()),
+                ),
+                (
                     PathBuf::from("evidence/2026-11-28/report.json"),
                     FindingKind::LocalA5Artifact("report.json".to_owned()),
                 ),
@@ -1627,8 +3458,20 @@ mod tests {
                     FindingKind::LocalA5Artifact("emax-boot.json".to_owned()),
                 ),
                 (
-                    PathBuf::from("evidence/a5-summary.json"),
-                    FindingKind::LocalA5Artifact("a5-summary.json".to_owned()),
+                    PathBuf::from("evidence/a5-summary-2026-11-28.md"),
+                    FindingKind::LocalA5Artifact("a5-summary-2026-11-28.md".to_owned()),
+                ),
+                (
+                    PathBuf::from("evidence/census-2026-11-28.json"),
+                    FindingKind::LocalA5Artifact("census-2026-11-28.json".to_owned()),
+                ),
+                (
+                    PathBuf::from("evidence/report-2026-11-28.json"),
+                    FindingKind::LocalA5Artifact("report-2026-11-28.json".to_owned()),
+                ),
+                (
+                    PathBuf::from("evidence/run-report-2026-11-28.txt"),
+                    FindingKind::LocalA5Artifact("run-report-2026-11-28.txt".to_owned()),
                 ),
                 (
                     PathBuf::from("evidence/run-report.json"),
@@ -1636,6 +3479,160 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn flags_a_snapshot_with_a_non_synthetic_dll_name() {
+        let text = concat!(
+            "---\nsource: crates/emax-launcher/tests/inspect.rs\n---\n",
+            "{\n  \"imports\": [\n    {\n      \"dll\": \"orion.dll\",\n",
+            "      \"entries\": []\n    }\n  ]\n}\n"
+        );
+        assert_eq!(
+            check_file(
+                Path::new("crates/emax-launcher/tests/snapshots/a.snap"),
+                text.as_bytes()
+            ),
+            vec![Finding {
+                path: PathBuf::from("crates/emax-launcher/tests/snapshots/a.snap"),
+                line: Some(7),
+                kind: FindingKind::TitleSnapshotDll,
+            }]
+        );
+    }
+
+    #[test]
+    fn allows_snapshots_of_the_synthetic_title_dlls() {
+        for dll in [
+            "kernelx.dll",
+            "xgameruntime.dll",
+            "xaudio2_9.dll",
+            "emax_synthetic_delay.dll",
+            "emax_synthetic_ordinals.dll",
+            "KERNELX.DLL",
+            "[redacted]",
+        ] {
+            let text = format!("  \"dll\": \"{dll}\",\n");
+            assert!(
+                kinds("crates/x/tests/snapshots/a.snap", text.as_bytes()).is_empty(),
+                "{dll} is a synthetic test title name"
+            );
+        }
+    }
+
+    #[test]
+    fn title_snapshot_rule_reads_only_snap_files() {
+        let text = "  \"dll\": \"orion.dll\",\n";
+        assert!(kinds("crates/x/tests/inspect.rs", text.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn flags_a_utf8_pe_or_elf_image_without_nul_bytes() {
+        for bytes in [
+            &b"MZ this file is valid UTF-8 and has no NUL bytes"[..],
+            &b"\x7fELF this file is valid UTF-8 and has no NUL bytes"[..],
+        ] {
+            assert_eq!(
+                kinds("notes/blob.dat", bytes),
+                vec![FindingKind::Binary],
+                "{:?} carries executable magic",
+                &bytes[..4]
+            );
+        }
+        for text in [&b"an MZ mention in prose\n"[..], &b"ELF is a format\n"[..]] {
+            assert_eq!(
+                kinds("notes/blob.dat", text),
+                Vec::<FindingKind>::new(),
+                "{text:?} is text"
+            );
+        }
+    }
+
+    #[test]
+    fn flags_interrupted_summary_temp_files() {
+        for name in [
+            ".emax-summary-1234.tmp",
+            "evidence/.emax-summary-run.tmp",
+            ".EMAX-SUMMARY-X.TMP",
+            ".emax-summary-.tmp",
+        ] {
+            let expected = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
+            assert_eq!(
+                kinds(name, b"{}"),
+                vec![FindingKind::LocalA5Artifact(expected)],
+                "{name} is an interrupted local summary write"
+            );
+        }
+        for benign in [
+            ".emax-summary.tmp",
+            ".emax-summary-1234.txt",
+            "emax-summary.tmp",
+        ] {
+            assert!(
+                kinds(benign, b"{}").is_empty(),
+                "{benign} is not an interrupted summary write"
+            );
+        }
+    }
+
+    #[test]
+    fn flags_private_launcher_schema_keys_in_json() {
+        for (text, key) in [
+            ("{\"local_only\": true}\n", "local_only"),
+            (
+                "{\n  \"local_only\": true,\n  \"schema_version\": 1\n}\n",
+                "local_only",
+            ),
+            (
+                "{\"host_diagnostic\": \"emax-host: failed\"}\n",
+                "host_diagnostic",
+            ),
+            (
+                "{\"imports\": [{\"dll\": \"title.dll\", \"import\": \"XStart\"}]}\n",
+                "imports",
+            ),
+            (
+                "{\n  \"imports\": [\n    {\n      \"dll\": \"title.dll\",\n      \"import\": \"XStart\"\n    }\n  ]\n}\n",
+                "imports",
+            ),
+        ] {
+            assert_eq!(
+                kinds("evidence/notes.json", text.as_bytes()),
+                vec![FindingKind::PrivateSchemaKey(key)],
+                "{text:?} carries the private {key} key"
+            );
+        }
+    }
+
+    #[test]
+    fn private_schema_keys_are_reported_in_json_with_a_benign_name() {
+        assert_eq!(
+            kinds("evidence/census-data.jsonl", b"{\"local_only\": true}\n"),
+            vec![FindingKind::PrivateSchemaKey("local_only")]
+        );
+        assert_eq!(
+            kinds(
+                "evidence/data.json",
+                b"{\"imports\": [{\"dll\": \"a.dll\", \"import\": \"B\"}]}\n"
+            ),
+            vec![FindingKind::PrivateSchemaKey("imports")]
+        );
+    }
+
+    #[test]
+    fn allows_json_without_private_schema_keys() {
+        for text in [
+            "{\"local_only\": false}\n",
+            "{\"imports_count\": 3, \"dll\": \"not-a-row\"}\n",
+            "{\"host_diagnostic_notes\": \"none\"}\n",
+        ] {
+            assert!(
+                kinds("evidence/notes.json", text.as_bytes())
+                    .into_iter()
+                    .all(|kind| !matches!(kind, FindingKind::PrivateSchemaKey(_))),
+                "{text:?} is not a private schema key"
+            );
+        }
     }
 
     #[test]
@@ -1820,6 +3817,1929 @@ mod tests {
     }
 
     #[test]
+    fn flags_a_yaml_workflow_run_ignored_without_a_filter() {
+        let text = "      - run: cargo nextest run --workspace --run-ignored only\n";
+        assert_eq!(
+            check_file(Path::new(".github/workflows/gpu.yaml"), text.as_bytes()),
+            vec![Finding {
+                path: PathBuf::from(".github/workflows/gpu.yaml"),
+                line: Some(1),
+                kind: FindingKind::UnfilteredRunIgnored,
+            }]
+        );
+    }
+
+    #[test]
+    fn allows_a_filtered_yaml_workflow() {
+        let text = "          cargo nextest run --run-ignored only -E 'test(/test_title/)'\n";
+        assert!(kinds(".github/workflows/test-title.yaml", text.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn flags_a_run_ignored_filter_that_selects_everything() {
+        for expression in ["'all()'", "\"all()\"", "'not (package(emax-shader))'"] {
+            let text =
+                format!("      - run: cargo nextest run --run-ignored only -E {expression}\n");
+            assert_eq!(
+                check_file(Path::new(".github/workflows/gpu-amd.yml"), text.as_bytes()),
+                vec![Finding {
+                    path: PathBuf::from(".github/workflows/gpu-amd.yml"),
+                    line: Some(1),
+                    kind: FindingKind::UnfilteredRunIgnored,
+                }],
+                "{expression} is not a test_title or game_data_ selection"
+            );
+        }
+    }
+
+    #[test]
+    fn flags_run_ignored_filters_with_alternation() {
+        for expression in ["'test(/game_data_|.)'", "'test(/test_title|slow/)'"] {
+            let text =
+                format!("      - run: cargo nextest run --run-ignored only -E {expression}\n");
+            assert_eq!(
+                kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+                vec![FindingKind::UnfilteredRunIgnored],
+                "{expression} names a marker but its alternation selects every test"
+            );
+        }
+    }
+
+    #[test]
+    fn flags_run_ignored_filters_with_wildcards() {
+        for expression in [
+            "'test(/test_title?/)'",
+            "'test(/test.title/)'",
+            "'test(/game_data_.*/)'",
+            "'test(/(test_title|game_data_)/)'",
+        ] {
+            let text =
+                format!("      - run: cargo nextest run --run-ignored only -E {expression}\n");
+            assert_eq!(
+                kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+                vec![FindingKind::UnfilteredRunIgnored],
+                "{expression} adds a construct that widens the marker"
+            );
+        }
+    }
+
+    #[test]
+    fn flags_run_ignored_filters_in_nextest_exact_and_substring_forms() {
+        for expression in [
+            "'test(=test_title)'",
+            "'test(test_title)'",
+            "'test(~test_title)'",
+        ] {
+            let text =
+                format!("      - run: cargo nextest run --run-ignored only -E {expression}\n");
+            assert_eq!(
+                kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+                vec![FindingKind::UnfilteredRunIgnored],
+                "{expression} is nextest's exact or substring form, not the accepted regex form"
+            );
+        }
+    }
+
+    #[test]
+    fn flags_a_non_marker_filterset_or_attached_filter_alone() {
+        for option in ["--filterset 'all()'", "-Eall()"] {
+            let text =
+                format!("      - run: cargo nextest run --workspace --run-ignored only {option}\n");
+            assert_eq!(
+                unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+                vec![1],
+                "{option} alone selects tests outside the marker"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_run_ignored_filters_that_name_the_selected_tests() {
+        for expression in [
+            "'test(/test_title/)'",
+            "'test(/^game_data_/)'",
+            "test(/game_data_/)",
+        ] {
+            let text = format!(
+                "          cargo nextest run --workspace --run-ignored only -E {expression}\n"
+            );
+            assert!(
+                kinds(".github/workflows/gpu-amd.yml", text.as_bytes()).is_empty(),
+                "{expression} selects the right ignored tests"
+            );
+        }
+    }
+
+    #[test]
+    fn flags_run_ignored_all_even_with_a_test_title_filter() {
+        for expression in ["'test(/test_title/)'", "'test(/game_data_/)'"] {
+            let text = format!(
+                "      - run: cargo nextest run --workspace --run-ignored all -E {expression}\n"
+            );
+            assert_eq!(
+                check_file(Path::new(".github/workflows/gpu-amd.yml"), text.as_bytes()),
+                vec![Finding {
+                    path: PathBuf::from(".github/workflows/gpu-amd.yml"),
+                    line: Some(1),
+                    kind: FindingKind::UnfilteredRunIgnored,
+                }],
+                "{expression} cannot make --run-ignored all safe"
+            );
+        }
+    }
+
+    #[test]
+    fn flags_a_negated_run_ignored_filter() {
+        for expression in [
+            "'not (test(/test_title/))'",
+            "'not(test(/test_title/))'",
+            "'not (test(/game_data_/))'",
+        ] {
+            let text = format!(
+                "          cargo nextest run --workspace --run-ignored only -E {expression}\n"
+            );
+            assert_eq!(
+                kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+                vec![FindingKind::UnfilteredRunIgnored],
+                "{expression} selects the complement"
+            );
+        }
+    }
+
+    #[test]
+    fn ignores_a_commented_run_ignored_mention() {
+        let text = "\
+on:
+  push:
+jobs:
+  hosted:
+    runs-on: windows-latest
+    steps:
+      # Never use --run-ignored all on the hosted runner.
+      - run: cargo nextest run --workspace
+";
+        assert!(kinds(".github/workflows/ci.yml", text.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn a_double_quoted_scalar_keeps_an_escaped_quote_before_a_hash() {
+        let text = "      - run: \"echo \\\" #tag\\\" && cargo nextest run --workspace --run-ignored all\"\n";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/ci.yml", text.as_bytes()),
+            vec![1],
+            "the escaped quote is scalar content, so the shell runs --run-ignored all"
+        );
+    }
+
+    #[test]
+    fn a_single_quoted_scalar_keeps_a_doubled_quote_before_a_hash() {
+        let text =
+            "      - run: 'echo '' #tag'' && cargo nextest run --workspace --run-ignored all'\n";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/ci.yml", text.as_bytes()),
+            vec![1],
+            "a doubled quote is scalar content, so the shell runs --run-ignored all"
+        );
+    }
+
+    #[test]
+    fn allows_a_filtered_run_ignored_in_a_folded_run_block() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only
+          -E 'test(/test_title/)'
+";
+        assert!(
+            kinds(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
+            "the filter sits on the folded block's second line"
+        );
+    }
+
+    #[test]
+    fn flags_a_folded_same_indent_marker_that_escapes_the_join() {
+        for marker in ['\\', '`'] {
+            let text = format!(
+                "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only {marker}
+          -E 'test(/test_title/)'
+"
+            );
+            assert_eq!(
+                unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()),
+                vec![2],
+                "YAML folds to {marker:?} plus a space, so the shell sees an escaped space and \
+                 `-E` is a positional test-name filter, not an option"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_a_filtered_run_ignored_after_a_more_indented_backslash() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only \\
+            -E 'test(/test_title/)'
+";
+        assert!(
+            kinds(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
+            "YAML preserves the break before a more-indented line, so the shell continues the \
+             command and `-E` is an option"
+        );
+    }
+
+    #[test]
+    fn allows_a_filtered_run_ignored_in_a_literal_run_block() {
+        for continuation in ['\\', '`'] {
+            let text = format!(
+                "\
+      - run: |
+          cargo nextest run --workspace --run-ignored=only {continuation}
+            -E 'test(/test_title/)'
+"
+            );
+            assert!(
+                kinds(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
+                "a literal block continued with {continuation:?} is allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_a_filtered_run_ignored_nested_in_an_if_in_a_literal_run_block() {
+        let text = "\
+      - run: |
+          if [ -n \"$CI\" ]; then
+            cargo nextest run --workspace --run-ignored only \\
+              -E 'test(/test_title/)'
+          fi
+";
+        assert!(
+            kinds(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
+            "the filter on the continuation belongs to the nested command"
+        );
+    }
+
+    #[test]
+    fn a_hash_inside_a_literal_run_block_is_not_a_yaml_comment() {
+        let text = "\
+      - run: |
+          echo \"build #1\"
+          cargo nextest run --workspace -E 'test(/test_title/)' --no-run
+          cargo nextest run --workspace --run-ignored only
+";
+        assert_eq!(
+            check_file(
+                Path::new(".github/workflows/test-title.yml"),
+                text.as_bytes()
+            ),
+            vec![Finding {
+                path: PathBuf::from(".github/workflows/test-title.yml"),
+                line: Some(4),
+                kind: FindingKind::UnfilteredRunIgnored,
+            }],
+            "the # is command text, so the third command has no filter"
+        );
+    }
+
+    #[test]
+    fn flags_a_later_run_ignored_command_in_a_literal_run_block() {
+        let text = "\
+      - run: |
+          cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)' ; cargo nextest run --workspace --run-ignored all
+";
+        assert_eq!(
+            check_file(
+                Path::new(".github/workflows/test-title.yml"),
+                text.as_bytes()
+            ),
+            vec![Finding {
+                path: PathBuf::from(".github/workflows/test-title.yml"),
+                line: Some(2),
+                kind: FindingKind::UnfilteredRunIgnored,
+            }],
+            "the second command on the literal line has no filter of its own"
+        );
+    }
+
+    #[test]
+    fn flags_a_second_unfiltered_run_ignored_in_the_same_run_block() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only
+          -E 'test(/test_title/)'
+          cargo nextest run --workspace --run-ignored all
+";
+        assert_eq!(
+            check_file(
+                Path::new(".github/workflows/test-title.yml"),
+                text.as_bytes()
+            ),
+            vec![
+                Finding {
+                    path: PathBuf::from(".github/workflows/test-title.yml"),
+                    line: Some(2),
+                    kind: FindingKind::UnfilteredRunIgnored,
+                },
+                Finding {
+                    path: PathBuf::from(".github/workflows/test-title.yml"),
+                    line: Some(4),
+                    kind: FindingKind::UnfilteredRunIgnored,
+                },
+            ],
+            "a filtered command does not license an unfiltered one after it"
+        );
+    }
+
+    #[test]
+    fn flags_run_ignored_equals_all_after_a_filtered_command() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only
+          -E 'test(/test_title/)'
+          cargo nextest run --workspace --run-ignored=all
+";
+        assert_eq!(
+            check_file(
+                Path::new(".github/workflows/test-title.yml"),
+                text.as_bytes()
+            ),
+            vec![
+                Finding {
+                    path: PathBuf::from(".github/workflows/test-title.yml"),
+                    line: Some(2),
+                    kind: FindingKind::UnfilteredRunIgnored,
+                },
+                Finding {
+                    path: PathBuf::from(".github/workflows/test-title.yml"),
+                    line: Some(4),
+                    kind: FindingKind::UnfilteredRunIgnored,
+                },
+            ],
+            "the =all form must be read like the separated form"
+        );
+    }
+
+    #[test]
+    fn flags_a_second_unfiltered_run_ignored_in_a_literal_run_block() {
+        let text = "\
+      - run: |
+          cargo nextest run --workspace --run-ignored only \\
+            -E 'test(/test_title/)'
+          cargo nextest run --workspace --run-ignored all
+";
+        assert_eq!(
+            check_file(
+                Path::new(".github/workflows/test-title.yml"),
+                text.as_bytes()
+            ),
+            vec![Finding {
+                path: PathBuf::from(".github/workflows/test-title.yml"),
+                line: Some(4),
+                kind: FindingKind::UnfilteredRunIgnored,
+            }],
+            "only the command without the filter is flagged"
+        );
+    }
+
+    #[test]
+    fn flags_an_unfiltered_command_before_a_filtered_one_in_a_literal_run_block() {
+        let text = "\
+      - run: |
+          cargo nextest run --workspace --run-ignored only
+          cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)'
+";
+        assert_eq!(
+            check_file(
+                Path::new(".github/workflows/test-title.yml"),
+                text.as_bytes()
+            ),
+            vec![Finding {
+                path: PathBuf::from(".github/workflows/test-title.yml"),
+                line: Some(2),
+                kind: FindingKind::UnfilteredRunIgnored,
+            }],
+            "the second command's filter must not license the first"
+        );
+    }
+
+    #[test]
+    fn flags_an_ignored_command_that_borrows_a_filter_from_an_earlier_literal_command() {
+        let text = "\
+      - run: |
+          cargo nextest run --workspace -E 'test(/test_title/)' --no-run
+          cargo nextest run --workspace --run-ignored only
+";
+        assert_eq!(
+            check_file(
+                Path::new(".github/workflows/test-title.yml"),
+                text.as_bytes()
+            ),
+            vec![Finding {
+                path: PathBuf::from(".github/workflows/test-title.yml"),
+                line: Some(3),
+                kind: FindingKind::UnfilteredRunIgnored,
+            }],
+            "the -E on the first command must not license the ignored run"
+        );
+    }
+
+    #[test]
+    fn flags_an_ignored_command_that_borrows_a_filter_across_a_folded_separator() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace -E 'test(/test_title/)' ; cargo nextest run --workspace --run-ignored only
+";
+        assert_eq!(
+            check_file(
+                Path::new(".github/workflows/test-title.yml"),
+                text.as_bytes()
+            ),
+            vec![Finding {
+                path: PathBuf::from(".github/workflows/test-title.yml"),
+                line: Some(2),
+                kind: FindingKind::UnfilteredRunIgnored,
+            }],
+            "the -E before the semicolon must not license the ignored run"
+        );
+    }
+
+    #[test]
+    fn flags_a_later_run_ignored_only_command_in_a_folded_run_block() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)' ; cargo nextest run --workspace --run-ignored only
+";
+        assert_eq!(
+            check_file(
+                Path::new(".github/workflows/test-title.yml"),
+                text.as_bytes()
+            ),
+            vec![Finding {
+                path: PathBuf::from(".github/workflows/test-title.yml"),
+                line: Some(2),
+                kind: FindingKind::UnfilteredRunIgnored,
+            }],
+            "the -E before the semicolon must not license the later only mode"
+        );
+    }
+
+    #[test]
+    fn flags_a_command_after_a_folded_paragraph_break() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace -E 'test(/test_title/)' --no-run
+
+          cargo nextest run --workspace --run-ignored only
+";
+        assert_eq!(
+            check_file(
+                Path::new(".github/workflows/test-title.yml"),
+                text.as_bytes()
+            ),
+            vec![Finding {
+                path: PathBuf::from(".github/workflows/test-title.yml"),
+                line: Some(4),
+                kind: FindingKind::UnfilteredRunIgnored,
+            }],
+            "a blank line in a folded block is a shell newline, so the -E above must not license it"
+        );
+    }
+
+    #[test]
+    fn allows_a_filtered_ignored_run_in_a_compound_command() {
+        for text in [
+            "      - run: cargo fmt --check && cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)'\n",
+            "      - run: >-\n          cargo fmt --check ; cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)'\n",
+        ] {
+            assert!(
+                kinds(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
+                "the filter sits in the same command as --run-ignored: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_a_single_filtered_run_ignored_command_in_each_form() {
+        for command in [
+            "cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)'",
+            "cargo nextest run --workspace --run-ignored=only -E 'test(/test_title/)'",
+            "cargo nextest run --workspace --run-ignored ignored-only -E 'test(/test_title/)'",
+            "cargo nextest run --workspace --run-ignored only -rE 'test(/test_title/)'",
+        ] {
+            let text = format!("          {command}\n");
+            assert!(
+                kinds(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
+                "one filtered command in {command:?} is allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn flags_repeated_filters_that_union_in_a_non_marker_selection() {
+        for filters in [
+            "-E 'test(/test_title/)' -E 'all()'",
+            "-E 'test(/test_title/)' -E 'test(/not_a_selected_marker/)'",
+            "-E 'test(/test_title/)' --filterset 'all()'",
+            "-E 'test(/test_title/)' --filterset=all()",
+            "-E 'test(/test_title/)' -Eall()",
+            "-E 'test(/test_title/)' -rE 'all()'",
+            "-E 'test(/test_title/)' -rEall()",
+        ] {
+            let text = format!(
+                "      - run: cargo nextest run --workspace --run-ignored only {filters}\n"
+            );
+            assert_eq!(
+                unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()),
+                vec![1],
+                "{filters} adds a filter that selects tests outside the marker"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_repeated_filters_that_each_name_a_selected_marker() {
+        let text = "      - run: cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)' --filterset 'test(/game_data_/)'\n";
+        assert!(
+            unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
+            "every filter selects only the ignored tests the policy names"
+        );
+    }
+
+    #[test]
+    fn allows_a_single_positive_filterset_without_a_dash_e() {
+        for option in [
+            "--filterset 'test(/test_title/)'",
+            "--filterset='test(/test_title/)'",
+        ] {
+            let text =
+                format!("          cargo nextest run --workspace --run-ignored only {option}\n");
+            assert!(
+                kinds(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
+                "{option} is nextest's long form of -E"
+            );
+        }
+    }
+
+    #[test]
+    fn a_yaml_quoted_scalar_is_split_into_shell_commands() {
+        let text = "      - run: \"cargo nextest run --workspace -E 'test(/test_title/)' ; cargo nextest run --workspace --run-ignored only\"\n";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()),
+            vec![1],
+            "the -E belongs to the command before the semicolon, not the ignored one"
+        );
+    }
+
+    #[test]
+    fn a_literal_block_keeps_shell_quotes_on_its_command() {
+        for command in [
+            "'cargo.exe' nextest run --workspace --run-ignored only '--no-tests=fail'",
+            "'/opt/my tools/cargo' nextest run --workspace --run-ignored only -E 'all()'",
+        ] {
+            let text = format!("      - run: |\n          {command}\n");
+            assert_eq!(
+                unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+                vec![2],
+                "a literal block keeps its shell quotes, so {command:?} is an unfiltered run"
+            );
+        }
+    }
+
+    #[test]
+    fn a_folded_block_keeps_shell_quotes_on_its_command() {
+        for command in [
+            "'cargo.exe' nextest run --workspace --run-ignored only '--no-tests=fail'",
+            "'/opt/my tools/cargo' nextest run --workspace --run-ignored only -E 'all()'",
+        ] {
+            let text = format!("      - run: >-\n          {command}\n");
+            assert_eq!(
+                unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+                vec![2],
+                "a folded block keeps its shell quotes, so {command:?} is an unfiltered run"
+            );
+        }
+    }
+
+    #[test]
+    fn a_quoted_dash_e_inside_a_test_argument_is_not_a_filter() {
+        let text = "      - run: cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)' -- --skip 'name -E other'\n";
+        assert!(
+            unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
+            "only a standalone -E before -- is a filter option"
+        );
+    }
+
+    #[test]
+    fn flags_ignored_alias_without_a_filter() {
+        let text = "      - run: cargo nextest run --workspace --ignored\n";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![1],
+            "--ignored is --run-ignored only"
+        );
+    }
+
+    #[test]
+    fn allows_ignored_alias_with_a_marker_filter() {
+        let text = "      - run: cargo nextest run --workspace --ignored -E 'test(/test_title/)'\n";
+        assert!(
+            unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
+            "the only-mode alias is safe with the marker filter"
+        );
+    }
+
+    #[test]
+    fn flags_include_ignored_alias_with_a_marker_filter() {
+        let text = "      - run: cargo nextest run --workspace --include-ignored -E 'test(/test_title/)'\n";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![1],
+            "--include-ignored is --run-ignored all, which no filter makes safe"
+        );
+    }
+
+    #[test]
+    fn flags_include_ignored_alias_without_a_filter() {
+        let text = "      - run: cargo nextest run --workspace --include-ignored\n";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![1]
+        );
+    }
+
+    #[test]
+    fn flags_a_later_run_ignored_command_on_the_same_line() {
+        for separator in [";", "&&", "||"] {
+            let text = format!(
+                "      - run: cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)' {separator} cargo nextest run --workspace --run-ignored all\n"
+            );
+            assert_eq!(
+                check_file(
+                    Path::new(".github/workflows/test-title.yml"),
+                    text.as_bytes()
+                ),
+                vec![Finding {
+                    path: PathBuf::from(".github/workflows/test-title.yml"),
+                    line: Some(1),
+                    kind: FindingKind::UnfilteredRunIgnored,
+                }],
+                "the command after {separator} has no filter of its own"
+            );
+        }
+    }
+
+    fn unfiltered_findings(path: &str, bytes: &[u8]) -> Vec<usize> {
+        check_file(Path::new(path), bytes)
+            .into_iter()
+            .filter(|finding| finding.kind == FindingKind::UnfilteredRunIgnored)
+            .map(|finding| finding.line.expect("workflow findings carry a line"))
+            .collect()
+    }
+
+    #[test]
+    fn a_shell_comment_does_not_filter_a_literal_run_block() {
+        let text = "\
+      - run: |
+          cargo nextest run --workspace --run-ignored only # -E 'test(/test_title/)'
+";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![2],
+            "the shell ignores the comment, so the command has no filter"
+        );
+    }
+
+    #[test]
+    fn a_shell_comment_does_not_filter_a_folded_run_block() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only # -E 'test(/test_title/)'
+";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![2],
+            "a folded block's shell comment cannot supply the filter"
+        );
+    }
+
+    #[test]
+    fn a_shell_comment_line_does_not_filter_a_literal_run_block() {
+        let text = "\
+      - run: |
+          cargo nextest run --workspace --run-ignored only \\
+            # -E 'test(/test_title/)'
+";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![2],
+            "the continued command has no filter, only a comment that looks like one"
+        );
+    }
+
+    #[test]
+    fn a_commented_continuation_ends_a_literal_command() {
+        for continuation in ['\\', '`'] {
+            let text = format!(
+                "\
+      - run: |
+          cargo nextest run --workspace --run-ignored only {continuation}
+            # -E 'test(/test_title/)'
+          cargo nextest run --workspace -E 'test(/test_title/)'
+"
+            );
+            assert_eq!(
+                unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+                vec![2],
+                "a {continuation:?} joins the comment line, which ends the command; the -E below is a new command"
+            );
+        }
+    }
+
+    #[test]
+    fn a_continuation_marker_inside_a_shell_comment_ends_a_literal_command() {
+        for marker in ['\\', '`'] {
+            let text = format!(
+                "\
+      - run: |
+          cargo nextest run --workspace --run-ignored only # trailing {marker}
+            -E 'test(/test_title/)'
+"
+            );
+            assert_eq!(
+                unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+                vec![2],
+                "a {marker:?} inside a shell comment is comment text, so the command ends at the newline"
+            );
+        }
+    }
+
+    #[test]
+    fn continuation_markers_follow_escape_parity() {
+        for marker in ['\\', '`'] {
+            let even = format!(
+                "\
+      - run: |
+          cargo nextest run --workspace --run-ignored only {marker}{marker}
+            -E 'test(/test_title/)'
+"
+            );
+            assert_eq!(
+                unfiltered_findings(".github/workflows/gpu-amd.yml", even.as_bytes()),
+                vec![2],
+                "the first {marker:?} escapes the second, so the command ends at the newline"
+            );
+            let odd = format!(
+                "\
+      - run: |
+          cargo nextest run --workspace --run-ignored only {marker}{marker}{marker}
+            -E 'test(/test_title/)'
+"
+            );
+            assert!(
+                unfiltered_findings(".github/workflows/gpu-amd.yml", odd.as_bytes()).is_empty(),
+                "an odd run of {marker:?} ends in an unescaped marker, so the -E continues the command"
+            );
+        }
+    }
+
+    #[test]
+    fn a_continuation_marker_before_trailing_space_or_a_comment_ends_the_command() {
+        for marker in ['\\', '`'] {
+            for tail in [format!("{marker}   "), format!("{marker} # note")] {
+                let text = format!(
+                    "\
+      - run: |
+          cargo nextest run --workspace --run-ignored only {tail}
+            -E 'test(/test_title/)'
+"
+                );
+                assert_eq!(
+                    unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+                    vec![2],
+                    "{tail:?} is not a line continuation, so the -E is a new command"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_folded_shell_comment_comments_out_the_rest_of_the_shell_line() {
+        let text = "\
+      - run: >-
+          echo start # note
+          cargo nextest run --workspace --run-ignored all
+";
+        assert!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()).is_empty(),
+            "the folded lines are one shell line, so # comments out the command below it"
+        );
+    }
+
+    #[test]
+    fn a_whole_line_folded_shell_comment_comments_out_the_shell_line() {
+        let text = "\
+      - run: >-
+          # note
+          cargo nextest run --workspace --run-ignored all
+";
+        assert!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()).is_empty(),
+            "a folded # note line comments out everything folded onto the same shell line"
+        );
+    }
+
+    #[test]
+    fn a_blank_line_resumes_parsing_after_a_folded_shell_comment() {
+        let text = "\
+      - run: >-
+          echo start # note
+          cargo nextest run --workspace --run-ignored all
+
+          cargo nextest run --workspace --run-ignored only
+";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![5],
+            "the blank line starts a new shell line, so the command after it is live"
+        );
+    }
+
+    #[test]
+    fn skipped_folded_lines_do_not_repeat_a_finding() {
+        let text = "\
+      - run: >-
+          echo start # note
+          cargo nextest run --workspace --run-ignored all
+          cargo nextest run --workspace --run-ignored all
+
+          cargo nextest run --workspace --run-ignored only
+";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![6],
+            "the two commented-out lines are consumed by the block, not re-scanned as block starts"
+        );
+    }
+
+    #[test]
+    fn a_whole_line_shell_comment_mentioning_run_ignored_is_ignored() {
+        let text = "\
+      - run: |
+          # Never use --run-ignored all on this runner.
+          cargo nextest run --workspace
+";
+        assert!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()).is_empty(),
+            "a shell comment is not a command"
+        );
+    }
+
+    #[test]
+    fn a_quoted_hash_is_command_text_not_a_shell_comment() {
+        let text = "\
+      - run: |
+          echo \"build #1\" && cargo nextest run --workspace --run-ignored all
+";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![2],
+            "the quoted # is not a comment, so --run-ignored all is a command"
+        );
+    }
+
+    #[test]
+    fn a_sibling_comment_ends_an_inline_folded_run_block() {
+        let text = "  - run: >-\n      cargo nextest run --workspace --run-ignored only\n      -E 'test(/test_title/)'\n    # Not part of the block.\n";
+        assert!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()).is_empty(),
+            "the filter on the block's second line belongs to the command"
+        );
+        let scoped = "  - run: >-\n      cargo nextest run --workspace --run-ignored only\n    # -E 'test(/test_title/)'\n      -E 'test(/test_title/)'\n";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", scoped.as_bytes()),
+            vec![2],
+            "a comment at the key column ends the block, so the filter below is not its own"
+        );
+        let sibling_key = "  - run: >-\n      cargo nextest run --workspace --run-ignored only\n    -E 'test(/test_title/)'\n";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", sibling_key.as_bytes()),
+            vec![2],
+            "a sibling key at the key column is not folded into the command"
+        );
+    }
+
+    #[test]
+    fn content_at_the_key_column_plus_one_is_folded_into_the_run_block() {
+        let included = concat!(
+            "  - run: >-\n",
+            "     cargo nextest run --workspace --run-ignored only\n",
+            "     -E 'test(/test_title/)'\n",
+        );
+        assert!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", included.as_bytes()).is_empty(),
+            "content one column past the key is block content"
+        );
+        let excluded = concat!(
+            "  - run: >-\n",
+            "     cargo nextest run --workspace --run-ignored only\n",
+            "    -E 'test(/test_title/)'\n",
+        );
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", excluded.as_bytes()),
+            vec![2],
+            "content at the key column ends the block, so its -E is a new command"
+        );
+    }
+
+    #[test]
+    fn a_sibling_comment_ends_an_inline_literal_run_block() {
+        let text = "  - run: |\n      cargo nextest run --workspace --run-ignored only \\\n        -E 'test(/test_title/)'\n    # Not part of the block.\n";
+        assert!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()).is_empty(),
+            "the continued filter belongs to the command"
+        );
+        let scoped = "  - run: |\n      cargo nextest run --workspace --run-ignored only \\\n    # -E 'test(/test_title/)'\n";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", scoped.as_bytes()),
+            vec![2],
+            "a comment at the key column ends the block, so it cannot continue the command"
+        );
+        let sibling_key = "  - run: |\n      cargo nextest run --workspace --run-ignored only \\\n    -E 'test(/test_title/)'\n";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", sibling_key.as_bytes()),
+            vec![2],
+            "a sibling key at the key column does not continue the command"
+        );
+    }
+
+    #[test]
+    fn a_folded_block_preserves_the_break_before_a_more_indented_line() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only
+            -E 'test(/test_title/)'
+";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![2],
+            "YAML keeps the break before a more-indented line, so the filter is its own command"
+        );
+    }
+
+    #[test]
+    fn allows_a_folded_backslash_continuation_into_a_more_indented_line() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only \\
+            -E 'test(/test_title/)'
+";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            Vec::<usize>::new(),
+            "the unescaped backslash joins the preserved break, so the filter belongs to the command"
+        );
+    }
+
+    #[test]
+    fn a_folded_backslash_before_a_comment_does_not_join_a_more_indented_filter() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only \\
+          # note
+            -E 'test(/test_title/)'
+";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![2],
+            "the backslash escapes the folded space, so the comment ends the command and the -E is its own"
+        );
+    }
+
+    #[test]
+    fn a_folded_backtick_break_is_not_a_bash_continuation() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only `
+            -E 'test(/test_title/)'
+";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![2],
+            "a backtick opens a command substitution in bash, so the filter is a separate command"
+        );
+    }
+
+    #[test]
+    fn allows_a_folded_backslash_continuation_across_one_blank_line() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only \\
+
+          -E 'test(/test_title/)'
+";
+        assert!(
+            kinds(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
+            "one blank line preserves exactly one break, which the backslash escapes"
+        );
+    }
+
+    #[test]
+    fn flags_a_folded_marker_across_two_blank_lines() {
+        for marker in ['\\', '`'] {
+            let text = format!(
+                "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only {marker}
+
+
+          -E 'test(/test_title/)'
+"
+            );
+            assert_eq!(
+                unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()),
+                vec![2],
+                "two blank lines preserve two breaks, so the shell leaves a newline after \
+                 {marker:?} and -E is its own command"
+            );
+        }
+    }
+
+    #[test]
+    fn flags_a_folded_marker_with_a_blank_line_before_a_more_indented_line() {
+        for marker in ['\\', '`'] {
+            let text = format!(
+                "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only {marker}
+
+            -E 'test(/test_title/)'
+"
+            );
+            assert_eq!(
+                unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()),
+                vec![2],
+                "the blank line and the more-indented line each preserve a break after \
+                 {marker:?}, so -E is its own command"
+            );
+        }
+    }
+
+    #[test]
+    fn flags_a_folded_more_indented_marker_across_one_blank_line() {
+        for marker in ['\\', '`'] {
+            let text = format!(
+                "\
+      - run: >-
+          echo start
+            cargo nextest run --workspace --run-ignored only {marker}
+
+          -E 'test(/test_title/)'
+"
+            );
+            assert_eq!(
+                unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()),
+                vec![3],
+                "a more-indented marker line preserves a break after itself, and the blank \
+                 line another, so -E is its own command"
+            );
+        }
+    }
+
+    #[test]
+    fn flags_a_folded_backtick_across_one_blank_line() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only `
+
+          -E 'test(/test_title/)'
+";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()),
+            vec![2],
+            "a backtick is not a bash continuation in a folded block, blank line or not"
+        );
+    }
+
+    #[test]
+    fn a_more_indented_command_is_a_separate_shell_line() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)'
+            cargo nextest run --workspace --run-ignored all
+";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![3],
+            "the more-indented line is a separate command, not folded into the filtered one"
+        );
+    }
+
+    #[test]
+    fn a_folded_base_indent_comment_does_not_cover_a_more_indented_command() {
+        let text = "\
+      - run: >-
+          # note
+            cargo nextest run --workspace --run-ignored all
+";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![3],
+            "the preserved break leaves the more-indented command on its own live line"
+        );
+    }
+
+    #[test]
+    fn a_more_indented_comment_does_not_cover_a_base_indent_command() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)'
+            # note
+          cargo nextest run --workspace --run-ignored all
+";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![4],
+            "the more-indented comment ends at its own preserved line"
+        );
+    }
+
+    #[test]
+    fn block_scalar_indent_reads_the_explicit_indicator() {
+        assert_eq!(block_scalar_indent("  - run: >2"), Some(6));
+        assert_eq!(block_scalar_indent("run: |1"), Some(1));
+        assert_eq!(block_scalar_indent("  - run: |-"), None);
+        assert_eq!(block_scalar_indent("  - run: >"), None);
+    }
+
+    #[test]
+    fn a_hash_inside_a_single_line_double_quoted_scalar_is_a_shell_comment() {
+        let text = r#"      - run: "cargo nextest run --workspace --run-ignored only # -E 'test(/test_title/)'"
+"#;
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![1],
+            "the YAML quotes are syntax, so the shell sees the # as a comment"
+        );
+    }
+
+    #[test]
+    fn a_hash_inside_a_single_line_single_quoted_scalar_is_a_shell_comment() {
+        let text = r#"      - run: 'cargo nextest run --workspace --run-ignored only # -E ''test(/test_title/)'''
+"#;
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![1],
+            "a doubled YAML quote is one shell quote, so the # still starts a comment"
+        );
+    }
+
+    #[test]
+    fn a_hash_inside_a_multi_line_quoted_scalar_is_a_shell_comment() {
+        let text = "\
+      - run: \"cargo nextest run --workspace --run-ignored only
+              # -E 'test(/test_title/)'\"
+";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![1],
+            "a quoted scalar spans lines, so its # is shell text, not a YAML comment"
+        );
+    }
+
+    #[test]
+    fn a_newline_escape_in_a_quoted_scalar_separates_shell_commands() {
+        let text = r#"      - run: "cargo nextest run --workspace -E 'test(/test_title/)' \ncargo nextest run --workspace --run-ignored only"
+"#;
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![1],
+            "the decoded newline makes the ignored command a separate, unfiltered command"
+        );
+    }
+
+    #[test]
+    fn a_filter_after_a_double_dash_does_not_filter_an_ignored_run() {
+        let text = "      - run: cargo nextest run --workspace --run-ignored only -- -E 'test(/test_title/)'\n";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![1],
+            "nextest rejects -E after --, so it cannot have filtered the ignored run"
+        );
+    }
+
+    #[test]
+    fn ignored_test_aliases_after_a_double_dash_are_still_read() {
+        let text = "      - run: cargo nextest run --workspace -E 'test(/test_title/)' -- --include-ignored\n";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![1],
+            "--include-ignored after -- still selects every ignored test"
+        );
+    }
+
+    #[test]
+    fn a_filtered_ignored_run_with_a_double_dash_tail_is_allowed() {
+        let text = "      - run: cargo nextest run --workspace --ignored -E 'test(/test_title/)' -- --skip slow\n";
+        assert!(
+            unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
+            "the filter and the only-mode alias both sit before --"
+        );
+    }
+
+    #[test]
+    fn a_single_pipe_separates_commands() {
+        let text = "\
+      - run: cargo nextest run --workspace -E 'test(/test_title/)' --no-run | cargo nextest run --workspace --run-ignored only
+";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![1],
+            "the command after the pipe has no filter of its own"
+        );
+    }
+
+    #[test]
+    fn a_single_ampersand_separates_commands() {
+        let text = "\
+      - run: cargo nextest run --workspace -E 'test(/test_title/)' --no-run & cargo nextest run --workspace --run-ignored only
+";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![1],
+            "the command after the background separator has no filter of its own"
+        );
+    }
+
+    #[test]
+    fn a_redirect_is_not_a_command_boundary() {
+        for redirect in ["> nextest.log", "2>&1", "&> nextest.log", ">&2", "<&0"] {
+            let text = format!(
+                "      - run: cargo nextest run --workspace --run-ignored only {redirect} -E 'test(/test_title/)'\n"
+            );
+            assert!(
+                unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()).is_empty(),
+                "{redirect} is a redirection, not a command boundary"
+            );
+        }
+    }
+
+    #[test]
+    fn a_quoted_hash_does_not_truncate_a_yaml_scalar() {
+        let text = r#"      - run: "echo 'build #1' && cargo nextest run --workspace --run-ignored all"
+"#;
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![1],
+            "the # sits inside a quoted YAML scalar and is command text"
+        );
+    }
+
+    #[test]
+    fn a_plain_run_scalar_continues_on_the_next_line() {
+        let text = "\
+      - run: cargo nextest run --workspace --run-ignored only
+          -E 'test(/test_title/)'
+";
+        assert!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()).is_empty(),
+            "a plain scalar folds its continuation into one command"
+        );
+    }
+
+    #[test]
+    fn a_sibling_key_ends_a_plain_run_scalar() {
+        let text = "\
+- run: cargo nextest run --workspace --run-ignored only
+  shell: bash -E 'test(/test_title/)'
+";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![1],
+            "shell: at the key column is a sibling key, not plain-scalar content"
+        );
+    }
+
+    #[test]
+    fn a_block_scalar_indicator_after_an_anchor_starts_a_block() {
+        let text = "\
+      - run: &test cargo nextest run --workspace --run-ignored=only
+";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![1],
+            "an anchored plain scalar is still one command with no filter"
+        );
+        let block = "\
+      - run: &tests |
+          cargo nextest run --workspace --run-ignored only \\
+            -E 'test(/test_title/)'
+";
+        assert!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", block.as_bytes()).is_empty(),
+            "the continued filter belongs to the anchored block's command"
+        );
+        let tagged_block = "\
+      - run: !tag |
+          cargo nextest run --workspace --run-ignored only \\
+            -E 'test(/test_title/)'
+";
+        assert!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", tagged_block.as_bytes())
+                .is_empty(),
+            "the continued filter belongs to the tagged block's command"
+        );
+        let two_commands = "\
+      - run: &tests |
+          cargo nextest run --workspace -E 'test(/test_title/)' --no-run
+          cargo nextest run --workspace --run-ignored only
+";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", two_commands.as_bytes()),
+            vec![3],
+            "an anchored literal block keeps each line as its own command"
+        );
+    }
+
+    #[test]
+    fn strip_shell_comment_keeps_quoted_hashes() {
+        assert_eq!(strip_shell_comment("cargo fmt # note"), "cargo fmt ");
+        assert_eq!(strip_shell_comment("echo 'a #b' # note"), "echo 'a #b' ");
+        assert_eq!(strip_shell_comment("echo \"a #b\""), "echo \"a #b\"");
+        assert_eq!(strip_shell_comment("# whole line"), "");
+        assert_eq!(strip_shell_comment("cargo fmt"), "cargo fmt");
+    }
+
+    #[test]
+    fn flags_a_game_data_test_named_with_test_title() {
+        let text =
+            "#[test]\n#[ignore = \"needs EMAX_GAME_DIR\"]\nfn game_data_test_title_overlay() {}\n";
+        assert_eq!(
+            check_file(
+                Path::new("crates/emax-loader/tests/overlay.rs"),
+                text.as_bytes()
+            ),
+            vec![Finding {
+                path: PathBuf::from("crates/emax-loader/tests/overlay.rs"),
+                line: Some(3),
+                kind: FindingKind::GameDataTestNamed,
+            }]
+        );
+    }
+
+    #[test]
+    fn flags_a_game_data_test_declared_after_another_declaration_on_its_line() {
+        let text = "#[test] fn helper() {} #[test] fn game_data_test_title_overlay() {}\n";
+        assert_eq!(
+            check_file(
+                Path::new("crates/emax-loader/tests/overlay.rs"),
+                text.as_bytes()
+            ),
+            vec![Finding {
+                path: PathBuf::from("crates/emax-loader/tests/overlay.rs"),
+                line: Some(1),
+                kind: FindingKind::GameDataTestNamed,
+            }],
+            "the scan must see every declaration on the line"
+        );
+    }
+
+    #[test]
+    fn flags_a_game_data_test_in_a_test_title_path() {
+        let text = "#[test]\nfn game_data_overlay_reads_the_install() {}\n";
+        assert_eq!(
+            kinds(
+                "crates/emax-loader/tests/test_title_overlay.rs",
+                text.as_bytes()
+            ),
+            vec![FindingKind::GameDataTestNamed]
+        );
+    }
+
+    #[test]
+    fn allows_a_game_data_test_without_the_test_title_marker() {
+        let text = "#[test]\nfn game_data_overlay_reads_the_install() {}\n";
+        assert!(
+            kinds("crates/emax-loader/tests/overlay.rs", text.as_bytes()).is_empty(),
+            "the hosted filter does not select this test"
+        );
+    }
+
+    #[test]
+    fn game_data_rule_skips_non_rust_sources_and_its_own_source() {
+        let text = "fn game_data_test_title_x() {}\n";
+        assert!(kinds("docs/notes.md", text.as_bytes()).is_empty());
+        assert!(kinds("xtask/src/policy.rs", text.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn flags_a_game_data_test_outside_the_crates_directory() {
+        let text = "fn game_data_test_title_overlay() {}\n";
+        assert_eq!(
+            kinds("xtask/tests/overlay.rs", text.as_bytes()),
+            vec![FindingKind::GameDataTestNamed],
+            "the hosted test_title filter reaches every workspace source"
+        );
+    }
+
+    #[test]
+    fn allows_a_game_data_test_that_mentions_test_title_in_a_comment() {
+        let text = "\
+// The hosted test_title filter never selects these tests.
+#[test]
+#[ignore = \"needs EMAX_GAME_DIR\"]
+fn game_data_overlay_reads_the_install() {
+    // test_title is mentioned only in this comment.
+}
+";
+        assert!(
+            kinds("crates/emax-loader/tests/overlay.rs", text.as_bytes()).is_empty(),
+            "a comment mention must not turn a game_data test into a finding"
+        );
+    }
+
+    #[test]
+    fn flags_a_game_data_test_inside_a_test_title_module() {
+        let text = "\
+#[cfg(test)]
+mod test_title {
+    #[test]
+    fn game_data_overlay_reads_the_install() {}
+}
+";
+        assert_eq!(
+            check_file(Path::new("crates/emax-loader/src/tls.rs"), text.as_bytes()),
+            vec![Finding {
+                path: PathBuf::from("crates/emax-loader/src/tls.rs"),
+                line: Some(4),
+                kind: FindingKind::GameDataTestNamed,
+            }],
+            "nextest includes the module path, so the hosted filter selects this test"
+        );
+    }
+
+    #[test]
+    fn a_commented_test_title_module_does_not_flag_a_game_data_test() {
+        let text = "\
+// mod test_title {
+#[test]
+fn game_data_overlay_reads_the_install() {}
+";
+        assert!(
+            kinds("crates/emax-loader/src/tls.rs", text.as_bytes()).is_empty(),
+            "a commented module declaration is not a declaration"
+        );
+    }
+
+    #[test]
+    fn allows_a_self_hosted_workflow_with_main_only_triggers_and_no_uploads() {
+        let text = "\
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: \"0 3 * * *\"
+  workflow_dispatch:
+jobs:
+  amd:
+    runs-on: [self-hosted, windows, amd-gpu]
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+";
+        assert!(kinds(".github/workflows/gpu-amd.yml", text.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn allows_an_inline_push_branches_filter_in_a_block_mapping_on() {
+        let text = "\
+on:
+  push: {branches: [main]}
+  workflow_dispatch:
+jobs:
+  amd:
+    runs-on: [self-hosted, windows, amd-gpu]
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
+";
+        assert!(
+            kinds(".github/workflows/gpu-amd.yml", text.as_bytes()).is_empty(),
+            "a flow-mapping push value still names branches: [main]"
+        );
+    }
+
+    #[test]
+    fn flags_uploads_and_caches_in_a_self_hosted_workflow() {
+        let text = "\
+on:
+  push:
+    branches: [main]
+jobs:
+  amd:
+    runs-on: [self-hosted, windows, amd-gpu]
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
+    steps:
+      - uses: actions/upload-artifact@v4
+      - uses: actions/cache@v4
+      - uses: Swatinem/rust-cache@v2
+";
+        assert_eq!(
+            kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![
+                FindingKind::SelfHostedGuardrail("uploads artifacts".to_owned()),
+                FindingKind::SelfHostedGuardrail("caches dependencies".to_owned()),
+                FindingKind::SelfHostedGuardrail("caches dependencies".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn flags_uploads_in_a_workflow_that_targets_the_amd_gpu_label() {
+        let text = "\
+on:
+  push:
+    branches: [main]
+jobs:
+  amd:
+    runs-on: [windows, amd-gpu]
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
+    steps:
+      - uses: actions/upload-artifact@v4
+";
+        assert_eq!(
+            kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![FindingKind::SelfHostedGuardrail(
+                "uploads artifacts".to_owned()
+            )],
+            "the amd-gpu label reaches the runner that holds the game"
+        );
+    }
+
+    #[test]
+    fn flags_a_self_hosted_workflow_with_a_pull_request_trigger() {
+        let text = "\
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  amd:
+    runs-on: self-hosted
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
+";
+        assert_eq!(
+            kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![FindingKind::SelfHostedGuardrail(
+                "trigger `pull_request`".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn flags_a_pull_request_trigger_in_a_block_sequence_on() {
+        let text = "\
+on:
+  - pull_request
+jobs:
+  amd:
+    runs-on: [self-hosted, windows, amd-gpu]
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
+";
+        assert_eq!(
+            kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![FindingKind::SelfHostedGuardrail(
+                "trigger `pull_request`".to_owned()
+            )],
+            "a block sequence on: names triggers just like a block mapping"
+        );
+    }
+
+    #[test]
+    fn flags_a_trigger_in_a_flow_sequence_on() {
+        let text = "\
+on:
+  [push, pull_request]
+jobs:
+  amd:
+    runs-on: [self-hosted, windows, amd-gpu]
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
+";
+        assert_eq!(
+            kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![
+                FindingKind::SelfHostedGuardrail("push is not restricted to main".to_owned()),
+                FindingKind::SelfHostedGuardrail("trigger `pull_request`".to_owned()),
+            ],
+            "a flow sequence cannot restrict push to main"
+        );
+    }
+
+    #[test]
+    fn flags_a_pull_request_trigger_in_a_plain_scalar_on() {
+        let text = "\
+on:
+  pull_request
+jobs:
+  amd:
+    runs-on: [self-hosted, windows, amd-gpu]
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
+";
+        assert_eq!(
+            kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![FindingKind::SelfHostedGuardrail(
+                "trigger `pull_request`".to_owned()
+            )],
+            "a plain scalar on: names a trigger"
+        );
+    }
+
+    #[test]
+    fn flags_a_pull_request_trigger_in_a_flow_mapping_on() {
+        let text = "\
+on:
+  {push: {branches: [main]}, pull_request: {}}
+jobs:
+  amd:
+    runs-on: [self-hosted, windows, amd-gpu]
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
+";
+        assert_eq!(
+            kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![FindingKind::SelfHostedGuardrail(
+                "trigger `pull_request`".to_owned()
+            )],
+            "the flow mapping's push is restricted to main, so only pull_request is a finding"
+        );
+    }
+
+    #[test]
+    fn flags_an_unparsable_on_block() {
+        let text = "\
+on:
+  [push, pull_request
+jobs:
+  amd:
+    runs-on: [self-hosted, windows, amd-gpu]
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
+";
+        assert_eq!(
+            kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![FindingKind::SelfHostedGuardrail(
+                "has an unparsable trigger block".to_owned()
+            )],
+            "an unparsable trigger block must fail closed"
+        );
+    }
+
+    #[test]
+    fn flags_uploads_under_an_uppercase_self_hosted_label() {
+        for label in [
+            "[SELF-HOSTED, windows]",
+            "Self-Hosted",
+            "[windows, AMD-GPU]",
+        ] {
+            let text = format!(
+                "\
+on:
+  push:
+    branches: [main]
+jobs:
+  amd:
+    runs-on: {label}
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
+    steps:
+      - uses: actions/upload-artifact@v4
+"
+            );
+            assert_eq!(
+                kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+                vec![FindingKind::SelfHostedGuardrail(
+                    "uploads artifacts".to_owned()
+                )],
+                "GitHub matches runner labels case-insensitively: {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn flags_a_pull_request_trigger_under_a_mixed_case_self_hosted_label() {
+        for label in [
+            "[SELF-HOSTED, windows]",
+            "Self-Hosted",
+            "[windows, AMD-GPU]",
+        ] {
+            let text = format!(
+                "\
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  amd:
+    runs-on: {label}
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
+"
+            );
+            assert_eq!(
+                kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+                vec![FindingKind::SelfHostedGuardrail(
+                    "trigger `pull_request`".to_owned()
+                )],
+                "GitHub matches runner labels case-insensitively: {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn flags_a_self_hosted_workflow_with_a_bare_push_trigger() {
+        let text = "\
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  amd:
+    runs-on: [self-hosted, windows]
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
+";
+        assert_eq!(
+            kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![FindingKind::SelfHostedGuardrail(
+                "push is not restricted to main".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn flags_a_self_hosted_push_trigger_with_a_tag_filter() {
+        let text = "\
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+jobs:
+  amd:
+    runs-on: [self-hosted, windows, amd-gpu]
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
+";
+        assert_eq!(
+            kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![FindingKind::SelfHostedGuardrail(
+                "push is not restricted to main".to_owned()
+            )],
+            "a tag push is not a push to main"
+        );
+    }
+
+    #[test]
+    fn flags_a_self_hosted_push_trigger_with_a_tags_ignore_filter() {
+        let text = "\
+on:
+  push:
+    branches: [main]
+    tags-ignore: ['legacy-*']
+  workflow_dispatch:
+jobs:
+  amd:
+    runs-on: [self-hosted, windows, amd-gpu]
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
+";
+        assert_eq!(
+            kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![FindingKind::SelfHostedGuardrail(
+                "push is not restricted to main".to_owned()
+            )],
+            "tags-ignore still lets a tag push start the self-hosted job"
+        );
+    }
+
+    #[test]
+    fn flags_a_self_hosted_push_trigger_with_a_quoted_tags_key() {
+        let text = "\
+on:
+  push:
+    branches: [main]
+    'tags': ['v*']
+  workflow_dispatch:
+jobs:
+  amd:
+    runs-on: [self-hosted, windows, amd-gpu]
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
+";
+        assert_eq!(
+            kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![FindingKind::SelfHostedGuardrail(
+                "push is not restricted to main".to_owned()
+            )],
+            "a quoted tags key is still a tags key"
+        );
+    }
+
+    #[test]
+    fn flags_a_self_hosted_push_trigger_with_a_second_branch() {
+        let text = "\
+on:
+  push:
+    branches: [main, dev]
+  workflow_dispatch:
+jobs:
+  amd:
+    runs-on: [self-hosted, windows, amd-gpu]
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
+";
+        assert_eq!(
+            kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![FindingKind::SelfHostedGuardrail(
+                "push is not restricted to main".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn flags_a_self_hosted_workflow_without_an_on_block() {
+        let text = "\
+name: gpu-amd
+jobs:
+  amd:
+    runs-on: [self-hosted, windows, amd-gpu]
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
+";
+        assert_eq!(
+            kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![FindingKind::SelfHostedGuardrail(
+                "has no on: trigger block".to_owned()
+            )],
+            "a missing trigger block must fail closed"
+        );
+    }
+
+    #[test]
+    fn flags_a_self_hosted_job_without_the_repository_and_pull_request_guard() {
+        for guard in [
+            "",
+            "    if: github.event_name != 'pull_request'\n",
+            "    if: github.repository == 'owner/emax'\n",
+        ] {
+            let text = format!(
+                "\
+on:
+  push:
+    branches: [main]
+jobs:
+  amd:
+    runs-on: [self-hosted, windows, amd-gpu]
+{guard}"
+            );
+            assert_eq!(
+                kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+                vec![FindingKind::SelfHostedGuardrail(
+                    "job `amd` has no repository and pull_request guard".to_owned()
+                )],
+                "the guard {guard:?} is missing a clause"
+            );
+        }
+        let step_if = "\
+on:
+  push:
+    branches: [main]
+jobs:
+  amd:
+    runs-on: [self-hosted, windows, amd-gpu]
+    steps:
+      - name: test
+        if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
+";
+        assert_eq!(
+            kinds(".github/workflows/gpu-amd.yml", step_if.as_bytes()),
+            vec![FindingKind::SelfHostedGuardrail(
+                "job `amd` has no repository and pull_request guard".to_owned()
+            )],
+            "a step-level if: is not the job's second guard"
+        );
+    }
+
+    #[test]
+    fn self_hosted_rule_ignores_comments_and_hosted_workflows() {
+        let text = "\
+# The self-hosted AMD runner is never used here.
+on:
+  push:
+  pull_request:
+jobs:
+  hosted:
+    runs-on: windows-latest
+    steps:
+      - uses: Swatinem/rust-cache@v2
+";
+        assert!(kinds(".github/workflows/ci.yml", text.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn self_hosted_rule_reads_only_workflow_files() {
+        let text = "runs-on: [self-hosted]\n";
+        assert!(kinds("docs/runner.md", text.as_bytes()).is_empty());
+    }
+
+    #[test]
     fn shader_oracle_outside_its_crate_is_a_finding() {
         assert_eq!(
             kinds(
@@ -1900,6 +5820,219 @@ mod tests {
     fn emax_shader_tests_name_outside_manifests_is_not_flagged() {
         assert!(kinds("Cargo.lock", b"name = \"emax-shader-tests\"\n").is_empty());
         assert!(kinds("docs/notes.md", b"emax-shader-tests holds the oracle\n").is_empty());
+    }
+
+    #[test]
+    fn flags_a_real_account_name_in_a_windows_path() {
+        for separator in ['\\', '/'] {
+            let text = windows_user_path("mallory", separator);
+            assert_eq!(
+                kinds("notes/setup.md", text.as_bytes()),
+                vec![FindingKind::UserPath],
+                "the {separator:?} separator"
+            );
+        }
+    }
+
+    #[test]
+    fn flags_a_real_account_name_in_a_linux_home_path() {
+        let text = unix_user_path("mallory");
+        assert_eq!(
+            kinds("notes/setup.md", text.as_bytes()),
+            vec![FindingKind::UserPath]
+        );
+    }
+
+    #[test]
+    fn flags_a_user_path_on_its_own_line() {
+        let text = format!("first line\n{}\n", windows_user_path("mallory", '\\'));
+        assert_eq!(
+            check_file(Path::new("notes/setup.md"), text.as_bytes()),
+            vec![Finding {
+                path: PathBuf::from("notes/setup.md"),
+                line: Some(2),
+                kind: FindingKind::UserPath,
+            }]
+        );
+    }
+
+    #[test]
+    fn flags_a_real_account_name_after_an_uppercase_drive_and_users() {
+        let text = format!("C:{sep}USERS{sep}mallory{sep}proj", sep = '\\');
+        assert_eq!(
+            kinds("notes/setup.md", text.as_bytes()),
+            vec![FindingKind::UserPath]
+        );
+    }
+
+    #[test]
+    fn flags_a_real_account_name_in_an_escaped_windows_path() {
+        let text = "let checkout = \"C:\\\\Users\\\\mallory\\\\proj\";\n";
+        assert_eq!(
+            kinds("notes/setup.md", text.as_bytes()),
+            vec![FindingKind::UserPath],
+            "ordinary Rust, JSON and TOML strings double every backslash"
+        );
+    }
+
+    #[test]
+    fn flags_escaped_user_paths_with_one_or_two_separators_on_either_side() {
+        for (before, after) in [("\\\\", "\\\\"), ("\\\\", "\\"), ("\\", "\\\\")] {
+            let text = format!("C:{before}Users{after}mallory{after}proj\n");
+            assert_eq!(
+                kinds("notes/setup.md", text.as_bytes()),
+                vec![FindingKind::UserPath],
+                "{text:?} is still an absolute user path"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_placeholder_account_names() {
+        for account in [
+            "someone",
+            "example-user",
+            "runneradmin",
+            "runner",
+            "public",
+            "<user>",
+            "<name>",
+            "<account>",
+            "<username>",
+        ] {
+            for text in [
+                windows_user_path(account, '\\'),
+                windows_user_path(account, '/'),
+                unix_user_path(account),
+            ] {
+                assert!(
+                    kinds("notes/setup.md", text.as_bytes()).is_empty(),
+                    "{account} is a placeholder"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn allows_users_mentions_without_a_drive_or_a_name() {
+        let mut texts = vec![
+            "the Users folder\n".to_owned(),
+            "Users\\someone\\proj\n".to_owned(),
+            "see /home/ for details\n".to_owned(),
+        ];
+        for separators in ["\\", "\\\\"] {
+            texts.push(format!("C:{separators}Users\n"));
+            texts.push(format!("C:{separators}Users{separators}\n"));
+            texts.push(format!("the profile root C:{separators}Users holds them\n"));
+        }
+        for text in texts {
+            assert!(
+                kinds("notes/setup.md", text.as_bytes()).is_empty(),
+                "{text:?} is not a user path"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_windows_system_profile_folders() {
+        for account in ["Default", "default", "All Users", "all users", "ALL USERS"] {
+            for text in [
+                format!("C:\\Users\\{account}\\AppData"),
+                format!("C:\\\\Users\\\\{account}\\\\AppData"),
+            ] {
+                assert!(
+                    kinds("notes/setup.md", format!("{text}\n").as_bytes()).is_empty(),
+                    "{text} names a built-in profile folder, not a person"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn windows_default_profile_is_allowed_but_linux_home_default_is_flagged() {
+        let account = "default";
+        let windows = format!("C:{sep}Users{sep}{account}{sep}AppData\n", sep = '\\');
+        assert!(
+            kinds("notes/setup.md", windows.as_bytes()).is_empty(),
+            "Default is a built-in Windows profile folder"
+        );
+        assert_eq!(
+            kinds("notes/setup.md", unix_user_path(account).as_bytes()),
+            vec![FindingKind::UserPath],
+            "default is still an account name on Linux"
+        );
+    }
+
+    fn windows_user_path(account: &str, separator: char) -> String {
+        format!("C:{separator}Users{separator}{account}{separator}proj{separator}notes.md")
+    }
+
+    fn unix_user_path(account: &str) -> String {
+        format!("/home/{account}/proj/notes.md")
+    }
+
+    fn last_hook_command(hook: &str) -> Option<&str> {
+        hook.lines()
+            .map(str::trim)
+            .rfind(|line| !line.is_empty() && !line.starts_with('#'))
+    }
+
+    #[test]
+    fn the_versioned_pre_push_hook_runs_the_policy() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let hook = fs::read_to_string(root.join("tools").join("hooks").join("pre-push"))
+            .expect("tools/hooks/pre-push must exist");
+        assert!(
+            hook.starts_with("#!/bin/sh\n"),
+            "the hook needs a POSIX shebang for Git on Windows"
+        );
+        assert_eq!(
+            last_hook_command(&hook),
+            Some("exec cargo xtask policy"),
+            "the hook's last command must exec the policy so a finding fails the push: {hook}"
+        );
+    }
+
+    #[test]
+    fn the_hook_check_rejects_masked_policy_exit_statuses() {
+        for (mutation, hook) in [
+            (
+                "masked with ||",
+                "#!/bin/sh\nexec cargo xtask policy || true\n",
+            ),
+            (
+                "masked with ; exit 0",
+                "#!/bin/sh\ncargo xtask policy; exit 0\n",
+            ),
+            (
+                "masked with ; true",
+                "#!/bin/sh\ncargo xtask policy; true\n",
+            ),
+            ("commented out", "#!/bin/sh\n# exec cargo xtask policy\n"),
+        ] {
+            assert_ne!(
+                last_hook_command(hook),
+                Some("exec cargo xtask policy"),
+                "{mutation} must fail the hook check"
+            );
+        }
+    }
+
+    #[test]
+    fn hosted_ci_runs_the_policy_before_the_build_gates() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let ci = fs::read_to_string(root.join(".github").join("workflows").join("ci.yml"))
+            .expect("ci.yml");
+        let policy = ci.find("name: Policy").expect("a Policy step");
+        for gate in [
+            "name: Check",
+            "name: Test (nextest on WARP)",
+            "name: Clippy",
+            "name: Format check",
+        ] {
+            let position = ci.find(gate).unwrap_or_else(|| panic!("a {gate} step"));
+            assert!(policy < position, "the policy gate must run before {gate}");
+        }
     }
 
     #[test]

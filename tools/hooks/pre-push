@@ -1,0 +1,7 @@
+#!/bin/sh
+# Runs the no-game-data policy before every push. One-time install per clone, from any
+# worktree, in Git Bash:
+#   cp tools/hooks/pre-push "$(git rev-parse --git-common-dir)/hooks/pre-push"
+# PowerShell: Copy-Item tools/hooks/pre-push "$(git rev-parse --git-common-dir)/hooks/pre-push"
+# See .claude/docs/conventions.md.
+exec cargo xtask policy

@@ -6,7 +6,7 @@ Paste the block below into a fresh OpenCode build session after approving the de
 Coordinate the first Phase 1 C4 compute control-flow slice for emax. Treat this handoff as the C4-specific workflow once the owner has approved the linked design and plan.
 
 Repository checkout containing the planning files:
-C:\Users\dagda\Downloads\nex\emax
+<checkout>
 
 Read these files before dispatching work:
 - docs/superpowers/specs/2026-11-29-phase1-c4-control-flow-design.md

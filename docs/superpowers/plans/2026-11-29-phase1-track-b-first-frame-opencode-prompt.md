@@ -9,8 +9,8 @@ Coordinate the approved Phase 1 Track B synthetic first-frame slice for emax usi
 
 Branch: codex/phase1-track-b-first-frame
 Planned base: f546722 on main (C4 and A2–G1 merged)
-Planning checkout: C:\Users\dagda\Downloads\nex\emax
-Suggested implementation worktree: C:\Users\dagda\Downloads\nex\emax-track-b-first-frame
+Planning checkout: <checkout>
+Suggested implementation worktree: ../emax-track-b-first-frame
 Planning files:
 - docs/superpowers/specs/2026-11-29-phase1-track-b-first-frame-design.md
 - docs/superpowers/plans/2026-11-29-phase1-track-b-first-frame.md

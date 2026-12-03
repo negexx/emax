@@ -10,6 +10,7 @@ use crate::policy::{Finding, FindingKind, display_path};
 const ALLOWLIST: &str = "xtask/policy-allow.txt";
 // `symlink` is deliberately absent: a link into the tree is never reviewed away.
 // `a5-artifact` is absent too: a local report never belongs in the repository.
+// `user-path` is absent as well: a real account name is scrubbed, never allowlisted.
 const RULES: &[&str] = &[
     "binary",
     "extension",
@@ -125,6 +126,11 @@ fn rule_name(kind: &FindingKind) -> &'static str {
         FindingKind::ShaderTestsPublishEnabled => "shader-tests-publish",
         FindingKind::UnfilteredRunIgnored => "run-ignored",
         FindingKind::LocalA5Artifact(_) => "a5-artifact",
+        FindingKind::PrivateSchemaKey(_) => "private-schema",
+        FindingKind::TitleSnapshotDll => "title-snapshot",
+        FindingKind::UserPath => "user-path",
+        FindingKind::SelfHostedGuardrail(_) => "self-hosted",
+        FindingKind::GameDataTestNamed => "game-data-name",
     }
 }
 
@@ -169,6 +175,11 @@ mod tests {
     #[test]
     fn symlink_cannot_be_allowlisted() {
         assert!(Allowlist::parse("link.txt\tsymlink\tfixture\n").is_err());
+    }
+
+    #[test]
+    fn user_path_cannot_be_allowlisted() {
+        assert!(Allowlist::parse("notes/setup.md\tuser-path\tfixture\n").is_err());
     }
 
     #[test]

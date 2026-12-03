@@ -9,7 +9,7 @@ Coordinate the approved Phase 1 A3 overlay integration for emax. Use Superpowers
 
 Branch: codex/phase1-a3-overlay-integration
 Planned code baseline: 7fb5390, the merged A2–G1 title-memory lifetime commit on main.
-Planning checkout: C:\Users\dagda\Downloads\nex\emax
+Planning checkout: <checkout>
 Planning files:
 - docs/superpowers/specs/2026-11-29-phase1-a3-overlay-integration-design.md
 - docs/superpowers/plans/2026-11-29-phase1-a3-overlay-integration.md

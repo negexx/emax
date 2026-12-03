@@ -49,6 +49,13 @@
 - Mutation testing: `cargo mutants -p <crate>` with `.cargo/mutants.toml`; triage each survivor as a test gap, an equivalent mutant (say why) or out of scope
 - A test too slow for Miri gets `#[cfg_attr(miri, ignore = "<reason>")]`
 
+## Git hooks
+
+- `tools/hooks/pre-push` runs `cargo xtask policy` before every push. Install it once per clone; the install covers every worktree of the clone, because Git reads hooks from the clone's common directory, not from a linked worktree's `.git` file:
+  - Git Bash: `cp tools/hooks/pre-push "$(git rev-parse --git-common-dir)/hooks/pre-push"`
+  - PowerShell: `Copy-Item tools/hooks/pre-push "$(git rev-parse --git-common-dir)/hooks/pre-push"`
+- The hook is versioned so the check travels with the repository; `.git/hooks` is never committed.
+
 ## Commits
 
 Conventional Commits:

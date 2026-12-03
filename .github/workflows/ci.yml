@@ -46,6 +46,12 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      # The cheapest gate runs first and must stay below the cache restore, which supplies the
+      # dependency build. It needs no other step: no D3D12 tools, no nextest, no fetched SDKs.
+      - name: Policy
+        shell: pwsh
+        run: cargo xtask policy
+
       - name: Check
         shell: pwsh
         run: cargo check --workspace --all-targets
@@ -85,10 +91,6 @@ jobs:
       - name: Format check
         shell: pwsh
         run: cargo fmt --all -- --check
-
-      - name: Policy
-        shell: pwsh
-        run: cargo xtask policy
 
       - name: Test-title format check
         shell: pwsh
