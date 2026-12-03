@@ -78,7 +78,8 @@ pub(crate) enum RunError {
     Halt(Halt),
     /// The run stopped after submission with the GPU possibly still executing the dispatch.
     /// `run_once` has leaked its own resources; a caller must leak whatever the shader reads
-    /// or writes (buffers it created and addressed by GPU virtual address, for instance).
+    /// or writes (buffers it created and addressed by GPU virtual address, for instance) and
+    /// the device those leaked objects reference (the AGS probe's device, for instance).
     Busy(Halt),
 }
 
