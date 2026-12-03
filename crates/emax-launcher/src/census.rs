@@ -381,6 +381,7 @@ fn serialize_rule<S: serde::Serializer>(rule: &BindRule, serializer: S) -> Resul
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error as _;
     use std::mem::size_of;
 
     use emax_loader::events::{BindRule, MAX_IMPORT_ROWS};
@@ -392,7 +393,30 @@ mod tests {
     const SECRET_MODULE: &str = "zzsecret-module-4f1a.dll";
     const SECRET_API_SET: &str = "api-ms-win-core-zzsecret-4f1a.dll";
     const SECRET_IMPORT: &str = "ZzSecretImport4f1a";
+    const SECRET_DIR: &str = "zzsecret-root-4f1a";
     const FORBIDDEN: [&str; 3] = [SECRET_MODULE, SECRET_API_SET, SECRET_IMPORT];
+
+    /// Walks `error`'s `Display`, its `Debug` and every `source()` node's `Display` and `Debug`, asserting that none of
+    /// `markers` appears in any of them.
+    #[track_caller]
+    fn assert_chain_hides(error: &(dyn std::error::Error + 'static), markers: &[&str]) {
+        let mut node = Some(error);
+        while let Some(current) = node {
+            let displayed = current.to_string();
+            let debugged = format!("{current:?}");
+            for marker in markers {
+                assert!(
+                    !displayed.contains(marker),
+                    "Display leaked {marker}: {displayed}"
+                );
+                assert!(
+                    !debugged.contains(marker),
+                    "Debug leaked {marker}: {debugged}"
+                );
+            }
+            node = current.source();
+        }
+    }
 
     fn module(dll: &str, entries: Vec<ImportEntry>) -> ImportModule {
         ImportModule {
@@ -658,5 +682,71 @@ mod tests {
             census_modules_with_budget(&normal, &[], |_, _| Ok(BindRule::Hle), per_row * 2)
                 .expect("the rows fit their exact charge");
         assert_eq!(census.rows().len(), 2);
+    }
+
+    #[test]
+    fn census_error_chain_hides_the_import_names() {
+        let error = CensusError::Classify(BindError::SystemDll {
+            dll: SECRET_MODULE.to_owned(),
+            code: 5,
+        });
+        assert_chain_hides(&error, &FORBIDDEN);
+        assert!(
+            error.source().is_some(),
+            "the classifier failure stays the source for local diagnosis"
+        );
+
+        for error in [
+            CensusError::Read(io::Error::other("access denied")),
+            CensusError::TooLarge { limit: 1 },
+            CensusError::Parse(emax_pe::PeError::Truncated {
+                what: "headers",
+                offset: 0,
+            }),
+            CensusError::TooManyImports { count: 1, limit: 0 },
+            CensusError::MetadataOverBudget { limit: 0 },
+            CensusError::Overflow,
+        ] {
+            assert_chain_hides(&error, &FORBIDDEN);
+        }
+    }
+
+    #[test]
+    fn summary_error_chain_hides_the_import_names() {
+        use crate::summary::{ParseFault, ParseKind, SchemaFault, SummaryError};
+
+        for error in [
+            SummaryError::Read(io::Error::other("access denied")),
+            SummaryError::Parse(ParseFault {
+                kind: ParseKind::Syntax,
+                line: 1,
+                column: 1,
+            }),
+            SummaryError::Schema(SchemaFault::MissingVersion),
+            SummaryError::Oversize { limit: 1 },
+            SummaryError::Overflow,
+        ] {
+            assert_chain_hides(&error, &FORBIDDEN);
+        }
+
+        let output = SummaryError::Output {
+            path: format!(r"C:\{SECRET_DIR}\summary.json").into(),
+            source: io::Error::other("access denied"),
+        };
+        assert_chain_hides(&output, &FORBIDDEN);
+        assert_chain_hides(&output, &[SECRET_DIR]);
+        assert!(
+            output.to_string().contains("summary.json"),
+            "the output's file name stays in the message: {output}"
+        );
+        assert!(
+            format!("{output:?}").contains("summary.json"),
+            "the output's file name stays in the debug: {output:?}"
+        );
+        assert!(
+            matches!(&output, SummaryError::Output { path, .. }
+                if path.to_string_lossy().contains(SECRET_DIR)),
+            "the value keeps the full path for callers"
+        );
     }
 }
