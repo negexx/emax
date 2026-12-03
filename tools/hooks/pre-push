@@ -4,4 +4,7 @@
 #   cp tools/hooks/pre-push "$(git rev-parse --git-common-dir)/hooks/pre-push"
 # PowerShell: Copy-Item tools/hooks/pre-push "$(git rev-parse --git-common-dir)/hooks/pre-push"
 # See .claude/docs/conventions.md.
+#
+# In Git Bash, /usr/bin/link can shadow MSVC's link.exe and block a relink of xtask.
+# Run the hook from PowerShell, or put the MSVC Hostx64\x64 directory first on PATH.
 exec cargo xtask policy

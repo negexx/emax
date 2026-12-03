@@ -30,3 +30,21 @@ deny, fuzz, Miri and coverage jobs there, not in this slice.
 
 `cargo fuzz` needs the MSVC include and library paths. The `vcvars64` step and
 the seed/corpus commands are in `fuzz/README.md`.
+
+## Release-only GPU leak test
+
+The pinned-range drop leak guard is compiled only in release, so the normal
+nextest and mutation profiles never run it. Run it by hand:
+
+```
+cargo nextest run -p emax-gpu --features test-memory --release -E 'test(drop_leaks_instead_of_freeing_a_pinned_range_in_release)'
+```
+
+The recorded run passed: `1 test run: 1 passed, 247 skipped`.
+
+## Pre-push hook on Git Bash
+
+In Git Bash, `/usr/bin/link` can shadow MSVC's `link.exe` when cargo relinks
+`xtask`, so the hook's `cargo xtask policy` fails before the push. Run the hook
+from PowerShell, or put the MSVC `Hostx64\x64` directory first on `PATH` for
+that shell. The hook's checks are unchanged.
