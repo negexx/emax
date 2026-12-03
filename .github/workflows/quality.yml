@@ -1,0 +1,36 @@
+# Supply-chain and test-quality checks that do not need Windows or a GPU.
+# Uploads: none. No artifacts, no corpus, no coverage reports leave the runner.
+name: quality
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quality-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Advisories (RustSec, which covers cargo-audit), duplicate-version warnings, crates.io-only
+  # sources and the GPL-3.0-or-later licence allow list. Configuration: deny.toml.
+  deny:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-deny
+
+      - name: cargo deny check
+        run: cargo deny check
