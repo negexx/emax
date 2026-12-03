@@ -216,8 +216,10 @@ fn probe(ctx: &ProbeContext, dev: &GpuDevice, m: &mut Measurements) -> Result<Ve
     // From here on every D3D12 object belongs to the AGS-created device. `gpu` holds one extra
     // reference to it; it and everything made from it are dropped before the device is
     // destroyed (see `AgsDevice::device`).
+    // SAFETY: `gpu` is dropped below, before `ags_device.destroy()`, and every object created
+    // from it is owned by `check_load`'s return, so no clone outlives the AGS device.
     let gpu = GpuDevice {
-        device: ags_device.device(),
+        device: unsafe { ags_device.device() },
         adapter_desc: dev.adapter().clone(),
     };
     let verdict = check_load(ctx, &gpu, m);
