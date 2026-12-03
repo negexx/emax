@@ -12,6 +12,6 @@ Read `.claude/docs/ci-runner.md` before changing anything here. The self-hosted 
 - Every self-hosted job has `if: github.repository == '<owner>/emax' && github.event_name != 'pull_request'` as a second guard.
 - Top-level `permissions: contents: read`; grant more per job only when needed. No repository secrets in self-hosted jobs.
 - Pin third-party actions to a full commit SHA, not a tag.
-- Self-hosted jobs never upload artifacts or caches that could contain game data: no `actions/upload-artifact` of logs, captures, crash dumps or `target/` from game-data runs. Upload only numeric results (frame times, pass/fail) produced by a step that writes nothing else.
+- Self-hosted jobs never upload artifacts or caches: no `actions/upload-artifact` step, not even for numeric results, and no `actions/cache` or `rust-cache` step.
 - `EMAX_GAME_DIR` is set in the runner's own environment on the machine, never in a workflow file, and is never echoed.
 - `actions/cache` keys never include paths under the game directory.
