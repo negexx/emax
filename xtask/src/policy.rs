@@ -170,6 +170,16 @@ fn is_workflow_file(path: &Path) -> bool {
 /// on either runner: a `game_data_` filter on hosted selects nothing (those tests skip without
 /// `EMAX_GAME_DIR`), and `check_game_data_test_names` keeps the `test_title` marker off every
 /// game-data test, so the hosted/self-hosted split needs no separate rule.
+const ALLOWED_IGNORED_COMMANDS: &[&str] = &[
+    "cargo nextest run --workspace --profile ci --run-ignored only -E 'test(/test_title/)' --no-tests=fail",
+    "cargo nextest run --workspace --profile ci --run-ignored only -E 'test(/^game_data_/)' --failure-output never --success-output never",
+];
+
+/// Reports every occurrence of an ignored-test flag in a workflow file unless the whole parsed
+/// command is one of [`ALLOWED_IGNORED_COMMANDS`]. A line that is not inside a `run:` block (an
+/// `env:`, `with:` or matrix value) is itself the command, so any flag there is a finding. The
+/// per-command parsing is still used to recognise the exact allowlisted commands and to map a
+/// finding back to the physical line that held the flag.
 fn check_run_ignored(path: &Path, bytes: &[u8]) -> Vec<Finding> {
     if !is_workflow_file(path) {
         return Vec::new();
@@ -186,6 +196,17 @@ fn check_run_ignored(path: &Path, bytes: &[u8]) -> Vec<Finding> {
         }
         let block = run_block(&lines, index);
         checked[block.covered.clone()].fill(true);
+        if block.header.is_none() {
+            findings.push(finding(
+                path,
+                Some(index + 1),
+                FindingKind::UnfilteredRunIgnored,
+            ));
+            continue;
+        }
+        if block.text.trim().is_empty() {
+            continue;
+        }
         for range in shell_commands(&block.text) {
             let raw = &block.text[range.clone()];
             // Only an inline quoted YAML scalar loses its outer quotes before the shell sees the
@@ -212,7 +233,18 @@ fn check_run_ignored(path: &Path, bytes: &[u8]) -> Vec<Finding> {
             for inner in shell_commands(&command) {
                 let tokens = shell_tokens(&command[inner.clone()]);
                 let flags = ignored_flags(&tokens);
-                if flags.is_empty() || run_ignored_is_filtered(&tokens) {
+                if flags.is_empty() {
+                    continue;
+                }
+                let normalized = command[inner.clone()]
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let allowed = ALLOWED_IGNORED_COMMANDS
+                    .iter()
+                    .any(|allowed| *allowed == normalized)
+                    && run_ignored_is_filtered(&tokens);
+                if allowed {
                     continue;
                 }
                 for flag in flags {
@@ -220,6 +252,12 @@ fn check_run_ignored(path: &Path, bytes: &[u8]) -> Vec<Finding> {
                     if let Some((line_index, _)) =
                         block.lines.iter().find(|(_, span)| span.contains(&at))
                     {
+                        if findings
+                            .iter()
+                            .any(|finding| finding.line == Some(line_index + 1))
+                        {
+                            continue;
+                        }
                         findings.push(finding(
                             path,
                             Some(line_index + 1),
@@ -592,6 +630,9 @@ struct RunBlock {
     lines: Vec<(usize, Range<usize>)>,
     covered: Range<usize>,
     scalar: ScalarStyle,
+    /// The `run:` header line, or `None` when `index` is not a run command (an `env:` or matrix
+    /// value, for example).
+    header: Option<usize>,
 }
 
 impl RunBlock {
@@ -602,6 +643,7 @@ impl RunBlock {
             lines: vec![(index, 0..line.len())],
             covered: index..index + 1,
             scalar: ScalarStyle::ShellText,
+            header: None,
         }
     }
 
@@ -656,6 +698,7 @@ fn run_block(lines: &[WorkflowLine<'_>], index: usize) -> RunBlock {
         lines: Vec::new(),
         covered: parent..end,
         scalar,
+        header: Some(parent),
     };
     if !block_scalar && !after.is_empty() {
         block.push_line(parent, after);
@@ -1102,6 +1145,44 @@ fn line_mentions_self_hosted(line: &str) -> bool {
     SELF_HOSTED_LABELS.iter().any(|label| lower.contains(label))
 }
 
+/// GitHub-hosted runner label families. A job counts as self-hosted unless every `runs-on` value
+/// is a plain literal from one of these families; `${{ ... }}`, a mapping (`group:`/`labels:`),
+/// a block list, or any other literal fails closed.
+const HOSTED_RUNNER_PREFIXES: &[&str] = &["ubuntu-", "windows-", "macos-"];
+
+fn is_hosted_runner_label(label: &str) -> bool {
+    let label = label.trim().trim_matches(['"', '\'']);
+    HOSTED_RUNNER_PREFIXES
+        .iter()
+        .any(|prefix| label.starts_with(prefix))
+}
+
+fn runs_on_is_hosted(value: &str) -> bool {
+    let value = value.trim();
+    if value.is_empty() || value.contains("${{") {
+        return false;
+    }
+    if let Some(inner) = value.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+        return inner.split(',').all(is_hosted_runner_label);
+    }
+    is_hosted_runner_label(value)
+}
+
+fn workflow_may_be_self_hosted(lines: &[&str]) -> bool {
+    for line in lines {
+        if line_mentions_self_hosted(line) {
+            return true;
+        }
+        let Some(value) = line.trim().strip_prefix("runs-on:") else {
+            continue;
+        };
+        if !runs_on_is_hosted(value) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Rules for a workflow that runs on a self-hosted runner: that machine holds a copy of the
 /// game, so the workflow may not upload artifacts or caches, may not be triggered from a fork
 /// (`pull_request`) or an issue comment, and every self-hosted job carries the repository guard.
@@ -1114,13 +1195,13 @@ fn check_self_hosted_workflow(path: &Path, bytes: &[u8]) -> Vec<Finding> {
         return Vec::new();
     };
     let lines: Vec<&str> = text.lines().map(strip_yaml_comment).collect();
-    if !lines.iter().any(|line| line_mentions_self_hosted(line)) {
+    if !workflow_may_be_self_hosted(&lines) {
         return Vec::new();
     }
     let mut findings = Vec::new();
     for (index, line) in lines.iter().enumerate() {
         let lower = line.to_ascii_lowercase();
-        if lower.contains("upload-artifact") {
+        if lower.contains("upload-") && lower.contains("artifact") {
             findings.push(finding(
                 path,
                 Some(index + 1),
@@ -2708,6 +2789,10 @@ mod tests {
     use crate::testdir::TempDir;
     use std::fs;
     use std::process::Command;
+
+    /// The two exact commands the repository's workflows run with an ignored-test flag.
+    const TITLE_CMD: &str = ALLOWED_IGNORED_COMMANDS[0];
+    const GAME_CMD: &str = ALLOWED_IGNORED_COMMANDS[1];
     use std::time::{Duration, Instant};
 
     fn kinds(path: &str, bytes: &[u8]) -> Vec<FindingKind> {
@@ -3805,8 +3890,7 @@ mod tests {
 
     #[test]
     fn allows_filtered_run_ignored_in_workflow() {
-        let text =
-            "          cargo nextest run --workspace --run-ignored only -E 'test(/game_data_/)'\n";
+        let text = format!("      - run: |\n          {GAME_CMD}\n");
         assert!(kinds(".github/workflows/gpu-amd.yml", text.as_bytes()).is_empty());
     }
 
@@ -3831,7 +3915,7 @@ mod tests {
 
     #[test]
     fn allows_a_filtered_yaml_workflow() {
-        let text = "          cargo nextest run --run-ignored only -E 'test(/test_title/)'\n";
+        let text = format!("      - run: {TITLE_CMD}\n");
         assert!(kinds(".github/workflows/test-title.yaml", text.as_bytes()).is_empty());
     }
 
@@ -3914,20 +3998,21 @@ mod tests {
     }
 
     #[test]
-    fn allows_run_ignored_filters_that_name_the_selected_tests() {
-        for expression in [
-            "'test(/test_title/)'",
-            "'test(/^game_data_/)'",
-            "test(/game_data_/)",
-        ] {
-            let text = format!(
-                "          cargo nextest run --workspace --run-ignored only -E {expression}\n"
-            );
+    fn allows_only_the_exact_hosted_ignored_commands() {
+        for command in ALLOWED_IGNORED_COMMANDS {
+            let text = format!("      - run: |\n          {command}\n");
             assert!(
                 kinds(".github/workflows/gpu-amd.yml", text.as_bytes()).is_empty(),
-                "{expression} selects the right ignored tests"
+                "{command} is the exact hosted command"
             );
         }
+        let text =
+            "          cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)'\n";
+        assert_eq!(
+            kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![FindingKind::UnfilteredRunIgnored],
+            "a marker filter outside the exact hosted command is fail-closed"
+        );
     }
 
     #[test]
@@ -3982,6 +4067,125 @@ jobs:
     }
 
     #[test]
+    fn flags_an_ignored_flag_in_an_env_value() {
+        let text = "\
+on:
+  push:
+    branches: [main]
+jobs:
+  test:
+    runs-on: windows-latest
+    env:
+      NT_FLAGS: \"--run-ignored all\"
+    steps:
+      - run: cargo nextest run $env:NT_FLAGS
+";
+        assert_eq!(
+            kinds(".github/workflows/ci.yml", text.as_bytes()),
+            vec![FindingKind::UnfilteredRunIgnored],
+            "the flag is a workflow value, not an allowlisted command"
+        );
+    }
+
+    #[test]
+    fn flags_an_ignored_flag_in_a_matrix_value() {
+        let text = "\
+on:
+  push:
+    branches: [main]
+jobs:
+  test:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        flags: [\"--run-ignored all\"]
+    steps:
+      - run: cargo nextest run ${{ matrix.flags }}
+";
+        assert_eq!(
+            kinds(".github/workflows/ci.yml", text.as_bytes()),
+            vec![FindingKind::UnfilteredRunIgnored],
+            "the matrix value is not an allowlisted command"
+        );
+    }
+
+    #[test]
+    fn flags_a_vars_runs_on_as_self_hosted() {
+        let text = "\
+on:
+  push:
+    branches: [main]
+jobs:
+  gpu:
+    runs-on: ${{ vars.GPU_RUNNER }}
+    if: github.repository == 'negexx/emax' && github.event_name != 'pull_request'
+    steps:
+      - uses: actions/upload-artifact@v4
+";
+        assert!(
+            kinds(".github/workflows/gpu.yml", text.as_bytes()).contains(
+                &FindingKind::SelfHostedGuardrail("uploads artifacts".to_owned())
+            )
+        );
+    }
+
+    #[test]
+    fn flags_a_group_runs_on_as_self_hosted() {
+        let text = "\
+on:
+  push:
+    branches: [main]
+jobs:
+  gpu:
+    runs-on:
+      group: gpu-pool
+    if: github.repository == 'negexx/emax' && github.event_name != 'pull_request'
+    steps:
+      - uses: actions/upload-artifact@v4
+";
+        assert!(
+            kinds(".github/workflows/gpu.yml", text.as_bytes()).contains(
+                &FindingKind::SelfHostedGuardrail("uploads artifacts".to_owned())
+            )
+        );
+    }
+
+    #[test]
+    fn flags_upload_pages_artifact_on_self_hosted() {
+        let text = "\
+on:
+  push:
+    branches: [main]
+jobs:
+  gpu:
+    runs-on: [self-hosted, windows, amd-gpu]
+    if: github.repository == 'negexx/emax' && github.event_name != 'pull_request'
+    steps:
+      - uses: actions/upload-pages-artifact@v3
+";
+        assert!(
+            kinds(".github/workflows/gpu.yml", text.as_bytes()).contains(
+                &FindingKind::SelfHostedGuardrail("uploads artifacts".to_owned())
+            )
+        );
+    }
+
+    #[test]
+    fn allows_a_plain_hosted_windows_job_with_no_flags() {
+        let text = "\
+on:
+  push:
+    branches: [main]
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - run: cargo test
+";
+        assert!(kinds(".github/workflows/ci.yml", text.as_bytes()).is_empty());
+    }
+
+    #[test]
     fn a_double_quoted_scalar_keeps_an_escaped_quote_before_a_hash() {
         let text = "      - run: \"echo \\\" #tag\\\" && cargo nextest run --workspace --run-ignored all\"\n";
         assert_eq!(
@@ -4006,12 +4210,12 @@ jobs:
     fn allows_a_filtered_run_ignored_in_a_folded_run_block() {
         let text = "\
       - run: >-
-          cargo nextest run --workspace --run-ignored only
-          -E 'test(/test_title/)'
+          cargo nextest run --workspace --profile ci --run-ignored only
+          -E 'test(/test_title/)' --no-tests=fail
 ";
         assert!(
             kinds(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
-            "the filter sits on the folded block's second line"
+            "the folded lines join into the exact hosted command"
         );
     }
 
@@ -4038,13 +4242,13 @@ jobs:
     fn allows_a_filtered_run_ignored_after_a_more_indented_backslash() {
         let text = "\
       - run: >-
-          cargo nextest run --workspace --run-ignored only \\
-            -E 'test(/test_title/)'
+          cargo nextest run --workspace --profile ci --run-ignored only \\
+            -E 'test(/test_title/)' --no-tests=fail
 ";
         assert!(
             kinds(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
-            "YAML preserves the break before a more-indented line, so the shell continues the \
-             command and `-E` is an option"
+            "YAML preserves the break before a more-indented line, so the shell joins the exact \
+             hosted command and `-E` is an option"
         );
     }
 
@@ -4054,13 +4258,13 @@ jobs:
             let text = format!(
                 "\
       - run: |
-          cargo nextest run --workspace --run-ignored=only {continuation}
-            -E 'test(/test_title/)'
+          cargo nextest run --workspace --profile ci --run-ignored only {continuation}
+            -E 'test(/test_title/)' --no-tests=fail
 "
             );
             assert!(
                 kinds(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
-                "a literal block continued with {continuation:?} is allowed"
+                "a literal block continued with {continuation:?} joins the exact hosted command"
             );
         }
     }
@@ -4070,13 +4274,13 @@ jobs:
         let text = "\
       - run: |
           if [ -n \"$CI\" ]; then
-            cargo nextest run --workspace --run-ignored only \\
-              -E 'test(/test_title/)'
+            cargo nextest run --workspace --profile ci --run-ignored only \\
+              -E 'test(/test_title/)' --no-tests=fail
           fi
 ";
         assert!(
             kinds(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
-            "the filter on the continuation belongs to the nested command"
+            "the continuation joins the nested command to the exact hosted command"
         );
     }
 
@@ -4193,12 +4397,19 @@ jobs:
                 Path::new(".github/workflows/test-title.yml"),
                 text.as_bytes()
             ),
-            vec![Finding {
-                path: PathBuf::from(".github/workflows/test-title.yml"),
-                line: Some(4),
-                kind: FindingKind::UnfilteredRunIgnored,
-            }],
-            "only the command without the filter is flagged"
+            vec![
+                Finding {
+                    path: PathBuf::from(".github/workflows/test-title.yml"),
+                    line: Some(2),
+                    kind: FindingKind::UnfilteredRunIgnored,
+                },
+                Finding {
+                    path: PathBuf::from(".github/workflows/test-title.yml"),
+                    line: Some(4),
+                    kind: FindingKind::UnfilteredRunIgnored,
+                },
+            ],
+            "the filtered command is not exact, and the command without the filter is flagged"
         );
     }
 
@@ -4214,12 +4425,19 @@ jobs:
                 Path::new(".github/workflows/test-title.yml"),
                 text.as_bytes()
             ),
-            vec![Finding {
-                path: PathBuf::from(".github/workflows/test-title.yml"),
-                line: Some(2),
-                kind: FindingKind::UnfilteredRunIgnored,
-            }],
-            "the second command's filter must not license the first"
+            vec![
+                Finding {
+                    path: PathBuf::from(".github/workflows/test-title.yml"),
+                    line: Some(2),
+                    kind: FindingKind::UnfilteredRunIgnored,
+                },
+                Finding {
+                    path: PathBuf::from(".github/workflows/test-title.yml"),
+                    line: Some(3),
+                    kind: FindingKind::UnfilteredRunIgnored,
+                },
+            ],
+            "the first is unfiltered and the second is outside the exact allowlist"
         );
     }
 
@@ -4307,20 +4525,21 @@ jobs:
     }
 
     #[test]
-    fn allows_a_filtered_ignored_run_in_a_compound_command() {
+    fn flags_a_filtered_ignored_run_in_a_compound_command() {
         for text in [
             "      - run: cargo fmt --check && cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)'\n",
             "      - run: >-\n          cargo fmt --check ; cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)'\n",
         ] {
             assert!(
-                kinds(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
-                "the filter sits in the same command as --run-ignored: {text:?}"
+                !unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes())
+                    .is_empty(),
+                "a compound command is not the exact hosted command: {text:?}"
             );
         }
     }
 
     #[test]
-    fn allows_a_single_filtered_run_ignored_command_in_each_form() {
+    fn flags_filtered_ignored_commands_that_are_not_the_exact_hosted_command() {
         for command in [
             "cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)'",
             "cargo nextest run --workspace --run-ignored=only -E 'test(/test_title/)'",
@@ -4328,9 +4547,10 @@ jobs:
             "cargo nextest run --workspace --run-ignored only -rE 'test(/test_title/)'",
         ] {
             let text = format!("          {command}\n");
-            assert!(
-                kinds(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
-                "one filtered command in {command:?} is allowed"
+            assert_eq!(
+                kinds(".github/workflows/test-title.yml", text.as_bytes()),
+                vec![FindingKind::UnfilteredRunIgnored],
+                "{command:?} is not one of the exact hosted commands"
             );
         }
     }
@@ -4358,25 +4578,27 @@ jobs:
     }
 
     #[test]
-    fn allows_repeated_filters_that_each_name_a_selected_marker() {
+    fn flags_repeated_marker_filters_that_are_not_the_exact_hosted_command() {
         let text = "      - run: cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)' --filterset 'test(/game_data_/)'\n";
-        assert!(
-            unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
-            "every filter selects only the ignored tests the policy names"
+        assert_eq!(
+            unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()),
+            vec![1],
+            "a repeated marker filter outside the exact hosted command is fail-closed"
         );
     }
 
     #[test]
-    fn allows_a_single_positive_filterset_without_a_dash_e() {
+    fn flags_positive_filtersets_that_are_not_the_exact_hosted_command() {
         for option in [
             "--filterset 'test(/test_title/)'",
             "--filterset='test(/test_title/)'",
         ] {
             let text =
                 format!("          cargo nextest run --workspace --run-ignored only {option}\n");
-            assert!(
-                kinds(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
-                "{option} is nextest's long form of -E"
+            assert_eq!(
+                kinds(".github/workflows/test-title.yml", text.as_bytes()),
+                vec![FindingKind::UnfilteredRunIgnored],
+                "{option} is not one of the exact hosted commands"
             );
         }
     }
@@ -4424,9 +4646,10 @@ jobs:
     #[test]
     fn a_quoted_dash_e_inside_a_test_argument_is_not_a_filter() {
         let text = "      - run: cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)' -- --skip 'name -E other'\n";
-        assert!(
-            unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
-            "only a standalone -E before -- is a filter option"
+        assert_eq!(
+            unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()),
+            vec![1],
+            "the command is not one of the exact hosted commands"
         );
     }
 
@@ -4441,11 +4664,12 @@ jobs:
     }
 
     #[test]
-    fn allows_ignored_alias_with_a_marker_filter() {
+    fn flags_ignored_alias_outside_the_exact_hosted_command() {
         let text = "      - run: cargo nextest run --workspace --ignored -E 'test(/test_title/)'\n";
-        assert!(
-            unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
-            "the only-mode alias is safe with the marker filter"
+        assert_eq!(
+            unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()),
+            vec![1],
+            "the only-mode alias outside the exact hosted command is fail-closed"
         );
     }
 
@@ -4596,9 +4820,10 @@ jobs:
             -E 'test(/test_title/)'
 "
             );
-            assert!(
-                unfiltered_findings(".github/workflows/gpu-amd.yml", odd.as_bytes()).is_empty(),
-                "an odd run of {marker:?} ends in an unescaped marker, so the -E continues the command"
+            assert_eq!(
+                unfiltered_findings(".github/workflows/gpu-amd.yml", odd.as_bytes()),
+                vec![2],
+                "the -E continues the command, but the command is not one of the exact hosted commands"
             );
         }
     }
@@ -4711,9 +4936,10 @@ jobs:
     #[test]
     fn a_sibling_comment_ends_an_inline_folded_run_block() {
         let text = "  - run: >-\n      cargo nextest run --workspace --run-ignored only\n      -E 'test(/test_title/)'\n    # Not part of the block.\n";
-        assert!(
-            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()).is_empty(),
-            "the filter on the block's second line belongs to the command"
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![2],
+            "the filtered command is still not one of the exact hosted commands"
         );
         let scoped = "  - run: >-\n      cargo nextest run --workspace --run-ignored only\n    # -E 'test(/test_title/)'\n      -E 'test(/test_title/)'\n";
         assert_eq!(
@@ -4736,9 +4962,10 @@ jobs:
             "     cargo nextest run --workspace --run-ignored only\n",
             "     -E 'test(/test_title/)'\n",
         );
-        assert!(
-            unfiltered_findings(".github/workflows/gpu-amd.yml", included.as_bytes()).is_empty(),
-            "content one column past the key is block content"
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", included.as_bytes()),
+            vec![2],
+            "content one column past the key is block content, but the command is not exact"
         );
         let excluded = concat!(
             "  - run: >-\n",
@@ -4755,9 +4982,10 @@ jobs:
     #[test]
     fn a_sibling_comment_ends_an_inline_literal_run_block() {
         let text = "  - run: |\n      cargo nextest run --workspace --run-ignored only \\\n        -E 'test(/test_title/)'\n    # Not part of the block.\n";
-        assert!(
-            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()).is_empty(),
-            "the continued filter belongs to the command"
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![2],
+            "the command is not one of the exact hosted commands"
         );
         let scoped = "  - run: |\n      cargo nextest run --workspace --run-ignored only \\\n    # -E 'test(/test_title/)'\n";
         assert_eq!(
@@ -4796,8 +5024,9 @@ jobs:
 ";
         assert_eq!(
             unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
-            Vec::<usize>::new(),
-            "the unescaped backslash joins the preserved break, so the filter belongs to the command"
+            vec![2],
+            "the unescaped backslash joins the break, but the command is not one of the exact \
+             hosted commands"
         );
     }
 
@@ -4831,16 +5060,18 @@ jobs:
     }
 
     #[test]
-    fn allows_a_folded_backslash_continuation_across_one_blank_line() {
+    fn flags_a_folded_command_that_is_not_the_exact_hosted_command() {
         let text = "\
       - run: >-
           cargo nextest run --workspace --run-ignored only \\
 
           -E 'test(/test_title/)'
 ";
-        assert!(
-            kinds(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
-            "one blank line preserves exactly one break, which the backslash escapes"
+        assert_eq!(
+            kinds(".github/workflows/test-title.yml", text.as_bytes()),
+            vec![FindingKind::UnfilteredRunIgnored],
+            "one blank line preserves exactly one break, so the shell continues, but the command \
+             is not one of the exact hosted commands"
         );
     }
 
@@ -4930,8 +5161,9 @@ jobs:
 ";
         assert_eq!(
             unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
-            vec![3],
-            "the more-indented line is a separate command, not folded into the filtered one"
+            vec![2, 3],
+            "the filtered command is not one of the exact hosted commands, and the more-indented \
+             line is a separate command"
         );
     }
 
@@ -4959,8 +5191,9 @@ jobs:
 ";
         assert_eq!(
             unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
-            vec![4],
-            "the more-indented comment ends at its own preserved line"
+            vec![2, 4],
+            "the filtered command is outside the exact allowlist, and the more-indented comment \
+             ends at its own preserved line"
         );
     }
 
@@ -5039,11 +5272,12 @@ jobs:
     }
 
     #[test]
-    fn a_filtered_ignored_run_with_a_double_dash_tail_is_allowed() {
+    fn flags_a_double_dash_tail_outside_the_exact_hosted_command() {
         let text = "      - run: cargo nextest run --workspace --ignored -E 'test(/test_title/)' -- --skip slow\n";
-        assert!(
-            unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
-            "the filter and the only-mode alias both sit before --"
+        assert_eq!(
+            unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()),
+            vec![1],
+            "the command is not one of the exact hosted commands"
         );
     }
 
@@ -5077,9 +5311,10 @@ jobs:
             let text = format!(
                 "      - run: cargo nextest run --workspace --run-ignored only {redirect} -E 'test(/test_title/)'\n"
             );
-            assert!(
-                unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()).is_empty(),
-                "{redirect} is a redirection, not a command boundary"
+            assert_eq!(
+                unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+                vec![1],
+                "{redirect} is a redirection, not a command boundary, but the command is not exact"
             );
         }
     }
@@ -5101,9 +5336,10 @@ jobs:
       - run: cargo nextest run --workspace --run-ignored only
           -E 'test(/test_title/)'
 ";
-        assert!(
-            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()).is_empty(),
-            "a plain scalar folds its continuation into one command"
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", text.as_bytes()),
+            vec![1],
+            "the plain scalar folds into one command, but it is not one of the exact hosted commands"
         );
     }
 
@@ -5135,19 +5371,20 @@ jobs:
           cargo nextest run --workspace --run-ignored only \\
             -E 'test(/test_title/)'
 ";
-        assert!(
-            unfiltered_findings(".github/workflows/gpu-amd.yml", block.as_bytes()).is_empty(),
-            "the continued filter belongs to the anchored block's command"
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", block.as_bytes()),
+            vec![2],
+            "the anchored block's command is not one of the exact hosted commands"
         );
         let tagged_block = "\
       - run: !tag |
           cargo nextest run --workspace --run-ignored only \\
             -E 'test(/test_title/)'
 ";
-        assert!(
-            unfiltered_findings(".github/workflows/gpu-amd.yml", tagged_block.as_bytes())
-                .is_empty(),
-            "the continued filter belongs to the tagged block's command"
+        assert_eq!(
+            unfiltered_findings(".github/workflows/gpu-amd.yml", tagged_block.as_bytes()),
+            vec![2],
+            "the tagged block's command is not one of the exact hosted commands"
         );
         let two_commands = "\
       - run: &tests |
@@ -5157,7 +5394,7 @@ jobs:
         assert_eq!(
             unfiltered_findings(".github/workflows/gpu-amd.yml", two_commands.as_bytes()),
             vec![3],
-            "an anchored literal block keeps each line as its own command"
+            "only the ignored command is outside the exact allowlist"
         );
     }
 
