@@ -145,6 +145,33 @@ test('links into the game folder or out of the scope are followed', (t) => {
   assert.equal(edit(d, path.join(d, 'crates', 'emax-shader', 'esc', 'lib.rs')).denied, true);
 });
 
+test('a dangling link inside the scope is refused', (t) => {
+  const d = project();
+  fs.mkdirSync(path.join(d, 'game'));
+  const alias = path.join(d, 'crates', 'emax-shader', 'alias.txt');
+  try {
+    // A file symlink needs privileges on Windows; skip when it can't be made.
+    fs.symlinkSync(path.join(d, 'game', 'new.txt'), alias, 'file');
+  } catch (e) {
+    t.skip(`cannot create a file symlink here: ${e.code}`);
+    return;
+  }
+  run(d, { args: ['set', 'crates/emax-shader'] });
+  assert.ok(blocked(run(d, { input: { tool_input: { file_path: alias } } })));
+  // Also when the dangling link is a directory component.
+  const dirLink = path.join(d, 'crates', 'emax-shader', 'gone');
+  fs.symlinkSync(path.join(d, 'game', 'missing-dir'), dirLink, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.ok(blocked(run(d, { input: { tool_input: { file_path: path.join(dirLink, 'x.bin') } } })));
+});
+
+test('a dangling junction to a missing dir is refused (no symlink privilege needed)', () => {
+  const d = project();
+  const link = path.join(d, 'crates', 'emax-shader', 'gone');
+  fs.symlinkSync(path.join(d, 'game', 'missing-dir'), link, process.platform === 'win32' ? 'junction' : 'dir');
+  run(d, { args: ['set', 'crates/emax-shader'] });
+  assert.ok(blocked(run(d, { input: { tool_input: { file_path: path.join(link, 'x.bin') } } })));
+});
+
 if (process.platform === 'win32') {
   test('windows: \\\\?\\, UNC and trailing dot/space spellings are blocked', () => {
     const d = project();

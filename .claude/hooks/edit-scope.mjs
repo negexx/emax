@@ -41,6 +41,15 @@ function realish(abs) {
       return tail.length ? path.join(real, ...tail.reverse()) : real;
     } catch (e) {
       if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') throw e;
+      // A dangling symlink or junction also fails realpath with ENOENT, but a write through
+      // it lands at its target, not here. Refuse it rather than treat it as a missing name.
+      let st = null;
+      try {
+        st = fs.lstatSync(cur);
+      } catch (le) {
+        if (le.code !== 'ENOENT' && le.code !== 'ENOTDIR') throw le;
+      }
+      if (st && st.isSymbolicLink()) throw new Unsafe(`path goes through a dangling link: ${cur}`);
       const parent = path.dirname(cur);
       if (parent === cur) return abs;
       tail.push(path.basename(cur));
