@@ -126,6 +126,7 @@ fn rule_name(kind: &FindingKind) -> &'static str {
         FindingKind::UnfilteredRunIgnored => "run-ignored",
         FindingKind::LocalA5Artifact(_) => "a5-artifact",
         FindingKind::PrivateSchemaKey(_) => "private-schema",
+        FindingKind::TitleSnapshotDll => "title-snapshot",
         FindingKind::UserPath => "user-path",
     }
 }

@@ -63,6 +63,7 @@ pub enum FindingKind {
     UnfilteredRunIgnored,
     LocalA5Artifact(String),
     PrivateSchemaKey(&'static str),
+    TitleSnapshotDll,
     UserPath,
 }
 
@@ -278,6 +279,7 @@ pub fn check_content(path: &Path, bytes: &[u8]) -> Vec<Finding> {
     claimed.extend(group_spans);
     claimed.sort_by_key(|span| span.start);
     let json = is_json_data(path);
+    let snap = is_snapshot(path);
     if json
         && text.contains("\"dll\"")
         && text.contains("\"import\"")
@@ -312,9 +314,41 @@ pub fn check_content(path: &Path, bytes: &[u8]) -> Vec<Finding> {
                 ));
             }
         }
+        if snap
+            && let Some(dll) = line_dll_name(line)
+            && !is_synthetic_title_dll(dll)
+        {
+            findings.push(finding(path, Some(number), FindingKind::TitleSnapshotDll));
+        }
         offset += line.len() + 1;
     }
     findings
+}
+
+fn is_snapshot(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("snap"))
+}
+
+/// The DLLs the generated test title imports. A snapshot may name only these (or a redacted
+/// placeholder): anything else is evidence of a real title's import table.
+const SYNTHETIC_TITLE_DLLS: &[&str] = &["kernelx.dll", "xgameruntime.dll", "xaudio2_9.dll"];
+
+fn is_synthetic_title_dll(dll: &str) -> bool {
+    let dll = dll.to_ascii_lowercase();
+    dll.starts_with("emax_synthetic_")
+        || dll == "[redacted]"
+        || SYNTHETIC_TITLE_DLLS.contains(&dll.as_str())
+}
+
+fn line_dll_name(line: &str) -> Option<&str> {
+    let start = line.find("\"dll\"")?;
+    let rest = line[start + "\"dll\"".len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(&rest[..end])
 }
 
 fn is_json_data(path: &Path) -> bool {
@@ -1022,6 +1056,10 @@ impl fmt::Display for FindingKind {
             Self::PrivateSchemaKey(key) => write!(
                 f,
                 "launcher-private JSON schema key {key} (title details stay in local reports)"
+            ),
+            Self::TitleSnapshotDll => write!(
+                f,
+                "snapshot names a DLL outside the synthetic test title (never snapshot a real title's imports)"
             ),
         }
     }
@@ -1804,6 +1842,51 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn flags_a_snapshot_with_a_non_synthetic_dll_name() {
+        let text = concat!(
+            "---\nsource: crates/emax-launcher/tests/inspect.rs\n---\n",
+            "{\n  \"imports\": [\n    {\n      \"dll\": \"orion.dll\",\n",
+            "      \"entries\": []\n    }\n  ]\n}\n"
+        );
+        assert_eq!(
+            check_file(
+                Path::new("crates/emax-launcher/tests/snapshots/a.snap"),
+                text.as_bytes()
+            ),
+            vec![Finding {
+                path: PathBuf::from("crates/emax-launcher/tests/snapshots/a.snap"),
+                line: Some(7),
+                kind: FindingKind::TitleSnapshotDll,
+            }]
+        );
+    }
+
+    #[test]
+    fn allows_snapshots_of_the_synthetic_title_dlls() {
+        for dll in [
+            "kernelx.dll",
+            "xgameruntime.dll",
+            "xaudio2_9.dll",
+            "emax_synthetic_delay.dll",
+            "emax_synthetic_ordinals.dll",
+            "KERNELX.DLL",
+            "[redacted]",
+        ] {
+            let text = format!("  \"dll\": \"{dll}\",\n");
+            assert!(
+                kinds("crates/x/tests/snapshots/a.snap", text.as_bytes()).is_empty(),
+                "{dll} is a synthetic test title name"
+            );
+        }
+    }
+
+    #[test]
+    fn title_snapshot_rule_reads_only_snap_files() {
+        let text = "  \"dll\": \"orion.dll\",\n";
+        assert!(kinds("crates/x/tests/inspect.rs", text.as_bytes()).is_empty());
     }
 
     #[test]
