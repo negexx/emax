@@ -31,18 +31,20 @@ missed.
 | `sections.rs:119:28` overlap `<` → `<=` | `sections_touching_at_their_raw_end_are_not_an_overlap` (both table orders) |
 | `sections.rs:79:29` raw size `>` → `>=` | `a_zero_raw_size_section_may_point_past_eof` |
 | `relocs.rs` 7 survivors: entry `entries_at + 2 * index`; block size `base + position`; `base + position + header` both sides | `an_empty_relocation_block_is_valid`, `relocation_entry_errors_name_the_exact_entry`, `relocation_block_size_errors_name_the_later_block`, `relocation_entry_errors_name_the_second_block` |
-| `load_config.rs` 4 survivors: `read_u16` returns `None`/`Some(0)`; `section_remaining` `<` → `<=`; `va_is_backed` `start + len` → `start - len` | `every_field_width_is_decoded_at_its_exact_size`, `a_cf_table_at_a_section_end_is_not_interpreted`, `a_cookie_that_runs_past_its_section_is_unbacked` |
+| `load_config.rs`: `read_u16` returns `None`/`Some(0)`, and the `+` -> `*` field-width variants; `section_remaining` `<` → `<=`; `va_is_backed` `start + len` → `start - len` | `every_field_width_is_decoded_at_its_exact_size`, `a_cf_table_at_a_section_end_is_not_interpreted`, `a_cookie_that_runs_past_its_section_is_unbacked` |
 
 Each test was run once with its mutant applied and failed for the stated
 reason; the file was then restored.
 
-### Equivalents (36)
+### Equivalents (30)
 
 `error.rs:39:9` is the `PeError` `Display` impl; `load_config.rs:101:9` is the
 `UnsupportedLoadConfig` `Display` impl. The crate only promises the variant,
 not the rendered sentence, and no parser test reads either string.
 
-`exceptions.rs` (19):
+`exceptions.rs` (16). The line numbers are from the audit baseline; the
+allocation arithmetic now lives in `exception_table_bounded`, so a fresh run
+reports it at 446, 451 and 454, and the handler trailer at 594 and 751:
 
 ```
 exceptions.rs:69:44   UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER | UNW_FLAG_CHAININFO: `|` -> `^` (disjoint bits)
@@ -58,8 +60,8 @@ exceptions.rs:584:46  UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER: disjoint bits
 exceptions.rs:741:46  same expression at the handler trailer
 ```
 
-Two of the arithmetic groups have more than one mutant; the list above covers
-all 19 lines.
+Some groups have more than one mutant on the same expression; the list above
+accounts for all 16 mutants.
 
 `headers.rs:148:64` is `(optional_len - 112) / 8` -> `*`: `as_chunks` still
 stops at the optional-header bytes the builder actually wrote, so `room` can
@@ -71,12 +73,14 @@ virtual span` error path, and both checks are unreachable (the first needs
 `section_table + 40 * 5` to overflow `usize`, the second a `u32 + u32` sum to
 overflow `u64`).
 
-`load_config.rs` (7): `read_u64`/`read_u32`/`read_u16` all receive a slice
+`load_config.rs` (4): `read_u64`/`read_u32`/`read_u16` all receive a slice
 that is exactly `size` bytes, so `config.get(at..at + N)?` already enforces
-the same bound as the `size >= at + N` test. The `+` -> `*`/`-` mutants can
-change whether the redundant check runs, never whether the read succeeds.
-`read_u16` is not in this group: its two whole-function mutants are real and
-closed above.
+the same bound as the `size >= at + N` test. Only the three `+` -> `-`
+mutants remain: they still read the correct bytes from the exact-length
+slice. The `+` -> `*` mutants (and `at + 2` -> `at * 2` inside `read_u16`)
+are killed by `every_field_width_is_decoded_at_its_exact_size`, because they
+turn a present field into `None`. `read_u16`'s two whole-function mutants are
+real and closed above.
 
 `relocs.rs:189:23` is `count += 1` -> `*= 1` in the pre-scan: the second pass
 still pushes every entry and the vector grows fallibly; only the exact
@@ -160,6 +164,15 @@ part of the 69; keep the `&&` because it names both stalled sides.
 
 ## After the fix
 
-Rerun counts: see the report for the branch. The expected shape is 82 − 46 =
-36 on emax-pe and 69 − 12 = 57 on emax-formats, all remaining entries above
-documented as equivalents.
+Measured after the fix:
+
+- emax-pe: **82 -> 30** missed (772 mutants; 692 caught, 47 unviable, 3
+  timeouts). All 30 are in the equivalents list above.
+- emax-formats: **69 -> 58** on the full 699-mutant run. The extra
+  `layout.rs:455:26` (`/= *=`) survivor was then closed by the tall
+  z-order case; a targeted rerun of both 455:26 mutants reports 2 caught,
+  so the effective count is **57**, all equivalents above.
+
+The formats full run is the 48-minute command named at the top; the
+targeted run was
+`cargo mutants -p emax-formats --regex 'layout.rs:455:26.*'`.
