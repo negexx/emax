@@ -166,6 +166,27 @@ impl<'writer> FormatFields<'writer> for BoundedFields {
         let _ = DefaultFields::default().format_fields(Writer::new(&mut text), fields);
         writer.write_str(&text.into_string())
     }
+
+    fn add_fields(
+        &self,
+        current: &'writer mut FormattedFields<Self>,
+        fields: &tracing::span::Record<'_>,
+    ) -> fmt::Result {
+        if current.fields.len() >= self.limit {
+            return Ok(());
+        }
+        if !current.fields.is_empty() {
+            current.fields.push(' ');
+        }
+        let remaining = self.limit.saturating_sub(current.fields.len());
+        if remaining == 0 {
+            return Ok(());
+        }
+        let mut text = BoundedText::new(remaining);
+        let _ = DefaultFields::default().format_fields(Writer::new(&mut text), fields);
+        current.fields.push_str(&text.into_string());
+        Ok(())
+    }
 }
 
 /// Formats an event for stderr with the same bounds and escaping as the crash ring.
@@ -359,5 +380,48 @@ mod tests {
         assert!(rendered.len() <= MAX_SPAN_BYTES + TRUNCATED_MARKER.len());
         assert!(!rendered.chars().any(char::is_control));
         assert!(rendered.ends_with(TRUNCATED_MARKER));
+    }
+
+    #[test]
+    fn add_fields_caps_the_total_span_text() {
+        #[derive(Clone)]
+        struct RecordedLength(Arc<Mutex<usize>>);
+
+        impl<S> Layer<S> for RecordedLength
+        where
+            S: Subscriber + for<'a> LookupSpan<'a>,
+        {
+            fn on_record(
+                &self,
+                id: &tracing::span::Id,
+                _values: &tracing::span::Record<'_>,
+                ctx: Context<'_, S>,
+            ) {
+                let span = ctx.span(id).expect("the span exists");
+                let extensions = span.extensions();
+                if let Some(fields) = extensions.get::<FormattedFields<BoundedFields>>() {
+                    *self.0.lock().expect("length lock") = fields.fields.len();
+                }
+            }
+        }
+
+        let length = Arc::new(Mutex::new(0));
+        let subscriber = Registry::default()
+            .with(tracing_subscriber::fmt::layer().fmt_fields(BoundedFields::default()))
+            .with(RecordedLength(Arc::clone(&length)));
+
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!("span", field = tracing::field::Empty);
+            span.record("field", "x".repeat(MAX_SPAN_BYTES).as_str());
+            for _ in 0..64 {
+                span.record("field", "y".repeat(1024).as_str());
+            }
+        });
+
+        let stored = *length.lock().expect("length lock");
+        assert!(
+            stored <= MAX_SPAN_BYTES + TRUNCATED_MARKER.len(),
+            "stored {stored} bytes in one span's formatted fields"
+        );
     }
 }

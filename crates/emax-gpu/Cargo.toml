@@ -10,6 +10,9 @@ publish.workspace = true
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 
+# Must mirror [workspace.lints] plus `undocumented_unsafe_blocks = "deny"`. Cargo cannot
+# combine `[lints] workspace = true` with an override, and moving this lint to the workspace
+# fails clippy in crates that have not documented every unsafe block yet.
 [lints.clippy]
 unwrap_used = "warn"
 expect_used = "warn"
