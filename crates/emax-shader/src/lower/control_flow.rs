@@ -98,17 +98,30 @@ pub(super) fn try_build(
         // `s_cbranch_execz` is not the hand shape: recognition falls through to the general
         // proof instead of returning the recognizer's error. A recognized shape whose hand
         // emitter fails is offered to stage two too, so a hand-path limitation never refuses a
-        // program the general proof can lower.
+        // program the general proof can lower. Only `Unsupported` means the hand path declined
+        // the shape; every other error returns at once.
         let exec = function.blocks[0]
             .insts
             .last()
             .is_some_and(|inst| inst.name() == "s_cbranch_execz");
-        if exec
-            && let Ok(diamond) = recognize_exec(function, iface)
-            && let Ok(lowerer) = build_exec(function, iface, &diamond)
-            && let Ok(built) = lowerer.finish()
-        {
-            return Ok(Some(built));
+        if exec {
+            let recognized = recognize_exec(function, iface);
+            #[cfg(test)]
+            let recognized = match test_hand_error() {
+                Some(error) => Err(error),
+                None => recognized,
+            };
+            match recognized {
+                Ok(diamond) => {
+                    match build_exec(function, iface, &diamond).and_then(Lowerer::finish) {
+                        Ok(built) => return Ok(Some(built)),
+                        Err(ShaderError::Unsupported { .. }) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                Err(ShaderError::Unsupported { .. }) => {}
+                Err(error) => return Err(error),
+            }
         }
         return lanes::lower(function, iface)
             .and_then(Lowerer::finish)
@@ -119,6 +132,25 @@ pub(super) fn try_build(
     uniform::build(function, iface)
         .and_then(Lowerer::finish)
         .map(Some)
+}
+
+// A test-only seam that replaces the hand recognizer's result, so the fallback can be shown to
+// propagate an `Internal`/`Malformed` error instead of swallowing it. It is compiled only for
+// tests and removed with them.
+#[cfg(test)]
+thread_local! {
+    static TEST_HAND_ERROR: std::cell::RefCell<Option<ShaderError>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn set_test_hand_error(error: Option<ShaderError>) {
+    TEST_HAND_ERROR.with(|slot| *slot.borrow_mut() = error);
+}
+
+#[cfg(test)]
+fn test_hand_error() -> Option<ShaderError> {
+    TEST_HAND_ERROR.with(|slot| slot.borrow_mut().take())
 }
 
 /// Whether a program needs C4 stage two: it reads or writes a mask beyond the entry EXEC input,
@@ -3059,6 +3091,32 @@ mod tests {
             built.instruction_count, 25,
             "the fallback routes to stage two's generic lowering, not the hand path's 22"
         );
+    }
+
+    /// The fallback must only absorb `Unsupported` (the hand path declining a shape). An
+    /// `Internal` or `Malformed` error is a compiler/IR failure and must propagate unchanged.
+    #[test]
+    fn a_non_unsupported_hand_error_is_not_swallowed_by_the_fallback() {
+        let iface = exec_iface();
+        let function = function(&assemble(&exec_items(false, false)), &iface);
+        for error in [
+            ShaderError::internal("a test hand-path internal error"),
+            ShaderError::Malformed {
+                pc: 3,
+                what: "a test hand-path malformed error",
+            },
+        ] {
+            super::set_test_hand_error(Some(error));
+            let result = super::try_build(&function, &iface);
+            super::set_test_hand_error(None);
+            match result {
+                Err(actual) => assert_eq!(
+                    actual, error,
+                    "the fallback must return a non-Unsupported hand error"
+                ),
+                Ok(_) => panic!("the fallback swallowed the hand error {error:?}"),
+            }
+        }
     }
 
     #[test]
