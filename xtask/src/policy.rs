@@ -185,8 +185,12 @@ fn run_block(lines: &[&str], index: usize) -> String {
     lines[parent..end].join(" ")
 }
 
+/// A run block joined into one command is filtered only when it holds exactly one
+/// `--run-ignored`: with several, the block's first `-E` may belong to a different command than
+/// the occurrence.
 fn run_ignored_is_filtered(command: &str) -> bool {
-    run_ignored_mode_is_only(command)
+    command.matches("--run-ignored").count() == 1
+        && run_ignored_mode_is_only(command)
         && filter_expression(command).is_some_and(is_positive_test_filter)
 }
 
@@ -2819,6 +2823,48 @@ jobs:
     }
 
     #[test]
+    fn flags_an_unfiltered_command_before_a_filtered_one_in_a_literal_run_block() {
+        let text = "\
+      - run: |
+          cargo nextest run --workspace --run-ignored only
+          cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)'
+";
+        assert_eq!(
+            check_file(
+                Path::new(".github/workflows/test-title.yml"),
+                text.as_bytes()
+            ),
+            vec![
+                Finding {
+                    path: PathBuf::from(".github/workflows/test-title.yml"),
+                    line: Some(2),
+                    kind: FindingKind::UnfilteredRunIgnored,
+                },
+                Finding {
+                    path: PathBuf::from(".github/workflows/test-title.yml"),
+                    line: Some(3),
+                    kind: FindingKind::UnfilteredRunIgnored,
+                },
+            ],
+            "the second command's filter must not license the first"
+        );
+    }
+
+    #[test]
+    fn allows_a_single_filtered_run_ignored_command_in_both_forms() {
+        for command in [
+            "cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)'",
+            "cargo nextest run --workspace --run-ignored=only -E 'test(/test_title/)'",
+        ] {
+            let text = format!("          {command}\n");
+            assert!(
+                kinds(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
+                "one filtered command in {command:?} is allowed"
+            );
+        }
+    }
+
+    #[test]
     fn flags_a_game_data_test_named_with_test_title() {
         let text =
             "#[test]\n#[ignore = \"needs EMAX_GAME_DIR\"]\nfn game_data_test_title_overlay() {}\n";
@@ -3347,8 +3393,7 @@ jobs:
     fn last_hook_command(hook: &str) -> Option<&str> {
         hook.lines()
             .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-            .next_back()
+            .rfind(|line| !line.is_empty() && !line.starts_with('#'))
     }
 
     #[test]
