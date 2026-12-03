@@ -303,8 +303,11 @@ run does not build them. The deferred DXC observation, once DLLs are staged, is:
 
 ```
 cargo nextest run -p emax-gpu --features probe-shaders --run-ignored only \
-  -E 'test(dxc_empty)' --no-tests=pass
+  -E 'test(dxc_empty)' --no-tests=pass --no-capture
 ```
+
+`--no-capture` is required because the test records which branch it saw on stderr, which
+nextest otherwise captures.
 
 Report gate counts, the release-overlap result, every skipped `probe-shaders` test with the
 reason (including `dxc_compiles_a_trivial_compute_shader`,

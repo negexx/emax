@@ -260,6 +260,14 @@ mod tests {
     }
 
     #[test]
+    fn a_non_empty_blob_pointer_returns_its_bytes() {
+        let bytes = [0x11, 0x22, 0x33];
+        // SAFETY: `bytes` is a live local array, and the returned slice is not used past it.
+        let slice = unsafe { blob_slice(bytes.as_ptr(), bytes.len()) };
+        assert_eq!(slice, &bytes);
+    }
+
+    #[test]
     fn arguments_put_entry_profile_includes_then_defines() {
         let arguments = build_arguments(
             "main",
