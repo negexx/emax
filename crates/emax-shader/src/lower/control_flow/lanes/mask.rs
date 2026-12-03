@@ -162,33 +162,48 @@ impl Masks {
     /// no nodes, so it cannot exceed the cap.
     pub(super) fn implies(&self, a: MaskExpr, b: MaskExpr) -> bool {
         let mut memo = HashMap::new();
-        self.implies_node(a.0, b.0, &mut memo)
+        self.implies_node(None, a.0, b.0, &mut memo)
     }
 
     /// Whether `a` implies `b` for a live invocation, where the entry EXEC bit is true.
     ///
-    /// The BDD orders the entry EXEC (variable 0) first, so fixing it true is one root
-    /// cofactor. The proof keeps the symbolic form so equal expressions stay canonical;
-    /// emission runs under the per-invocation fact.
-    pub(super) fn implies_live(&self, a: MaskExpr, b: MaskExpr) -> bool {
+    /// `entry_exec` is the SSA value [`evaluate`] seeded as the entry-EXEC leaf, if the function
+    /// reads EXEC before writing it. The proof keeps the symbolic form so equal expressions stay
+    /// canonical; emission runs under the per-invocation fact. Without an entry-EXEC input there
+    /// is nothing to fix, and the ordinary implication applies: the first leaf is a compare.
+    pub(super) fn implies_live(&self, entry_exec: Option<Value>, a: MaskExpr, b: MaskExpr) -> bool {
+        let Some(var) = entry_exec.and_then(|value| self.var_of(value)) else {
+            return self.implies(a, b);
+        };
         let mut memo = HashMap::new();
-        self.implies_node(self.live_root(a.0), self.live_root(b.0), &mut memo)
+        self.implies_node(Some(var), a.0, b.0, &mut memo)
     }
 
-    /// The root of `node` with the entry EXEC variable fixed true.
-    fn live_root(&self, mut node: NodeId) -> NodeId {
-        while node > 1 && self.nodes[node as usize].var == 0 {
-            node = self.nodes[node as usize].high;
-        }
-        node
+    /// The BDD variable for an SSA value, when [`evaluate`] gave it a leaf.
+    fn var_of(&self, value: Value) -> Option<u32> {
+        self.vars
+            .iter()
+            .position(|&seen| seen == value)
+            .map(|var| var as u32)
     }
 
+    /// `implies_node` under a fixed variable: when a node tests `fixed`, only its high subtree
+    /// remains (the invocation's bit is true). `None` leaves every variable free.
     fn implies_node(
         &self,
+        fixed: Option<u32>,
         a: NodeId,
         b: NodeId,
         memo: &mut HashMap<(NodeId, NodeId), bool>,
     ) -> bool {
+        if let Some(var) = fixed {
+            if self.node_var(a) == Some(var) {
+                return self.implies_node(fixed, self.nodes[a as usize].high, b, memo);
+            }
+            if self.node_var(b) == Some(var) {
+                return self.implies_node(fixed, a, self.nodes[b as usize].high, memo);
+            }
+        }
         if a == 0 || b == 1 {
             return true;
         }
@@ -201,15 +216,22 @@ impl Masks {
         let left = self.nodes[a as usize];
         let right = self.nodes[b as usize];
         let result = if left.var == right.var {
-            self.implies_node(left.low, right.low, memo)
-                && self.implies_node(left.high, right.high, memo)
+            self.implies_node(fixed, left.low, right.low, memo)
+                && self.implies_node(fixed, left.high, right.high, memo)
         } else if left.var < right.var {
-            self.implies_node(left.low, b, memo) && self.implies_node(left.high, b, memo)
+            self.implies_node(fixed, left.low, b, memo)
+                && self.implies_node(fixed, left.high, b, memo)
         } else {
-            self.implies_node(a, right.low, memo) && self.implies_node(a, right.high, memo)
+            self.implies_node(fixed, a, right.low, memo)
+                && self.implies_node(fixed, a, right.high, memo)
         };
         memo.insert((a, b), result);
         result
+    }
+
+    /// The variable a node tests, or `None` for a terminal.
+    fn node_var(&self, node: NodeId) -> Option<u32> {
+        (node > 1).then(|| self.nodes[node as usize].var)
     }
 
     fn apply(&mut self, op: Op, a: NodeId, b: NodeId) -> Result<NodeId, MaskCapExceeded> {
@@ -330,6 +352,8 @@ pub(super) struct MaskMap {
     invalid: HashMap<Value, usize>,
     /// Instructions whose mask use is invalid without a written value to charge.
     invalid_insts: HashSet<usize>,
+    /// The SSA value of the entry EXEC input, when the function reads EXEC before writing it.
+    entry_exec: Option<Value>,
     wave64: bool,
 }
 
@@ -341,8 +365,15 @@ impl MaskMap {
             split: HashSet::new(),
             invalid: HashMap::new(),
             invalid_insts: HashSet::new(),
+            entry_exec: None,
             wave64,
         }
+    }
+
+    /// The SSA value [`evaluate`] seeded as the entry-EXEC leaf, or `None` when the function
+    /// writes EXEC before it ever reads it.
+    pub(super) fn entry_exec(&self) -> Option<Value> {
+        self.entry_exec
     }
 }
 
@@ -507,6 +538,8 @@ pub(super) fn evaluate(function: &ir::Function, masks: &mut Masks) -> Result<Mas
 struct Evaluator<'a> {
     function: &'a ir::Function,
     masks: &'a mut Masks,
+    /// The SSA value the entry EXEC was seeded from, when it is a function input.
+    entry_exec: Option<Value>,
     defs: HashMap<Value, Def<'a>>,
     compare_leaves: HashMap<Value, MaskExpr>,
     resolved: HashMap<Value, Resolved>,
@@ -532,6 +565,7 @@ impl<'a> Evaluator<'a> {
         Self {
             function,
             masks,
+            entry_exec: None,
             defs,
             compare_leaves: HashMap::new(),
             resolved: HashMap::new(),
@@ -554,6 +588,7 @@ impl<'a> Evaluator<'a> {
         };
         let leaf = self.masks.leaf(low).map_err(|_| self.cap_error(None))?;
         self.resolved.insert(low, Resolved::Mask(leaf));
+        self.entry_exec = Some(low);
         if self.function.wave64 {
             let high = self
                 .function
@@ -1191,6 +1226,7 @@ impl<'a> Evaluator<'a> {
         map.pairs = self.pairs;
         map.invalid = self.invalid;
         map.invalid_insts = self.invalid_insts;
+        map.entry_exec = self.entry_exec;
         map
     }
 
@@ -1491,6 +1527,66 @@ mod tests {
         let narrowed = masks.and(exec, compare).unwrap();
         assert!(masks.implies(narrowed, exec), "(e & c) implies e");
         assert!(!masks.implies(exec, narrowed), "e does not imply (e & c)");
+    }
+
+    #[test]
+    fn the_entry_exec_is_recorded_only_when_exec_is_read_first() {
+        let instrs = vec![
+            mov_s(126, 193),
+            vopc_compare(Opcode::VCmpxEqU32, 128, 1),
+            end(),
+        ];
+        let function = function_of(&instrs, false);
+        let mut masks = Masks::new(MASK_NODE_CAP);
+        let map = evaluate(&function, &mut masks).expect("the fixture classifies");
+        assert_eq!(
+            map.entry_exec(),
+            None,
+            "EXEC is written before it is ever read"
+        );
+        assert_eq!(
+            masks.var_of(write(&function, 0, 1, 126)),
+            Some(0),
+            "the first leaf is the compare, not an entry EXEC"
+        );
+
+        let instrs = vec![vopc_compare(Opcode::VCmpxEqU32, 128, 1), end()];
+        let function = function_of(&instrs, false);
+        let mut masks = Masks::new(MASK_NODE_CAP);
+        let map = evaluate(&function, &mut masks).expect("the fixture classifies");
+        assert_eq!(map.entry_exec(), Some(input(&function, 126)));
+        assert_eq!(
+            masks.var_of(input(&function, 126)),
+            Some(0),
+            "the entry EXEC is the first leaf"
+        );
+    }
+
+    #[test]
+    fn implies_live_cofactors_only_the_seeded_entry_exec() {
+        let mut masks = Masks::new(MASK_NODE_CAP);
+        let entry = masks.leaf(Value(7)).unwrap();
+        let tru = masks.tru().unwrap();
+        assert!(
+            masks.implies_live(Some(Value(7)), tru, entry),
+            "the invocation's entry EXEC bit is true"
+        );
+        assert!(
+            !masks.implies_live(None, tru, entry),
+            "without a recorded entry value nothing is fixed"
+        );
+
+        let mut masks = Masks::new(MASK_NODE_CAP);
+        let compare = masks.leaf(Value(7)).unwrap();
+        let tru = masks.tru().unwrap();
+        assert!(
+            !masks.implies_live(None, tru, compare),
+            "a compare in variable 0 is not the entry EXEC"
+        );
+        assert!(
+            !masks.implies_live(Some(Value(99)), tru, compare),
+            "a value outside the BDD fixes nothing"
+        );
     }
 
     fn xor_chain(masks: &mut Masks, leaves: usize) -> Result<MaskExpr, MaskCapExceeded> {

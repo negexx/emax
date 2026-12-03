@@ -95,7 +95,7 @@ struct Emitter<'a> {
     entry_exec: HashSet<ir::Value>,
     /// The raw `icmp` of each compare, keyed by the SSA value the mask evaluator made its leaf.
     compare_bits: HashMap<ir::Value, V>,
-    /// The `i1` of every materialized mask value (and mask phi).
+    /// The `i1` phi of each live mask phi, reused at the guards and edges that read it.
     mask_values: HashMap<ir::Value, V>,
     /// Deferred incoming edges of the `i1` mask phis.
     mask_incoming: HashMap<ir::Value, Vec<(V, usize)>>,
@@ -208,7 +208,7 @@ impl<'a> Emitter<'a> {
                         *self.proof.execz.get(&ir_block).ok_or_else(|| {
                             ShaderError::internal("an execz exit without its bit")
                         })?;
-                    let bit = self.mask_bit(lowerer, bit)?;
+                    let bit = self.guard_bit(lowerer, branch, bit)?;
                     let one = lowerer.m.bool(true);
                     lowerer.bin(Bin::Xor, bit, one)?
                 } else {
@@ -257,17 +257,20 @@ impl<'a> Emitter<'a> {
             return self.lower_mask_operation(lowerer, inst);
         }
         let guard = self.proof.guards[ir_block][index];
-        let implied = self
-            .proof
-            .masks
-            .implies_live(self.proof.conditions[ir_block], guard);
+        let implied = self.proof.masks.implies_live(
+            self.proof.mask_map.entry_exec(),
+            self.proof.conditions[ir_block],
+            guard,
+        );
         if implied {
             return lower_checked(lowerer, inst);
         }
         if matches!(inst.name(), "global_load_dword" | "global_store_dword") {
+            let guard = self.guard_bit(lowerer, inst, guard)?;
             return self.lower_guarded_memory(lowerer, inst, guard);
         }
         if crate::lower::is_vector_alu(inst.name()) {
+            let guard = self.guard_bit(lowerer, inst, guard)?;
             return self.lower_guarded_valu(lowerer, inst, guard);
         }
         lower_checked(lowerer, inst)
@@ -292,13 +295,35 @@ impl<'a> Emitter<'a> {
             if reg == Reg::Scc {
                 continue;
             }
-            let expr = bit(&self.proof.mask_map, value).ok_or_else(|| {
-                ShaderError::internal("a mask operation wrote a value with no mask bit")
-            })?;
-            let bit = self.mask_bit(lowerer, expr)?;
-            self.mask_values.insert(value, bit);
+            if bit(&self.proof.mask_map, value).is_none() {
+                return Err(ShaderError::internal(
+                    "a mask operation wrote a value with no mask bit",
+                ));
+            }
         }
         Ok(())
+    }
+
+    /// The `i1` of an instruction's guard, preferring the `i1` phi the layout materialized for
+    /// the EXEC value the instruction reads.
+    fn guard_bit(
+        &mut self,
+        lowerer: &mut Lowerer,
+        inst: &ir::Inst,
+        guard: MaskExpr,
+    ) -> Result<V, ShaderError> {
+        let materialized = inst
+            .exec_mask
+            .iter()
+            .chain(&inst.reads)
+            .find_map(|&(_, value)| {
+                (bit(&self.proof.mask_map, value) == Some(guard)).then_some(value)
+            })
+            .and_then(|value| self.mask_values.get(&value).copied());
+        match materialized {
+            Some(bit) => Ok(bit),
+            None => self.mask_bit(lowerer, guard),
+        }
     }
 
     /// A VALU under a narrowed EXEC: compute it unconditionally and keep the reaching value on
@@ -307,9 +332,8 @@ impl<'a> Emitter<'a> {
         &mut self,
         lowerer: &mut Lowerer,
         inst: &ir::Inst,
-        guard: MaskExpr,
+        guard: V,
     ) -> Result<(), ShaderError> {
-        let guard = self.mask_bit(lowerer, guard)?;
         lower_checked(lowerer, inst)?;
         for &(reg, value) in &inst.writes {
             if reg == Reg::Scc || bit(&self.proof.mask_map, value).is_some() {
@@ -340,10 +364,9 @@ impl<'a> Emitter<'a> {
         &mut self,
         lowerer: &mut Lowerer,
         inst: &ir::Inst,
-        guard: MaskExpr,
+        guard: V,
     ) -> Result<(), ShaderError> {
         let pre = lowerer.block;
-        let guard = self.mask_bit(lowerer, guard)?;
         let mut olds: Vec<(ir::Value, V)> = Vec::new();
         if inst.name() == "global_load_dword" {
             for &(reg, value) in &inst.writes {
@@ -414,7 +437,10 @@ impl<'a> Emitter<'a> {
                     let expr = bit(&self.proof.mask_map, arg).ok_or_else(|| {
                         ShaderError::internal("a live mask phi over an edge without a mask bit")
                     })?;
-                    self.mask_bit(lowerer, expr)?
+                    match self.mask_values.get(&arg).copied() {
+                        Some(bit) => bit,
+                        None => self.mask_bit(lowerer, expr)?,
+                    }
                 };
                 if data {
                     if let Some(edge) = self.data_incoming.get_mut(&phi.value) {
@@ -637,7 +663,7 @@ mod tests {
     use crate::generated::{Encoding, Opcode};
     use crate::ir::{self, Reg};
     use crate::isa::Instr;
-    use crate::lower::test_support::{function, iface, mov_v, vop2, with};
+    use crate::lower::test_support::{function, iface, mov_s, mov_v, vop2, with};
     use crate::lower::{ComputeInterface, Lowerer};
 
     use super::super::prove::prove;
@@ -909,6 +935,124 @@ mod tests {
     }
 
     #[test]
+    fn a_guarded_non_rmw_valu_selects_the_preserved_value() {
+        let program = [
+            mov_v(2, 128),
+            mov_v(3, 133),
+            mov_v(4, 129),
+            vopc_compare(Opcode::VCmpEqU32, 128, 0),
+            saveexec(5),
+            vop2(Opcode::VAddNcU32, 2, 256 + 3, 4),
+            restore(5),
+            end(),
+        ];
+        let (function, lowerer) = lowered(&program, &iface());
+        let add = find_inst(&function, "v_add_nc_u32");
+        assert!(
+            add.reads.iter().all(|&(reg, _)| reg != Reg::V(2)),
+            "the add does not read v2, so only its preserved value can keep it"
+        );
+        let preserved = add
+            .preserved
+            .iter()
+            .find_map(|&(reg, value)| (reg == Reg::V(2)).then_some(value))
+            .expect("the guarded add preserves v2");
+        let old = lowerer.values[&preserved].v;
+        assert!(
+            lowerer
+                .m
+                .insts
+                .iter()
+                .any(|inst| matches!(inst.op, Op::Select(_, _, false_edge) if false_edge == old)),
+            "the guarded write selects the preserved v2 on the false edge"
+        );
+    }
+
+    #[test]
+    fn a_first_exec_write_without_an_entry_input_still_selects() {
+        let program = [
+            mov_s(126, 193),
+            mov_v(2, 128),
+            mov_v(3, 133),
+            mov_v(4, 129),
+            vopc_compare(Opcode::VCmpxEqU32, 128, 0),
+            vop2(Opcode::VAddNcU32, 2, 256 + 2, 3),
+            mov_s(126, 193),
+            crate::lower::test_support::global(Opcode::GlobalStoreDword, 3, 2),
+            end(),
+        ];
+        let (function, lowerer) = lowered(&program, &iface());
+        assert!(
+            function.inputs.iter().all(|&(reg, _)| reg != Reg::S(126)),
+            "EXEC is written before it is ever read, so it is not an entry input"
+        );
+        let add = find_inst(&function, "v_add_nc_u32");
+        let incoming = add.read(Reg::V(2)).expect("the add reads v2");
+        let old = lowerer.values[&incoming].v;
+        assert!(
+            lowerer
+                .m
+                .insts
+                .iter()
+                .any(|inst| matches!(inst.op, Op::Select(_, _, false_edge) if false_edge == old)),
+            "a compare is not the entry EXEC: the add must select its old value"
+        );
+    }
+
+    #[test]
+    fn an_entry_exec_guard_still_lowers_without_a_select() {
+        let program = [mov_v(1, 133), end()];
+        let (function, lowerer) = lowered(&program, &iface());
+        assert!(
+            function.inputs.iter().any(|&(reg, _)| reg == Reg::S(126)),
+            "the entry EXEC is read before it is written"
+        );
+        assert!(
+            !lowerer
+                .m
+                .insts
+                .iter()
+                .any(|inst| matches!(inst.op, Op::Select(..))),
+            "a guard that is the entry EXEC itself needs no select"
+        );
+    }
+
+    #[test]
+    fn a_guarded_store_in_an_end_block_returns_from_the_join() {
+        let program = [
+            vop2(Opcode::VLshlrevB32, 2, 130, 0),
+            vop2(Opcode::VAddNcU32, 3, 192, 2),
+            mov_v(4, 129),
+            mov_v(1, 128),
+            vopc_compare(Opcode::VCmpEqU32, 128, 0),
+            saveexec(5),
+            crate::lower::test_support::global(Opcode::GlobalStoreDword, 3, 1),
+            end(),
+        ];
+        let function = function(&program, &iface());
+        let proof = prove(&function, &iface()).expect("the fixture proves");
+        let mut lowerer = Lowerer::new(&iface());
+        build(&mut lowerer, &function, &proof).expect("the fixture lowers");
+        let Some(Term::CondBr(_, store_block, join)) = lowerer.m.blocks[0].term else {
+            panic!("the guarded store splits the entry");
+        };
+        assert_ne!(store_block, join);
+        assert_eq!(
+            lowerer.block, join,
+            "the end block's return belongs to the join, not the pre-split block"
+        );
+        assert!(
+            lowerer.m.blocks[join].term.is_none(),
+            "the join is left for the shared return"
+        );
+        let built = lowerer.finish().expect("the module finishes");
+        assert!(
+            matches!(built.module.blocks[join].term, Some(Term::Ret)),
+            "the join receives the return"
+        );
+    }
+
+    #[test]
     fn masks_are_never_zext_to_i32() {
         let program = [
             mov_v(1, 133),
@@ -919,7 +1063,10 @@ mod tests {
             restore(5),
             end(),
         ];
-        let (_, lowerer) = lowered(&program, &iface());
+        let function = function(&program, &iface());
+        let proof = prove(&function, &iface()).expect("the fixture proves");
+        let mut lowerer = Lowerer::new(&iface());
+        build(&mut lowerer, &function, &proof).expect("the fixture lowers");
         assert!(
             !lowerer
                 .m
@@ -928,5 +1075,30 @@ mod tests {
                 .any(|inst| matches!(inst.op, Op::Cast(Cast::ZExt, _) | Op::Cast(Cast::SExt, _))),
             "mask bits stay i1 and are never extended to i32"
         );
+        let masks: Vec<ir::Value> = function
+            .inputs
+            .iter()
+            .map(|&(_, value)| value)
+            .chain(
+                function
+                    .blocks
+                    .iter()
+                    .flat_map(|block| block.phis.iter().map(|phi| phi.value)),
+            )
+            .chain(function.blocks.iter().flat_map(|block| {
+                block
+                    .insts
+                    .iter()
+                    .flat_map(|inst| inst.writes.iter().map(|&(_, value)| value))
+            }))
+            .filter(|&value| bit(&proof.mask_map, value).is_some())
+            .collect();
+        assert!(!masks.is_empty(), "the fixture defines mask values");
+        for value in masks {
+            assert!(
+                !lowerer.values.contains_key(&value),
+                "mask value {value:?} is not materialized as an integer"
+            );
+        }
     }
 }
