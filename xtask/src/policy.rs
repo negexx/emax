@@ -636,6 +636,9 @@ const PLACEHOLDER_ACCOUNTS: &[&str] = &[
     "runneradmin",
     "runner",
     "public",
+    // Windows' built-in profile folders, not people.
+    "default",
+    "all users",
     "<user>",
     "<name>",
     "<account>",
@@ -646,19 +649,58 @@ fn line_has_user_path(line: &str) -> bool {
     let bytes = line.as_bytes();
     (0..bytes.len()).any(|at| {
         if is_users_at(bytes, at) {
-            let drive = at >= 3
-                && matches!(bytes[at - 1], b'\\' | b'/')
-                && bytes[at - 2] == b':'
-                && bytes[at - 3].is_ascii_alphabetic()
-                && (at < 4 || !bytes[at - 4].is_ascii_alphanumeric());
-            return drive
-                && matches!(bytes.get(at + 5), Some(b'\\' | b'/'))
-                && account_at(bytes, at + 6).is_some_and(|name| !is_placeholder(name));
+            return drive_before_users(bytes, at)
+                && user_account_after_users(bytes, at + 5).is_some_and(|start| {
+                    account_at(bytes, start).is_some() && !is_placeholder_at(bytes, start)
+                });
         }
         if bytes[at..].starts_with(b"/home/") {
             return account_at(bytes, at + 6).is_some_and(|name| !is_placeholder(name));
         }
         false
+    })
+}
+
+/// One or two separators may sit on either side of `Users`: a single one is a path, and a
+/// doubled one is the same path inside an ordinary Rust, JSON or TOML string literal.
+fn drive_before_users(bytes: &[u8], users_at: usize) -> bool {
+    let mut index = users_at;
+    let mut separators = 0;
+    while separators < 2 && index > 0 && matches!(bytes[index - 1], b'\\' | b'/') {
+        separators += 1;
+        index -= 1;
+    }
+    if separators == 0 || index < 2 {
+        return false;
+    }
+    bytes[index - 1] == b':'
+        && bytes[index - 2].is_ascii_alphabetic()
+        && (index < 3 || !bytes[index - 3].is_ascii_alphanumeric())
+}
+
+/// The byte just past one or two separators that follow `Users`, if there are any.
+fn user_account_after_users(bytes: &[u8], start: usize) -> Option<usize> {
+    if !matches!(bytes.get(start), Some(b'\\' | b'/')) {
+        return None;
+    }
+    let mut index = start + 1;
+    if matches!(bytes.get(index), Some(b'\\' | b'/')) {
+        index += 1;
+    }
+    Some(index)
+}
+
+/// A placeholder may contain a space (`all users`), so it is matched against the raw bytes and
+/// must end at a non-account byte.
+fn is_placeholder_at(bytes: &[u8], start: usize) -> bool {
+    PLACEHOLDER_ACCOUNTS.iter().any(|account| {
+        let account = account.as_bytes();
+        bytes
+            .get(start..start + account.len())
+            .is_some_and(|window| window.eq_ignore_ascii_case(account))
+            && bytes
+                .get(start + account.len())
+                .is_none_or(|byte| !is_account_byte(*byte))
     })
 }
 
@@ -2771,6 +2813,28 @@ jobs:
     }
 
     #[test]
+    fn flags_a_real_account_name_in_an_escaped_windows_path() {
+        let text = "let checkout = \"C:\\\\Users\\\\mallory\\\\proj\";\n";
+        assert_eq!(
+            kinds("notes/setup.md", text.as_bytes()),
+            vec![FindingKind::UserPath],
+            "ordinary Rust, JSON and TOML strings double every backslash"
+        );
+    }
+
+    #[test]
+    fn flags_escaped_user_paths_with_one_or_two_separators_on_either_side() {
+        for (before, after) in [("\\\\", "\\\\"), ("\\\\", "\\"), ("\\", "\\\\")] {
+            let text = format!("C:{before}Users{after}mallory{after}proj\n");
+            assert_eq!(
+                kinds("notes/setup.md", text.as_bytes()),
+                vec![FindingKind::UserPath],
+                "{text:?} is still an absolute user path"
+            );
+        }
+    }
+
+    #[test]
     fn allows_placeholder_account_names() {
         for account in [
             "someone",
@@ -2798,17 +2862,36 @@ jobs:
 
     #[test]
     fn allows_users_mentions_without_a_drive_or_a_name() {
-        for text in [
-            "the Users folder\n",
-            "Users\\someone\\proj\n",
-            "C:\\Users\n",
-            "C:\\Users\\\n",
-            "see /home/ for details\n",
-        ] {
+        let mut texts = vec![
+            "the Users folder\n".to_owned(),
+            "Users\\someone\\proj\n".to_owned(),
+            "see /home/ for details\n".to_owned(),
+        ];
+        for separators in ["\\", "\\\\"] {
+            texts.push(format!("C:{separators}Users\n"));
+            texts.push(format!("C:{separators}Users{separators}\n"));
+            texts.push(format!("the profile root C:{separators}Users holds them\n"));
+        }
+        for text in texts {
             assert!(
                 kinds("notes/setup.md", text.as_bytes()).is_empty(),
                 "{text:?} is not a user path"
             );
+        }
+    }
+
+    #[test]
+    fn allows_windows_system_profile_folders() {
+        for account in ["Default", "default", "All Users", "all users", "ALL USERS"] {
+            for text in [
+                format!("C:\\Users\\{account}\\AppData"),
+                format!("C:\\\\Users\\\\{account}\\\\AppData"),
+            ] {
+                assert!(
+                    kinds("notes/setup.md", format!("{text}\n").as_bytes()).is_empty(),
+                    "{text} names a built-in profile folder, not a person"
+                );
+            }
         }
     }
 

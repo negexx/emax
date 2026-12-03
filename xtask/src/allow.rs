@@ -10,6 +10,7 @@ use crate::policy::{Finding, FindingKind, display_path};
 const ALLOWLIST: &str = "xtask/policy-allow.txt";
 // `symlink` is deliberately absent: a link into the tree is never reviewed away.
 // `a5-artifact` is absent too: a local report never belongs in the repository.
+// `user-path` is absent as well: a real account name is scrubbed, never allowlisted.
 const RULES: &[&str] = &[
     "binary",
     "extension",
