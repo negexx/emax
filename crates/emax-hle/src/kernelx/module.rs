@@ -293,6 +293,7 @@ unsafe fn get_module_handle_w_for(title: Option<&TitleModule>, name: *const u16)
             None => unsafe { kernel32::GetModuleHandleW(ptr::null()) },
         };
     }
+    // SAFETY: the caller guarantees `name` is non-null and NUL-terminated, which is `wide_name`'s contract.
     let Some(name) = (unsafe { wide_name(name) }) else {
         // SAFETY: `SetLastError` only writes the calling thread's error slot.
         unsafe { kernel32::SetLastError(ERROR_MOD_NOT_FOUND) };
@@ -316,6 +317,7 @@ unsafe fn get_module_handle_a_for(title: Option<&TitleModule>, name: *const u8) 
         // SAFETY: a null name is the own-process query in either form.
         return unsafe { get_module_handle_w_for(title, ptr::null()) };
     }
+    // SAFETY: the caller guarantees `name` is non-null and NUL-terminated, which is `ansi_name`'s contract.
     let Some(name) = (unsafe { ansi_name(name) }) else {
         // SAFETY: `SetLastError` only writes the calling thread's error slot.
         unsafe { kernel32::SetLastError(ERROR_MOD_NOT_FOUND) };
@@ -393,7 +395,7 @@ unsafe fn get_module_file_name_a_for(
 /// # Safety
 /// As `LoadLibraryExW`: `name` is null or a NUL-terminated UTF-16 string that stays valid for the call.
 unsafe fn load_library_ex_w_for(
-    _title: Option<&TitleModule>,
+    title: Option<&TitleModule>,
     name: *const u16,
     file: *mut c_void,
     flags: u32,
@@ -409,12 +411,18 @@ unsafe fn load_library_ex_w_for(
     let name = if name.is_null() {
         ptr::null()
     } else {
+        // SAFETY: the caller guarantees `name` is non-null and NUL-terminated, which is `wide_name`'s contract.
         let Some(units) = (unsafe { wide_name(name) }) else {
             tracing::debug!("module load refused: outside System32");
             // SAFETY: `SetLastError` only writes the calling thread's error slot.
             unsafe { kernel32::SetLastError(ERROR_MOD_NOT_FOUND) };
             return ptr::null_mut();
         };
+        if let Some(title) = title
+            && names_title(&units, title)
+        {
+            return module_handle(title);
+        }
         if has_path_separator(&units) {
             tracing::debug!("module load refused: outside System32");
             // SAFETY: `SetLastError` only writes the calling thread's error slot.
@@ -445,6 +453,7 @@ unsafe fn load_library_ex_a_for(
     flags: u32,
 ) -> *mut c_void {
     if file.is_null() && !name.is_null() {
+        // SAFETY: the caller guarantees `name` is non-null and NUL-terminated, which is `ansi_name`'s contract.
         let Some(units) = (unsafe { ansi_name(name) }) else {
             tracing::debug!("module load refused: outside System32");
             // SAFETY: `SetLastError` only writes the calling thread's error slot.
@@ -547,7 +556,8 @@ pub unsafe extern "system" fn GetModuleFileNameA(
     unsafe { get_module_file_name_a_for(crate::title::module(), module, buffer, size) }
 }
 
-/// Loads a module from System32 only, refusing a path-qualified name and a file handle.
+/// Loads a module from System32 only, answers the title's own name, and refuses a path-qualified name and a file
+/// handle.
 ///
 /// # Safety
 /// As `LoadLibraryExW`: `name` is null or a NUL-terminated UTF-16 string that stays valid for the call.
@@ -560,7 +570,8 @@ pub unsafe extern "system" fn LoadLibraryExW(
     unsafe { load_library_ex_w_for(crate::title::module(), name, file, flags) }
 }
 
-/// Loads a module from System32 only, refusing a path-qualified name and a file handle.
+/// Loads a module from System32 only, answers the title's own name, and refuses a path-qualified name and a file
+/// handle.
 ///
 /// # Safety
 /// As `LoadLibraryExA`: `name` is null or a NUL-terminated ANSI string that stays valid for the call.
@@ -573,7 +584,7 @@ pub unsafe extern "system" fn LoadLibraryExA(
     unsafe { load_library_ex_a_for(crate::title::module(), name, file, flags) }
 }
 
-/// Loads a module from System32 only, refusing a path-qualified name.
+/// Loads a module from System32 only, answers the title's own name, and refuses a path-qualified name.
 ///
 /// # Safety
 /// As `LoadLibraryW`: `name` is null or a NUL-terminated UTF-16 string that stays valid for the call.
@@ -928,5 +939,131 @@ mod tests {
             unsafe { get_module_handle_w_for(Some(&title), ptr::null()) },
             base
         );
+    }
+
+    #[test]
+    fn load_library_answers_the_published_title_without_issuing() {
+        let title = title();
+        let base = base(&title);
+
+        let name = wide("game.exe");
+        // SAFETY: `name` is NUL-terminated and outlives the call.
+        let loaded = unsafe { load_library_w_for(Some(&title), name.as_ptr()) };
+        assert_eq!(loaded, base, "the title's file name maps to its base");
+
+        let path = wide(r"C:\t\game.exe");
+        // SAFETY: `path` is NUL-terminated and outlives the call.
+        let loaded =
+            unsafe { load_library_ex_w_for(Some(&title), path.as_ptr(), ptr::null_mut(), 0) };
+        assert_eq!(loaded, base, "the title's absolute path maps to its base");
+
+        let ansi = CString::new(r"C:\t\game.exe").expect("the path has no NUL");
+        // SAFETY: `ansi` is a NUL-terminated ANSI string that outlives the call.
+        let loaded = unsafe {
+            load_library_ex_a_for(Some(&title), ansi.as_ptr().cast(), ptr::null_mut(), 0)
+        };
+        assert_eq!(loaded, base, "the A form answers the title too");
+
+        assert!(
+            !lock_loaded().release(base as usize),
+            "answering the title issues no reference"
+        );
+        // SAFETY: the title's base is the handle a title call names.
+        assert_eq!(
+            unsafe { free_library_for(Some(&title), base) },
+            1,
+            "freeing the title's base still answers TRUE"
+        );
+        assert!(
+            !lock_loaded().release(base as usize),
+            "FreeLibrary released nothing either"
+        );
+    }
+
+    #[test]
+    fn load_library_ex_a_refuses_a_relative_path() {
+        let path = CString::new(r"..\version.dll").expect("the path has no NUL");
+        // SAFETY: `path` is a NUL-terminated ANSI string that outlives the call; no title is published.
+        let loaded =
+            unsafe { load_library_ex_a_for(None, path.as_ptr().cast(), ptr::null_mut(), 0) };
+        assert!(loaded.is_null(), "a path-qualified name is refused");
+        assert_eq!(last_error(), ERROR_MOD_NOT_FOUND);
+
+        let name = CString::new("version.dll").expect("the name has no NUL");
+        // SAFETY: `name` is a NUL-terminated ANSI string that outlives the call.
+        let loaded =
+            unsafe { load_library_ex_a_for(None, name.as_ptr().cast(), ptr::null_mut(), 0) };
+        assert!(!loaded.is_null(), "a System32 name still loads");
+        // SAFETY: `loaded` is the non-null handle just returned by the HLE, which counted it.
+        assert_ne!(unsafe { free_library_for(None, loaded) }, 0);
+    }
+
+    #[test]
+    fn get_module_file_name_for_a_foreign_module_forwards_both_forms() {
+        let name = wide("kernel32.dll");
+        // SAFETY: `name` is NUL-terminated and outlives the call; no title is published.
+        let host_kernel32 = unsafe { get_module_handle_w_for(None, name.as_ptr()) };
+        assert!(!host_kernel32.is_null());
+
+        let mut ours_w = vec![0xffffu16; 1024];
+        // SAFETY: `ours_w` is writable for its whole length, which is what the call is told.
+        let ours_written = unsafe {
+            get_module_file_name_w_for(
+                None,
+                host_kernel32,
+                ours_w.as_mut_ptr(),
+                ours_w.len() as u32,
+            )
+        };
+        let mut theirs_w = vec![0xffffu16; 1024];
+        // SAFETY: `theirs_w` is writable for its whole length, which is what the call is told.
+        let theirs_written = unsafe {
+            kernel32::GetModuleFileNameW(
+                host_kernel32,
+                theirs_w.as_mut_ptr(),
+                theirs_w.len() as u32,
+            )
+        };
+        assert!(ours_written > 0, "the host module has a file name");
+        assert_eq!(ours_written, theirs_written);
+        assert_eq!(ours_w, theirs_w);
+
+        let mut ours_a = vec![0xffu8; 1024];
+        // SAFETY: `ours_a` is writable for its whole length, which is what the call is told.
+        let ours_written = unsafe {
+            get_module_file_name_a_for(
+                None,
+                host_kernel32,
+                ours_a.as_mut_ptr(),
+                ours_a.len() as u32,
+            )
+        };
+        let mut theirs_a = vec![0xffu8; 1024];
+        // SAFETY: `theirs_a` is writable for its whole length, which is what the call is told.
+        let theirs_written = unsafe {
+            kernel32::GetModuleFileNameA(
+                host_kernel32,
+                theirs_a.as_mut_ptr(),
+                theirs_a.len() as u32,
+            )
+        };
+        assert!(ours_written > 0, "the host module has a file name");
+        assert_eq!(ours_written, theirs_written);
+        assert_eq!(ours_a, theirs_a);
+    }
+
+    #[test]
+    fn free_library_of_null_returns_true_without_releasing() {
+        // SAFETY: a null module is not a handle the HLE issued.
+        assert_eq!(unsafe { free_library_for(None, ptr::null_mut()) }, 1);
+        assert!(!lock_loaded().release(0), "a null module is never counted");
+
+        let title = title();
+        // SAFETY: as above; the published title does not change the null answer.
+        assert_eq!(
+            unsafe { free_library_for(Some(&title), ptr::null_mut()) },
+            1
+        );
+        assert!(!lock_loaded().release(0), "still never counted");
     }
 }
