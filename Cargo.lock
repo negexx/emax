@@ -129,6 +129,7 @@ name = "emax-launcher"
 version = "0.0.0"
 dependencies = [
  "emax-core",
+ "emax-diag",
  "emax-loader",
  "emax-pe",
  "insta",
