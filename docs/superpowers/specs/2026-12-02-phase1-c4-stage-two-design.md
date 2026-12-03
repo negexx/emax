@@ -43,7 +43,7 @@ The width only matters to operations that look at the whole wave (`s_bcnt1`, `s_
 3. **`v0`** is the group-local invocation X (`dx.op.threadIdInGroup`, already used by the EXEC path) and the first per-lane value source.
 4. **Retire the hand-written EXEC path where the generic path is no larger.** Measure both counts on the existing wave32 and wave64 EXEC `if/else` fixtures and delete `recognize_exec`, `build_exec` and their helpers if generic ≤ hand. The measurement is 25 vs 22 at both widths, so the canonical EXEC `if/else` keeps the hand path for now and closing the three-instruction gap is a follow-up (below). Both counts are recorded in this spec and pinned in a test.
 5. **Keep everything green.** Every existing `c4_*` differential test stays unchanged and green, and stage one's uniform programs still take stage one's path with unchanged instruction counts.
-6. **Negative controls.** Every new proof rule gets a named negative control, and at least one control per rule is exclusive to it: disabling the rule makes that control fail. A few `q<n>_` controls are also refused by an earlier rule; the task report lists those overlaps instead of claiming every control isolates its rule.
+6. **Negative controls.** Every new proof rule gets a named negative control, and at least one control per rule is exclusive to it: disabling the rule makes that control fail. A few `q<n>_` controls are also refused by another rule; the task report lists those overlaps instead of claiming every control isolates its rule. The recorded overlaps are `q4_unequal` by Q9; `q5_s_bcnt1` and `q5_a_mask_as_store_data` by Q2; `q9_an_exec` by Q4; and `q8_salu_in_a_divergent_block_read_after_the_join` by Q13 when Q8 is disabled.
 7. **ADR 0008:** it narrows ADR 0007's stage four (below).
 
 ## Non-goals
@@ -81,7 +81,7 @@ Two scope choices were made by the owner in the discussion:
 
 - **Mask value:** an SSA value, or for wave64 a pair of dword values, whose per-invocation meaning is one bit. It is built only from entry EXEC, compare results, `0`/all-ones constants and the bitwise operations in the table.
 - **Guard of an instruction:** the bit of its `exec_mask` value.
-- **Path condition of a DXIL block:** the conjunction of bits known true on entry. Entry is `true`; taking an execz not-taken edge adds the branch's exec bit.
+- **Path condition of a DXIL block:** the condition true on every incoming path, i.e. the OR of the incoming edge conditions (equivalently, the intersection of the bit sets each path knows true). Entry is `true`; an ordinary edge and an execz taken edge carry the predecessor's condition; an execz not-taken edge carries the predecessor's condition AND the branch's exec bit. A join is that OR, never an AND of its incoming edges.
 - **Divergent block:** a block that lies on a path from a per-lane branch (execz/execnz) to that branch's immediate post-dominator, excluding both ends.
 
 ### Mask evaluation
@@ -141,7 +141,7 @@ Task order measures the hand path's optimized instruction count for the existing
 
 The generic path is three instructions larger at both widths: it emits the negated execz condition and the transition select/xor, and none of the four pre-approved passes removes them. `recognize_exec`/`build_exec` therefore stay, routed only for this shape, and a `try_build` test pins the routed count at 22 for both widths so a regression to the generic 25 fails. Closing the gap is a follow-up.
 
-While the hand path stays, its mask vocabulary and its separate hand `prove_memory` are duplicated in stage two's mask evaluator and `guarded_memory`. A future mask-opcode or address-shape fix must update both paths until the hand path retires.
+While the hand path stays, its mask vocabulary and its separate hand `prove_memory` are duplicated in stage two's mask evaluator and `guarded_memory`. A future mask-opcode or address-shape fix must update both paths until the hand path retires. Inside stage two the same mask vocabulary is also stated three times: `mask.rs`'s `is_bitwise`/`is_mask_bitwise`, `prove.rs`'s `is_bitwise`/`touches_mask`/`is_mask_operation`, and `build.rs`'s `is_plain_bitwise`/`is_mask_operation` each keep their own predicate over the same opcode list and mask-touch test, so a change to one must be checked against the other two. The compare-operand reader is shared: `control_flow::compare_operands` serves the hand recognizer and emitter, stage two's Q6, and stage two's mask emitter, so a compare form has one refusal site.
 
 ## Tests
 

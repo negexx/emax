@@ -21,7 +21,7 @@
 - Every `unsafe` block has a `// SAFETY:` comment. None are expected here.
 - Never accept `insta` snapshots. Leave `.snap.new` files for the owner.
 - The existing `c4_*` tests, `uniform_instruction_counts_are_pinned` and `a_phi_read_only_as_a_preserved_value_is_not_materialized` stay unchanged and green.
-- Every rule's negative control is named `q<n>_…`, and every rule has at least one control exclusive to it. The task report records that disabling the rule makes that control fail, and lists the few controls an earlier rule also refuses (`q4_unequal` by Q9; `q5_s_bcnt1` and `q5_a_mask_as_store_data` by Q2; `q9_an_exec` by Q4). The controls themselves are not weakened.
+- Every rule's negative control is named `q<n>_…`, and every rule has at least one control exclusive to it. The task report records that disabling the rule makes that control fail, and lists the few controls another rule also refuses (`q4_unequal` by Q9; `q5_s_bcnt1` and `q5_a_mask_as_store_data` by Q2; `q9_an_exec` by Q4; `q8_salu_in_a_divergent_block_read_after_the_join` by Q13 when Q8 is disabled). The controls themselves are not weakened.
 - Use conventional commits.
 
 ## Review Focus
@@ -273,7 +273,7 @@
 
   Port their unit tests to the generic path, keeping the same assertions about behavior. Rename `exec_hand_instruction_counts_are_pinned` to `stage_two_instruction_counts_are_pinned`, with both columns.
 - [ ] **Step 5:** Run the full done gate (below). Expected: all green.
-- [ ] **Step 6:** Write both counts into the spec table, and commit: `refactor: retire the hand-written EXEC path for C4 stage two`. If `opt.rs` changed, commit it separately first as `perf: …`, with the before and after counts in the message.
+- [ ] **Step 6:** Write both counts into the spec table. If generic ≤ hand at both widths, commit `refactor: retire the hand-written EXEC path for C4 stage two`; otherwise keep the hand route only for the shape where it is smaller and commit `refactor: keep the hand-written EXEC path for the smaller shape` (the measured 25-vs-22 outcome). If `opt.rs` changed, commit it separately first as `perf: …`, with the before and after counts in the message.
 
 ### Done gate (after task 9, from PowerShell, not Git Bash)
 
