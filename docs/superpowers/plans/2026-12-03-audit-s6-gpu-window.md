@@ -12,8 +12,9 @@ Worktree `<checkout>`.
 **Spec** `docs/superpowers/plans/2026-12-03-audit-round-1-fix-briefs.md`, section S6. Decision
 **D2 = a** ("put `gpu_va` only inside `WindowRecordJob`, so it travels with the managed hold").
 
-**Goal** Close the four soundness findings in the G1 window/lease path and rewrite the slice's
-vague `SAFETY` comments as checkable invariants.
+**Goal** Close the four soundness findings in the G1 window/lease path (B-L1 within the file-ownership
+ruling below, so it lands partly fixed) and rewrite the slice's vague `SAFETY` comments as
+checkable invariants.
 
 ## Findings and design
 
@@ -83,23 +84,26 @@ test captures the job's VA and asserts it equals `table.translate(va, ...)` and 
   accepts that the next pin may report a backing or a range the double does not guarantee, and
   must arrange that every open consuming that pin fails before any GPU object is used (the two
   fault-injection call sites assert `Err(OpenHeap)`).
-- `adopt_stride` takes ownership of the `Stride` (`pub fn adopt_stride(&self, stride: Stride)`).
-  `State.adopted` becomes `Vec<Stride>`; `try_pin` names each stride's base and window length from
-  the owned value. The double can no longer outlive the memory it reports. The `Stride` keeps
-  freeing its own allocation when the double drops with no live pin.
+- `adopt_stride`'s lifetime tie is **blocked and stays unfixed**. Taking ownership of the
+  `Stride` requires its call site in `crates/emax-gpu/src/memory/measure.rs`, which is S5-owned
+  and comments-only. The method keeps its current signature and behaviour; its doc comment states
+  the caller's obligation (the `Stride` must outlive the double and every pin). B-L1 is reported
+  partly fixed. No alternative half-measure is implemented.
 - `TestTitleMemory::drop` keeps the `debug_assert` for debug tests, and in a release build where a
   pin is still live it logs and **leaks** the whole state
   (`std::mem::forget(std::mem::take(&mut *state))`) instead of freeing or unmapping under the pin.
   A test-only `Arc<AtomicUsize>` leak counter (set by `leak_probe_for_test`) makes the release
   branch observable.
-- Rewrite the `unsafe impl` `SAFETY` comment to state what is really guaranteed: every reported
-  range is owned by the double and protected by its one mutex; free/close decommit/unmap paths
-  refuse live pins; drop leaks rather than frees them; section handles and title views stay open
-  until release; each successful pin is released exactly once.
-- Tests: `lie_next` / `lie_next_range` call sites gain `unsafe` blocks and `SAFETY` lines; the
-  `g1_strides` test reads the stride bases before moving the strides into the double; a
+- Rewrite the `unsafe impl` `SAFETY` comment to state what is really guaranteed and to name the
+  remaining gap: every range the double allocates is owned by it and protected by its one mutex;
+  free/close decommit/unmap paths refuse live pins; drop leaks rather than frees them; section
+  handles and title views stay open until release; each successful pin is released exactly once.
+  An adopted-stride window is described from a `Stride` the double does not own, so its lifetime
+  remains the caller's obligation until the blocked ownership change lands.
+- Tests: `lie_next` / `lie_next_range` call sites gain `unsafe` blocks and `SAFETY` lines; a
   `#[cfg(not(debug_assertions))]` test pins a range, drops the double, and asserts the leak
-  counter (run once with `cargo nextest run -p emax-gpu --release -E 'test(/drop_leaks/)'`).
+  counter (run once with `cargo nextest run -p emax-gpu --release -E 'test(/drop_leaks/)'`). The
+  `g1_strides` test is unchanged by this finding.
 
 ### B-L5: recording jobs hold a clonable `ID3D12GraphicsCommandList`
 
@@ -155,8 +159,11 @@ change (there is no indirect path yet).
   GpuError> + Send>`; the `u64` is the window's GPU base.
 - `emax_gpu::submit::CommandRecorder<'_>` is public, not `Clone`, and exposes only the four
   `unsafe` recording methods above.
-- `TestTitleMemory::adopt_stride(&self, stride: Stride)`;
-  `TestTitleMemory::lie_next` / `lie_next_range` are `unsafe`.
+- `TestTitleMemory::lie_next` / `lie_next_range` are `unsafe`. `adopt_stride(&self, stride:
+  &Stride)` keeps its current signature; its lifetime tie is blocked by file ownership and is
+  reported under B-L1 as partly fixed.
+- The job's GPU base is a plain `u64`. A `GpuVa` newtype is out of scope for S6 (it would touch
+  `emax-core`).
 - No new external dependency.
 
 ## Tasks
@@ -181,9 +188,13 @@ Files: `crates/emax-gpu/src/memory/window.rs`, `crates/emax-gpu/tests/g1_windows
 
 ### Task 2 — B-L5 recording-jobs wrapper
 
-Files: `crates/emax-gpu/src/submit/record.rs`, `crates/emax-gpu/src/submit/mod.rs`,
-`crates/emax-gpu/src/presentation.rs`, `crates/emax-gpu/tests/g1_record.rs`,
-`crates/emax-gpu/tests/g1_spine.rs`, `crates/emax-gpu/src/memory/window.rs`.
+Files: `crates/emax-gpu/src/submit/record.rs`, `crates/emax-gpu/src/memory/window.rs`,
+`crates/emax-gpu/tests/g1_record.rs`, `crates/emax-gpu/tests/g1_spine.rs`.
+Allowed out-of-list call-site updates: `crates/emax-gpu/src/submit/mod.rs` (re-export
+`CommandRecorder` and update the two latency-workload job closures) and
+`crates/emax-gpu/src/presentation.rs` (`submit_clear`'s closure and the private `record_clear` /
+`transition` / `copy_to_readback` helpers now take `&CommandRecorder`). Both are required by the
+new job type and are not owned by another slice (coordinator ruling).
 
 - [ ] Add the `Recorder::record` `compile_fail` doctest (red: compiles today). Add
       `CommandRecorder` with the four methods and its own `compile_fail` "cannot keep" doctest.
@@ -197,9 +208,10 @@ Files: `crates/emax-gpu/src/submit/record.rs`, `crates/emax-gpu/src/submit/mod.r
 
 ### Task 3 — B-M3 (D2 = a) managed GPU address
 
-Files: `crates/emax-gpu/src/memory/window.rs`, `crates/emax-gpu/src/memory/mod.rs`,
-`crates/emax-gpu/tests/g1_windows.rs`, `crates/emax-gpu/tests/g1_strides.rs`,
-`crates/emax-hle/tests/a2_g1_lifetime.rs` (see Open question 1).
+Files: `crates/emax-gpu/src/memory/window.rs`, `crates/emax-gpu/tests/g1_windows.rs`.
+Allowed out-of-list call-site update: `crates/emax-hle/tests/a2_g1_lifetime.rs` (its one
+`record_window` closure gains the GPU-base argument and the wrapper method names); it is required
+by the new job type and is not owned by another slice (coordinator ruling).
 
 - [ ] Add the `BufferLease` `compile_fail` doctest (red: `gpu_va()` compiles today) and the
       positive job-VA test.
@@ -207,25 +219,28 @@ Files: `crates/emax-gpu/src/memory/window.rs`, `crates/emax-gpu/src/memory/mod.r
       `record_window` closure and replace the two `buffer.gpu_va()` test assertions with
       `table.translate`.
 - [ ] Run `cargo test --doc -p emax-gpu` and
-      `cargo nextest run -p emax-gpu --test g1_windows --test g1_strides` plus
+      `cargo nextest run -p emax-gpu --test g1_windows` plus
       `cargo nextest run -p emax-hle --test a2_g1_lifetime`. Mutation: re-add the lease accessor
       and confirm the doctest fails; restore.
 - [ ] Commit `fix: expose the window GPU address only to managed recordings`.
 
-### Task 4 — B-L1 test double seams
+### Task 4 — B-L1 test double seams (partly fixed)
 
 Files: `crates/emax-gpu/src/memory/test_memory.rs`, `crates/emax-gpu/tests/g1_test_memory.rs`,
-`crates/emax-gpu/tests/g1_windows.rs`, `crates/emax-gpu/tests/g1_strides.rs`,
-`crates/emax-gpu/src/memory/measure.rs` (see Open question 2).
+`crates/emax-gpu/tests/g1_windows.rs`.
 
-- [ ] Make `lie_next` / `lie_next_range` `unsafe`; update their callers with `SAFETY` lines.
-      Change `adopt_stride` to take ownership; update `measure.rs` and `g1_strides`. Rewrite the
-      `unsafe impl` `SAFETY` comment.
+- [ ] Make `lie_next` / `lie_next_range` `unsafe`; update their callers in `g1_windows` with
+      `SAFETY` lines. Rewrite the `unsafe impl` `SAFETY` comment, and document `adopt_stride`'s
+      caller obligation on the method.
+- [ ] Leave `adopt_stride`'s signature and behaviour unchanged: its ownership change needs the
+      S5-owned `crates/emax-gpu/src/memory/measure.rs` call site, which this slice must not edit.
+      Report B-L1 partly fixed; do not add an alternative.
 - [ ] Add the release-only drop-leak test and the leak probe. Run it once with
       `cargo nextest run -p emax-gpu --release -E 'test(/drop_leaks/)'`; mutation: remove the
       pinned check and confirm the probe stays zero, then restore.
-- [ ] Run `cargo nextest run -p emax-gpu --test g1_test_memory --test g1_strides --test g1_windows`.
-- [ ] Commit `fix: make the test title-memory seams unsafe or owned`.
+- [ ] Run `cargo nextest run -p emax-gpu --test g1_test_memory --test g1_windows`.
+- [ ] Commit `fix: make the test title-memory fault seams unsafe` (B-L1 partly fixed; the
+      `adopt_stride` lifetime tie is blocked by file ownership).
 
 ### Task 5 — checkable SAFETY invariants
 
@@ -244,24 +259,23 @@ Files: `.claude/rules/gpu-d3d12.md`.
 - [ ] Add the sentence to the indirect-execution bullet.
 - [ ] Commit `docs: require the argument bound with the first indirect path`.
 
-## Open questions (need the coordinator's answer before the affected task)
+## Coordination decisions (resolved)
 
-1. **Out-of-list call sites.** B-L5 changes the public `Recorder::record` job type, and B-M3 adds a
-   `WindowRecordJob` argument. Besides the task files this mechanically touches
-   `crates/emax-gpu/src/submit/mod.rs` (re-export and two job closures),
-   `crates/emax-gpu/src/presentation.rs` (`record_clear`, `transition`, `copy_to_readback` and the
-   `submit_clear` closure), and `crates/emax-hle/tests/a2_g1_lifetime.rs` (one window-job closure).
-   None is owned by another slice, but all are outside the S6 list. The plan assumes these
-   call-site updates are allowed; otherwise B-L5 and B-M3 cannot both be complete and the plan
-   must stop those parts.
-2. **`measure.rs`.** B-L1's ownership `adopt_stride` requires three non-comment lines in
-   `crates/emax-gpu/src/memory/measure.rs` (`adopt_stride(stride)`, the `mem::forget` tuple and
-   the final `drop(stride)`). S5's brief says measure.rs is comments only. The alternatives are to
-   allow those lines here, or to leave `adopt_stride`'s lifetime tie unfixed and report B-L1
-   partly fixed.
-3. **GPU address type.** D2(a) needs the job's GPU base. The conventions call for a `GpuVa`
-   newtype but none exists; introducing one would touch `emax-core`. The plan passes a plain
-   `u64` (as `gpu_va()` does today) and leaves the newtype for the address-space slice.
+1. **Out-of-list call sites: allowed, exactly three.** The mechanical API update may touch only
+   `crates/emax-gpu/src/submit/mod.rs` (re-export `CommandRecorder`; update the two latency-workload
+   job closures), `crates/emax-gpu/src/presentation.rs` (`submit_clear`'s closure and the private
+   `record_clear` / `transition` / `copy_to_readback` helpers take `&CommandRecorder`), and
+   `crates/emax-hle/tests/a2_g1_lifetime.rs` (its one window-job closure gains the GPU-base
+   argument and the wrapper method names). Each is required by the new job type. No other file
+   outside the S6 list may change; in particular no S5-owned file (`probe/*`, `device.rs`,
+   `memory/measure.rs`, `memory/heap_from_address.rs`) and no other slice's files.
+2. **`memory/measure.rs` is S5-owned and comments-only:** not edited. The `adopt_stride`
+   ownership change is removed from this plan. B-L1 is partly fixed: the unsafe fault-injection
+   seams, the release-mode `Drop` leak guard and the rewritten `unsafe impl` SAFETY comment land;
+   the `adopt_stride` lifetime tie stays blocked by file ownership and is reported as such. No
+   alternative is invented.
+3. **GPU address type:** a plain `u64` for the job's GPU base is accepted for D2(a). No `GpuVa`
+   newtype and no `emax-core` change; the newtype gap is out of scope for S6.
 
 ## Gate
 
