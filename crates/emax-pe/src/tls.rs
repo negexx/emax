@@ -140,7 +140,7 @@ impl PeImage<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::TlsInfo;
+    use super::{MAX_TLS_BLOCK_BYTES, TlsInfo};
     use crate::test_builder::{
         IMAGE_BASE, TLS_CALLBACKS, TLS_DIR, TLS_TEMPLATE, data_rva, data_va,
         full_directory_fixture, patch,
@@ -153,6 +153,11 @@ mod tests {
         let raw = PeImage::parse(&file).expect("fixture parses").sections()[1].raw_offset as usize;
         patch(&mut file, raw + offset, bytes);
         file
+    }
+
+    #[test]
+    fn max_tls_block_bytes_is_one_mebibyte() {
+        assert_eq!(MAX_TLS_BLOCK_BYTES, 1 << 20);
     }
 
     #[test]
@@ -305,6 +310,20 @@ mod tests {
         let image = PeImage::parse(&bytes).expect("fixture parses");
 
         assert!(matches!(image.tls(), Err(PeError::RvaOutOfBounds { .. })));
+    }
+
+    #[test]
+    fn a_zero_size_template_is_not_range_checked() {
+        // The loader maps template bytes; a zero-size template outside every section names no bytes.
+        let template = IMAGE_BASE + 0x50_000;
+        let mut bytes = fixture_with(TLS_DIR, &template.to_le_bytes());
+        let raw = PeImage::parse(&bytes).expect("fixture parses").sections()[1].raw_offset as usize;
+        patch(&mut bytes, raw + TLS_DIR + 8, &template.to_le_bytes());
+        let image = PeImage::parse(&bytes).expect("fixture parses");
+
+        let tls = image.tls().expect("TLS parses").expect("present");
+        assert_eq!(tls.template_rva, Rva(0x50_000));
+        assert_eq!(tls.template_raw_size, 0);
     }
 
     fn patch_u64(data: &mut [u8], at: usize, value: u64) {
