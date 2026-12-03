@@ -2528,6 +2528,49 @@ mod tests {
     }
 
     #[test]
+    fn inspect_stdout_lists_relative_image_names_only() {
+        // Inspect is the diagnostic command that describes the title folder; its per-image line and report keep the
+        // folder's relative names and never an absolute path. This locks that shape down (audit table entry).
+        let dir = ScratchDir::new("zzsecret-inspect-stdout");
+        let title = dir.path().join("title");
+        dir.write(
+            "title/sub/packed.dll",
+            &pe32plus_with_export_dir(0x5000, 0x40),
+        );
+        let out = dir.path().join("report.json");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let code = run_with(
+            &[
+                OsString::from("inspect"),
+                title.into_os_string(),
+                OsString::from("--out"),
+                out.clone().into_os_string(),
+            ],
+            &mut stdout,
+            &mut stderr,
+        )
+        .expect("inspect succeeds");
+
+        assert_eq!(code, 0);
+        assert!(stderr.is_empty(), "{}", String::from_utf8_lossy(&stderr));
+        let printed = String::from_utf8(stdout).expect("stdout is UTF-8");
+        assert_eq!(
+            printed,
+            "sub/packed.dll: ok, 1 sections, 0 import modules, failed: exports\n"
+        );
+        assert!(!printed.contains("zzsecret"), "{printed}");
+        assert!(!printed.contains('\\'), "{printed}");
+        let persisted = std::fs::read_to_string(&out).expect("report.json is written");
+        assert!(!persisted.contains("zzsecret"), "{persisted}");
+        assert!(
+            persisted.contains("\"path\": \"sub/packed.dll\""),
+            "{persisted}"
+        );
+    }
+
+    #[test]
     fn run_stdout_keeps_title_names_out_of_the_terminal() {
         let dir = ScratchDir::new("run-names");
         let out = dir.path().join("run-report.json");
