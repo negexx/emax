@@ -44,6 +44,10 @@
 - Snapshots: `insta`, reviewed like code, accepted only by a human
 - One behaviour per test; names describe behaviour (`overlay_never_writes_title_folder`)
 - Use real D3D12 on WARP rather than mocks for GPU behaviour; mock only at the process/OS boundary
+- Property tests use `proptest` with `failure_persistence: None` (a regression file would be committed hex) and case counts that keep each test under a second or two
+- Coverage: `cargo +nightly llvm-cov nextest --branch -p <crate> --summary-only`; print the summary, never upload a report
+- Mutation testing: `cargo mutants -p <crate>` with `.cargo/mutants.toml`; triage each survivor as a test gap, an equivalent mutant (say why) or out of scope
+- A test too slow for Miri gets `#[cfg_attr(miri, ignore = "<reason>")]`
 
 ## Commits
 

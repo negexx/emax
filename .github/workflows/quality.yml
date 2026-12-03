@@ -91,3 +91,29 @@ jobs:
       - name: Miri (emax-core, emax-pe, emax-formats unit tests)
         shell: pwsh
         run: cargo miri nextest run -p emax-core -p emax-pe -p emax-formats --lib
+
+  # Line and branch coverage of the pure crates, printed to the job log. No report is uploaded.
+  # Windows, because emax-formats' D3D12 swizzle test runs on WARP.
+  coverage:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      # Branch coverage (`--branch`) is nightly-only.
+      RUSTUP_TOOLCHAIN: nightly
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # pinned action commit
+        with:
+          toolchain: nightly
+          components: llvm-tools-preview
+
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-nextest,cargo-llvm-cov
+
+      - name: Coverage summary (emax-core, emax-pe, emax-formats)
+        shell: pwsh
+        run: cargo llvm-cov nextest --branch -p emax-core -p emax-pe -p emax-formats --summary-only
