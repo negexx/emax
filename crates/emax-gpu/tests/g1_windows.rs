@@ -915,7 +915,10 @@ fn failed_open_unpins() {
             );
         }
         Ok(_) => {
-            memory.lie_next(Backing::WholeAllocation);
+            // SAFETY: the lied backing drives `OpenExistingHeapFromAddress` over the part's
+            // address, which the device refuses before any GPU object is used; the assertion
+            // below proves the open failed.
+            unsafe { memory.lie_next(Backing::WholeAllocation) };
             let err = table
                 .open(part, MIB)
                 .expect_err("FromAddress over a non-base part must fail");
@@ -1012,11 +1015,16 @@ fn every_successful_acquire_is_released_once() {
     measuring.observe_releases_for_test(Arc::clone(&observer));
     let claimed = memory.alloc_whole(MIB).expect("a whole allocation");
     let before = memory.events().len();
-    memory.lie_next_range(TitleRange {
-        va: claimed,
-        len: 2 * MIB,
-        backing: Backing::WholeAllocation,
-    });
+    // SAFETY: the over-claimed range starts inside a live allocation the double owns; the open
+    // that consumes it fails in `CreatePlacedResource` before any GPU use, and its heap is
+    // released before the pin, as the assertions below check.
+    unsafe {
+        memory.lie_next_range(TitleRange {
+            va: claimed,
+            len: 2 * MIB,
+            backing: Backing::WholeAllocation,
+        })
+    };
     let err = measuring
         .open(claimed, 2 * MIB)
         .expect_err("a buffer larger than its heap must fail");

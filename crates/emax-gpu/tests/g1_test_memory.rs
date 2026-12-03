@@ -2,6 +2,8 @@
 
 #![allow(clippy::expect_used)]
 
+#[cfg(not(debug_assertions))]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::time::Duration;
 
@@ -346,4 +348,28 @@ fn allocations_refuse_without_headroom_and_commit_nothing() {
     memory
         .alloc_whole(MIB)
         .expect("the override must restore the system's headroom");
+}
+
+/// In a release build the double must leak, not free, an allocation a live pin still names:
+/// freeing it would end the range under the pin. The probe makes the leak observable without
+/// touching the freed memory.
+#[cfg(not(debug_assertions))]
+#[test]
+fn drop_leaks_instead_of_freeing_a_pinned_range_in_release() {
+    let memory = TestTitleMemory::new();
+    let whole = memory.alloc_whole(MIB).expect("a whole allocation");
+    let range = memory
+        .try_pin(whole, MIB)
+        .expect("the allocated range must pin");
+    let probe = memory.leak_probe_for_test();
+
+    // Deliberately break the trait contract: drop the provider while the pin is still out. The
+    // drop must leak its state; the range is then meaningless and is never used or released.
+    drop(memory);
+    assert_eq!(
+        probe.load(Ordering::SeqCst),
+        1,
+        "the drop must leak a range a live pin still names"
+    );
+    drop(range);
 }

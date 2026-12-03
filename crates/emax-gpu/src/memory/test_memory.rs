@@ -9,7 +9,8 @@
 //! closes it only afterwards.
 
 use std::ffi::c_void;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use emax_core::TitleVa;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
@@ -69,11 +70,13 @@ struct State {
     headroom_override: Option<u64>,
 }
 
-/// Real title memory for tests. Every allocation is freed on drop, which also asserts in
-/// debug builds that no range is still held by an acquire.
+/// Real title memory for tests. Every allocation is freed on drop, unless a pin is still live:
+/// then the drop leaks the state (a release build logs it) instead of freeing memory a pin names.
 #[doc(hidden)]
 pub struct TestTitleMemory {
     state: Mutex<State>,
+    /// How many times this double's `Drop` leaked its state because a pin was still live.
+    leaked_at_drop: Arc<AtomicUsize>,
 }
 
 impl Default for TestTitleMemory {
@@ -86,6 +89,7 @@ impl TestTitleMemory {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(State::default()),
+            leaked_at_drop: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -123,6 +127,11 @@ impl TestTitleMemory {
 
     /// Reports a stride's window as a whole allocation without owning it: the [`Stride`] frees
     /// the memory, this double only describes it.
+    ///
+    /// The double does not own the `Stride` and cannot enforce its lifetime: the caller must keep
+    /// every adopted `Stride` alive for as long as the double and every pin it reports may be
+    /// used. An adopted window whose `Stride` drops first is a known hole this safe signature
+    /// cannot close; taking ownership is blocked on the S5-owned `measure.rs` call site.
     pub fn adopt_stride(&self, stride: &Stride) {
         self.lock().adopted.push(WholeAllocation {
             base: TitleVa::new(stride.base()),
@@ -299,18 +308,38 @@ impl TestTitleMemory {
         self.lock().pinned.len()
     }
 
+    /// A handle to this double's leak counter: it counts each `Drop` that leaked its state
+    /// because a pin was still live.
+    pub fn leak_probe_for_test(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.leaked_at_drop)
+    }
+
     /// Makes the next successful `try_pin` report `backing` instead of what it found, so a
     /// test can drive the failure path of an open call that refuses the reported kind.
+    ///
+    /// # Safety
+    ///
+    /// The caller must arrange that every open consuming the lied pin fails before it creates or
+    /// uses a GPU object over the reported range, and that any heap or view a failed open made is
+    /// released before the pin. A successful open would name memory the backing does not
+    /// truthfully describe.
     #[doc(hidden)]
-    pub fn lie_next(&self, backing: Backing) {
+    pub unsafe fn lie_next(&self, backing: Backing) {
         self.lock().lie = Some(backing);
     }
 
     /// Fault-injection seam: makes the next `try_pin` report `range` without validating it, so
     /// a test can over-claim a window and fail an open *after* a heap exists. The reported
     /// range is not checked against the title's allocations.
+    ///
+    /// # Safety
+    ///
+    /// The caller must arrange that every open consuming the lied pin fails before it creates or
+    /// uses a GPU object over the over-claimed range, and that any heap or view the failed open
+    /// made is released before the pin. An open that succeeded would back a heap with memory
+    /// outside the double's owned range.
     #[doc(hidden)]
-    pub fn lie_next_range(&self, range: TitleRange) {
+    pub unsafe fn lie_next_range(&self, range: TitleRange) {
         self.lock().lie_range = Some(range);
     }
 
@@ -333,14 +362,21 @@ impl TestTitleMemory {
     }
 }
 
-// SAFETY: every acquire and every mutation of `State` takes the one `Mutex`: `try_pin`
-// validates the range and records the pin before it returns, and `free_whole`, `free_private`
-// and `close_section` refuse any range a pin holds, so a mutation either wins before the
-// acquire (and `try_pin` reports `None`) or waits for the release. A whole allocation and a
-// private part stay committed and uniformly protected until freed, which only happens after
-// every pin on them is released; a section's handle stays open, and its view stays mapped,
-// until the pin is released, so `offset` and `len` stay valid through G1's secondary view. Each
-// successful `try_pin` is released once by `unpin`, which only removes the recorded pin.
+// SAFETY: every range the double allocates is owned by it and protected by the one `Mutex`:
+// `try_pin` validates the range and records the pin before it returns, and `free_whole`,
+// `free_private` and `close_section` refuse any range a pin holds, so a mutation either wins
+// before the acquire (and `try_pin` reports `None`) or waits for the release. A whole allocation
+// and a private part stay committed and uniformly protected until freed, which only happens after
+// every pin on them is released; a section's handle stays open, and its view stays mapped, until
+// the pin is released, so `offset` and `len` stay valid through G1's secondary view. `Drop` leaks
+// the state when a pin is still live in a release build and asserts in a debug build, instead of
+// freeing or unmapping a range a pin names. Each successful `try_pin` is released once by
+// `unpin`, which only removes the recorded pin.
+//
+// Known hole: an adopted-stride window is described from a `Stride` the double does not own.
+// `adopt_stride`'s safe signature cannot tie that `Stride` to the double, so its caller must keep
+// it alive for the double and every pin; taking ownership is blocked on the S5-owned `measure.rs`
+// call site. B-L1 reports this as partly fixed.
 unsafe impl TitleMemory for TestTitleMemory {
     fn try_pin(&self, va: TitleVa, len: u64) -> Option<TitleRange> {
         if len == 0 {
@@ -412,12 +448,23 @@ unsafe impl TitleMemory for TestTitleMemory {
 
 impl Drop for TestTitleMemory {
     fn drop(&mut self) {
-        let state = self.lock();
+        let mut state = self.lock();
         debug_assert!(
             state.pinned.is_empty(),
             "ranges still held by an acquire at drop: {:#x?}",
             state.pinned
         );
+        if !state.pinned.is_empty() {
+            self.leaked_at_drop.fetch_add(1, Ordering::SeqCst);
+            tracing::error!(
+                pinned = state.pinned.len(),
+                "TestTitleMemory dropped with pinned ranges; leaking its state"
+            );
+            // Freeing or unmapping here would end a range a live pin still names. The leaked
+            // state is reclaimed by the OS at process exit.
+            std::mem::forget(std::mem::take(&mut *state));
+            return;
+        }
         for allocation in &state.whole {
             free(allocation.base);
         }
