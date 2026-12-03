@@ -85,9 +85,10 @@ current code: open a `WindowPolicy::measuring()` section window, take `table.buf
 `dev.removed_reason()`, `dev.validation_errors()`, the readback and the title view. The copy uses
 a new non-asserting helper beside `gpu_copy`, `gpu_copy_result`: the same recording body, but it
 returns the `Signal` outcome and the `WaitForSingleObject` result and maps the readback only when
-both succeeded (`Option<Vec<u8>>`), and asserts nothing. `gpu_copy` keeps its assertions for
-every other call site (it may delegate to the same helper and assert). On current code the copy
-into the unmapped section faults or times out, so the test records the failed `Signal` or wait,
+both succeeded (`Option<Vec<u8>>`), and asserts nothing about the copy outcome. The shared
+recording setup keeps its `.expect`s. `gpu_copy` keeps its assertions for every other call site
+(it may delegate to the same helper and assert). On current code the copy into the unmapped
+section faults or times out, so the test records the failed `Signal` or wait,
 `removed_reason` and the validation messages before any assertion;
 the assertions are `removed_reason() == S_OK`, the readback and the title view hold the pattern,
 and `validation_errors()` is empty; each failure message carries the recorded evidence. Three
@@ -130,11 +131,12 @@ Tests: a `compile_fail,E0599` doctest on `BufferLease` showing `lease.gpu_va()` 
 (red today: the snippet compiles, so the `compile_fail` doctest fails); the two existing
 `g1_windows` assertions that used `buffer.gpu_va()` (`g1_windows.rs:559-564` and `:1256-1260`)
 stop deriving the base from the lease. `translate_stays_inside_one_window` becomes the positive
-job-VA test: it records one window job through a `Spine`, captures its third argument, and
-asserts the value is non-zero and equals `table.translate(va, 4096)`; the last-4 KiB offset
-assertion and the straddle and before-window `None` assertions stay, and the test never compares
-`translate` with itself. At `:1256-1260` the non-zero check becomes
-`table.translate(va, MIB).is_some_and(|base| base != 0)`.
+job-VA test: it records one window job through a `Spine`, captures its third argument as
+`captured_job_base`, and asserts the value is non-zero and equals `table.translate(va, 4096)`;
+the last-4 KiB offset assertion expects `captured_job_base + TEST_WINDOW_BYTES - 4096`, from the
+captured third argument and not another `translate` result; the straddle and before-window `None`
+assertions stay, and the test never compares `translate` with itself. At `:1256-1260` the
+non-zero check becomes `table.translate(va, MIB).is_some_and(|base| base != 0)`.
 
 Stale docs to fix with the removal: `window.rs:371` ("A shipping build exposes only
 `BufferLease::gpu_va`"), the `expect(dead_code, ...)` reason at `window.rs:382-388` ("...exposes
@@ -238,8 +240,15 @@ Rewrite as checkable invariants (task 5):
 - `memory/window.rs`'s three `OpenExistingHeapFromAddress*` calls: name the `try_pin` backing that
   authorises each, and the provider's commit/protection/free contract in the brief's wording: the
   range came from a successful `try_pin` with that backing; the trait contract keeps it committed,
-  uniformly protected and unfreed until `unpin`; `RangePin::drop` runs only after `Window::drop`
-  has released this heap, and for a section it unmaps G1's view and then calls `unpin`.
+  uniformly protected and unfreed until `unpin`. Then state the release order Task 1 established;
+  never state the confirmed-branch order unconditionally. If B-M2 was confirmed: `RangePin::drop`
+  runs only after `Window::drop` has released this heap, unmaps G1's view and then calls `unpin`,
+  and the section heap-open comment (`window.rs:643-645`) says the view stays mapped until the
+  last pin share releases it. If B-M2 was not reproduced: `RangePin::drop` only calls `unpin`;
+  `Window::drop` has released the buffer, the heap and the view (`InPlaceHeap::release_view`),
+  and the section heap-open comment keeps today's "stays mapped until `InPlaceHeap` drops"
+  wording, unchanged; the section `try_pin` backing is then named in the `MapViewOfFile3` SAFETY
+  comment (`window.rs:623-625`), which is rewritten in both branches.
 - `submit/spine.rs`'s `ExecuteCommandLists`: lists admitted for this device and this queue kind,
   closed by their worker, allocators and holds already retired against `value`, which the queue
   signals after the lists.
@@ -398,7 +407,7 @@ only in the conditional merge-order step.
    and `crates/emax-hle/tests/a2_g1_lifetime.rs` (its one window-job closure gains the GPU-base
    argument in Task 3; the same-name methods leave its `CopyBufferRegion` call unchanged). Each is
    required by the new job type. No other file outside the S6 list may change; in particular no
-   S5-owned file (`probe/*`, `device.rs`, `memory/measure.rs`, `memory/heap_from_address.rs`) and
+   S5-owned file (`probe/*`, `device.rs`, `memory/measure.rs`, `probe/heap_from_address.rs`) and
    no other slice's files. With the same-name wrapper, the `probe/*` call sites,
    `g1_windows.rs:1362-1369` / `:1947-1950`, `g1_record`, `g1_spine` and the a2 copy compile
    unchanged, so they are verified, not edited in Task 2.
