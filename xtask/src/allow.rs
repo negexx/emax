@@ -129,6 +129,7 @@ fn rule_name(kind: &FindingKind) -> &'static str {
         FindingKind::TitleSnapshotDll => "title-snapshot",
         FindingKind::UserPath => "user-path",
         FindingKind::SelfHostedGuardrail(_) => "self-hosted",
+        FindingKind::GameDataTestNamed => "game-data-name",
     }
 }
 

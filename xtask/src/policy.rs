@@ -66,6 +66,7 @@ pub enum FindingKind {
     TitleSnapshotDll,
     UserPath,
     SelfHostedGuardrail(String),
+    GameDataTestNamed,
 }
 
 /// A hex literal that may sit in a table: `0x`/`0X` with 1-16 digits, `\x` with 2,
@@ -86,7 +87,33 @@ pub fn check_file(path: &Path, bytes: &[u8]) -> Vec<Finding> {
     findings.extend(check_shader_oracle(path, bytes));
     findings.extend(check_run_ignored(path, bytes));
     findings.extend(check_self_hosted_workflow(path, bytes));
+    findings.extend(check_game_data_test_names(path, bytes));
     findings
+}
+
+/// The hosted CI selects ignored tests with `test(/test_title/)` alone, so a game-data test
+/// (`EMAX_GAME_DIR`, never hosted) must not carry that marker in its path or name. nextest's test
+/// path is the crate, module path and test name, so a crate source that mixes both strings is a
+/// finding.
+fn check_game_data_test_names(path: &Path, bytes: &[u8]) -> Vec<Finding> {
+    let display = display_path(path);
+    if !display.starts_with("crates/") || !display.ends_with(".rs") {
+        return Vec::new();
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    if !text.contains("game_data_") {
+        return Vec::new();
+    }
+    if !display.contains("test_title") && !text.contains("test_title") {
+        return Vec::new();
+    }
+    let line = text
+        .split('\n')
+        .position(|line| line.contains("game_data_"))
+        .map(|index| index + 1);
+    vec![finding(path, line, FindingKind::GameDataTestNamed)]
 }
 
 fn is_workflow_file(path: &Path) -> bool {
@@ -1297,6 +1324,10 @@ impl fmt::Display for FindingKind {
                 f,
                 "self-hosted workflow {reason} (the runner holds a copy of the game)"
             ),
+            Self::GameDataTestNamed => write!(
+                f,
+                "game_data_ test also carries test_title (the hosted test_title filter would select it)"
+            ),
         }
     }
 }
@@ -2465,6 +2496,51 @@ mod tests {
                 "{expression} selects the right ignored tests"
             );
         }
+    }
+
+    #[test]
+    fn flags_a_game_data_test_named_with_test_title() {
+        let text =
+            "#[test]\n#[ignore = \"needs EMAX_GAME_DIR\"]\nfn game_data_test_title_overlay() {}\n";
+        assert_eq!(
+            check_file(
+                Path::new("crates/emax-loader/tests/overlay.rs"),
+                text.as_bytes()
+            ),
+            vec![Finding {
+                path: PathBuf::from("crates/emax-loader/tests/overlay.rs"),
+                line: Some(3),
+                kind: FindingKind::GameDataTestNamed,
+            }]
+        );
+    }
+
+    #[test]
+    fn flags_a_game_data_test_in_a_test_title_path() {
+        let text = "#[test]\nfn game_data_overlay_reads_the_install() {}\n";
+        assert_eq!(
+            kinds(
+                "crates/emax-loader/tests/test_title_overlay.rs",
+                text.as_bytes()
+            ),
+            vec![FindingKind::GameDataTestNamed]
+        );
+    }
+
+    #[test]
+    fn allows_a_game_data_test_without_the_test_title_marker() {
+        let text = "#[test]\nfn game_data_overlay_reads_the_install() {}\n";
+        assert!(
+            kinds("crates/emax-loader/tests/overlay.rs", text.as_bytes()).is_empty(),
+            "the hosted filter does not select this test"
+        );
+    }
+
+    #[test]
+    fn game_data_rule_reads_only_crate_sources() {
+        let text = "fn game_data_x() {} // test_title\n";
+        assert!(kinds("docs/notes.md", text.as_bytes()).is_empty());
+        assert!(kinds("xtask/src/policy.rs", text.as_bytes()).is_empty());
     }
 
     #[test]
