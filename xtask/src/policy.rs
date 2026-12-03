@@ -2820,6 +2820,13 @@ jobs:
         format!("/home/{account}/proj/notes.md")
     }
 
+    fn last_hook_command(hook: &str) -> Option<&str> {
+        hook.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .next_back()
+    }
+
     #[test]
     fn the_versioned_pre_push_hook_runs_the_policy() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -2829,10 +2836,36 @@ jobs:
             hook.starts_with("#!/bin/sh\n"),
             "the hook needs a POSIX shebang for Git on Windows"
         );
-        assert!(
-            hook.contains("cargo xtask policy"),
-            "the hook must run the policy: {hook}"
+        assert_eq!(
+            last_hook_command(&hook),
+            Some("exec cargo xtask policy"),
+            "the hook's last command must exec the policy so a finding fails the push: {hook}"
         );
+    }
+
+    #[test]
+    fn the_hook_check_rejects_masked_policy_exit_statuses() {
+        for (mutation, hook) in [
+            (
+                "masked with ||",
+                "#!/bin/sh\nexec cargo xtask policy || true\n",
+            ),
+            (
+                "masked with ; exit 0",
+                "#!/bin/sh\ncargo xtask policy; exit 0\n",
+            ),
+            (
+                "masked with ; true",
+                "#!/bin/sh\ncargo xtask policy; true\n",
+            ),
+            ("commented out", "#!/bin/sh\n# exec cargo xtask policy\n"),
+        ] {
+            assert_ne!(
+                last_hook_command(hook),
+                Some("exec cargo xtask policy"),
+                "{mutation} must fail the hook check"
+            );
+        }
     }
 
     #[test]
@@ -2841,11 +2874,15 @@ jobs:
         let ci = fs::read_to_string(root.join(".github").join("workflows").join("ci.yml"))
             .expect("ci.yml");
         let policy = ci.find("name: Policy").expect("a Policy step");
-        let check = ci.find("name: Check").expect("a Check step");
-        assert!(
-            policy < check,
-            "the policy gate must run before the build and test gates"
-        );
+        for gate in [
+            "name: Check",
+            "name: Test (nextest on WARP)",
+            "name: Clippy",
+            "name: Format check",
+        ] {
+            let position = ci.find(gate).unwrap_or_else(|| panic!("a {gate} step"));
+            assert!(policy < position, "the policy gate must run before {gate}");
+        }
     }
 
     #[test]
