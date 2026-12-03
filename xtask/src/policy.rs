@@ -166,7 +166,7 @@ fn check_run_ignored(path: &Path, bytes: &[u8]) -> Vec<Finding> {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return Vec::new();
     };
-    let lines: Vec<&str> = text.lines().map(strip_yaml_comment).collect();
+    let lines = workflow_lines(text);
     let mut findings = Vec::new();
     let mut checked = vec![false; lines.len()];
     for (index, line) in lines.iter().enumerate() {
@@ -177,26 +177,60 @@ fn check_run_ignored(path: &Path, bytes: &[u8]) -> Vec<Finding> {
         for (line_index, _) in &block.lines {
             checked[*line_index] = true;
         }
+        let commands = shell_commands(&block.text);
         for (line_index, span) in &block.lines {
-            if !lines[*line_index].contains("--run-ignored") {
-                continue;
-            }
-            let Some(offset) = block.text[span.clone()].find("--run-ignored") else {
-                continue;
-            };
-            let at = span.start + offset;
-            let filtered =
-                command_at(&block.text, block.style, at).is_some_and(run_ignored_is_filtered);
-            if !filtered {
-                findings.push(finding(
-                    path,
-                    Some(line_index + 1),
-                    FindingKind::UnfilteredRunIgnored,
-                ));
+            for (offset, _) in block.text[span.clone()].match_indices("--run-ignored") {
+                let at = span.start + offset;
+                let filtered = commands
+                    .iter()
+                    .find(|range| range.contains(&at))
+                    .is_some_and(|range| run_ignored_is_filtered(block.text[range.clone()].trim()));
+                if !filtered {
+                    findings.push(finding(
+                        path,
+                        Some(line_index + 1),
+                        FindingKind::UnfilteredRunIgnored,
+                    ));
+                }
             }
         }
     }
     findings
+}
+
+/// Workflow lines with YAML comments removed. A `#` inside a block scalar's content is literal
+/// command text, not a comment, so only YAML syntax lines are stripped.
+fn workflow_lines(text: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut block_indent: Option<usize> = None;
+    for line in text.lines() {
+        if let Some(indent) = block_indent {
+            if line.trim().is_empty() || yaml_indent(line) > indent {
+                lines.push(line);
+                continue;
+            }
+            block_indent = None;
+        }
+        let stripped = strip_yaml_comment(line);
+        if starts_block_scalar(stripped) {
+            block_indent = Some(yaml_indent(line));
+        }
+        lines.push(stripped);
+    }
+    lines
+}
+
+/// True when a YAML line's value starts with a block-scalar indicator (`|` or `>`, with optional
+/// chomping and indentation modifiers), as in `run: |`, `run: >-` or `- run: |2`.
+fn starts_block_scalar(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let rest = trimmed.strip_prefix("- ").map_or(trimmed, str::trim_start);
+    let value = match rest.split_once(':') {
+        Some((_, value)) => value.trim_start(),
+        None if matches!(rest.chars().next(), Some('|' | '>')) => rest,
+        None => return false,
+    };
+    matches!(value.chars().next(), Some('|' | '>'))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,7 +242,6 @@ enum RunStyle {
 /// A `run:` scalar and the line spans that produced its text, so a `--run-ignored` maps back to
 /// the command that holds it.
 struct RunBlock {
-    style: RunStyle,
     text: String,
     lines: Vec<(usize, Range<usize>)>,
 }
@@ -217,7 +250,6 @@ impl RunBlock {
     fn single(index: usize, line: &str) -> Self {
         let line = line.trim();
         Self {
-            style: RunStyle::Folded,
             text: line.to_owned(),
             lines: vec![(index, 0..line.len())],
         }
@@ -232,14 +264,16 @@ impl RunBlock {
 
 /// The commands of the `run:` block holding `index`. A literal `|` block starts a new command at
 /// each newline unless the previous line continues with `\` or a PowerShell backtick; a folded
-/// `>` or plain scalar folds its lines into one. Both kinds also start new commands at `;`, `&&`
-/// and `||`.
+/// `>` or plain scalar folds its lines into one, except that a blank line is a paragraph break
+/// and stays a shell newline. Both kinds also start new commands at `;`, `&&` and `||`.
 fn run_block(lines: &[&str], index: usize) -> RunBlock {
     let indent = yaml_indent(lines[index]);
     let parent = (0..index).rev().find(|&previous| {
-        !lines[previous].trim().is_empty() && yaml_indent(lines[previous]) < indent
+        !lines[previous].trim().is_empty()
+            && yaml_indent(lines[previous]) < indent
+            && run_key_at(lines[previous]).is_some()
     });
-    let Some(parent) = parent.filter(|&parent| lines[parent].contains("run:")) else {
+    let Some(parent) = parent else {
         return RunBlock::single(index, lines[index]);
     };
     let parent_indent = yaml_indent(lines[parent]);
@@ -247,8 +281,11 @@ fn run_block(lines: &[&str], index: usize) -> RunBlock {
         .iter()
         .position(|line| !line.trim().is_empty() && yaml_indent(line) <= parent_indent)
         .map_or(lines.len(), |offset| parent + 1 + offset);
+    if end <= index {
+        return RunBlock::single(index, lines[index]);
+    }
     let header = lines[parent];
-    let Some(run_at) = header.find("run:") else {
+    let Some(run_at) = run_key_at(header) else {
         return RunBlock::single(index, lines[index]);
     };
     let after = header[run_at + "run:".len()..].trim();
@@ -258,7 +295,6 @@ fn run_block(lines: &[&str], index: usize) -> RunBlock {
         RunStyle::Folded
     };
     let mut block = RunBlock {
-        style,
         text: String::new(),
         lines: Vec::new(),
     };
@@ -267,33 +303,39 @@ fn run_block(lines: &[&str], index: usize) -> RunBlock {
         block.push_line(parent, after);
     }
     let mut continued = false;
+    let mut paragraph_break = false;
     for (offset, line) in lines[parent + 1..end].iter().enumerate() {
         let line = line.trim();
         if line.is_empty() {
+            paragraph_break = style == RunStyle::Folded && !block.text.is_empty();
             continue;
         }
         if !block.text.is_empty() {
-            if style == RunStyle::Literal && !continued {
+            if paragraph_break || (style == RunStyle::Literal && !continued) {
                 block.text.push('\n');
             } else {
                 block.text.push(' ');
             }
         }
+        paragraph_break = false;
         block.push_line(parent + 1 + offset, line);
         continued = line.ends_with('\\') || line.ends_with('`');
     }
     block
 }
 
-/// The shell command around byte `at`: separators inside quotes do not split.
-fn command_at(text: &str, style: RunStyle, at: usize) -> Option<&str> {
-    shell_commands(text, style)
-        .into_iter()
-        .find(|range| range.contains(&at))
-        .map(|range| text[range].trim())
+/// Byte offset of the `run:` key in a workflow line, if the line carries one, including the
+/// `- run:` sequence-item form.
+fn run_key_at(line: &str) -> Option<usize> {
+    let trimmed = line.trim_start();
+    let after_dash = trimmed.strip_prefix("- ").map_or(trimmed, str::trim_start);
+    let key_start = line.len() - after_dash.len();
+    after_dash.starts_with("run:").then_some(key_start)
 }
 
-fn shell_commands(text: &str, style: RunStyle) -> Vec<Range<usize>> {
+/// The shell commands in a run block: separators inside quotes do not split, and a newline is
+/// always a separator (a literal block's line break or a folded block's paragraph break).
+fn shell_commands(text: &str) -> Vec<Range<usize>> {
     let bytes = text.as_bytes();
     let mut commands = Vec::new();
     let mut start = 0;
@@ -316,7 +358,7 @@ fn shell_commands(text: &str, style: RunStyle) -> Vec<Range<usize>> {
             b';' => 1,
             b'&' if bytes.get(index + 1) == Some(&b'&') => 2,
             b'|' if bytes.get(index + 1) == Some(&b'|') => 2,
-            b'\n' if style == RunStyle::Literal => 1,
+            b'\n' => 1,
             _ => {
                 index += 1;
                 continue;
@@ -2874,14 +2916,75 @@ jobs:
 
     #[test]
     fn allows_a_filtered_run_ignored_in_a_literal_run_block() {
+        for continuation in ['\\', '`'] {
+            let text = format!(
+                "\
+      - run: |
+          cargo nextest run --workspace --run-ignored=only {continuation}
+            -E 'test(/test_title/)'
+"
+            );
+            assert!(
+                kinds(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
+                "a literal block continued with {continuation:?} is allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_a_filtered_run_ignored_nested_in_an_if_in_a_literal_run_block() {
         let text = "\
       - run: |
-          cargo nextest run --workspace --run-ignored=only \\
-            -E 'test(/test_title/)'
+          if [ -n \"$CI\" ]; then
+            cargo nextest run --workspace --run-ignored only \\
+              -E 'test(/test_title/)'
+          fi
 ";
         assert!(
             kinds(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
-            "a literal block with one filtered command is allowed"
+            "the filter on the continuation belongs to the nested command"
+        );
+    }
+
+    #[test]
+    fn a_hash_inside_a_literal_run_block_is_not_a_yaml_comment() {
+        let text = "\
+      - run: |
+          echo \"build #1\"
+          cargo nextest run --workspace -E 'test(/test_title/)' --no-run
+          cargo nextest run --workspace --run-ignored only
+";
+        assert_eq!(
+            check_file(
+                Path::new(".github/workflows/test-title.yml"),
+                text.as_bytes()
+            ),
+            vec![Finding {
+                path: PathBuf::from(".github/workflows/test-title.yml"),
+                line: Some(4),
+                kind: FindingKind::UnfilteredRunIgnored,
+            }],
+            "the # is command text, so the third command has no filter"
+        );
+    }
+
+    #[test]
+    fn flags_a_later_run_ignored_command_in_a_literal_run_block() {
+        let text = "\
+      - run: |
+          cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)' ; cargo nextest run --workspace --run-ignored all
+";
+        assert_eq!(
+            check_file(
+                Path::new(".github/workflows/test-title.yml"),
+                text.as_bytes()
+            ),
+            vec![Finding {
+                path: PathBuf::from(".github/workflows/test-title.yml"),
+                line: Some(2),
+                kind: FindingKind::UnfilteredRunIgnored,
+            }],
+            "the second command on the literal line has no filter of its own"
         );
     }
 
@@ -3028,6 +3131,48 @@ jobs:
     }
 
     #[test]
+    fn flags_a_later_run_ignored_only_command_in_a_folded_run_block() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)' ; cargo nextest run --workspace --run-ignored only
+";
+        assert_eq!(
+            check_file(
+                Path::new(".github/workflows/test-title.yml"),
+                text.as_bytes()
+            ),
+            vec![Finding {
+                path: PathBuf::from(".github/workflows/test-title.yml"),
+                line: Some(2),
+                kind: FindingKind::UnfilteredRunIgnored,
+            }],
+            "the -E before the semicolon must not license the later only mode"
+        );
+    }
+
+    #[test]
+    fn flags_a_command_after_a_folded_paragraph_break() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace -E 'test(/test_title/)' --no-run
+
+          cargo nextest run --workspace --run-ignored only
+";
+        assert_eq!(
+            check_file(
+                Path::new(".github/workflows/test-title.yml"),
+                text.as_bytes()
+            ),
+            vec![Finding {
+                path: PathBuf::from(".github/workflows/test-title.yml"),
+                line: Some(4),
+                kind: FindingKind::UnfilteredRunIgnored,
+            }],
+            "a blank line in a folded block is a shell newline, so the -E above must not license it"
+        );
+    }
+
+    #[test]
     fn allows_a_filtered_ignored_run_in_a_compound_command() {
         for text in [
             "      - run: cargo fmt --check && cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)'\n",
@@ -3050,6 +3195,27 @@ jobs:
             assert!(
                 kinds(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
                 "one filtered command in {command:?} is allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn flags_a_later_run_ignored_command_on_the_same_line() {
+        for separator in [";", "&&", "||"] {
+            let text = format!(
+                "      - run: cargo nextest run --workspace --run-ignored only -E 'test(/test_title/)' {separator} cargo nextest run --workspace --run-ignored all\n"
+            );
+            assert_eq!(
+                check_file(
+                    Path::new(".github/workflows/test-title.yml"),
+                    text.as_bytes()
+                ),
+                vec![Finding {
+                    path: PathBuf::from(".github/workflows/test-title.yml"),
+                    line: Some(1),
+                    kind: FindingKind::UnfilteredRunIgnored,
+                }],
+                "the command after {separator} has no filter of its own"
             );
         }
     }
