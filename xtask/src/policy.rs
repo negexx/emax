@@ -267,6 +267,9 @@ fn a5_artifact_name(path: &Path) -> Option<String> {
 }
 
 pub fn check_content(path: &Path, bytes: &[u8]) -> Vec<Finding> {
+    if has_executable_magic(bytes) {
+        return vec![finding(path, None, FindingKind::Binary)];
+    }
     let text = match std::str::from_utf8(bytes) {
         Ok(text) if !bytes.contains(&0) => text,
         _ => return vec![finding(path, None, FindingKind::Binary)],
@@ -494,6 +497,12 @@ fn scan_entry(root: &Path, relative: &Path) -> io::Result<Vec<Finding>> {
         )]);
     }
     Ok(check_file(relative, &bytes))
+}
+
+/// A text-valid file that starts with executable magic is a renaming of an image that lost its
+/// NUL bytes, not source text.
+fn has_executable_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"MZ") || bytes.starts_with(b"\x7fELF")
 }
 
 fn read_capped(path: &Path) -> io::Result<Vec<u8>> {
@@ -991,7 +1000,10 @@ impl fmt::Display for Finding {
 impl fmt::Display for FindingKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Binary => write!(f, "binary content (NUL byte, or not UTF-8)"),
+            Self::Binary => write!(
+                f,
+                "binary content (NUL byte, not UTF-8, or executable magic)"
+            ),
             Self::ForbiddenExtension(extension) => {
                 write!(f, "game or console file extension .{extension}")
             }
@@ -1887,6 +1899,28 @@ mod tests {
     fn title_snapshot_rule_reads_only_snap_files() {
         let text = "  \"dll\": \"orion.dll\",\n";
         assert!(kinds("crates/x/tests/inspect.rs", text.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn flags_a_utf8_pe_or_elf_image_without_nul_bytes() {
+        for bytes in [
+            &b"MZ this file is valid UTF-8 and has no NUL bytes"[..],
+            &b"\x7fELF this file is valid UTF-8 and has no NUL bytes"[..],
+        ] {
+            assert_eq!(
+                kinds("notes/blob.dat", bytes),
+                vec![FindingKind::Binary],
+                "{:?} carries executable magic",
+                &bytes[..4]
+            );
+        }
+        for text in [&b"an MZ mention in prose\n"[..], &b"ELF is a format\n"[..]] {
+            assert_eq!(
+                kinds("notes/blob.dat", text),
+                Vec::<FindingKind>::new(),
+                "{text:?} is text"
+            );
+        }
     }
 
     #[test]
