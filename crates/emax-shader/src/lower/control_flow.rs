@@ -575,7 +575,9 @@ fn prove_bookkeeping(
 }
 
 /// The compare's two encoded operands: one lane VGPR and one integer constant, in either order,
-/// with no NEG/ABS/OMOD/CLAMP/OP_SEL modifier and no SDWA/DPP encoding.
+/// with no NEG/ABS/OMOD/CLAMP/OP_SEL modifier and no SDWA/DPP encoding. Shared by the canonical
+/// EXEC shape (its recognizer and emitter) and stage two (Q6 and the mask emitter): both lower a
+/// compare to an unmodified `icmp`, so a form this check refuses would be a silent miscompile.
 fn compare_operands(compare: &ir::Inst) -> Result<(Operand, Operand), ShaderError> {
     let fields = &compare.instr.fields;
     let (a, b) = match compare.instr.encoding {
@@ -1803,7 +1805,8 @@ mod tests {
 
     /// The refusal the canonical EXEC recognizer and emitter give. A first-block
     /// `s_cbranch_execz` that is not the hand shape now falls through to stage two in
-    /// `try_build`, so the hand path's controls call its proof directly until task 9 retires it.
+    /// `try_build`, so the hand path's controls call its proof directly; the hand path stays for
+    /// the smaller canonical shape (spec, "Instruction counts").
     fn recognition_refusal(function: &ir::Function, iface: &ComputeInterface) -> ShaderError {
         let recognized = super::recognize_exec(function, iface)
             .and_then(|diamond| super::build_exec(function, iface, &diamond).map(|_| ()));
@@ -2950,6 +2953,93 @@ mod tests {
             [wave32.instruction_count, wave64.instruction_count],
             [22, 22],
             "the routed canonical EXEC diamond keeps the hand path's count (wave32, wave64)"
+        );
+    }
+
+    /// The next unused SSA value of `function`.
+    fn next_value(function: &ir::Function) -> ir::Value {
+        let mut max = 0u32;
+        let mut see = |value: ir::Value| {
+            if value.0 != u32::MAX {
+                max = max.max(value.0);
+            }
+        };
+        for &(_, value) in &function.inputs {
+            see(value);
+        }
+        for block in &function.blocks {
+            for phi in &block.phis {
+                see(phi.value);
+                for &arg in &phi.args {
+                    see(arg);
+                }
+            }
+            for inst in &block.insts {
+                let values = inst
+                    .reads
+                    .iter()
+                    .chain(&inst.writes)
+                    .chain(&inst.exec_mask)
+                    .chain(&inst.preserved);
+                for &(_, value) in values {
+                    see(value);
+                }
+            }
+        }
+        ir::Value(max + 1)
+    }
+
+    /// A recognized EXEC shape whose hand emission fails must be offered to stage two. The hand
+    /// emitter materializes every scalar operand as an integer, so an EXEC mask value read
+    /// through an ordinary register cannot be lowered; stage two recognizes the mask operation
+    /// and emits no integer for it. This IR-level fixture supplies that value flow, which the
+    /// decoder never produces, because no decodable shape reaches the hand emitter's limit.
+    #[test]
+    fn a_recognized_exec_shape_the_hand_emitter_refuses_routes_to_stage_two() {
+        let iface = exec_iface();
+        let mut function = function(&assemble(&exec_items(false, false)), &iface);
+        let hand = super::recognize_exec(&function, &iface)
+            .and_then(|diamond| super::build_exec(&function, &iface, &diamond))
+            .and_then(Lowerer::finish)
+            .expect("the untouched fixture lowers on the hand path");
+        assert_eq!(hand.instruction_count, 22, "the hand path's count");
+
+        let exec = function
+            .inputs
+            .iter()
+            .find(|&&(reg, _)| reg == Reg::S(126))
+            .expect("the save reads the entry EXEC")
+            .1;
+        let value = next_value(&function);
+        let pc = function.blocks[0].insts[1].pc;
+        function.blocks[0].insts.insert(
+            1,
+            ir::Inst {
+                pc,
+                instr: sop2(Opcode::SAndB32, 9, 0, 0),
+                reads: vec![(Reg::S(0), exec)],
+                writes: vec![(Reg::S(9), value)],
+                exec_mask: Vec::new(),
+                preserved: Vec::new(),
+            },
+        );
+
+        assert!(
+            super::recognize_exec(&function, &iface).is_ok(),
+            "the recognizer accepts the shape: its entry allowlist is name-only"
+        );
+        assert!(
+            super::recognize_exec(&function, &iface)
+                .and_then(|diamond| super::build_exec(&function, &iface, &diamond))
+                .is_err(),
+            "the hand emitter cannot materialize the EXEC mask value as an integer"
+        );
+        let built = super::try_build(&function, &iface)
+            .expect("the fallback lowers the shape")
+            .expect("the shape is not the C3 path");
+        assert_eq!(
+            built.instruction_count, 25,
+            "the fallback routes to stage two's generic lowering, not the hand path's 22"
         );
     }
 

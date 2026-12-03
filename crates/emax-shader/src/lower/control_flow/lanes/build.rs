@@ -12,13 +12,12 @@ use std::collections::{HashMap, HashSet};
 
 use crate::dxil::bitcode::{Bin, Term, V, pred};
 use crate::error::ShaderError;
-use crate::generated::Encoding;
 use crate::ir::{self, Exit, Reg};
 use crate::isa::Operand;
 use crate::lower::{Kind, Lowerer, Typed, unsupported};
 
 use super::super::uniform;
-use super::super::{dominate_inputs, lower_checked, lower_compare};
+use super::super::{compare_operands, dominate_inputs, lower_checked, lower_compare};
 use super::mask::{MaskExpr, MaskMap, bit};
 use super::prove::{Proof, live_lane_phis};
 
@@ -606,23 +605,9 @@ fn source_operands(inst: &ir::Inst) -> Result<Vec<Operand>, ShaderError> {
     Ok(operands)
 }
 
-/// The compare's two encoded operands, in VOPC or VOP3 form.
-fn compare_operands(inst: &ir::Inst) -> Result<(Operand, Operand), ShaderError> {
-    let fields = &inst.instr.fields;
-    match inst.instr.encoding {
-        Encoding::Vopc | Encoding::VopcInstLiteral => Ok((
-            fields.source("SRC0").ok_or_else(|| unsupported(inst))?,
-            fields.vector("VSRC1").ok_or_else(|| unsupported(inst))?,
-        )),
-        Encoding::Vop3 | Encoding::Vop3InstLiteral => Ok((
-            fields.source("SRC0").ok_or_else(|| unsupported(inst))?,
-            fields.source("SRC1").ok_or_else(|| unsupported(inst))?,
-        )),
-        _ => Err(unsupported(inst)),
-    }
-}
-
 /// The raw `icmp` of a stage two compare, without the EXEC guard: the mask evaluator's leaf.
+/// The shared [`compare_operands`] check has already refused any modifier or operand shape the
+/// unmodified `icmp` would misrepresent.
 fn raw_compare(lowerer: &mut Lowerer, inst: &ir::Inst) -> Result<V, ShaderError> {
     let (a, b) = compare_operands(inst)?;
     let a = lowerer.operand(inst, a, Kind::I32)?;
@@ -661,7 +646,7 @@ mod tests {
     use crate::generated::{Encoding, Opcode};
     use crate::ir::{self, Reg};
     use crate::isa::Instr;
-    use crate::lower::test_support::{function, iface, mov_s, mov_v, vop2, with};
+    use crate::lower::test_support::{function, iface, mov_s, mov_v, vop2, vop3, with};
     use crate::lower::{ComputeInterface, Lowerer};
 
     use super::super::prove::prove;
@@ -904,6 +889,39 @@ mod tests {
             _ => panic!("the execz branch is negated"),
         };
         assert_eq!(m.int_value(one), Some(-1), "the negation xors with true");
+    }
+
+    #[test]
+    fn a_modified_valu_in_stage_two_is_unsupported() {
+        // A stage two VALU goes through the hand path's `lower_checked`, so an ABS/CLAMP/NEG/
+        // OMOD/OP_SEL modifier is refused instead of being silently dropped. Without the shared
+        // check the guarded VALU would emit an unmodified operation.
+        for name in ["ABS", "CLAMP", "NEG", "OMOD", "OP_SEL"] {
+            let mut fma = vop3(Opcode::VFmaF32, 1, 256, 257, 258);
+            assert!(fma.fields.set(name, 1), "v_fma_f32 declares {name}");
+            let program = [
+                mov_v(1, 240),
+                mov_v(2, 242),
+                vopc_compare(Opcode::VCmpEqU32, 128, 0),
+                saveexec(5),
+                fma,
+                restore(5),
+                end(),
+            ];
+            let function = function(&program, &iface());
+            let proof = prove(&function, &iface()).expect("the modified fma still proves");
+            let mut lowerer = Lowerer::new(&iface());
+            let error = build(&mut lowerer, &function, &proof)
+                .expect_err("a modified VALU must be refused, not approximated");
+            assert_eq!(
+                error,
+                ShaderError::Unsupported {
+                    pc: 4,
+                    mnemonic: "v_fma_f32",
+                },
+                "the `{name}` modifier"
+            );
+        }
     }
 
     #[test]

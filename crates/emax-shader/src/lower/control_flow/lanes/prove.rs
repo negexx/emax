@@ -19,7 +19,7 @@ use crate::isa::Operand;
 use crate::lower::{ComputeInterface, unsupported};
 
 use super::super::uniform;
-use super::super::unsupported_at;
+use super::super::{compare_operands, unsupported_at};
 use super::mask::{MASK_NODE_CAP, MaskExpr, MaskMap, Masks, bit, evaluate, first_invalid_read};
 
 /// What a proved stage two program hands its later stages.
@@ -415,7 +415,8 @@ fn mask_derived_scc(function: &ir::Function, map: &MaskMap) -> HashSet<Value> {
 }
 
 /// Q6: only `v_cmp`/`v_cmpx` with `eq, ne, lt, le, gt, ge` on `u32` or `i32`, in VOPC or VOP3
-/// form.
+/// form. The shared [`compare_operands`] check also refuses a source modifier or an operand
+/// shape the unmodified `icmp` would misrepresent.
 fn compares(function: &ir::Function) -> Result<(), ShaderError> {
     for block in &function.blocks {
         for inst in &block.insts {
@@ -451,6 +452,7 @@ fn compares(function: &ir::Function) -> Result<(), ShaderError> {
             ) {
                 return Err(unsupported(inst));
             }
+            compare_operands(inst)?;
         }
     }
     Ok(())
@@ -753,11 +755,13 @@ fn execz_bits(
     Ok(bits)
 }
 
-/// Each block's path condition: the bits known true whenever the block is reached. The entry is
-/// true; an ordinary edge and an execz taken edge carry the predecessor's condition; an execz
-/// not-taken edge carries the predecessor's condition and the branch's EXEC bit; a join is the
-/// OR of its incoming edges, the bits true no matter which edge was taken. A least fixed point
-/// from false settles loops without claiming a bit a loop may not carry.
+/// Each block's path condition: the condition true on every incoming path, i.e. the OR of the
+/// incoming edge conditions — equivalently, the intersection of the bit sets each path knows
+/// true. The entry is true; an ordinary edge and an execz taken edge carry the predecessor's
+/// condition; an execz not-taken edge carries the predecessor's condition AND the branch's EXEC
+/// bit. A join is that OR, never an AND: a bit only one incoming edge carries is not known at
+/// the block. A least fixed point from false settles loops without claiming a bit a loop may not
+/// carry.
 fn path_conditions(
     function: &ir::Function,
     masks: &mut Masks,
@@ -1635,6 +1639,26 @@ mod tests {
     }
 
     #[test]
+    fn q5_s_add_of_a_saveexec_destination_is_unsupported() {
+        // `s_and_saveexec_b32 s8, vcc` leaves s8 as the old EXEC mask. Reading it as an ordinary
+        // scalar operand is a whole-wave value read as data; Q5's direct mask-map check must
+        // refuse it, without consulting `ir::uniformity`.
+        let program = [
+            vopc_compare(Opcode::VCmpEqU32, 128, 1),
+            with(Opcode::SAndSaveexecB32, &[("SDST", 8), ("SSRC0", 106)]),
+            sop2(Opcode::SAddU32, 9, 8, 0),
+            end(),
+        ];
+        assert_eq!(
+            refusal(&program, &iface()),
+            ShaderError::Unsupported {
+                pc: 2,
+                mnemonic: "s_add_u32",
+            }
+        );
+    }
+
+    #[test]
     fn q5_a_compare_on_a_mask_is_unsupported() {
         // `v_cmp_eq_u32 vcc, s8, v1` reads a saveexec result as data. The compare's own EXEC is
         // the implicit `exec_mask`, not an operand, so it stays allowed.
@@ -1743,6 +1767,25 @@ mod tests {
     }
 
     #[test]
+    fn q6_a_modified_compare_is_unsupported() {
+        // A VOP3 compare carrying a source modifier would lower to an unmodified `icmp`: the
+        // negation or absolute value would be silently dropped. The shared lane/constant
+        // operand check refuses the encoding; Q6 must run it, not just match the mnemonic.
+        for name in ["ABS", "NEG"] {
+            let mut compare = vop3_compare(Opcode::VCmpLtI32, 8, 256, 128);
+            assert!(compare.fields.set(name, 1), "v_cmp_lt_i32 declares {name}");
+            assert_eq!(
+                refusal(&[compare, end()], &iface()),
+                ShaderError::Unsupported {
+                    pc: 0,
+                    mnemonic: "v_cmp_lt_i32",
+                },
+                "the `{name}` modifier"
+            );
+        }
+    }
+
+    #[test]
     fn q6_each_integer_compare_is_accepted() {
         for predicate in ["eq", "ne", "lt", "le", "gt", "ge"] {
             for ty in ["u32", "i32"] {
@@ -1750,7 +1793,7 @@ mod tests {
                 let opcode = opcode_of(&mnemonic);
                 for program in [
                     vec![vopc_compare(opcode, 128, 1), end()],
-                    vec![vop3_compare(opcode, 8, 0, 1), end()],
+                    vec![vop3_compare(opcode, 8, 256, 128), end()],
                 ] {
                     let function = function(&program, &iface());
                     assert!(
