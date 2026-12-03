@@ -24,7 +24,7 @@ from 540 to 550.
 | Survivor | Covered by |
 |---|---|
 | `exceptions.rs:250:42` parse_work `+` → `-` | `the_work_budget_is_inclusive_at_its_exact_limit` (spells out 32 + 256 + 8, so the test does not reuse `parse_work`) |
-| `exceptions.rs:421:18` row cap `>` → `>=` | `the_row_cap_is_inclusive_and_checked_before_any_allocation` (small cap through the private bounded parser) |
+| `exceptions.rs:421:18` row cap `>` → `>=` | `the_row_cap_is_inclusive_and_past_it_no_work_is_charged` (small cap through the private bounded parser) |
 | `exceptions.rs:540:37` cached depth `>` → `>=` | `a_cached_record_exactly_at_the_link_bound_is_accepted` (second row at links 0 + depth 32) |
 | `imports.rs` 14 survivors: the ordinal flag shift; descriptor/thunk `base + len` and `base + index * width`; the delay `||`; delay name/table | `even_ordinals_decode_as_ordinals`, `import_errors_name_the_exact_entry`, `import_descriptor_truncation_names_the_table_end`, `delay_import_errors_name_the_exact_descriptor`, `delay_descriptor_needs_both_a_name_and_a_name_table` |
 | `exports.rs` 7 survivors: function cap `>=`; `functions * 4` and `names * 2`; `ordinals_at + 2 * index` | `export_function_cap_is_inclusive`, `export_tables_are_sized_by_their_element_width`, `export_name_ordinal_error_names_the_exact_entry` |
@@ -86,9 +86,12 @@ correct bytes from the exact-length slice. The `+` -> `*` mutants and the
 field into `None`. `read_u16`'s two whole-function mutants are real and
 closed above.
 
-`relocs.rs:189:23` is `count += 1` -> `*= 1` in the pre-scan: the second pass
-still pushes every entry and the vector grows fallibly; only the exact
-reservation is lost.
+`relocs.rs:189:23` is `count += 1` -> `*= 1` in the pre-scan: `count` stays
+zero, so `reserve_relocations(0)` returns an empty vector and the second pass
+pushes every validated entry. The returned list is byte-for-byte the same;
+only the exact reservation is lost. The sole divergent path is an allocation
+failure: the correct code returns `PeError::Allocate`, while the mutant's
+`Vec::push` aborts, and a test cannot induce that failure through the API.
 
 ## emax-formats: 69 survivors
 
@@ -96,13 +99,14 @@ reservation is lost.
 
 `layout.rs` 12 real survivors are closed by the fixed cases in
 `crates/emax-formats/src/texture/layout.rs`, each citing AMD addrlib (MIT,
-`gfx10addrlib.cpp` as shipped in Mesa):
+`gfx10addrlib.cpp`/`addrlib2.cpp` as shipped in Mesa):
 
 - `z_order` -> `false`: `z_order_tail_fix_shrinks_one_and_two_byte_tail_dimensions`
   (1- and 2-byte `SW_64KB_Z_X`, first tail mip and slice size).
 - `layout.rs:382` `!=`, `&` -> `^`, `&` -> `|`: `msaa_block_dimensions_match_addrlib`
-  (`ComputeThinBlockDimension` over every block size, element size and sample
-  count; odd element log2 makes the width precedent observable).
+  (`ComputeThinBlockDimension` over both multisampled block sizes, 4 KiB and
+  64 KiB, every element size and 2x/4x/8x, beside literal addrlib reference
+  blocks; odd element log2 makes the width precedent observable).
 - `layout.rs:430:21` delete arm 0: `thick_volume_tail_dimensions_depend_on_block_size`
   (4 KiB block, 4x16 mip). The `>>=` mutants in the 0 and 1 arms (430:38,
   431:38) were already caught by the baseline; the third `>>=` mutant, in the
@@ -176,8 +180,8 @@ Measured after the fix:
   z-order case; a targeted rerun of both 455:26 mutants reports 2 caught,
   so the effective count is **57**, all equivalents above.
 
-The formats full run is the 48-minute command named at the top; the
-targeted run was
+The formats full run is `cargo mutants -p emax-formats -j 6` from the top
+(48 minutes here); the targeted run was
 `cargo mutants -p emax-formats --regex 'layout.rs:455:26.*'`. The two tls
 mutants were confirmed with
 `cargo mutants -p emax-pe --regex 'tls.rs:21.*'` (1 mutant, 1 caught) and
