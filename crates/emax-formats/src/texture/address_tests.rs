@@ -1200,5 +1200,34 @@ mod properties {
                 assert_ranges_are_tight(&layout);
             }
         }
+
+        #[test]
+        #[cfg_attr(miri, ignore = "proptest case loops are too slow under Miri")]
+        fn every_element_has_its_own_bytes_inside_the_layout(desc in small_desc()) {
+            let layout = Layout::new(&desc);
+            prop_assume!(layout.is_ok());
+            let Ok(layout) = layout else { return Ok(()) };
+            let element = u64::from(layout.desc.element_bytes);
+            let three_d = layout.desc.dimension == Dimension::Tex3d;
+            let mut owner = vec![None; (layout.size / element) as usize];
+            for (mip, m) in layout.mips.iter().enumerate() {
+                let mip = mip as u32;
+                let depth = if three_d { m.depth } else { layout.desc.depth };
+                for z in 0..depth {
+                    for y in 0..m.height {
+                        for x in 0..m.width {
+                            let at = layout.offset(mip, x, y, z);
+                            prop_assert!(at.is_ok(), "({x}, {y}, {z}) of mip {mip}: {at:?}");
+                            let at = at.unwrap_or_default();
+                            prop_assert_eq!(at % element, 0);
+                            prop_assert!(at + element <= layout.size, "{at:#x} past {:#x}", layout.size);
+                            let slot = &mut owner[(at / element) as usize];
+                            prop_assert_eq!(*slot, None, "({}, {}, {}) of mip {} at {:#x}", x, y, z, mip, at);
+                            *slot = Some((mip, x, y, z));
+                        }
+                    }
+                }
+            }
+        }
     }
 }
