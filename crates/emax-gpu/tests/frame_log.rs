@@ -6,11 +6,13 @@
 #![allow(clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use emax_core::switches::TestAdapter;
 use emax_diag::frame_log::{FrameError, FrameLog, FrameRecord};
 use emax_gpu::ownership::QueueKind;
+use emax_gpu::submit::test_support::raw;
 use emax_gpu::submit::{Item, Spine, SpineConfig, TitleFence, submit_latency_workload};
 use emax_gpu::{GpuDevice, GpuError, create_device};
 #[cfg(feature = "synthetic-replay")]
@@ -406,6 +408,10 @@ fn a_lists_item_whose_recordings_all_failed_takes_no_slot() {
 
     let records = read_records(&path);
     assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0].cpu.submits, 3,
+        "every submit call counts, including the one whose recordings all failed"
+    );
     let direct = &records[0].queues.direct;
     assert_eq!(
         direct.submissions, 1,
@@ -661,6 +667,190 @@ fn no_record_after_the_error_record() {
         records.last().and_then(|record| record.error.clone()),
         Some(FrameError::DeviceRemoved),
         "the error record must stay the last line"
+    );
+}
+
+/// Review Focus 1: an ended frame whose queue work completes only inside `Spine::drop`'s drain
+/// is written by the completion thread's final pass, not by its normal loop.
+#[test]
+fn a_frame_completed_during_the_shutdown_drain_is_written_by_the_final_pass() {
+    let dev = device();
+    let path = scratch_path("drain-final-pass");
+    let sink = FrameLog::create(&path, 64).expect("the frame log opens");
+    // A long completion slice keeps the loop asleep while the spine is dropped, so the held
+    // frame's work can complete only after the loop has stopped.
+    let spine = Spine::with_completion_slice(
+        &dev,
+        SpineConfig {
+            frame_log: Some(sink),
+            ..SpineConfig::default()
+        },
+        Duration::from_secs(2),
+    )
+    .expect("the spine must start");
+    let release = TitleFence::new(&dev).expect("the title fence must be created");
+    let stopped = spine.completion_stopped_probe();
+
+    let recording = spine
+        .recorder()
+        .record(QueueKind::Direct, Box::new(|_| Ok(())));
+    spine
+        .submit(
+            QueueKind::Direct,
+            vec![Item::Wait(release.clone(), 1), Item::Lists(vec![recording])],
+        )
+        .expect("the held batch must be accepted");
+    assert_eq!(spine.end_frame(), 1);
+
+    // Release the held queue only once the completion loop has stopped: the frame then completes
+    // inside `Spine::drop`'s drain, where only the final pass can write it.
+    let releaser = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !stopped.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the completion loop must stop");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // SAFETY: the fence is live and the test holds it; a CPU signal only sets its value.
+        unsafe { raw(&release).Signal(1) }.expect("the title fence must accept the signal");
+    });
+    drop(spine);
+    releaser.join().expect("the release thread must not panic");
+
+    let records = read_records(&path);
+    assert_eq!(
+        records.len(),
+        1,
+        "the frame completed during the drain must be written by the final pass"
+    );
+    let record = &records[0];
+    assert_eq!(record.frame, 1);
+    assert_eq!(record.error, None);
+    assert_eq!(
+        record.queues.direct.submissions, 1,
+        "the held batch must be counted in the frame it belongs to"
+    );
+}
+
+/// A removal that surfaces only after the completion loop has stopped must still leave its one
+/// record: the shutdown final pass writes it without reading a timer slot.
+#[test]
+fn a_removal_visible_only_at_shutdown_writes_one_device_removed_record() {
+    let dev = device();
+    let path = scratch_path("late-removal");
+    let sink = FrameLog::create(&path, 64).expect("the frame log opens");
+    let spine = Spine::with_completion_slice(
+        &dev,
+        SpineConfig {
+            frame_log: Some(sink),
+            ..SpineConfig::default()
+        },
+        Duration::from_secs(2),
+    )
+    .expect("the spine must start");
+
+    // Move the direct fence once and wait for the loop to observe it, then let the loop re-arm
+    // and sleep. The removal is injected while it is asleep, and the spine is dropped before the
+    // loop runs again, so only the shutdown final pass can see it.
+    spine
+        .submit(QueueKind::Direct, vec![Item::CopyBytes(0)])
+        .expect("the fence-moving submission must be accepted");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while spine.completed()[QueueKind::Direct as usize] < 1 {
+        assert!(
+            Instant::now() < deadline,
+            "the completion loop must run once"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+
+    spine.inject_device_removed();
+    drop(spine);
+
+    let records = read_records(&path);
+    assert_eq!(
+        records.len(),
+        1,
+        "a removal first visible in the final pass must still write its record"
+    );
+    let record = &records[0];
+    assert_eq!(record.error, Some(FrameError::DeviceRemoved));
+    assert_eq!(
+        record.frame, 1,
+        "no frame ended, so the record belongs to the open frame"
+    );
+    assert_eq!(
+        record.cpu.submits, 0,
+        "the open frame's CPU counters stay on the title thread"
+    );
+}
+
+/// The error record with no ended frame belongs to the open frame: the next `end_frame` number,
+/// the issued values and zero CPU totals, because the open frame's counters never left the title
+/// thread.
+#[test]
+fn an_error_before_any_frame_ends_is_the_open_frame() {
+    let dev = device();
+    let (spine, path) = logged_spine(&dev, "open-frame-error");
+
+    spine.inject_device_removed();
+    let _ = spine.wait_frames_ahead(0);
+    drop(spine);
+
+    let records = read_records(&path);
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    assert_eq!(record.error, Some(FrameError::DeviceRemoved));
+    assert_eq!(
+        record.frame, 1,
+        "the open frame is the number the next end_frame would return"
+    );
+    assert_eq!(record.cpu.submit_ns, 0);
+    assert_eq!(record.cpu.submits, 0);
+    assert_eq!(record.cpu.wait_ahead_ns, 0);
+    assert_eq!(record.copy_bytes, 0);
+    for (queue, totals) in [
+        ("direct", &record.queues.direct),
+        ("compute", &record.queues.compute),
+        ("copy", &record.queues.copy),
+    ] {
+        assert_eq!(totals.submissions, 0, "queue {queue}");
+        assert_eq!(totals.busy_ns, Some(0), "queue {queue} ran nothing");
+        assert_eq!(totals.span_ns, Some(0), "queue {queue} ran nothing");
+    }
+}
+
+/// A failure other than a removal ends the log with `spine_failed`, once.
+#[test]
+fn a_spine_failure_writes_one_spine_failed_record() {
+    let dev = device();
+    let (spine, path) = logged_spine(&dev, "spine-failed");
+    let recording = spine
+        .recorder()
+        .record(QueueKind::Direct, Box::new(|_| Ok(())));
+    spine.inject_panic_after_dispatch();
+    spine
+        .submit(QueueKind::Direct, vec![Item::Lists(vec![recording])])
+        .expect("the submission must be accepted");
+    spine.end_frame();
+    let _ = spine.wait_frames_ahead(0);
+    drop(spine);
+
+    let records = read_records(&path);
+    let errors = records
+        .iter()
+        .filter(|record| record.error.is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        errors.len(),
+        1,
+        "a spine failure writes exactly one error record"
+    );
+    assert_eq!(errors[0].error, Some(FrameError::SpineFailed));
+    assert_eq!(
+        records.last().and_then(|record| record.error.clone()),
+        Some(FrameError::SpineFailed),
+        "the error record must be the last line"
     );
 }
 

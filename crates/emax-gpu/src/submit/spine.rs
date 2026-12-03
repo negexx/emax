@@ -149,6 +149,10 @@ const STAGED_HOLD_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) struct Shared {
     stopping: AtomicBool,
     injected_removal: AtomicBool,
+    /// Set when the completion thread's main loop has stopped and it is waiting for the shutdown
+    /// final pass; a `test-memory` seam for the shutdown-order test.
+    #[cfg(feature = "test-memory")]
+    completion_stopped: Arc<AtomicBool>,
     /// Whether the next dispatched list unwinds the submit thread; a `test-memory` seam.
     #[cfg(feature = "test-memory")]
     panic_after_dispatch: AtomicBool,
@@ -167,6 +171,8 @@ impl Shared {
         Self {
             stopping: AtomicBool::new(false),
             injected_removal: AtomicBool::new(false),
+            #[cfg(feature = "test-memory")]
+            completion_stopped: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "test-memory")]
             panic_after_dispatch: AtomicBool::new(false),
             #[cfg(feature = "test-memory")]
@@ -228,6 +234,10 @@ pub struct Spine {
     jobs: Mutex<Option<Sender<Submission>>>,
     /// The completion thread's inbox. `end_frame` sends its one message here when logging is on.
     messages: Sender<CompletionMessage>,
+    /// Signals the completion thread that the queues are drained, so it can run its final pass
+    /// and exit. Sent by `Spine::drop` after the drain; dropping it unblocks a completion thread
+    /// whose spine panicked during teardown.
+    final_pass: Option<Sender<()>>,
     /// The frame log's sink and open-frame CPU counters; `None` when logging is off.
     frame_log: Option<FrameLogHandle>,
     /// Each queue's timestamp timers, created with the frame log. `None` per queue when logging
@@ -295,6 +305,7 @@ impl Spine {
 
         let (jobs, job_rx) = mpsc::channel();
         let (messages, message_rx) = mpsc::channel();
+        let (final_pass, final_pass_rx) = mpsc::channel();
 
         let submit_thread = {
             let shared = Arc::clone(&shared);
@@ -333,6 +344,7 @@ impl Spine {
                         device,
                         events,
                         message_rx,
+                        final_pass_rx,
                         complete_sink,
                         timers,
                     );
@@ -359,6 +371,7 @@ impl Spine {
             next_value,
             jobs: Mutex::new(Some(jobs)),
             messages,
+            final_pass: Some(final_pass),
             frame_log,
             timers,
             copy_timers,
@@ -612,6 +625,15 @@ impl Spine {
         self.shared.injected_removal.store(true, Ordering::SeqCst);
     }
 
+    /// Test hook: set once the completion thread has left its main loop and can no longer send a
+    /// frame before the shutdown final pass. The shutdown-order test releases a held queue only
+    /// after this, so the frame can complete only inside `Spine::drop`'s drain.
+    #[cfg(feature = "test-memory")]
+    #[doc(hidden)]
+    pub fn completion_stopped_probe(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shared.completion_stopped)
+    }
+
     /// Test hook: unwinds the submit thread right after it dispatches the next non-empty list,
     /// before the submission finishes, so a test can prove ownership entered retirement before
     /// the queue operations ran.
@@ -760,6 +782,12 @@ impl Drop for Spine {
             error!(thread = SUBMIT_THREAD, "the submit thread panicked");
         }
 
+        // Stop the completion loop before the drain. Work that finishes during the drain is then
+        // written only by the final pass the loop runs after it is signalled below, so a frame in
+        // flight at shutdown cannot be missed. The loop may take up to one completion slice to
+        // notice.
+        self.shared.stop();
+
         // Drain every queue to its last submitted value, with a cap per queue. A queue that did
         // not drain leaves the GPU's state unknown, so its retired objects are leaked with a
         // removed device's.
@@ -781,7 +809,11 @@ impl Drop for Spine {
             drained = false;
         }
 
-        self.shared.stop();
+        // The queues are drained: let the completion thread run its final pass and exit. Dropping
+        // the sender unblocks a completion thread whose spine is unwinding before this point.
+        if let Some(final_pass) = self.final_pass.take() {
+            let _ = final_pass.send(());
+        }
         if let Some(thread) = self.complete_thread.take()
             && thread.join().is_err()
         {
@@ -1100,6 +1132,7 @@ fn run_complete(
     device: ID3D12Device,
     events: [OwnedEvent; QUEUES],
     messages: Receiver<CompletionMessage>,
+    final_pass: Receiver<()>,
     frame_sink: Option<Arc<FrameLogSink>>,
     timers: QueueTimerSet,
 ) {
@@ -1249,9 +1282,22 @@ fn run_complete(
         }
     }
 
+    #[cfg(feature = "test-memory")]
+    shared.completion_stopped.store(true, Ordering::SeqCst);
+
+    // `Spine::drop` stops this loop before it drains the queues, then signals the final pass.
+    // Waiting for that signal is what makes the drain's completions visible only to the final
+    // pass below, never to the loop that has already stopped.
+    let _ = final_pass.recv();
+
     // A failure's record and a normal shutdown's last records both need the messages sent just
-    // before the loop ended: drain them once, then take one of the two paths.
+    // before the loop ended: drain them once, then take one of the paths below.
     take_messages(&messages, &mut issued, &mut pending, &mut frame_log);
+    let completed = queues.completed();
+    // A removal may surface only after the loop stopped: during the drain, or an injected removal
+    // the loop exited before observing. Its one record is written here, without reading a timer
+    // slot, because a removed device's readback is no longer trustworthy.
+    let removal = completed.contains(&u64::MAX) || shared.injected_removal();
     match progress.error() {
         Some(cause) => {
             // A failed spine writes exactly one record, then stops. A timer slot is no longer
@@ -1260,47 +1306,44 @@ fn run_complete(
                 frame_log.fail(
                     frame_error(&cause),
                     &issued,
-                    pending.iter().flatten().map(|notice| Unread {
-                        queue: notice.queue,
-                        value: notice.value,
-                        batches: notice.batches,
-                        copy_bytes: notice.copy_bytes,
-                    }),
+                    pending.iter().flatten().map(unread),
                 );
             }
         }
+        None if removal => {
+            if let Some(frame_log) = &mut frame_log {
+                frame_log.fail(
+                    FrameError::DeviceRemoved,
+                    &issued,
+                    pending.iter().flatten().map(unread),
+                );
+            }
+            log_unfinished(&frame_log, &issued);
+        }
         None => {
-            // A normal shutdown drains every queue before setting `stopping`, so finish every
-            // frame that is now complete before this thread exits: the tests read the file
+            // A normal shutdown drains every queue before signalling the final pass, so finish
+            // every frame that is now complete before this thread exits: the tests read the file
             // after the spine drops.
             if frame_log.is_some() {
-                let completed = queues.completed();
-                if !completed.contains(&u64::MAX) {
-                    // The drain has passed every submission, so every notice it queued is now
-                    // due. The shutdown pass finishes records only: it does not run callbacks
-                    // or publish outcomes, as before.
-                    for index in 0..QUEUES {
-                        while pending[index]
-                            .front()
-                            .is_some_and(|notice| notice.value <= completed[index])
-                        {
-                            let Some(notice) = pending[index].pop_front() else {
-                                break;
-                            };
-                            record_contribution(&notice, &timers, &mut frame_log);
-                        }
-                    }
-                    if let Some(frame_log) = &mut frame_log {
-                        frame_log.finish_ready(&completed, &issued);
+                // The drain has passed every submission, so every notice it queued is now due.
+                // The shutdown pass finishes records only: it does not run callbacks or publish
+                // outcomes, as before.
+                for index in 0..QUEUES {
+                    while pending[index]
+                        .front()
+                        .is_some_and(|notice| notice.value <= completed[index])
+                    {
+                        let Some(notice) = pending[index].pop_front() else {
+                            break;
+                        };
+                        record_contribution(&notice, &timers, &mut frame_log);
                     }
                 }
-                if let Some(frame_log) = &frame_log {
-                    info!(
-                        frames = frame_log.unfinished(&issued),
-                        "frames unfinished at shutdown; their records are not written"
-                    );
+                if let Some(frame_log) = &mut frame_log {
+                    frame_log.finish_ready(&completed, &issued);
                 }
             }
+            log_unfinished(&frame_log, &issued);
         }
     }
 
@@ -1361,6 +1404,26 @@ fn record_contribution(
         notice.copy_bytes,
         timed,
     );
+}
+
+/// The unread notice a failure records as an untimed contribution.
+fn unread(notice: &Notice) -> Unread {
+    Unread {
+        queue: notice.queue,
+        value: notice.value,
+        batches: notice.batches,
+        copy_bytes: notice.copy_bytes,
+    }
+}
+
+/// Logs how many frames the shutdown did not write.
+fn log_unfinished(frame_log: &Option<FrameAssembly>, issued: &Values) {
+    if let Some(frame_log) = frame_log {
+        info!(
+            frames = frame_log.unfinished(issued),
+            "frames unfinished at shutdown; their records are not written"
+        );
+    }
 }
 
 fn run_notice(notice: Notice) {
@@ -1476,11 +1539,15 @@ fn queue_error(cause: windows::core::Error, device: &ID3D12Device) -> GpuError {
     }
 }
 
-/// The frame log's cause for a spine failure: only a removed device is named; every other
-/// failure ends the log with `SpineFailed`.
+/// The frame log's cause for a spine failure: a removed device, including a queue operation that
+/// reported `DXGI_ERROR_DEVICE_REMOVED`, ends the log with `device_removed`; every other failure
+/// ends it with `spine_failed`.
 fn frame_error(cause: &GpuError) -> FrameError {
     match cause {
         GpuError::DeviceRemoved(_) => FrameError::DeviceRemoved,
+        GpuError::Fence(error) if error.code() == DXGI_ERROR_DEVICE_REMOVED => {
+            FrameError::DeviceRemoved
+        }
         _ => FrameError::SpineFailed,
     }
 }
@@ -1488,6 +1555,22 @@ fn frame_error(cause: &GpuError) -> FrameError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fence_device_removal_is_a_device_removal_record() {
+        let error = GpuError::Fence(windows::core::Error::from_hresult(
+            DXGI_ERROR_DEVICE_REMOVED,
+        ));
+        assert_eq!(frame_error(&error), FrameError::DeviceRemoved);
+    }
+
+    #[test]
+    fn a_fence_failure_is_a_spine_failure_record() {
+        let error = GpuError::Fence(windows::core::Error::from_hresult(
+            windows::Win32::Foundation::E_FAIL,
+        ));
+        assert_eq!(frame_error(&error), FrameError::SpineFailed);
+    }
 
     #[test]
     fn shutdown_retirement_leaks_on_a_removal_sentinel() {

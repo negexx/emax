@@ -97,7 +97,7 @@ One JSON object per line. Durations are `u64` nanoseconds. Queue keys are always
   - A record is finished, in order, once every queue's completed value has reached that frame's values and every timed batch in its range has been read. It is then sent to the sink.
   - `Progress` and `frames.rs` stay unchanged.
 - **Shutdown.**
-  - After the existing queue drain, `Spine::drop` makes the completion thread do one final pass before it exits: read completed values, read due timestamps, finish every frame now complete, send it.
+  - `Spine::drop` stops the completion loop before the existing queue drain, then signals the final pass: read completed values, read due timestamps, finish every frame now complete, send it. Work that completes during the drain is therefore written only by the final pass, never by the loop.
   - Frames that are still incomplete, and work submitted after the last `end_frame`, are not written. Their count is logged through `tracing`.
   - The spine owns the `FrameLogSink`. It is not `Clone`. After the completion thread is joined, `Spine::drop` drops the sink, which closes the channel, joins the writer thread and flushes the file.
   - **Once the `Spine` is dropped, the file is complete and flushed.** Tests read it only after that point.
@@ -118,7 +118,7 @@ One JSON object per line. Durations are `u64` nanoseconds. Queue keys are always
 
 ### Failure handling
 
-- **Device removal or spine failure.** The completion thread writes one final record with `error` set, then stops logging. Logging never turns a failure into a panic or a hang.
+- **Device removal or spine failure.** The completion thread writes one final record with `error` set, then stops logging. Logging never turns a failure into a panic or a hang. The record goes through the same bounded, non-blocking sink as every other record, so a stalled writer can drop it; no GPU thread ever blocks for it. An open-frame record carries zero CPU totals: the open frame's counters never left the title thread, so they are not a completed total.
 - **Writer I/O errors.** These are logged once through `tracing`, and logging stops. The GPU path is unaffected.
 
 ## Tests

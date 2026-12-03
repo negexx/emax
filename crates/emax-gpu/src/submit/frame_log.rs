@@ -185,6 +185,12 @@ impl FrameAssembly {
     /// bounded by the highest issued notice. It carries the totals recorded up to the chosen
     /// frame's values, plus the dispatched submissions in `unread`. No timer slot is read after
     /// a failure, so an unread batch counts untimed instead of reporting a guessed duration.
+    ///
+    /// The open frame's CPU counters are still on the title thread and were never ended, so they
+    /// are not a completed total: an open-frame record carries zero CPU totals. The record goes
+    /// through the same bounded, non-blocking sink as every other record; if the writer's queue
+    /// is full it is dropped and counted like any other record, because logging never blocks a
+    /// GPU thread.
     pub(super) fn fail(
         &mut self,
         error: FrameError,

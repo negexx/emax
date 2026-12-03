@@ -142,6 +142,11 @@ fn g1_submit_p99_under_50us_with_frame_log() {
         .expect("every submitted frame must drain");
 
     drop(spine);
+    let log = std::fs::read_to_string(&log_path).expect("the frame log is readable after the drop");
+    assert!(
+        log.contains("\"submits\":10000"),
+        "the gate's frame must reach the log: {log:?}"
+    );
     let _ = std::fs::remove_file(&log_path);
     let errors = dev
         .validation_errors()

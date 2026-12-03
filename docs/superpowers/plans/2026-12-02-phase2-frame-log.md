@@ -226,7 +226,7 @@
 - [ ] **Step 1: Write the failing test,** in `tests/frame_log.rs`, behind `#[cfg(feature = "synthetic-replay")]`: `synthetic_replay_over_three_frames_logs_three_records`. It asserts:
   - exactly 3 lines, with frames in increasing order;
   - each direct queue has `timed ≥ 1` and `busy_ns > 0`;
-  - `copy_bytes` equals width × height × 4 rounded to the readback's row pitch, computed the same way the readback sizes its buffer;
+  - `copy_bytes` equals the device's `GetCopyableFootprints` total for the readback, which is 268 bytes for the 3×2 RGBA8 fixture (a 256-byte first row plus the last row's 12 used bytes), not the row pitch rounded up to a whole number of rows;
   - the copy queue matches support, as in task 5.
 - [ ] **Step 2:** Run `cargo nextest run -p emax-gpu --features synthetic-replay --test frame_log`. Expected: FAIL.
 - [ ] **Step 3: Implement.**
