@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use emax_core::switches::TestAdapter;
+use emax_diag::frame_log::FrameLog;
 use emax_gpu::ownership::QueueKind;
 use emax_gpu::submit::{Item, Spine, SpineConfig, TitleFence, submit_latency_workload};
 use emax_gpu::{GpuDevice, create_device};
@@ -99,6 +100,49 @@ fn g1_submit_p99_under_50us() {
         .expect("every submitted frame must drain");
 
     drop(spine);
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    assert!(errors.is_empty(), "validation errors: {errors:#?}");
+}
+
+#[test]
+fn g1_submit_p99_under_50us_with_frame_log() {
+    let dev = device();
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+    let log_path = std::env::temp_dir().join(format!(
+        "emax-gpu-g1-gate-frame-log-{}.jsonl",
+        std::process::id()
+    ));
+    let spine = Spine::new(
+        &dev,
+        SpineConfig {
+            frame_log: Some(FrameLog::create(&log_path, 256).expect("the frame log opens")),
+            ..SpineConfig::default()
+        },
+    )
+    .expect("the spine must start");
+
+    let report = submit_latency_workload(&spine, SUBMISSIONS)
+        .expect("the G1 workload must complete every submission");
+    println!(
+        "G1 submit latency with the frame log on: p50 {} us, p99 {} us, max {} us",
+        report.p50_us, report.p99_us, report.max_us
+    );
+    assert!(
+        report.p99_us < P99_GATE_US,
+        "the title-side submit p99 with the frame log on must be under {P99_GATE_US} us, was {} us",
+        report.p99_us
+    );
+
+    spine.end_frame();
+    spine
+        .wait_frames_ahead(0)
+        .expect("every submitted frame must drain");
+
+    drop(spine);
+    let _ = std::fs::remove_file(&log_path);
     let errors = dev
         .validation_errors()
         .expect("the info queue must be available");
