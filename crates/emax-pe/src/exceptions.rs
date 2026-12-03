@@ -1563,4 +1563,415 @@ mod tests {
         );
         assert!(spans.spans.is_empty(), "nothing was allocated or collected");
     }
+
+    mod properties {
+        use proptest::prelude::*;
+
+        use super::*;
+        use crate::RuntimeFunctionTable;
+        use crate::exceptions::{UNW_FLAG_CHAININFO, UNW_FLAG_EHANDLER, UNW_FLAG_UHANDLER};
+
+        /// Where the generated record sits: the start of `.rdata`.
+        const RECORD_RVA: u32 = 0x2000;
+        /// Where the one-row table sits inside `.rdata`, past the largest record.
+        const TABLE_OFFSET: u32 = 0x300;
+
+        /// One unwind operation: its code, its operation info and the extra slots it consumes.
+        #[derive(Debug, Clone)]
+        struct Op {
+            operation: u8,
+            info: u8,
+            extra: Vec<u16>,
+        }
+
+        /// Every valid operation except `UWOP_SET_FPREG`, which the frame register decides.
+        fn valid_op() -> impl Strategy<Value = Op> {
+            let slots = |n: usize| prop::collection::vec(any::<u16>(), n..=n);
+            prop_oneof![
+                (0u8..16).prop_map(|info| (0u8, info, 0usize)),
+                Just((1u8, 0u8, 1usize)),
+                Just((1u8, 1u8, 2usize)),
+                (0u8..16).prop_map(|info| (2u8, info, 0usize)),
+                (0u8..16).prop_map(|info| (4u8, info, 1usize)),
+                (0u8..16).prop_map(|info| (5u8, info, 2usize)),
+                (0u8..16).prop_map(|info| (8u8, info, 1usize)),
+                (0u8..16).prop_map(|info| (9u8, info, 2usize)),
+                (0u8..2).prop_map(|info| (10u8, info, 0usize)),
+            ]
+            .prop_flat_map(move |(operation, info, extra)| {
+                slots(extra).prop_map(move |extra| Op {
+                    operation,
+                    info,
+                    extra,
+                })
+            })
+        }
+
+        /// A valid record: its operations (with one `UWOP_SET_FPREG` when there is a frame register), the
+        /// prolog size, and the frame byte.
+        #[derive(Debug, Clone)]
+        struct Record {
+            ops: Vec<Op>,
+            offsets: Vec<u8>,
+            prolog: u8,
+            frame: u8,
+        }
+
+        fn record() -> impl Strategy<Value = Record> {
+            (
+                prop::collection::vec(valid_op(), 0..24),
+                prop::option::of((1u8..16, 0u8..16, any::<prop::sample::Index>())),
+                // The one row's function is 16 bytes, and a prolog may not outgrow it.
+                0u8..=16,
+                prop::collection::vec(any::<u8>(), 25),
+            )
+                .prop_map(|(mut ops, frame, prolog, raw_offsets)| {
+                    let frame = match frame {
+                        Some((register, offset, at)) => {
+                            let at = at.index(ops.len() + 1);
+                            ops.insert(
+                                at,
+                                Op {
+                                    operation: 3,
+                                    info: 0,
+                                    extra: Vec::new(),
+                                },
+                            );
+                            register | (offset << 4)
+                        }
+                        None => 0,
+                    };
+                    // Code offsets must not exceed the prolog and must not increase.
+                    let mut offsets: Vec<u8> = raw_offsets[..ops.len()]
+                        .iter()
+                        .map(|o| o % (prolog + 1))
+                        .collect();
+                    offsets.sort_unstable_by(|a, b| b.cmp(a));
+                    Record {
+                        ops,
+                        offsets,
+                        prolog,
+                        frame,
+                    }
+                })
+        }
+
+        /// The code slots of `record`, in order, and the slot index each operation starts at.
+        fn slots(record: &Record) -> (Vec<u16>, Vec<usize>) {
+            let mut slots = Vec::new();
+            let mut starts = Vec::new();
+            for (op, &offset) in record.ops.iter().zip(&record.offsets) {
+                starts.push(slots.len());
+                slots.push(
+                    u16::from(offset) | u16::from(op.operation) << 8 | u16::from(op.info) << 12,
+                );
+                slots.extend(&op.extra);
+            }
+            (slots, starts)
+        }
+
+        /// The record bytes for `slots` with `count` declared codes: header, slots padded to an even count.
+        fn record_bytes(record: &Record, slots: &[u16], count: u8) -> Vec<u8> {
+            flagged_record_bytes(record, slots, count, 0)
+        }
+
+        /// As [`record_bytes`], with `flags` in the header; any trailer is the caller's to append.
+        fn flagged_record_bytes(record: &Record, slots: &[u16], count: u8, flags: u8) -> Vec<u8> {
+            let mut bytes = vec![0x01 | flags << 3, record.prolog, count, record.frame];
+            for slot in slots {
+                bytes.extend(slot.to_le_bytes());
+            }
+            if slots.len() % 2 == 1 {
+                bytes.extend([0, 0]);
+            }
+            bytes
+        }
+
+        /// A one-row table naming the record at `RECORD_RVA`, and the record's file offset.
+        fn parse(record_bytes: &[u8]) -> (Result<Option<RuntimeFunctionTable>, PeError>, usize) {
+            let mut data = vec![0u8; TABLE_OFFSET as usize + 12];
+            data[..record_bytes.len()].copy_from_slice(record_bytes);
+            put_u32(&mut data, TABLE_OFFSET as usize, 0x1000);
+            put_u32(&mut data, TABLE_OFFSET as usize + 4, 0x1010);
+            put_u32(&mut data, TABLE_OFFSET as usize + 8, RECORD_RVA);
+            let bytes = unwind_image(&data, TABLE_OFFSET, 12);
+            let Ok(image) = PeImage::parse(&bytes) else {
+                panic!("the generated image's headers parse");
+            };
+            let Some(at) = image.rva_to_offset(Rva(RECORD_RVA), 1) else {
+                panic!("the record is file-backed");
+            };
+            (image.exception_table(), at)
+        }
+
+        /// One runtime function row: begin, end, unwind RVA.
+        type Row = (u32, u32, u32);
+
+        /// `rows` as a table at `TABLE_OFFSET` naming a no-code record at `RECORD_RVA`, and the table's file
+        /// offset.
+        fn parse_rows(rows: &[Row]) -> (Result<Option<RuntimeFunctionTable>, PeError>, usize) {
+            let mut data = vec![0u8; TABLE_OFFSET as usize + 12 * rows.len()];
+            data[..4].copy_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+            for (index, &(begin, end, unwind)) in rows.iter().enumerate() {
+                let at = TABLE_OFFSET as usize + 12 * index;
+                put_u32(&mut data, at, begin);
+                put_u32(&mut data, at + 4, end);
+                put_u32(&mut data, at + 8, unwind);
+            }
+            let bytes = unwind_image(&data, TABLE_OFFSET, 12 * rows.len() as u32);
+            let Ok(image) = PeImage::parse(&bytes) else {
+                panic!("the generated image's headers parse");
+            };
+            let Some(at) = image.rva_to_offset(Rva(RECORD_RVA + TABLE_OFFSET), 1) else {
+                panic!("the table is file-backed");
+            };
+            (image.exception_table(), at)
+        }
+
+        /// Sorted, non-overlapping rows inside the 0x40-byte executable `.text`, each naming the record.
+        fn rows() -> impl Strategy<Value = Vec<Row>> {
+            prop::collection::btree_set(0x1000u32..0x1040, 2..16).prop_map(|bounds| {
+                let bounds: Vec<u32> = bounds.into_iter().collect();
+                bounds
+                    .chunks_exact(2)
+                    .map(|pair| (pair[0], pair[1], RECORD_RVA))
+                    .collect()
+            })
+        }
+
+        fn config() -> ProptestConfig {
+            ProptestConfig {
+                cases: 128,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            }
+        }
+
+        proptest! {
+            #![proptest_config(config())]
+
+            #[test]
+            #[cfg_attr(miri, ignore = "proptest case loops are too slow under Miri")]
+            fn valid_unwind_codes_parse_to_their_own_bytes(record in record()) {
+                let (slots, _) = slots(&record);
+                let bytes = record_bytes(&record, &slots, slots.len() as u8);
+                let (table, _) = parse(&bytes);
+                let table = table.map(|table| table.map(|mut table| table.entries.remove(0)));
+                let Ok(Some(RuntimeFunction { unwind: Some(info), .. })) = table else {
+                    return Err(TestCaseError::fail(format!("{table:?}")));
+                };
+                prop_assert_eq!(
+                    (info.size_of_prolog, info.count_of_codes, info.frame_register, info.frame_offset),
+                    (record.prolog, slots.len() as u8, record.frame & 0x0F, record.frame >> 4)
+                );
+                prop_assert_eq!(&info.raw, &bytes);
+            }
+
+            #[test]
+            #[cfg_attr(miri, ignore = "proptest case loops are too slow under Miri")]
+            fn an_operation_missing_its_slots_is_malformed_at_that_code(
+                record in record(),
+                cut in 1usize..3,
+            ) {
+                let (slots, starts) = slots(&record);
+                let last = record.ops.len().checked_sub(1);
+                prop_assume!(last.is_some_and(|last| record.ops[last].extra.len() >= cut));
+                let last = last.unwrap_or_default();
+                let count = slots.len() - cut;
+                let bytes = record_bytes(&record, &slots[..count], count as u8);
+                let (table, at) = parse(&bytes);
+                prop_assert_eq!(
+                    table.map(|_| ()),
+                    Err(PeError::Malformed { what: "unwind code slots", offset: at + 4 + 2 * starts[last] })
+                );
+            }
+
+            #[test]
+            #[cfg_attr(miri, ignore = "proptest case loops are too slow under Miri")]
+            fn an_unknown_operation_is_malformed_at_that_code(
+                record in record(),
+                index in any::<prop::sample::Index>(),
+                bad in prop_oneof![
+                    (prop::sample::select(vec![6u8, 7, 11, 12, 13, 14, 15]), 0u8..16),
+                    (Just(1u8), 2u8..16),
+                    (Just(10u8), 2u8..16),
+                    (Just(3u8), 1u8..16),
+                ],
+            ) {
+                prop_assume!(!record.ops.is_empty());
+                let (mut slots, starts) = slots(&record);
+                let op = index.index(record.ops.len());
+                let (operation, info) = bad;
+                let start = starts[op];
+                slots[start] = (slots[start] & 0xFF) | u16::from(operation) << 8 | u16::from(info) << 12;
+                let bytes = record_bytes(&record, &slots, slots.len() as u8);
+                let (table, at) = parse(&bytes);
+                prop_assert_eq!(
+                    table.map(|_| ()),
+                    Err(PeError::Malformed { what: "unwind operation", offset: at + 4 + 2 * start })
+                );
+            }
+
+            #[test]
+            #[cfg_attr(miri, ignore = "proptest case loops are too slow under Miri")]
+            fn a_prolog_longer_than_its_function_is_malformed(record in record(), extra in 1u8..=239) {
+                let (slots, _) = slots(&record);
+                let mut bytes = record_bytes(&record, &slots, slots.len() as u8);
+                bytes[1] = 16 + extra;
+                let (table, _) = parse(&bytes);
+                prop_assert_eq!(
+                    table.map(|_| ()),
+                    Err(PeError::Malformed { what: "unwind prolog size", offset: RECORD_RVA as usize })
+                );
+            }
+
+            #[test]
+            #[cfg_attr(miri, ignore = "proptest case loops are too slow under Miri")]
+            fn unknown_or_conflicting_flags_are_malformed(
+                record in record(),
+                flags in prop_oneof![8u8..32, Just(UNW_FLAG_CHAININFO | UNW_FLAG_EHANDLER),
+                    Just(UNW_FLAG_CHAININFO | UNW_FLAG_UHANDLER)],
+            ) {
+                let (slots, _) = slots(&record);
+                let bytes = flagged_record_bytes(&record, &slots, slots.len() as u8, flags);
+                let (table, at) = parse(&bytes);
+                prop_assert_eq!(
+                    table.map(|_| ()),
+                    Err(PeError::Malformed { what: "unwind flags", offset: at })
+                );
+            }
+
+            #[test]
+            #[cfg_attr(miri, ignore = "proptest case loops are too slow under Miri")]
+            fn a_bad_trailer_is_malformed_at_the_trailer(
+                record in record(),
+                bad in 0usize..5,
+            ) {
+                let (slots, _) = slots(&record);
+                let (flags, trailer, what, past) = match bad {
+                    // `.text` is 0x40 bytes from 0x1000, so 0x1040 is one past its last executable byte.
+                    4 => (UNW_FLAG_EHANDLER, [0x1040, 0, 0], "unwind handler", 0),
+                    0 => (UNW_FLAG_CHAININFO, [0x1010u32, 0x1010, 0x2000], "unwind chain range", 0),
+                    1 => (UNW_FLAG_CHAININFO, [0x1000, 0x1050, 0x2000], "unwind chain code", 0),
+                    2 => (UNW_FLAG_CHAININFO, [0x1000, 0x1010, 0], "unwind chain info", 8),
+                    _ => (UNW_FLAG_EHANDLER, [0x2000, 0, 0], "unwind handler", 0),
+                };
+                let mut bytes = flagged_record_bytes(&record, &slots, slots.len() as u8, flags);
+                let trailer_at = bytes.len();
+                for word in trailer {
+                    bytes.extend(word.to_le_bytes());
+                }
+                let (table, at) = parse(&bytes);
+                prop_assert_eq!(
+                    table.map(|_| ()),
+                    Err(PeError::Malformed { what, offset: at + trailer_at + past })
+                );
+            }
+
+            #[test]
+            #[cfg_attr(miri, ignore = "proptest case loops are too slow under Miri")]
+            fn valid_rows_parse_in_order(rows in rows()) {
+                let (table, _) = parse_rows(&rows);
+                let table = table.map(|table| {
+                    table.map(|table| {
+                        table.entries.iter().map(|entry| (entry.begin.0, entry.end.0)).collect::<Vec<_>>()
+                    })
+                });
+                let expected: Vec<(u32, u32)> = rows.iter().map(|&(begin, end, _)| (begin, end)).collect();
+                prop_assert_eq!(table, Ok(Some(expected)));
+            }
+
+            #[test]
+            #[cfg_attr(miri, ignore = "proptest case loops are too slow under Miri")]
+            fn a_bad_row_is_malformed_at_that_row(
+                mut rows in rows(),
+                index in any::<prop::sample::Index>(),
+                bad in 0usize..5,
+            ) {
+                let row = index.index(rows.len());
+                let (what, past) = match bad {
+                    0 => {
+                        rows[row].1 = rows[row].0;
+                        ("runtime function range", 0)
+                    }
+                    1 => {
+                        rows[row].2 = 0;
+                        ("runtime function unwind info", 8)
+                    }
+                    2 => {
+                        rows[row] = (0x2000, 0x2004, RECORD_RVA);
+                        // A row past every later row's start is out of order before it is non-executable.
+                        if row + 1 < rows.len() {
+                            rows.truncate(row + 1);
+                        }
+                        ("runtime function code", 0)
+                    }
+                    _ if row == 0 => {
+                        rows[row].1 = rows[row].0;
+                        ("runtime function range", 0)
+                    }
+                    3 => {
+                        rows[row].0 = rows[row - 1].0;
+                        rows[row].1 = rows[row].1.max(rows[row].0 + 1);
+                        ("runtime function order", 0)
+                    }
+                    _ => {
+                        let (previous_begin, previous_end) = (rows[row - 1].0, rows[row - 1].1);
+                        rows[row].0 = previous_end - 1;
+                        rows[row].1 = rows[row].1.max(rows[row].0 + 1);
+                        // Starting inside a one-byte previous row is also starting at its begin.
+                        if previous_end - 1 == previous_begin {
+                            ("runtime function order", 0)
+                        } else {
+                            ("runtime function overlap", 0)
+                        }
+                    }
+                };
+                let (table, at) = parse_rows(&rows);
+                prop_assert_eq!(
+                    table.map(|_| ()),
+                    Err(PeError::Malformed { what, offset: at + 12 * row + past })
+                );
+            }
+
+            #[test]
+            #[cfg_attr(miri, ignore = "proptest case loops are too slow under Miri")]
+            fn a_code_after_a_lower_offset_is_malformed_at_that_code(
+                record in record(),
+                index in any::<prop::sample::Index>(),
+            ) {
+                prop_assume!(record.ops.len() >= 2);
+                let op = 1 + index.index(record.ops.len() - 1);
+                prop_assume!(record.offsets[op - 1] < record.prolog);
+                let (mut slots, starts) = slots(&record);
+                let start = starts[op];
+                slots[start] = (slots[start] & 0xFF00) | u16::from(record.offsets[op - 1] + 1);
+                let bytes = record_bytes(&record, &slots, slots.len() as u8);
+                let (table, at) = parse(&bytes);
+                prop_assert_eq!(
+                    table.map(|_| ()),
+                    Err(PeError::Malformed { what: "unwind code order", offset: at + 4 + 2 * start })
+                );
+            }
+
+            #[test]
+            #[cfg_attr(miri, ignore = "proptest case loops are too slow under Miri")]
+            fn a_code_past_the_prolog_is_malformed_at_that_code(
+                record in record(),
+                index in any::<prop::sample::Index>(),
+            ) {
+                prop_assume!(!record.ops.is_empty());
+                let (mut slots, starts) = slots(&record);
+                let op = index.index(record.ops.len());
+                let start = starts[op];
+                slots[start] = (slots[start] & 0xFF00) | u16::from(record.prolog + 1);
+                let bytes = record_bytes(&record, &slots, slots.len() as u8);
+                let (table, at) = parse(&bytes);
+                prop_assert_eq!(
+                    table.map(|_| ()),
+                    Err(PeError::Malformed { what: "unwind code offset", offset: at + 4 + 2 * start })
+                );
+            }
+        }
+    }
 }

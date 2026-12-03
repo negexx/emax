@@ -1174,4 +1174,294 @@ mod tests {
             "the error names `.b`, the later section whose protection would win"
         );
     }
+
+    mod properties {
+        use proptest::prelude::*;
+
+        use super::*;
+        use crate::MAX_PREFIX_BYTES;
+        use crate::test_builder::full_directory_fixture;
+
+        const SECTION_ALIGNMENT_AT: usize = NT_OFFSET + 24 + 32;
+
+        fn config() -> ProptestConfig {
+            ProptestConfig {
+                cases: 128,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            }
+        }
+
+        /// Up to four sections, back to back on page boundaries from 0x1000: `(raw bytes, virtual size)`.
+        fn sections() -> impl Strategy<Value = Vec<(usize, u32)>> {
+            prop::collection::vec((1usize..0x1800, 0u32..0x3000), 1..5)
+        }
+
+        /// The image for `sections`, with each section's RVA.
+        fn image(sections: &[(usize, u32)]) -> (Vec<u8>, Vec<u32>) {
+            let mut builder = PeBuilder::new();
+            let mut rva = 0x1000u32;
+            let mut rvas = Vec::new();
+            for (index, &(raw, virtual_size)) in sections.iter().enumerate() {
+                let virtual_size = virtual_size.max(raw as u32);
+                builder =
+                    builder.section(&format!(".s{index}"), rva, &vec![0x5A; raw], virtual_size);
+                rvas.push(rva);
+                rva += virtual_size.next_multiple_of(0x1000);
+            }
+            (builder.build(), rvas)
+        }
+
+        fn layout_error(bytes: &[u8]) -> Result<(), PeError> {
+            let image = PeImage::parse(bytes);
+            require_parse(&image);
+            image.and_then(|image| image.layout()).map(|_| ())
+        }
+
+        fn require_parse<T>(result: &Result<T, PeError>) {
+            if let Err(error) = result {
+                panic!("the headers and section table parse: {error:?}");
+            }
+        }
+
+        fn size_of_image(bytes: &[u8]) -> u32 {
+            u32::from_le_bytes([
+                bytes[SIZE_OF_IMAGE_AT],
+                bytes[SIZE_OF_IMAGE_AT + 1],
+                bytes[SIZE_OF_IMAGE_AT + 2],
+                bytes[SIZE_OF_IMAGE_AT + 3],
+            ])
+        }
+
+        proptest! {
+            #![proptest_config(config())]
+
+            #[test]
+            #[cfg_attr(miri, ignore = "proptest case loops are too slow under Miri")]
+            fn the_prefix_agrees_with_the_image_after_any_header_change(
+                field in prop::sample::select(header_field_spans(2)),
+                value in any::<u64>(),
+            ) {
+                let mut bytes = full_directory_fixture();
+                patch(&mut bytes, field.at, &value.to_le_bytes()[..field.len]);
+                let Ok(image) = PeImage::parse(&bytes) else { return Ok(()) };
+                let prefix = PePrefix::parse(&bytes[..bytes.len().min(MAX_PREFIX_BYTES)]);
+                prop_assert!(prefix.is_ok(), "{prefix:?}");
+                let Ok(prefix) = prefix else { return Ok(()) };
+                prop_assert_eq!(prefix.headers(), image.headers());
+                prop_assert_eq!(prefix.sections(), image.sections());
+                for index in ALL_DIRECTORIES {
+                    prop_assert_eq!(prefix.data_directory(index), image.data_directory(index));
+                }
+                prop_assert_eq!(prefix.layout(), image.layout());
+            }
+
+            #[test]
+            #[cfg_attr(miri, ignore = "proptest case loops are too slow under Miri")]
+            fn generated_images_lay_out_every_section(sections in sections()) {
+                let (bytes, rvas) = image(&sections);
+                let layout = PeImage::parse(&bytes).and_then(|image| image.layout());
+                prop_assert!(layout.is_ok(), "{layout:?}");
+                let Ok(layout) = layout else { return Ok(()) };
+                prop_assert_eq!(PeImage::parse(&bytes).map(|image| image.bytes()), Ok(&bytes[..]));
+                prop_assert_eq!(layout.sections.len(), rvas.len());
+                for (span, rva) in layout.sections.iter().zip(rvas) {
+                    prop_assert_eq!(span.start, Rva(rva));
+                }
+            }
+
+            #[test]
+            #[cfg_attr(miri, ignore = "proptest case loops are too slow under Miri")]
+            fn a_bad_section_alignment_names_its_field(
+                sections in sections(),
+                alignment in prop_oneof![
+                    (0u32..12).prop_map(|log2| 1 << log2),
+                    any::<u32>().prop_filter("not a power of two", |a| !a.is_power_of_two()),
+                ],
+            ) {
+                let (mut bytes, _) = image(&sections);
+                patch(&mut bytes, SECTION_ALIGNMENT_AT, &alignment.to_le_bytes());
+                prop_assert_eq!(
+                    layout_error(&bytes),
+                    Err(PeError::Malformed { what: "section alignment", offset: SECTION_ALIGNMENT_AT })
+                );
+            }
+
+            #[test]
+            #[cfg_attr(miri, ignore = "proptest case loops are too slow under Miri")]
+            fn a_bad_size_of_image_names_its_field(sections in sections(), skew in 0u32..0x1000) {
+                let (mut bytes, _) = image(&sections);
+                let image_len = size_of_image(&bytes);
+                let (value, what) = if skew == 0 {
+                    (0, "size of image")
+                } else {
+                    (image_len + skew, "size of image alignment")
+                };
+                patch(&mut bytes, SIZE_OF_IMAGE_AT, &value.to_le_bytes());
+                prop_assert_eq!(
+                    layout_error(&bytes),
+                    Err(PeError::Malformed { what, offset: SIZE_OF_IMAGE_AT })
+                );
+            }
+
+            #[test]
+            #[cfg_attr(miri, ignore = "proptest case loops are too slow under Miri")]
+            fn headers_past_the_image_name_their_field(sections in sections(), past in 1u32..0x10000) {
+                let (mut bytes, _) = image(&sections);
+                let value = size_of_image(&bytes) + past;
+                patch(&mut bytes, SIZE_OF_HEADERS_AT, &value.to_le_bytes());
+                prop_assert_eq!(
+                    layout_error(&bytes),
+                    Err(PeError::Malformed { what: "size of image below headers", offset: SIZE_OF_HEADERS_AT })
+                );
+            }
+
+            #[test]
+            #[cfg_attr(miri, ignore = "proptest case loops are too slow under Miri")]
+            fn a_bad_section_names_its_header_field(
+                sections in sections(),
+                index in any::<prop::sample::Index>(),
+                bad in 0usize..4,
+                skew in 1u32..0x1000,
+            ) {
+                let (mut bytes, rvas) = image(&sections);
+                let index = index.index(rvas.len());
+                let header = SECTION_TABLE_OFFSET + 40 * index;
+                let image_len = size_of_image(&bytes);
+                let (at, value, what, field) = match bad {
+                    0 => (header + 12, rvas[index] + skew, "section virtual address", header + 12),
+                    1 => (header + 8, image_len - rvas[index] + skew, "size of image below section", header + 8),
+                    2 => (header + 12, 0, "section below headers", header + 12),
+                    _ if index == 0 => (header + 12, 0, "section below headers", header + 12),
+                    _ => (
+                        header + 12,
+                        rvas[index - 1],
+                        "overlapping section virtual spans",
+                        header + 12,
+                    ),
+                };
+                patch(&mut bytes, at, &value.to_le_bytes());
+                prop_assert_eq!(layout_error(&bytes), Err(PeError::Malformed { what, offset: field }));
+            }
+
+            #[test]
+            #[cfg_attr(miri, ignore = "proptest case loops are too slow under Miri")]
+            fn a_last_section_ending_at_the_image_end_fits(sections in sections()) {
+                let (mut bytes, rvas) = image(&sections);
+                let last = rvas.len() - 1;
+                let virtual_size = size_of_image(&bytes) - rvas[last];
+                patch(&mut bytes, SECTION_TABLE_OFFSET + 40 * last + 8, &virtual_size.to_le_bytes());
+                prop_assert_eq!(layout_error(&bytes), Ok(()));
+            }
+        }
+
+        #[test]
+        fn an_optional_header_of_only_the_fixed_part_has_no_directories() {
+            let bytes = PeBuilder::new()
+                .optional_len(112)
+                .section(".a", 0x1000, &[1; 0x10], 0x10)
+                .build();
+            let image = PeImage::parse(&bytes);
+            assert!(image.is_ok(), "{image:?}");
+            if let Ok(image) = image {
+                assert!(
+                    ALL_DIRECTORIES
+                        .iter()
+                        .all(|&index| image.data_directory(index).is_none())
+                );
+            }
+        }
+
+        #[test]
+        fn an_empty_section_below_the_headers_lays_out() {
+            let bytes = PeBuilder::new()
+                .section(".empty", 0, &[], 0)
+                .section(".a", 0x1000, &[1; 0x10], 0x10)
+                .build();
+            assert!(
+                PeImage::parse(&bytes)
+                    .and_then(|image| image.layout())
+                    .is_ok()
+            );
+        }
+
+        #[test]
+        fn a_section_starting_exactly_at_the_headers_end_lays_out() {
+            let mut bytes = PeBuilder::new()
+                .section(".a", 0x1000, &[1; 0x10], 0x10)
+                .build();
+            patch(&mut bytes, SIZE_OF_HEADERS_AT, &0x1000u32.to_le_bytes());
+            assert!(
+                PeImage::parse(&bytes)
+                    .and_then(|image| image.layout())
+                    .is_ok()
+            );
+        }
+
+        #[test]
+        fn a_prefix_of_exactly_the_cap_parses() {
+            let mut bytes = full_directory_fixture();
+            bytes.resize(MAX_PREFIX_BYTES, 0);
+            assert!(PePrefix::parse(&bytes).is_ok());
+            bytes.push(0);
+            assert!(matches!(
+                PePrefix::parse(&bytes),
+                Err(PeError::PrefixTooLarge { .. })
+            ));
+        }
+
+        #[test]
+        fn headers_filling_the_image_with_no_sections_lay_out() {
+            let mut bytes = PeBuilder::new().build();
+            patch(&mut bytes, SIZE_OF_HEADERS_AT, &0x1000u32.to_le_bytes());
+            patch(&mut bytes, SIZE_OF_IMAGE_AT, &0x1000u32.to_le_bytes());
+            assert_eq!(
+                PeImage::parse(&bytes)
+                    .and_then(|image| image.layout())
+                    .map(|layout| layout.headers_len),
+                Ok(0x1000)
+            );
+        }
+
+        #[test]
+        fn an_image_of_exactly_the_cap_lays_out() {
+            let mut bytes = PeBuilder::new()
+                .section(".a", 0x1000, &[1; 0x10], 0x10)
+                .build();
+            let at_cap = u32::try_from(MAX_IMAGE_BYTES).unwrap_or(u32::MAX);
+            patch(&mut bytes, SIZE_OF_IMAGE_AT, &at_cap.to_le_bytes());
+            assert_eq!(
+                PeImage::parse(&bytes)
+                    .and_then(|image| image.layout())
+                    .map(|layout| layout.image_len),
+                Ok(at_cap)
+            );
+        }
+
+        #[test]
+        fn headers_ending_exactly_at_the_section_table_lay_out() {
+            let mut bytes = PeBuilder::new().build();
+            let table_end = SECTION_TABLE_OFFSET as u32;
+            patch(&mut bytes, SIZE_OF_HEADERS_AT, &table_end.to_le_bytes());
+            assert!(
+                PeImage::parse(&bytes)
+                    .and_then(|image| image.layout())
+                    .is_ok()
+            );
+            patch(
+                &mut bytes,
+                SIZE_OF_HEADERS_AT,
+                &(table_end - 1).to_le_bytes(),
+            );
+            assert_eq!(
+                PeImage::parse(&bytes)
+                    .and_then(|image| image.layout())
+                    .map(|_| ()),
+                Err(PeError::Malformed {
+                    what: "size of headers below the section table",
+                    offset: SIZE_OF_HEADERS_AT,
+                })
+            );
+        }
+    }
 }

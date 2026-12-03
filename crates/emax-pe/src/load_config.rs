@@ -1081,4 +1081,111 @@ mod tests {
             })
         ));
     }
+
+    mod properties {
+        use proptest::prelude::*;
+
+        use super::*;
+        use crate::Rva;
+        use crate::test_builder::full_directory_fixture;
+
+        /// A load config with every optional field absent.
+        fn blank() -> LoadConfig {
+            LoadConfig {
+                rva: Rva(CONFIG_RVA),
+                size: 0x140,
+                security_cookie: None,
+                security_cookie_backed: true,
+                se_handler_table: None,
+                se_handler_count: None,
+                guard_cf_check_function_pointer: None,
+                guard_cf_dispatch_function_pointer: None,
+                guard_cf_function_table: None,
+                guard_cf_function_count: None,
+                guard_flags: None,
+                guard_address_taken_iat_entry_table: None,
+                guard_address_taken_iat_entry_count: None,
+                guard_long_jump_target_table: None,
+                guard_long_jump_target_count: None,
+                dynamic_value_reloc_table: None,
+                chpe_metadata_pointer: None,
+                guard_rf_failure_routine: None,
+                guard_rf_failure_routine_function_pointer: None,
+                dynamic_value_reloc_table_offset: None,
+                dynamic_value_reloc_table_section: None,
+                guard_rf_verify_stack_pointer_function_pointer: None,
+                guard_eh_continuation_table: None,
+                guard_eh_continuation_count: None,
+                guard_xfg_check_function_pointer: None,
+                guard_xfg_dispatch_function_pointer: None,
+                guard_xfg_table_dispatch_function_pointer: None,
+                cast_guard_os_determined_failure_mode: None,
+                guard_memcpy_function_pointer: None,
+            }
+        }
+
+        fn boot_support(config: &LoadConfig) -> Result<(), UnsupportedLoadConfig> {
+            let bytes = full_directory_fixture();
+            let Ok(image) = PeImage::parse(&bytes) else {
+                panic!("the fixture parses");
+            };
+            config.boot_support(&image)
+        }
+
+        fn config() -> ProptestConfig {
+            ProptestConfig {
+                cases: 64,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            }
+        }
+
+        #[test]
+        fn an_empty_config_is_supported() {
+            assert_eq!(boot_support(&blank()), Ok(()));
+            let zero_count = LoadConfig {
+                guard_cf_function_count: Some(0),
+                ..blank()
+            };
+            assert_eq!(boot_support(&zero_count), Ok(()));
+        }
+
+        proptest! {
+            #![proptest_config(config())]
+
+            #[test]
+            #[cfg_attr(miri, ignore = "proptest case loops are too slow under Miri")]
+            fn any_guard_field_without_guard_flags_is_a_blocker(field in 0usize..9, va in any::<u64>(), count in 1u64..) {
+                let va = Some(TitleVa::new(va));
+                let mut config = blank();
+                match field {
+                    0 => config.guard_cf_check_function_pointer = va,
+                    1 => config.guard_cf_dispatch_function_pointer = va,
+                    2 => config.guard_cf_function_table = va,
+                    3 => config.guard_cf_function_count = Some(count),
+                    4 => config.guard_xfg_check_function_pointer = va,
+                    5 => config.guard_xfg_dispatch_function_pointer = va,
+                    6 => config.guard_xfg_table_dispatch_function_pointer = va,
+                    7 => config.cast_guard_os_determined_failure_mode = va,
+                    _ => config.guard_memcpy_function_pointer = va,
+                }
+                prop_assert_eq!(
+                    boot_support(&config),
+                    Err(UnsupportedLoadConfig::GuardTable { what: "GuardFlags" })
+                );
+            }
+
+            #[test]
+            #[cfg_attr(miri, ignore = "proptest case loops are too slow under Miri")]
+            fn any_dynamic_relocation_field_is_a_blocker(field in 0usize..3, value in 1u32..) {
+                let mut config = blank();
+                match field {
+                    0 => config.dynamic_value_reloc_table = Some(TitleVa::new(u64::from(value))),
+                    1 => config.dynamic_value_reloc_table_offset = Some(value),
+                    _ => config.dynamic_value_reloc_table_section = Some(value as u16 | 1),
+                }
+                prop_assert_eq!(boot_support(&config), Err(UnsupportedLoadConfig::DynamicRelocations));
+            }
+        }
+    }
 }
