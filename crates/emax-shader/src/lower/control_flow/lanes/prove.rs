@@ -20,6 +20,10 @@ use crate::lower::{ComputeInterface, unsupported};
 
 use super::super::uniform;
 use super::super::{plain_compare, unsupported_at};
+use super::common::{
+    constant_bits, is_bitwise, is_compare, is_mask_register, is_saveexec, operand_register,
+    source_operands,
+};
 use super::mask::{MASK_NODE_CAP, MaskExpr, MaskMap, Masks, bit, evaluate, first_invalid_read};
 
 /// What a proved stage two program hands its later stages.
@@ -104,19 +108,10 @@ pub(super) fn prove(
     })
 }
 
-const VCC_DWORDS: [u8; 2] = [106, 107];
 const EXEC_DWORDS: [u8; 2] = [126, 127];
 
 fn is_exec_dword(reg: Reg) -> bool {
     matches!(reg, Reg::S(code) if EXEC_DWORDS.contains(&code))
-}
-
-fn is_vcc_dword(reg: Reg) -> bool {
-    matches!(reg, Reg::S(code) if VCC_DWORDS.contains(&code))
-}
-
-fn is_mask_register(reg: Reg) -> bool {
-    is_exec_dword(reg) || is_vcc_dword(reg)
 }
 
 /// A register outside the user SGPRs and the two mask pairs: M0, a trap temporary, or a code
@@ -125,47 +120,8 @@ fn is_system_register(reg: Reg) -> bool {
     matches!(reg, Reg::S(code) if code >= 106 && !matches!(code, 106 | 107 | 126 | 127))
 }
 
-fn is_compare(inst: &ir::Inst) -> bool {
-    inst.name().starts_with("v_cmp")
-}
-
-fn is_saveexec(inst: &ir::Inst) -> bool {
-    inst.name().contains("saveexec")
-}
-
 fn is_wrexec(inst: &ir::Inst) -> bool {
     inst.name().contains("wrexec")
-}
-
-/// The plain bitwise scalar forms the mask algebra is built from, on either width.
-fn is_bitwise(name: &str) -> bool {
-    let Some(stem) = name.strip_prefix("s_") else {
-        return false;
-    };
-    let Some(stem) = stem
-        .strip_suffix("_b32")
-        .or_else(|| stem.strip_suffix("_b64"))
-    else {
-        return false;
-    };
-    if stem.contains('_') {
-        return false;
-    }
-    matches!(
-        stem,
-        "mov"
-            | "not"
-            | "and"
-            | "or"
-            | "xor"
-            | "andn1"
-            | "andn2"
-            | "orn1"
-            | "orn2"
-            | "nand"
-            | "nor"
-            | "xnor"
-    )
 }
 
 /// Whether the instruction is a mask producer by name: a compare, a saveexec or wrexec, or a
@@ -185,36 +141,6 @@ fn consumes_mask(inst: &ir::Inst) -> bool {
             "s_cbranch_execz" | "s_cbranch_execnz" | "s_cbranch_vccz" | "s_cbranch_vccnz"
         )
         || is_bitwise(inst.name())
-}
-
-/// A register-naming scalar operand, by the code [`Reg::S`] uses.
-fn operand_register(operand: Operand) -> Option<u8> {
-    match operand {
-        Operand::Sgpr(code) => Some(code),
-        Operand::Vcc => Some(106),
-        Operand::VccHi => Some(107),
-        Operand::Exec => Some(126),
-        Operand::ExecHi => Some(127),
-        _ => None,
-    }
-}
-
-fn source_operands(inst: &ir::Inst) -> Result<Vec<Operand>, ShaderError> {
-    let first = inst
-        .instr
-        .fields
-        .source("SSRC0")
-        .ok_or_else(|| unsupported(inst))?;
-    let mut operands = vec![first];
-    if inst.instr.fields.get("SSRC1").is_some() {
-        operands.push(
-            inst.instr
-                .fields
-                .source("SSRC1")
-                .ok_or_else(|| unsupported(inst))?,
-        );
-    }
-    Ok(operands)
 }
 
 /// Q2: no read or write of a system register. VCC and EXEC are mask registers: a write to one
@@ -1113,17 +1039,6 @@ fn affine(
     }
 }
 
-/// The 32-bit value a VALU source operand carries, when it is a constant.
-fn constant_bits(operand: Operand) -> Option<u32> {
-    match operand {
-        Operand::Inline(value) => Some(value as u32),
-        Operand::InlineF32(value) => Some(value.to_bits()),
-        Operand::Literal(value) => Some(value),
-        Operand::Null => Some(0),
-        _ => None,
-    }
-}
-
 /// Q11: with more than one invocation, no global load or store sits in a block on a cycle.
 fn memory_in_cycles(function: &ir::Function, iface: &ComputeInterface) -> Result<(), ShaderError> {
     if iface.threads == [1, 1, 1] {
@@ -1366,6 +1281,7 @@ fn execz_skips(
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::{Item, assemble};
     use super::*;
 
     use crate::generated::Encoding;
@@ -1446,46 +1362,6 @@ mod tests {
             Err(error) => error,
             Ok(_) => panic!("the program proved, expected a refusal"),
         }
-    }
-
-    /// One instruction, a branch to a label, or the label itself. Branch offsets are patched
-    /// from the assembled dword positions.
-    enum Item {
-        Inst(Instr),
-        Branch(Opcode, &'static str),
-        Label(&'static str),
-    }
-
-    fn assemble(items: &[Item]) -> Vec<Instr> {
-        let mut pcs = Vec::with_capacity(items.len());
-        let mut labels: Vec<(&str, usize)> = Vec::new();
-        let mut pc = 0usize;
-        for item in items {
-            pcs.push(pc);
-            match item {
-                Item::Inst(inst) => pc += usize::from(inst.len),
-                Item::Branch(..) => pc += 1,
-                Item::Label(name) => labels.push((*name, pc)),
-            }
-        }
-        let mut instrs = Vec::new();
-        for (index, item) in items.iter().enumerate() {
-            match item {
-                Item::Inst(inst) => instrs.push(inst.clone()),
-                Item::Branch(opcode, label) => {
-                    let target = labels
-                        .iter()
-                        .find_map(|&(name, pc)| (name == *label).then_some(pc))
-                        .unwrap_or_else(|| panic!("the `{label}` label"));
-                    let delta = target as i64 - (pcs[index] as i64 + 1);
-                    let mut inst = Instr::canonical(*opcode);
-                    assert!(inst.fields.set("SIMM16", u32::from(delta as i16 as u16)));
-                    instrs.push(inst);
-                }
-                Item::Label(_) => {}
-            }
-        }
-        instrs
     }
 
     /// The dword PC of the item at `index`.

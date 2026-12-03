@@ -37,6 +37,11 @@ use crate::ir::{self, Reg, Value};
 use crate::isa::Operand;
 use crate::lower::unsupported;
 
+use super::common::{
+    constant_bits, is_bitwise, is_compare, is_mask_code, is_saveexec, operand_register,
+    source_operands,
+};
+
 /// The most BDD nodes one [`Masks`] keeps, terminals excluded.
 ///
 /// A real shader's mask algebra is far smaller than this; the cap turns a pathological program
@@ -434,7 +439,7 @@ fn reads_invalid_mask(map: &MaskMap, inst: &ir::Inst) -> bool {
         return true;
     }
     let name = inst.name();
-    if name.contains("saveexec") {
+    if is_saveexec(inst) {
         let Some(operand) = inst.instr.fields.source("SSRC0") else {
             return true;
         };
@@ -463,7 +468,7 @@ fn reads_invalid_mask(map: &MaskMap, inst: &ir::Inst) -> bool {
 }
 
 fn operand_has_bit(map: &MaskMap, inst: &ir::Inst, operand: Operand) -> bool {
-    match mask_register(operand) {
+    match operand_register(operand) {
         Some(code) => inst
             .read(Reg::S(code))
             .is_some_and(|value| bit(map, value).is_some()),
@@ -480,7 +485,7 @@ fn is_mask_bitwise(map: &MaskMap, inst: &ir::Inst) -> bool {
     let operand = source_operands(inst).is_ok_and(|operands| {
         operands
             .iter()
-            .any(|&operand| mask_register(operand).is_some_and(is_mask_code))
+            .any(|&operand| operand_register(operand).is_some_and(is_mask_code))
     });
     let value = inst.reads.iter().chain(&inst.writes).any(|&(_, value)| {
         map.masks.contains_key(&value)
@@ -667,7 +672,7 @@ impl<'a> Evaluator<'a> {
         let name = inst.name();
         if is_compare(inst) {
             self.compare(inst)?;
-        } else if name.contains("saveexec") {
+        } else if is_saveexec(inst) {
             self.saveexec(inst)?;
         } else if is_bitwise(name) {
             self.bitwise(inst, demand)?;
@@ -795,7 +800,7 @@ impl<'a> Evaluator<'a> {
         let mut any_source_mask = false;
         if !dest_is_mask {
             for &operand in &operands {
-                if let Some(code) = mask_register(operand)
+                if let Some(code) = operand_register(operand)
                     && self.source_has_mask(inst, code, wide)?
                 {
                     any_source_mask = true;
@@ -1026,7 +1031,7 @@ impl<'a> Evaluator<'a> {
         operand: Operand,
         wide: bool,
     ) -> Result<Option<MaskExpr>, ShaderError> {
-        if let Some(code) = mask_register(operand) {
+        if let Some(code) = operand_register(operand) {
             let pair = wide && self.function.wave64;
             if wide && code % 2 != 0 {
                 return Ok(None);
@@ -1300,10 +1305,6 @@ fn combine_phi_results(results: &[Resolved], demand: Demand) -> Resolved {
     }
 }
 
-fn is_compare(inst: &ir::Inst) -> bool {
-    inst.name().starts_with("v_cmp")
-}
-
 fn scalar_stem(name: &str) -> Option<&str> {
     let stem = name.strip_prefix("s_")?;
     let stem = stem
@@ -1313,30 +1314,6 @@ fn scalar_stem(name: &str) -> Option<&str> {
         return None;
     }
     Some(stem)
-}
-
-fn is_bitwise(name: &str) -> bool {
-    scalar_stem(name).is_some_and(|stem| {
-        matches!(
-            stem,
-            "mov"
-                | "not"
-                | "and"
-                | "or"
-                | "xor"
-                | "andn1"
-                | "andn2"
-                | "orn1"
-                | "orn2"
-                | "nand"
-                | "nor"
-                | "xnor"
-        )
-    })
-}
-
-fn is_mask_code(code: u8) -> bool {
-    matches!(code, 106 | 107 | 126 | 127)
 }
 
 fn scalar_writes(inst: &ir::Inst) -> Vec<(u8, Value)> {
@@ -1349,45 +1326,6 @@ fn scalar_writes(inst: &ir::Inst) -> Vec<(u8, Value)> {
         .collect()
 }
 
-fn source_operands(inst: &ir::Inst) -> Result<Vec<Operand>, ShaderError> {
-    let first = inst
-        .instr
-        .fields
-        .source("SSRC0")
-        .ok_or_else(|| unsupported(inst))?;
-    let mut operands = vec![first];
-    if inst.instr.fields.get("SSRC1").is_some() {
-        operands.push(
-            inst.instr
-                .fields
-                .source("SSRC1")
-                .ok_or_else(|| unsupported(inst))?,
-        );
-    }
-    Ok(operands)
-}
-
-fn mask_register(operand: Operand) -> Option<u8> {
-    match operand {
-        Operand::Sgpr(code) => Some(code),
-        Operand::Exec => Some(126),
-        Operand::ExecHi => Some(127),
-        Operand::Vcc => Some(106),
-        Operand::VccHi => Some(107),
-        _ => None,
-    }
-}
-
-fn constant_bits(operand: Operand) -> Option<u32> {
-    match operand {
-        Operand::Inline(value) => Some(value as u32),
-        Operand::InlineF32(value) => Some(value.to_bits()),
-        Operand::Literal(value) => Some(value),
-        Operand::Null => Some(0),
-        _ => None,
-    }
-}
-
 fn all_sources_constant_mask(operands: &[Operand]) -> bool {
     !operands.is_empty()
         && operands.iter().all(|&operand| {
@@ -1397,6 +1335,7 @@ fn all_sources_constant_mask(operands: &[Operand]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::{Item, assemble};
     use super::*;
 
     use crate::generated::{Encoding, Opcode};
@@ -1949,46 +1888,6 @@ mod tests {
             Some(masks.fals().unwrap()),
             "exec & 0 is false"
         );
-    }
-
-    /// One instruction, a branch to a label, or a label. Branch offsets are patched from the
-    /// assembled dword positions, as the uniform path's fixtures do.
-    enum Item {
-        Inst(Instr),
-        Branch(Opcode, &'static str),
-        Label(&'static str),
-    }
-
-    fn assemble(items: &[Item]) -> Vec<Instr> {
-        let mut pcs = Vec::with_capacity(items.len());
-        let mut labels: Vec<(&str, usize)> = Vec::new();
-        let mut pc = 0usize;
-        for item in items {
-            pcs.push(pc);
-            match item {
-                Item::Inst(inst) => pc += usize::from(inst.len),
-                Item::Branch(..) => pc += 1,
-                Item::Label(name) => labels.push((*name, pc)),
-            }
-        }
-        let mut instrs = Vec::new();
-        for (index, item) in items.iter().enumerate() {
-            match item {
-                Item::Inst(inst) => instrs.push(inst.clone()),
-                Item::Branch(opcode, label) => {
-                    let target = labels
-                        .iter()
-                        .find_map(|&(name, pc)| (name == *label).then_some(pc))
-                        .unwrap_or_else(|| panic!("the `{label}` label"));
-                    let delta = target as i64 - (pcs[index] as i64 + 1);
-                    let mut inst = Instr::canonical(*opcode);
-                    assert!(inst.fields.set("SIMM16", u32::from(delta as i16 as u16)));
-                    instrs.push(inst);
-                }
-                Item::Label(_) => {}
-            }
-        }
-        instrs
     }
 
     /// A uniform counted loop whose loop-carried accumulator is updated by `s_and_b32`, with no

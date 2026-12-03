@@ -14,11 +14,14 @@ use crate::dxil::bitcode::{Bin, Term, V, pred};
 use crate::error::ShaderError;
 use crate::generated::Encoding;
 use crate::ir::{self, Exit, Reg};
-use crate::isa::Operand;
 use crate::lower::{Kind, Lowerer, Typed, unsupported};
 
 use super::super::uniform;
 use super::super::{dominate_inputs, lower_checked, lower_compare, plain_compare};
+use super::common::{
+    is_bitwise, is_compare, is_mask_code, is_mask_register, is_saveexec, operand_register,
+    source_operands,
+};
 use super::mask::{MaskExpr, MaskMap, bit};
 use super::prove::{Proof, live_lane_phis};
 
@@ -517,93 +520,27 @@ fn scc_compare_index(block: &ir::Block) -> Option<usize> {
         .position(|inst| inst.write(Reg::Scc) == Some(scc))
 }
 
-fn is_compare(inst: &ir::Inst) -> bool {
-    inst.name().starts_with("v_cmp")
-}
-
-fn is_saveexec(inst: &ir::Inst) -> bool {
-    inst.name().contains("saveexec")
-}
-
-/// The plain bitwise scalar forms the mask algebra is built from, on either width.
-fn is_plain_bitwise(name: &str) -> bool {
-    let Some(stem) = name.strip_prefix("s_") else {
-        return false;
-    };
-    let Some(stem) = stem
-        .strip_suffix("_b32")
-        .or_else(|| stem.strip_suffix("_b64"))
-    else {
-        return false;
-    };
-    if stem.contains('_') {
-        return false;
-    }
-    matches!(
-        stem,
-        "mov"
-            | "not"
-            | "and"
-            | "or"
-            | "xor"
-            | "andn1"
-            | "andn2"
-            | "orn1"
-            | "orn2"
-            | "nand"
-            | "nor"
-            | "xnor"
-    )
-}
-
-fn is_mask_register(reg: Reg) -> bool {
-    matches!(reg, Reg::S(106 | 107 | 126 | 127))
-}
-
-fn mask_operand(operand: Operand) -> bool {
-    match operand {
-        Operand::Sgpr(code) => matches!(code, 106 | 107 | 126 | 127),
-        Operand::Vcc | Operand::VccHi | Operand::Exec | Operand::ExecHi => true,
-        _ => false,
-    }
-}
-
 /// Whether the instruction is a mask operation: a compare, a saveexec, or a plain bitwise
 /// operation that touches a mask. Only such an instruction's writes become `i1`.
 fn is_mask_operation(inst: &ir::Inst, map: &MaskMap) -> bool {
     if is_compare(inst) || is_saveexec(inst) {
         return true;
     }
-    if !is_plain_bitwise(inst.name()) {
+    if !is_bitwise(inst.name()) {
         return false;
     }
     let destination = inst.writes.iter().any(|&(reg, _)| is_mask_register(reg));
-    let operand = source_operands(inst)
-        .is_ok_and(|operands| operands.iter().any(|&operand| mask_operand(operand)));
+    let operand = source_operands(inst).is_ok_and(|operands| {
+        operands
+            .iter()
+            .any(|&operand| operand_register(operand).is_some_and(is_mask_code))
+    });
     let value = inst
         .reads
         .iter()
         .chain(&inst.writes)
         .any(|&(_, value)| bit(map, value).is_some());
     destination || operand || value
-}
-
-fn source_operands(inst: &ir::Inst) -> Result<Vec<Operand>, ShaderError> {
-    let first = inst
-        .instr
-        .fields
-        .source("SSRC0")
-        .ok_or_else(|| unsupported(inst))?;
-    let mut operands = vec![first];
-    if inst.instr.fields.get("SSRC1").is_some() {
-        operands.push(
-            inst.instr
-                .fields
-                .source("SSRC1")
-                .ok_or_else(|| unsupported(inst))?,
-        );
-    }
-    Ok(operands)
 }
 
 /// The raw `icmp` of a stage two compare, without the EXEC guard: the mask evaluator's leaf.
@@ -654,6 +591,7 @@ fn compare_predicate(inst: &ir::Inst) -> Result<u8, ShaderError> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::{Item, assemble};
     use super::*;
 
     use crate::dxil::bitcode::{Bin, Cast, Op, Term, V};
@@ -689,46 +627,6 @@ mod tests {
             Opcode::SOrB32,
             &[("SDST", 126), ("SSRC0", 126), ("SSRC1", u32::from(saved))],
         )
-    }
-
-    /// One instruction, a branch to a label, or the label itself. Branch offsets are patched
-    /// from the assembled dword positions.
-    enum Item {
-        Inst(Instr),
-        Branch(Opcode, &'static str),
-        Label(&'static str),
-    }
-
-    fn assemble(items: &[Item]) -> Vec<Instr> {
-        let mut pcs = Vec::with_capacity(items.len());
-        let mut labels: Vec<(&str, usize)> = Vec::new();
-        let mut pc = 0usize;
-        for item in items {
-            pcs.push(pc);
-            match item {
-                Item::Inst(inst) => pc += usize::from(inst.len),
-                Item::Branch(..) => pc += 1,
-                Item::Label(name) => labels.push((*name, pc)),
-            }
-        }
-        let mut instrs = Vec::new();
-        for (index, item) in items.iter().enumerate() {
-            match item {
-                Item::Inst(inst) => instrs.push(inst.clone()),
-                Item::Branch(opcode, label) => {
-                    let target = labels
-                        .iter()
-                        .find_map(|&(name, pc)| (name == *label).then_some(pc))
-                        .unwrap_or_else(|| panic!("the `{label}` label"));
-                    let delta = target as i64 - (pcs[index] as i64 + 1);
-                    let mut inst = Instr::canonical(*opcode);
-                    assert!(inst.fields.set("SIMM16", u32::from(delta as i16 as u16)));
-                    instrs.push(inst);
-                }
-                Item::Label(_) => {}
-            }
-        }
-        instrs
     }
 
     fn lowered(program: &[Instr], iface: &ComputeInterface) -> (ir::Function, Lowerer) {

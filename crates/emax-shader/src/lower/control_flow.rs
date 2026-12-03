@@ -32,6 +32,8 @@
 mod lanes;
 mod uniform;
 
+use self::lanes::{constant_bits, is_mask_register};
+
 use std::collections::{HashMap, HashSet};
 
 use crate::dxil::bitcode::{Term, V, pred};
@@ -185,11 +187,6 @@ fn needs_stage_two(function: &ir::Function) -> bool {
                     || inst.reads.iter().any(|&(_, value)| reads_entry_x(value))
             })
     })
-}
-
-/// VCC (106/107) and EXEC (126/127), the registers that hold a lane mask.
-fn is_mask_register(reg: Reg) -> bool {
-    matches!(reg, Reg::S(code) if matches!(code, 106 | 107 | 126 | 127))
 }
 
 /// The values a program reads through phis: every instruction's operands, plus the arguments of
@@ -652,17 +649,6 @@ fn compare_operands(compare: &ir::Inst) -> Result<(Operand, Operand), ShaderErro
         return Err(unsupported(compare));
     }
     Ok((a, b))
-}
-
-/// The 32-bit value a VALU source operand carries, when it is a constant.
-fn constant_bits(operand: Operand) -> Option<u32> {
-    match operand {
-        Operand::Inline(value) => Some(value as u32),
-        Operand::InlineF32(value) => Some(value.to_bits()),
-        Operand::Literal(value) => Some(value),
-        Operand::Null => Some(0),
-        _ => None,
-    }
 }
 
 /// The instructions of an arm before its closing `s_branch`, proved to be C3 vector ALU and
@@ -1990,17 +1976,9 @@ mod tests {
 
     // --- the canonical EXEC diamond ---
 
-    use std::collections::HashMap;
-
     use crate::generated::Encoding;
 
-    /// One item of the canonical EXEC fixture: an instruction, a branch to a label, or the
-    /// label itself. Branch offsets are patched from the assembled dword positions.
-    enum Item {
-        Inst(Instr),
-        Branch(Opcode, &'static str),
-        Label(&'static str),
-    }
+    use super::lanes::test_support::{Item, assemble};
 
     fn exec_compare(vop3: bool, lane: u8) -> Instr {
         if vop3 {
@@ -2074,38 +2052,6 @@ mod tests {
             Item::Inst(with_offset(Opcode::GlobalStoreDword, 2, 1, 64)),
             Item::Inst(Instr::canonical(Opcode::SEndpgm)),
         ]
-    }
-
-    /// Assembles the items, patching every branch from the dword positions of the labels.
-    fn assemble(items: &[Item]) -> Vec<Instr> {
-        let mut pc_of = Vec::with_capacity(items.len());
-        let mut labels = HashMap::new();
-        let mut pc = 0usize;
-        for item in items {
-            pc_of.push(pc);
-            match item {
-                Item::Inst(inst) => pc += usize::from(inst.len),
-                Item::Branch(..) => pc += 1,
-                Item::Label(name) => {
-                    labels.insert(*name, pc);
-                }
-            }
-        }
-        let mut instrs = Vec::new();
-        for (index, item) in items.iter().enumerate() {
-            match item {
-                Item::Inst(inst) => instrs.push(inst.clone()),
-                Item::Branch(opcode, label) => {
-                    let target = *labels.get(label).expect("a defined branch label");
-                    let delta = target as i64 - (pc_of[index] as i64 + 1);
-                    let mut inst = Instr::canonical(*opcode);
-                    assert!(inst.fields.set("SIMM16", delta as i16 as u16 as u32));
-                    instrs.push(inst);
-                }
-                Item::Label(_) => {}
-            }
-        }
-        instrs
     }
 
     /// The dword PC of the item at `index`: the sum of the widths before it.
