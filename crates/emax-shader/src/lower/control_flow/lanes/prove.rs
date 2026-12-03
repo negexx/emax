@@ -10,8 +10,6 @@
 //! condition, each instruction's guard, the divergent blocks and each block's immediate
 //! post-dominator. They are real values here, not recomputed by the emitter.
 
-#![allow(dead_code)]
-
 use std::collections::{HashMap, HashSet};
 
 use crate::error::ShaderError;
@@ -31,7 +29,12 @@ pub(super) struct Proof {
     pub(super) conditions: Vec<MaskExpr>,
     pub(super) guards: Vec<Vec<MaskExpr>>,
     pub(super) execz: HashMap<usize, MaskExpr>,
+    /// Q8's divergent set and each block's immediate post-dominator are part of the proof's
+    /// documented output (the design names them in the rule table), not inputs `build` consumes;
+    /// the emitter recomputes neither and nothing reads them yet.
+    #[allow(dead_code)]
     pub(super) divergent: HashSet<usize>,
+    #[allow(dead_code)]
     pub(super) post_dominators: Vec<Option<usize>>,
 }
 

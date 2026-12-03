@@ -8,8 +8,6 @@
 //! computes its result and selects the reaching value per dword; guarded memory splits into an
 //! `if (guard)` block plus a join, with a phi for a load's result.
 
-#![allow(dead_code)]
-
 use std::collections::{HashMap, HashSet};
 
 use crate::dxil::bitcode::{Bin, Term, V, pred};

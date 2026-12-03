@@ -12,7 +12,6 @@ use crate::ir;
 use crate::lower::{ComputeInterface, Lowerer};
 
 mod build;
-#[allow(dead_code)]
 mod mask;
 mod prove;
 
