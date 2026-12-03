@@ -142,6 +142,8 @@ fn copy_and_wait(
     // SAFETY: `fence` and `event.0` are live. Registration happens before submission, so a
     // failure here leaves nothing submitted and the event guard may close the handle; after
     // submission the event is leaked on every failure because the runtime may still signal it.
+    // No fault seam makes `Signal`, `SetEventOnCompletion` or `WaitForSingleObject` fail, so
+    // this ordering is the only testable guarantee.
     step(dev, "set_event", unsafe {
         fence.SetEventOnCompletion(1, event.0)
     })?;

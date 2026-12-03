@@ -463,7 +463,9 @@ fn execute(dev: &GpuDevice, work: &Work, job: &Job<'_>) -> Result<(), (RunError,
     let list = step(dev, "cast_list", work.list.cast::<ID3D12CommandList>()).map_err(idle)?;
     // SAFETY: `fence` and `event.0` are live. This is the last fallible step before submission,
     // so if it fails nothing was submitted and the whole `Work` (including the event guard) may
-    // be dropped; every failure after submission reports `gpu_busy` and leaks it instead.
+    // be dropped; every failure after submission reports `gpu_busy` and leaks it instead. No
+    // fault seam makes `Signal`, `SetEventOnCompletion` or `WaitForSingleObject` fail, so this
+    // ordering is the only testable guarantee.
     step(dev, "set_event", unsafe {
         work.fence.SetEventOnCompletion(1, work.event.0)
     })

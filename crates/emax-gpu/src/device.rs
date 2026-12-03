@@ -215,11 +215,14 @@ impl GpuDevice {
         // has registered nothing and the event guard may close the handle.
         unsafe { queue.Signal(&fence, 1) }.map_err(GpuError::Fence)?;
         // SAFETY: `fence` and `event.0` are live. Registration is the last fallible step before
-        // the wait, so a failure here has registered nothing either.
+        // the wait, so a failure here has registered nothing either. No fault seam makes
+        // `Signal`, `SetEventOnCompletion` or `WaitForSingleObject` fail, so this ordering is
+        // the only testable guarantee.
         unsafe { fence.SetEventOnCompletion(1, event.0) }.map_err(GpuError::Fence)?;
 
         // SAFETY: `event.0` is a valid event handle owned by the guard, and a registration for
-        // it is outstanding.
+        // it is outstanding. `WAIT_OBJECT_0` means the registration fired, so the guard may
+        // close the handle.
         let wait = unsafe { WaitForSingleObject(event.0, FENCE_WAIT_MS) };
         if wait == WAIT_OBJECT_0 {
             return Ok(());

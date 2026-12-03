@@ -861,13 +861,13 @@ fn open_section(dev: &GpuDevice, committed: bool) -> Result<SectionTrial, GpuErr
     };
     if g1.Value.is_null() {
         let error = Error::from_thread();
-        // SAFETY: `title` is the view mapped above, owned here and unmapped only on this failure
-        // path.
+        // SAFETY: `title` is the view mapped above, owned here and unmapped on this path, before
+        // returning.
         if let Err(cleanup) = unsafe { UnmapViewOfFile(title) } {
             tracing::warn!(%cleanup, "unmapping a title view after the second view failed");
         }
-        // SAFETY: `section` is the handle created by `open_section`, owned here and closed only
-        // on this failure path.
+        // SAFETY: `section` is the handle created by `open_section`, owned here and closed on
+        // this path, before returning.
         if let Err(cleanup) = unsafe { CloseHandle(section) } {
             tracing::warn!(%cleanup, "closing a section after its second view failed");
         }

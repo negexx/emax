@@ -809,7 +809,9 @@ fn copy_and_verify(
     let command_list = step(dev, "cast_list", list.cast::<ID3D12CommandList>())?;
     // SAFETY: `fence` and `event.0` are live. This is the last fallible step before submission,
     // so if it fails nothing was submitted and the guard may close the handle; every failure
-    // after submission leaks the event because the runtime may still signal it.
+    // after submission leaks the event because the runtime may still signal it. No fault seam
+    // makes `Signal`, `SetEventOnCompletion` or `WaitForSingleObject` fail, so this ordering is
+    // the only testable guarantee.
     step(dev, "set_event", unsafe {
         fence.SetEventOnCompletion(1, event.0)
     })?;
