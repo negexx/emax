@@ -40,3 +40,7 @@ bcpack*.tbl
 
 # Env
 .env*
+
+# cargo-mutants output
+mutants.out/
+mutants.out.old/

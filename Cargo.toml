@@ -36,3 +36,10 @@ unwrap_used = "warn"
 expect_used = "warn"
 print_stdout = "warn"
 print_stderr = "warn"
+
+# Used by .cargo/mutants.toml: optimised enough that the texture and relocation tests run quickly
+# against each mutant, with overflow checks and debug assertions kept from the test profile.
+[profile.mutants]
+inherits = "test"
+debug = "none"
+opt-level = 1
