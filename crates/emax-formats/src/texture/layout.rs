@@ -689,6 +689,133 @@ mod tests {
         assert_eq!(l.mips[0].offset, 8192 + 16384);
     }
 
+    /// `z_order` must be true for `SW_64KB_Z_X` alone: addrlib's
+    /// `dsMipmapHtileFix` shrinks the mip-tail dimensions for 1- and 2-byte
+    /// z-order elements, so the first tail mip and the slice size differ from
+    /// the unfixed twodimensional tail. Expected values from AMD addrlib
+    /// (MIT, `gfx10addrlib.cpp`, as shipped in Mesa):
+    /// `ComputeSurfaceInfoMacroTiled`'s `dsMipmapHtileFix` block, with
+    /// `Block256_2d = {16x16, 16x8, 8x8}`, and `GetMipTailDim` /
+    /// `GetMaxNumMipsInTail` / `GetMipSize`.
+    #[test]
+    fn z_order_tail_fix_shrinks_one_and_two_byte_tail_dimensions() {
+        // 1-byte: block [256, 256], tail max [128, 256] unfixed and
+        // [128 / (16/8), 256 / (16/8)] = [64, 128] fixed. Mip 3 (128x128)
+        // stays outside the fixed tail; mip 4 (64x64) is the first tail mip.
+        let one_byte = Layout::new(&desc(1024, 1024, 8, 1, Swizzle::SW_64KB_Z_X)).unwrap();
+        assert_eq!((one_byte.first_tail_mip, one_byte.size), (4, 1_507_328));
+        // The fixed dimensions choose the first tail mip only; addrlib keeps
+        // placing the tail with the unfixed `tailMaxDim`.
+        assert_eq!((one_byte.mips[4].pitch, one_byte.mips[4].rows), (128, 256));
+
+        // 2-byte: block [256, 128], tail max [128, 128] unfixed and
+        // [64, 128 / (8/8)] = [64, 128] fixed. The same 128x128 mip 3 stays
+        // outside, and the slice is the same growth plus one more padded mip.
+        let two_byte = Layout::new(&desc(1024, 1024, 8, 2, Swizzle::SW_64KB_Z_X)).unwrap();
+        assert_eq!((two_byte.first_tail_mip, two_byte.size), (4, 2_883_584));
+        assert_eq!((two_byte.mips[4].pitch, two_byte.mips[4].rows), (128, 128));
+    }
+
+    /// `ComputeThinBlockDimension` in addrlib (MIT, `gfx10addrlib.cpp` as
+    /// shipped in Mesa): `widthPrecedent = (log2Samples & 1) == 0 ||
+    /// (log2Block & 1) != 0`, `log2Width = (log2NumEle + widthPrecedent) / 2`.
+    /// Multisampled layouts are sized but never addressed, so the block is the
+    /// only observable part of the thin dimension rule.
+    #[test]
+    fn msaa_block_dimensions_match_addrlib() {
+        for (block, swizzle) in [
+            (12u32, Swizzle::SW_4KB_S),
+            (16u32, Swizzle::SW_64KB_S_X),
+        ] {
+            // Elements with an odd log2 make the half-width rounding visible:
+            // with an even count of elements the `+ widthPrecedent` step never
+            // changes integer division by two.
+            for element_bytes in [1u32, 2, 4, 8, 16] {
+                for samples in [2u32, 4, 8] {
+                    let element_log2 = element_bytes.trailing_zeros();
+                    let samples_log2 = samples.trailing_zeros();
+                    let elements_log2 = block - element_log2 - samples_log2;
+                    let wide = samples_log2 & 1 == 0 || block & 1 != 0;
+                    let log2_width = (elements_log2 + u32::from(wide)) / 2;
+                    let expected = [1 << log2_width, 1 << (elements_log2 - log2_width), 1];
+                    let descriptor = Desc {
+                        samples,
+                        swizzle,
+                        ..desc(64, 64, 1, element_bytes, swizzle)
+                    };
+
+                    let layout = Layout::new(&descriptor).unwrap();
+                    assert_eq!(
+                        layout.block, expected,
+                        "{block:#x}-byte block, {element_bytes}-byte element, {samples} samples"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `GetMipTailDim` for thick 3D layouts in addrlib (MIT,
+    /// `gfx10addrlib.cpp` as shipped in Mesa) halves height when
+    /// `log2(block) % 3 == 0`, width when it is 1, and depth otherwise. The
+    /// 4 KiB and 64 KiB thick blocks exercise the first two arms; GFX10 has no
+    /// thick block whose log2 leaves remainder 2, so the depth arm is
+    /// unreachable.
+    #[test]
+    fn thick_volume_tail_dimensions_depend_on_block_size() {
+        // 4 KiB block, log2 = 12, 4-byte element: block [8, 16, 8], tail max
+        // [8, 8, 8] with the height halved. The 4x16 mip stays out (height
+        // 16 > 8); the 2x8 mip enters. Without the halving the 4x16 mip would
+        // enter first.
+        let four_kib = Layout::new(&Desc {
+            dimension: Dimension::Tex3d,
+            depth: 8,
+            ..desc(64, 256, 9, 4, Swizzle::SW_4KB_S)
+        })
+        .unwrap();
+        assert_eq!((four_kib.first_tail_mip, four_kib.size), (5, 704_512));
+        assert_eq!((four_kib.mips[5].pitch, four_kib.mips[5].rows), (8, 8));
+
+        // 64 KiB block, log2 = 16: tail max [16, 32, 16] ([32, 32, 16] with
+        // width halved). The 16x16 mip is the first that fits; without the
+        // halving the 32x32 mip would fit first.
+        let sixty_four_kib = Layout::new(&Desc {
+            dimension: Dimension::Tex3d,
+            depth: 16,
+            ..desc(128, 128, 10, 4, Swizzle::SW_64KB_S)
+        })
+        .unwrap();
+        assert_eq!(
+            (sixty_four_kib.first_tail_mip, sixty_four_kib.size),
+            (3, 1_441_792)
+        );
+        assert_eq!(
+            (
+                sixty_four_kib.mips[3].pitch,
+                sixty_four_kib.mips[3].rows
+            ),
+            (16, 32)
+        );
+    }
+
+    /// The tail's per-mip pitch and height halve from the tail maximum toward
+    /// the 256-byte micro tile, never below it: addrlib's
+    /// `ComputeSurfaceInfoMacroTiled` tail loop (MIT, `gfx10addrlib.cpp` as
+    /// shipped in Mesa) does `pitch = Max(pitch >> 1, Block256_2d[index].w)`
+    /// and the same for the height.
+    #[test]
+    fn tail_mip_pitch_and_rows_halve_to_the_micro_tile() {
+        let layout = Layout::new(&desc(64, 64, 9, 16, Swizzle::SW_64KB_D)).unwrap();
+
+        // 64 KiB block [64, 64], thin tail max [32, 64], micro tile 4x4.
+        for (mip, pitch, rows) in [(1, 32, 64), (2, 16, 32), (3, 8, 16), (5, 4, 4), (8, 4, 4)] {
+            assert_eq!(
+                (layout.mips[mip].pitch, layout.mips[mip].rows),
+                (pitch, rows),
+                "mip {mip}"
+            );
+        }
+    }
+
     /// Belobug `379f4e733d`: a linear layout is one sample wide, while a
     /// tiled multisampled one is sized (addressed only by the GPU).
     #[test]
