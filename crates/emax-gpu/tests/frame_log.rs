@@ -233,35 +233,41 @@ fn wait_ahead_time_is_attributed_to_the_next_ended_frame() {
 }
 
 #[test]
-fn direct_queue_batches_are_timed() {
+fn direct_and_compute_batches_are_timed() {
     let dev = device();
-    let (spine, path) = logged_spine(&dev, "direct-timed");
+    let (spine, path) = logged_spine(&dev, "direct-compute-timed");
 
-    submit_latency_workload(&spine, 1).expect("one direct copy must complete");
+    // The workload round-robins Direct, Compute, Copy, so two submissions are one timed batch on
+    // each of the two queues with timers.
+    submit_latency_workload(&spine, 2).expect("a direct and a compute copy must complete");
     spine.end_frame();
     drop(spine);
 
     let records = read_records(&path);
     assert_eq!(records.len(), 1);
-    let direct = &records[0].queues.direct;
-    assert!(
-        direct.timed >= 1,
-        "the direct batch must be timed, got {direct:?}"
-    );
-    let busy = direct
-        .busy_ns
-        .expect("a timed direct batch reports its busy time");
-    assert!(
-        busy > 0,
-        "a real copy must take a measurable time, got {busy} ns"
-    );
-    let span = direct
-        .span_ns
-        .expect("a timed direct batch reports its span");
-    assert!(
-        span >= busy,
-        "one batch's span must cover its busy time: span {span}, busy {busy}"
-    );
+    for (queue, totals) in [
+        ("direct", &records[0].queues.direct),
+        ("compute", &records[0].queues.compute),
+    ] {
+        assert!(
+            totals.timed >= 1,
+            "the {queue} batch must be timed, got {totals:?}"
+        );
+        assert_eq!(
+            totals.untimed, 0,
+            "the only {queue} batch must take a slot: {totals:?}"
+        );
+        let busy = totals.busy_ns.expect("a timed batch reports its busy time");
+        assert!(
+            busy > 0,
+            "a real {queue} copy must take a measurable time, got {busy} ns"
+        );
+        let span = totals.span_ns.expect("a timed batch reports its span");
+        assert!(
+            span >= busy,
+            "one {queue} batch's span must cover its busy time: span {span}, busy {busy}"
+        );
+    }
 }
 
 #[test]
@@ -310,6 +316,41 @@ fn a_lists_item_whose_recordings_all_failed_takes_no_slot() {
     assert_eq!(
         direct.untimed, 0,
         "the good batch must be the one that took the slot: {direct:?}"
+    );
+}
+
+#[test]
+fn a_released_slot_is_reused_by_the_next_batch() {
+    let dev = device();
+    let (spine, path) = logged_spine_with_slots(&dev, "slot-reuse", 1);
+
+    for _ in 0..2 {
+        let recording = spine
+            .recorder()
+            .record(QueueKind::Direct, Box::new(|_| Ok(())));
+        let ticket = spine
+            .submit(QueueKind::Direct, vec![Item::Lists(vec![recording])])
+            .expect("the batch must be accepted");
+        // The ticket resolves only after the completion thread read the batch's slot and
+        // released it, so the second batch below can take the same slot.
+        ticket
+            .wait(Duration::from_secs(10))
+            .expect("the batch must complete");
+    }
+
+    spine.end_frame();
+    drop(spine);
+
+    let records = read_records(&path);
+    assert_eq!(records.len(), 1);
+    let direct = &records[0].queues.direct;
+    assert_eq!(
+        direct.timed, 2,
+        "the one slot must be released after each batch and reused by the next: {direct:?}"
+    );
+    assert_eq!(
+        direct.untimed, 0,
+        "a batch after a released slot must not run untimed: {direct:?}"
     );
 }
 

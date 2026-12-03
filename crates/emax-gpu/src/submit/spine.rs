@@ -1270,9 +1270,9 @@ fn run_complete(
     guard.disarm();
 }
 
-/// Takes every published completion message. Notices keep their per-queue order, and each
-/// notice's frame-log contribution is handed to the assembly before the notice waits for its
-/// fence value.
+/// Takes every published completion message. Notices keep their per-queue order: one is queued
+/// on arrival and its timer slots are read and its frame-log contribution recorded only once the
+/// queue's completed value reaches it, in [`record_contribution`].
 fn take_messages(
     messages: &Receiver<CompletionMessage>,
     issued: &mut Values,
