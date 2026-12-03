@@ -10,10 +10,12 @@ cargo mutants -p emax-formats -j 6
 ```
 
 The 82 emax-pe count is the union of the run that reached 542 of 770 mutants
-and a clean-tree run of the four files it did not reach (`tls`, `relocs`,
+and a clean-tree run of the four files it did not finish (`tls`, `relocs`,
 `sections`, `load_config`); the overlap is the nine load-config mutants, so
 61 + 30 − 9 = 82. The formats run completed at 699 mutants with exactly 69
-missed.
+missed. The `exceptions.rs` line numbers are the audit baseline's: the
+boundary tests moved the row cap from 421 to 431 and the cached-depth check
+from 540 to 550.
 
 ## emax-pe: 82 survivors
 
@@ -26,17 +28,18 @@ missed.
 | `exceptions.rs:540:37` cached depth `>` → `>=` | `a_cached_record_exactly_at_the_link_bound_is_accepted` (second row at links 0 + depth 32) |
 | `imports.rs` 14 survivors: the ordinal flag shift; descriptor/thunk `base + len` and `base + index * width`; the delay `||`; delay name/table | `even_ordinals_decode_as_ordinals`, `import_errors_name_the_exact_entry`, `import_descriptor_truncation_names_the_table_end`, `delay_import_errors_name_the_exact_descriptor`, `delay_descriptor_needs_both_a_name_and_a_name_table` |
 | `exports.rs` 7 survivors: function cap `>=`; `functions * 4` and `names * 2`; `ordinals_at + 2 * index` | `export_function_cap_is_inclusive`, `export_tables_are_sized_by_their_element_width`, `export_name_ordinal_error_names_the_exact_entry` |
-| `tls.rs` 7 survivors: cap `!=`; callback `<=` base; `start == 0 \|\| end == 0`; callback `base + 8 * index` and `base + table.len()` | `tls_callback_cap_is_inclusive`, `tls_callback_at_image_base_is_valid`, `one_zero_template_end_is_malformed`, `tls_callback_errors_name_the_exact_entry` |
-| `image.rs` 5 survivors: `mapped_tail` and `name_at` header-end `<`; `MAX_NAME_LEN + 1` `-` and `*` | `mapped_tail_starts_at_a_section_at_the_header_end`, `names_start_at_the_header_end_not_one_byte_below`, `name_length_cap_is_inclusive` |
+| `tls.rs` 9 survivors: cap `!=`; callback `<=` base; `start == 0 \|\| end == 0`; callback `base + 8 * index` and `base + table.len()`; `MAX_TLS_BLOCK_BYTES = 1 << 20` -> `1 >> 20`; template `size > 0` -> `>=` | `tls_callback_cap_is_inclusive`, `tls_callback_at_image_base_is_valid`, `one_zero_template_end_is_malformed`, `tls_callback_errors_name_the_exact_entry`, `max_tls_block_bytes_is_one_mebibyte`, `a_zero_size_template_is_not_range_checked` |
+| `image.rs` 5 survivors: `mapped_tail` and `name_at` header-end `<`; `MAX_NAME_LEN + 1` `-` and `*` | `mapped_tail_starts_at_a_section_at_the_header_end`, `names_start_at_the_header_end_and_not_one_byte_below`, `name_length_cap_is_inclusive` |
 | `sections.rs:119:28` overlap `<` → `<=` | `sections_touching_at_their_raw_end_are_not_an_overlap` (both table orders) |
 | `sections.rs:79:29` raw size `>` → `>=` | `a_zero_raw_size_section_may_point_past_eof` |
 | `relocs.rs` 7 survivors: entry `entries_at + 2 * index`; block size `base + position`; `base + position + header` both sides | `an_empty_relocation_block_is_valid`, `relocation_entry_errors_name_the_exact_entry`, `relocation_block_size_errors_name_the_later_block`, `relocation_entry_errors_name_the_second_block` |
-| `load_config.rs`: `read_u16` returns `None`/`Some(0)`, and the `+` -> `*` field-width variants; `section_remaining` `<` → `<=`; `va_is_backed` `start + len` → `start - len` | `every_field_width_is_decoded_at_its_exact_size`, `a_cf_table_at_a_section_end_is_not_interpreted`, `a_cookie_that_runs_past_its_section_is_unbacked` |
+| `load_config.rs` 7 survivors: `read_u16` returns `None`/`Some(0)`; the `+` -> `*` width variants at 143:28 and 145:25; `at + 2` -> `at - 2` at 145:25; `section_remaining` `<` → `<=`; `va_is_backed` `start + len` → `start - len` | `every_field_width_is_decoded_at_its_exact_size`, `a_cf_table_at_a_section_end_is_not_interpreted`, `a_cookie_that_runs_past_its_section_is_unbacked` |
 
-Each test was run once with its mutant applied and failed for the stated
-reason; the file was then restored.
+Each emax-pe test named above was run once with its mutant applied and failed
+for the stated reason; the file was then restored. The two tls additions were
+confirmed by the targeted runs recorded at the end of this page.
 
-### Equivalents (30)
+### Equivalents (28)
 
 `error.rs:39:9` is the `PeError` `Display` impl; `load_config.rs:101:9` is the
 `UnsupportedLoadConfig` `Display` impl. The crate only promises the variant,
@@ -73,22 +76,19 @@ virtual span` error path, and both checks are unreachable (the first needs
 `section_table + 40 * 5` to overflow `usize`, the second a `u32 + u32` sum to
 overflow `u64`).
 
-`load_config.rs` (4): `read_u64`/`read_u32`/`read_u16` all receive a slice
+`load_config.rs` (3): `read_u64`/`read_u32`/`read_u16` all receive a slice
 that is exactly `size` bytes, so `config.get(at..at + N)?` already enforces
-the same bound as the `size >= at + N` test. Only the three `+` -> `-`
-mutants remain: they still read the correct bytes from the exact-length
-slice. The `+` -> `*` mutants (and `at + 2` -> `at * 2` inside `read_u16`)
-are killed by `every_field_width_is_decoded_at_its_exact_size`, because they
-turn a present field into `None`. `read_u16`'s two whole-function mutants are
-real and closed above.
+the same bound as the `size >= at + N` test. Only the three size-check
+`+` -> `-` mutants remain (119:28, 131:28, 143:28): they still read the
+correct bytes from the exact-length slice. The `+` -> `*` mutants and the
+`at + 2` -> `at - 2` at 145:25 are killed by
+`every_field_width_is_decoded_at_its_exact_size`, because they turn a present
+field into `None`. `read_u16`'s two whole-function mutants are real and
+closed above.
 
 `relocs.rs:189:23` is `count += 1` -> `*= 1` in the pre-scan: the second pass
 still pushes every entry and the vector grows fallibly; only the exact
 reservation is lost.
-
-`tls.rs` (2): `MAX_TLS_BLOCK_BYTES = 1 << 20` -> `1 >> 20` is a public
-constant no code in the crate reads; `tls.rs:88:21` `size > 0` -> `>=` only
-adds a zero-length `range_at_rva`, which succeeds for the same mapped RVAs.
 
 ## emax-formats: 69 survivors
 
@@ -103,10 +103,10 @@ adds a zero-length `range_at_rva`, which succeeds for the same mapped RVAs.
 - `layout.rs:382` `!=`, `&` -> `^`, `&` -> `|`: `msaa_block_dimensions_match_addrlib`
   (`ComputeThinBlockDimension` over every block size, element size and sample
   count; odd element log2 makes the width precedent observable).
-- `layout.rs:430:21` delete arm 0, and `layout.rs:430:38` `>>=` -> `<<=`
-  (the unstable kill): `thick_volume_tail_dimensions_depend_on_block_size`
-  (4 KiB block, 4x16 mip).
-- `layout.rs:431:38` `>>=` -> `<<=`: same test, 64 KiB block, 32x32 mip.
+- `layout.rs:430:21` delete arm 0: `thick_volume_tail_dimensions_depend_on_block_size`
+  (4 KiB block, 4x16 mip). The `>>=` mutants in the 0 and 1 arms (430:38,
+  431:38) were already caught by the baseline; the third `>>=` mutant, in the
+  depth arm at 432:38, is unreachable and stays an equivalent below.
 - `layout.rs:454:26`, `454:34`, `455:26` x2, `455:34` (the dsMipmapHtileFix
   divisions): the same z-order test.
 - `layout.rs:552:32` and `553:30` (tail pitch/height halving):
@@ -166,8 +166,11 @@ part of the 69; keep the `&&` because it names both stalled sides.
 
 Measured after the fix:
 
-- emax-pe: **82 -> 30** missed (772 mutants; 692 caught, 47 unviable, 3
-  timeouts). All 30 are in the equivalents list above.
+- emax-pe: **82 -> 28** missed (772 mutants; 694 caught, 47 unviable, 3
+  timeouts), so 54 closed + 28 triaged equivalents = 82. All 28 are in the
+  equivalents list above; the two former tls equivalents are closed by
+  `max_tls_block_bytes_is_one_mebibyte` and
+  `a_zero_size_template_is_not_range_checked`.
 - emax-formats: **69 -> 58** on the full 699-mutant run. The extra
   `layout.rs:455:26` (`/= *=`) survivor was then closed by the tall
   z-order case; a targeted rerun of both 455:26 mutants reports 2 caught,
@@ -175,4 +178,7 @@ Measured after the fix:
 
 The formats full run is the 48-minute command named at the top; the
 targeted run was
-`cargo mutants -p emax-formats --regex 'layout.rs:455:26.*'`.
+`cargo mutants -p emax-formats --regex 'layout.rs:455:26.*'`. The two tls
+mutants were confirmed with
+`cargo mutants -p emax-pe --regex 'tls.rs:21.*'` (1 mutant, 1 caught) and
+`cargo mutants -p emax-pe --regex 'tls.rs:88.*'` (3 mutants, 3 caught).
