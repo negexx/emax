@@ -650,4 +650,79 @@ mod tests {
              ({total} bytes in {seconds:.3} s, {ITERATIONS} iterations)"
         );
     }
+
+    mod properties {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        /// Runs of repeated bytes mixed with literal bytes: long back-references in the deflate
+        /// stream, so the output window often fills while the decoder still owes match bytes.
+        fn compressible() -> impl Strategy<Value = Vec<u8>> {
+            prop::collection::vec((any::<u8>(), 1usize..2048), 0..64).prop_map(|runs| {
+                runs.into_iter()
+                    .flat_map(|(byte, len)| std::iter::repeat_n(byte, len))
+                    .collect()
+            })
+        }
+
+        fn config() -> ProptestConfig {
+            ProptestConfig {
+                cases: 64,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            }
+        }
+
+        fn inflate(stream: &[u8], expected: usize, raw: bool) -> Result<Vec<u8>, InflateError> {
+            if raw {
+                inflate_raw_exact(raw_stream(stream), expected)
+            } else {
+                inflate_exact(stream, expected)
+            }
+        }
+
+        proptest! {
+            #![proptest_config(config())]
+
+            #[test]
+            #[cfg_attr(miri, ignore = "proptest case loops are too slow under Miri")]
+            fn exact_length_round_trips(data in compressible(), level in 0i32..=9, raw: bool) {
+                let stream = zlib_stream(&data, level);
+                prop_assert_eq!(inflate(&stream, data.len(), raw), Ok(data));
+            }
+
+            #[test]
+            #[cfg_attr(miri, ignore = "proptest case loops are too slow under Miri")]
+            fn a_longer_declared_length_is_too_short(
+                data in compressible(),
+                level in 0i32..=9,
+                raw: bool,
+                extra in 1usize..10_000,
+            ) {
+                let stream = zlib_stream(&data, level);
+                let expected = data.len() + extra;
+                prop_assert_eq!(
+                    inflate(&stream, expected, raw),
+                    Err(InflateError::TooShort { expected, got: data.len() })
+                );
+            }
+
+            #[test]
+            #[cfg_attr(miri, ignore = "proptest case loops are too slow under Miri")]
+            fn a_shorter_declared_length_is_too_long(
+                data in compressible().prop_filter("needs output", |d| !d.is_empty()),
+                level in 0i32..=9,
+                raw: bool,
+                cut in any::<prop::sample::Index>(),
+            ) {
+                let stream = zlib_stream(&data, level);
+                let expected = cut.index(data.len());
+                prop_assert_eq!(
+                    inflate(&stream, expected, raw),
+                    Err(InflateError::TooLong { expected })
+                );
+            }
+        }
+    }
 }

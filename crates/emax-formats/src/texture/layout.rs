@@ -888,4 +888,56 @@ mod tests {
             }
         }
     }
+
+    mod properties {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        const SWIZZLES: [Swizzle; 15] = [
+            Swizzle::LINEAR,
+            Swizzle::SW_256B_S,
+            Swizzle::SW_256B_D,
+            Swizzle::SW_4KB_S,
+            Swizzle::SW_4KB_D,
+            Swizzle::SW_64KB_S,
+            Swizzle::SW_64KB_D,
+            Swizzle::SW_64KB_S_T,
+            Swizzle::SW_64KB_D_T,
+            Swizzle::SW_4KB_S_X,
+            Swizzle::SW_4KB_D_X,
+            Swizzle::SW_64KB_Z_X,
+            Swizzle::SW_64KB_S_X,
+            Swizzle::SW_64KB_D_X,
+            Swizzle::SW_64KB_R_X,
+        ];
+
+        fn config() -> ProptestConfig {
+            ProptestConfig {
+                cases: 128,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            }
+        }
+
+        proptest! {
+            #![proptest_config(config())]
+
+            #[test]
+            #[cfg_attr(miri, ignore = "proptest case loops are too slow under Miri")]
+            fn one_description_gives_equal_layouts(
+                w in 1u32..4096,
+                h in 1u32..4096,
+                mips in 1u32..13,
+                bpe_log2 in 0u32..5,
+                swizzle in prop::sample::select(&SWIZZLES[..]),
+            ) {
+                let d = desc(w, h, mips, 1 << bpe_log2, swizzle);
+                if let Ok(layout) = Layout::new(&d) {
+                    prop_assert_eq!(&layout, &layout.clone());
+                    prop_assert_eq!(Layout::new(&d), Ok(layout));
+                }
+            }
+        }
+    }
 }
