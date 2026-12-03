@@ -13,18 +13,25 @@ use emax_diag::frame_log::{FrameError, FrameLog, FrameRecord};
 use emax_gpu::ownership::QueueKind;
 use emax_gpu::submit::{Item, Spine, SpineConfig, TitleFence, submit_latency_workload};
 use emax_gpu::{GpuDevice, GpuError, create_device};
+#[cfg(feature = "synthetic-replay")]
+use emax_gpu::{ReplayOptions, run_synthetic_replay_with};
 
 fn device() -> GpuDevice {
     create_device(TestAdapter::from_env().expect("EMAX_TEST_ADAPTER must be valid"))
         .expect("device creation must succeed")
 }
 
-/// A unique log path for one test, next to the other test scratch files.
-fn scratch_path(tag: &str) -> PathBuf {
+/// A unique scratch file for one test, next to the other test scratch files.
+fn scratch_file(tag: &str, extension: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
-        "emax-gpu-frame-log-{}-{tag}.jsonl",
+        "emax-gpu-frame-log-{}-{tag}.{extension}",
         std::process::id()
     ))
+}
+
+/// A unique log path for one test.
+fn scratch_path(tag: &str) -> PathBuf {
+    scratch_file(tag, "jsonl")
 }
 
 /// A logged spine with an explicit timer-slot count, writing to a fresh scratch file. The caller
@@ -655,4 +662,107 @@ fn no_record_after_the_error_record() {
         Some(FrameError::DeviceRemoved),
         "the error record must stay the last line"
     );
+}
+
+#[cfg(feature = "synthetic-replay")]
+#[test]
+fn synthetic_replay_over_three_frames_logs_three_records() {
+    const FIXTURE: [u8; 16] = [
+        b'E', b'M', b'X', b'R', // magic
+        1, 0, // version 1
+        3, 0, // width 3
+        2, 0, // height 2
+        1, // R8G8B8A8_UNORM
+        1, // full-target clear
+        17, 81, 193, 128, // the color every frame clears to
+    ];
+    let fixture_path = scratch_file("synthetic-three-frames", "emxr");
+    std::fs::write(&fixture_path, FIXTURE).expect("the fixture is writable");
+    let log_path = scratch_path("synthetic-three-frames");
+    let sink = FrameLog::create(&log_path, 64).expect("the frame log opens");
+
+    let output = run_synthetic_replay_with(
+        &fixture_path,
+        TestAdapter::from_env().expect("EMAX_TEST_ADAPTER must be valid"),
+        ReplayOptions {
+            frames: 3,
+            frame_log: Some(sink),
+        },
+    )
+    .expect("the three-frame replay must succeed");
+    let _ = std::fs::remove_file(&fixture_path);
+
+    assert_eq!((output.width, output.height), (3, 2));
+    assert_eq!(output.pixels.len(), 6, "the replay returns all six pixels");
+    for (index, pixel) in output.pixels.iter().enumerate() {
+        assert_eq!(pixel, &[17, 81, 193, 128], "pixel {index}");
+    }
+
+    // The replay has dropped its spine, so the file is complete and flushed.
+    let records = read_records(&log_path);
+    assert_eq!(records.len(), 3, "one record per replayed frame");
+    assert_eq!(
+        records
+            .iter()
+            .map(|record| record.frame)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3],
+        "frames increase in order"
+    );
+    // The readback's copyable footprint: three RGBA8 pixels are 12 bytes per row, the device
+    // pads the row pitch to 256 bytes, and the last row only needs its 12 used bytes.
+    let row_bytes = 3u64 * 4;
+    let row_pitch = row_bytes.next_multiple_of(256);
+    let expected_copy_bytes = row_pitch + row_bytes;
+    assert_eq!(
+        expected_copy_bytes, 268,
+        "a 3x2 RGBA8 footprint is 256 bytes for the first row plus 12 for the last"
+    );
+    for record in &records {
+        let direct = &record.queues.direct;
+        assert!(
+            direct.timed >= 1,
+            "frame {} direct batch must be timed: {direct:?}",
+            record.frame
+        );
+        let busy = direct.busy_ns.expect("a timed frame reports its busy time");
+        assert!(
+            busy > 0,
+            "frame {} direct busy time must be measurable, got {busy} ns",
+            record.frame
+        );
+        assert_eq!(
+            record.copy_bytes, expected_copy_bytes,
+            "frame {} must declare its readback copy",
+            record.frame
+        );
+        let copy = &record.queues.copy;
+        assert_eq!(
+            copy.submissions, 0,
+            "frame {} copy queue ran no batches",
+            record.frame
+        );
+        assert_eq!(
+            copy.timed, 0,
+            "frame {} copy queue timed nothing",
+            record.frame
+        );
+        assert_eq!(
+            copy.untimed, 0,
+            "frame {} copy queue has no untimed batch",
+            record.frame
+        );
+        assert_eq!(
+            copy.busy_ns,
+            Some(0),
+            "frame {} copy queue ran nothing",
+            record.frame
+        );
+        assert_eq!(
+            copy.span_ns,
+            Some(0),
+            "frame {} copy queue ran nothing",
+            record.frame
+        );
+    }
 }

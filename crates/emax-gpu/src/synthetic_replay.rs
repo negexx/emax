@@ -13,6 +13,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use emax_core::switches::TestAdapter;
+use emax_diag::frame_log::FrameLogSink;
 use windows::Win32::Foundation::S_OK;
 use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON;
 
@@ -157,20 +158,61 @@ fn load_and_replay<T>(
     replay(frame)
 }
 
+/// How a synthetic replay runs: how many frames to clear and, optionally, where to log them.
+#[derive(Debug)]
+pub struct ReplayOptions {
+    /// The frames to clear and read back. Zero is treated as one, so the returned pixels always
+    /// come from a written staging buffer.
+    pub frames: u32,
+    /// The frame log to fill, one record per ended frame. `None` disables logging.
+    pub frame_log: Option<FrameLogSink>,
+}
+
+impl Default for ReplayOptions {
+    fn default() -> Self {
+        Self {
+            frames: 1,
+            frame_log: None,
+        }
+    }
+}
+
 /// Replays one on-disk fixture through the G1 clear path and returns its exact pixels.
 pub fn run_synthetic_replay(
     path: &Path,
     adapter: TestAdapter,
 ) -> Result<ReplayOutput, ReplayError> {
-    load_and_replay(path, |frame| replay_frame(frame, adapter))
+    run_synthetic_replay_with(path, adapter, ReplayOptions::default())
 }
 
-fn replay_frame(frame: ReplayFrame, adapter: TestAdapter) -> Result<ReplayOutput, ReplayError> {
+/// Replays one on-disk fixture `options.frames` times on one device and spine, reading the
+/// cleared pixels back every frame and logging each ended frame when a sink is supplied.
+pub fn run_synthetic_replay_with(
+    path: &Path,
+    adapter: TestAdapter,
+    options: ReplayOptions,
+) -> Result<ReplayOutput, ReplayError> {
+    load_and_replay(path, |frame| replay_frames(frame, adapter, options))
+}
+
+fn replay_frames(
+    frame: ReplayFrame,
+    adapter: TestAdapter,
+    options: ReplayOptions,
+) -> Result<ReplayOutput, ReplayError> {
+    let frames = options.frames.max(1);
     let device = create_device(adapter).map_err(ReplayError::Gpu)?;
     device
         .clear_validation_messages()
         .map_err(ReplayError::Gpu)?;
-    let spine = Spine::new(&device, SpineConfig::default()).map_err(ReplayError::Gpu)?;
+    let spine = Spine::new(
+        &device,
+        SpineConfig {
+            frame_log: options.frame_log,
+            ..SpineConfig::default()
+        },
+    )
+    .map_err(ReplayError::Gpu)?;
     let target =
         ClearTarget::offscreen_rgba8(&device, u32::from(frame.width), u32::from(frame.height))
             .map_err(ReplayError::Gpu)?;
@@ -181,26 +223,29 @@ fn replay_frame(frame: ReplayFrame, adapter: TestAdapter) -> Result<ReplayOutput
         f32::from(frame.rgba[2]) / 255.0,
         f32::from(frame.rgba[3]) / 255.0,
     ];
-    let ticket = submit_clear(
-        &spine,
-        &target,
-        color,
-        D3D12_RESOURCE_STATE_COMMON,
-        Some(&readback),
-    )
-    .map_err(ReplayError::Gpu)?;
-    ticket
-        .wait(Duration::from_secs(30))
-        .map_err(ReplayError::Gpu)?;
-    let pixels = readback.pixels().map_err(ReplayError::Gpu)?;
     let expected = usize::from(frame.width) * usize::from(frame.height);
-    if pixels.len() != expected {
-        return Err(ReplayError::Gpu(GpuError::Unsupported(
-            "a readback that covers every replay pixel",
-        )));
+    let mut pixels = Vec::new();
+    for _ in 0..frames {
+        let ticket = submit_clear(
+            &spine,
+            &target,
+            color,
+            D3D12_RESOURCE_STATE_COMMON,
+            Some(&readback),
+        )
+        .map_err(ReplayError::Gpu)?;
+        ticket
+            .wait(Duration::from_secs(30))
+            .map_err(ReplayError::Gpu)?;
+        pixels = readback.pixels().map_err(ReplayError::Gpu)?;
+        if pixels.len() != expected {
+            return Err(ReplayError::Gpu(GpuError::Unsupported(
+                "a readback that covers every replay pixel",
+            )));
+        }
+        spine.end_frame();
     }
 
-    let _ = spine.end_frame();
     drop(spine);
     let reason = device.removed_reason();
     if reason != S_OK {

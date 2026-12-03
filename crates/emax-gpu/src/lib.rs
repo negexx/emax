@@ -19,4 +19,6 @@ pub use presentation::windowed::{
     FirstFrameCause, FirstFrameFailure, FirstFrameOperation, FirstFrameReport, run_first_frame,
 };
 #[cfg(feature = "synthetic-replay")]
-pub use synthetic_replay::{ReplayError, ReplayOutput, run_synthetic_replay};
+pub use synthetic_replay::{
+    ReplayError, ReplayOptions, ReplayOutput, run_synthetic_replay, run_synthetic_replay_with,
+};
