@@ -518,14 +518,6 @@ fn ends_with_continuation(line: &str) -> bool {
     trailing % 2 == 1
 }
 
-/// True when the line's final byte is an unescaped backslash. A PowerShell backtick is not treated
-/// as this kind of continuation: in bash it opens a command substitution instead of joining the
-/// lines, so a filter on the next line would not reach nextest.
-fn ends_with_backslash(line: &str) -> bool {
-    let trailing = line.bytes().rev().take_while(|&byte| byte == b'\\').count();
-    trailing % 2 == 1
-}
-
 /// True when a YAML line's value starts with a block-scalar indicator (`|` or `>`, with optional
 /// chomping and indentation modifiers), as in `run: |`, `run: >-` or `- run: |2`. An anchor or tag
 /// may sit between the key and the indicator.
@@ -668,14 +660,18 @@ fn run_block(lines: &[WorkflowLine<'_>], index: usize) -> RunBlock {
     if !block_scalar && !after.is_empty() {
         block.push_line(parent, after);
     }
-    let mut continued = false;
-    let mut backslash_continued = false;
     let mut paragraph_break = false;
     // strip_shell_comment tracks quotes per physical line: a quote opened on one folded line or
     // an escaped quote is not modelled, so a `#` after one may be read as a comment start.
     // Accepted limitation.
     let mut commented = false;
     let mut more_indented = false;
+    // The marker that ended the previous content line, when that marker was an unescaped line
+    // continuation, and which kind of line has replaced its break since. A blank line folds away
+    // in a `>` block but survives in a `|` block; a comment line survives in both.
+    let mut previous_marker: Option<u8> = None;
+    let mut skipped_comment = false;
+    let mut skipped_blank = false;
     // In a folded block, YAML does not fold a line indented past the block's base into the
     // previous line: the break before and after it stays a newline, so the shell sees a separate
     // command. A plain or quoted scalar folds every continuation line, whatever its indent.
@@ -685,7 +681,11 @@ fn run_block(lines: &[WorkflowLine<'_>], index: usize) -> RunBlock {
         let more = preserve_more && indent > base;
         let text = line.text.trim();
         if text.is_empty() {
-            continued = false;
+            if line.shell_comment {
+                skipped_comment = true;
+            } else {
+                skipped_blank = true;
+            }
             if style == RunStyle::Literal {
                 if !line.shell_comment {
                     paragraph_break = !block.text.is_empty();
@@ -713,23 +713,41 @@ fn run_block(lines: &[WorkflowLine<'_>], index: usize) -> RunBlock {
             continue;
         }
         if !block.text.is_empty() {
-            // A trailing backslash joins the next physical line no matter how YAML indented it: a
-            // folded block preserves the break around a more-indented line, but bash collapses it,
-            // so the text folds it with a space here. A blank or comment line resets `continued`,
-            // which is what keeps a later line a separate command. A PowerShell backtick is not
-            // joined across a preserved break, because in bash it opens a command substitution and
-            // the filter would never reach nextest.
-            let preserve = (paragraph_break
-                || more_indented
-                || more
-                || (style == RunStyle::Literal && !continued))
-                && !(style == RunStyle::Folded && continued && backslash_continued);
-            block.text.push(if preserve { '\n' } else { ' ' });
+            // YAML turns the break after a trailing marker into a space unless it preserves the
+            // break (a literal block, a more-indented folded line or a paragraph break). Bash
+            // keeps a backslash-escaped space inside the word but removes a backslash-newline
+            // pair, so a preserved break after a marker is a continuation and the marker goes;
+            // an escaped space keeps the marker, which the shell tokenizer reads as text. A
+            // backtick only continues in a `|` block: in `>` bash opens a command substitution.
+            let preserve = style == RunStyle::Literal || paragraph_break || more_indented || more;
+            if preserve {
+                let continues = match (style, previous_marker) {
+                    (RunStyle::Literal, Some(_)) => !skipped_comment && !skipped_blank,
+                    (RunStyle::Folded, Some(b'\\')) => !skipped_comment,
+                    _ => false,
+                };
+                if continues {
+                    block.text.pop();
+                    if let Some((_, span)) = block.lines.last_mut() {
+                        span.end = block.text.len();
+                    }
+                    block.text.push(' ');
+                } else {
+                    block.text.push('\n');
+                }
+            } else {
+                block.text.push(' ');
+            }
         }
         paragraph_break = false;
         block.push_line(parent + 1 + offset, text);
-        continued = line.continuation;
-        backslash_continued = ends_with_backslash(line.text);
+        previous_marker = if line.continuation {
+            line.text.as_bytes().last().copied()
+        } else {
+            None
+        };
+        skipped_comment = false;
+        skipped_blank = false;
         more_indented = more;
         commented = style == RunStyle::Folded && line.shell_comment && !more;
     }
@@ -837,9 +855,10 @@ struct ShellToken {
     start: usize,
 }
 
-/// Split a command into shell words. Quotes group whitespace and are removed, a backslash or
-/// backtick escapes the next character, and one followed by whitespace ends the word at a line
-/// continuation (the run block folds those lines with a space).
+/// Split a command into shell words. Quotes group whitespace and are removed, and a backslash or
+/// backtick escapes the next character. A marker followed by a newline is a continuation and the
+/// pair is removed; one followed by any other whitespace keeps the whitespace literally, which is
+/// what the space YAML folds after a trailing marker becomes.
 fn shell_tokens(command: &str) -> Vec<ShellToken> {
     let mut tokens = Vec::new();
     let mut chars = command.char_indices().peekable();
@@ -879,7 +898,7 @@ fn shell_tokens(command: &str) -> Vec<ShellToken> {
                 '\\' | '`' => {
                     chars.next();
                     match chars.next() {
-                        Some((_, escaped)) if escaped.is_whitespace() => break,
+                        Some((_, '\n')) => break,
                         Some((_, escaped)) => value.push(escaped),
                         None => {}
                     }
@@ -1593,20 +1612,32 @@ fn strip_quotes(value: &str) -> &str {
 }
 
 /// YAML comments start at `#` when it is the first character or follows whitespace, outside any
-/// quoted scalar.
+/// quoted scalar. Inside a double-quoted scalar a backslash escapes the next character, and inside
+/// a single-quoted one a doubled quote escapes itself, so neither closes the scalar.
 fn strip_yaml_comment(line: &str) -> &str {
     let bytes = line.as_bytes();
     let mut quote: Option<u8> = None;
-    for (index, byte) in bytes.iter().enumerate() {
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
         match quote {
-            Some(open) if *byte == open => quote = None,
+            Some(b'"') if byte == b'\\' => {
+                index += 2;
+                continue;
+            }
+            Some(b'\'') if byte == b'\'' && bytes.get(index + 1) == Some(&b'\'') => {
+                index += 2;
+                continue;
+            }
+            Some(open) if byte == open => quote = None,
             Some(_) => {}
-            None if matches!(byte, b'\'' | b'"') => quote = Some(*byte),
-            None if *byte == b'#' && (index == 0 || bytes[index - 1].is_ascii_whitespace()) => {
+            None if matches!(byte, b'\'' | b'"') => quote = Some(byte),
+            None if byte == b'#' && (index == 0 || bytes[index - 1].is_ascii_whitespace()) => {
                 return &line[..index];
             }
             None => {}
         }
+        index += 1;
     }
     line
 }
@@ -3944,6 +3975,27 @@ jobs:
     }
 
     #[test]
+    fn a_double_quoted_scalar_keeps_an_escaped_quote_before_a_hash() {
+        let text = "      - run: \"echo \\\" #tag\\\" && cargo nextest run --workspace --run-ignored all\"\n";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/ci.yml", text.as_bytes()),
+            vec![1],
+            "the escaped quote is scalar content, so the shell runs --run-ignored all"
+        );
+    }
+
+    #[test]
+    fn a_single_quoted_scalar_keeps_a_doubled_quote_before_a_hash() {
+        let text =
+            "      - run: 'echo '' #tag'' && cargo nextest run --workspace --run-ignored all'\n";
+        assert_eq!(
+            unfiltered_findings(".github/workflows/ci.yml", text.as_bytes()),
+            vec![1],
+            "a doubled quote is scalar content, so the shell runs --run-ignored all"
+        );
+    }
+
+    #[test]
     fn allows_a_filtered_run_ignored_in_a_folded_run_block() {
         let text = "\
       - run: >-
@@ -3953,6 +4005,39 @@ jobs:
         assert!(
             kinds(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
             "the filter sits on the folded block's second line"
+        );
+    }
+
+    #[test]
+    fn flags_a_folded_same_indent_marker_that_escapes_the_join() {
+        for marker in ['\\', '`'] {
+            let text = format!(
+                "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only {marker}
+          -E 'test(/test_title/)'
+"
+            );
+            assert_eq!(
+                unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()),
+                vec![2],
+                "YAML folds to {marker:?} plus a space, so the shell sees an escaped space and \
+                 `-E` is a positional test-name filter, not an option"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_a_filtered_run_ignored_after_a_more_indented_backslash() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace --run-ignored only \\
+            -E 'test(/test_title/)'
+";
+        assert!(
+            kinds(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
+            "YAML preserves the break before a more-indented line, so the shell continues the \
+             command and `-E` is an option"
         );
     }
 
