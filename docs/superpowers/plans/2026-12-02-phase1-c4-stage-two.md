@@ -65,7 +65,7 @@
     - `tru()`, `fals()`, `leaf(ir::Value)`, `and(a, b)`, `or(a, b)`, `xor(a, b)`, `not(a)`, each returning `Result<MaskExpr, MaskCapExceeded>`;
     - `implies(a, b) -> bool`.
   - `pub(super) const MASK_NODE_CAP: usize`, documented. 4096 is suggested.
-  - `pub(super) fn evaluate(function: &ir::Function, masks: &mut Masks) -> Result<MaskMap, ShaderError>`. It maps each mask-valued SSA value to its expression: for wave64, a `(lo, hi)` pair. Non-mask values are absent.
+  - `pub(super) fn evaluate(function: &ir::Function, masks: &mut Masks) -> Result<MaskMap, ShaderError>`. It maps each mask-valued SSA value to its expression: for wave64, a `(lo, hi)` pair. Non-mask values are absent. **Amended 2026-12-03:** it returns `Err` only when the node cap is exceeded. Domain violations (a lane-indexed constant used as a mask, a `_b32` op on one half of a wave64 mask) are recorded as invalid entries carrying the producing instruction's pc, exposed through `pub(super) fn first_invalid_read(map: &MaskMap, function: &ir::Function) -> Option<&ir::Inst>`, which Q4 in task 4 uses to refuse.
   - `pub(super) fn bit(map: &MaskMap, value: ir::Value) -> Option<MaskExpr>`. It returns `Some` only for a wave32 value, or a wave64 pair with `lo == hi`.
 
 - [ ] **Step 1: Write failing unit tests** in `mask.rs`:
@@ -76,7 +76,7 @@
   - `the_node_cap_is_reported`: with `Masks::new(8)`, building a chain of 8 leaf xors returns `Err(MaskCapExceeded)`.
   - Every saveexec op (`and, or, xor, andn1, andn2, orn1, orn2, nand, nor, xnor`) gives `EXEC := op(src, old)` in the ISA's operand order, checked against a truth table, with `sD := old`.
   - `v_cmp` gives `old_exec ∧ cmp`, and `v_cmpx` also sets EXEC to the same value.
-  - A non-`0`/all-ones constant used as a mask is `Unsupported` at its pc.
+  - A non-`0`/all-ones constant used as a mask is recorded invalid at its pc, and `evaluate` still returns `Ok` (amended: Q4 refuses it, not the evaluator).
   - `unequal_wave64_halves_have_no_bit`: a pair `(and(e, c), e)` gives `bit == None`.
   - `a_b32_op_on_one_half_of_a_wave64_mask_is_refused`.
 - [ ] **Step 2:** Run `cargo nextest run -p emax-shader lanes::mask`. Expected: FAIL (unresolved items).
@@ -118,7 +118,7 @@
   - `q1_an_irreducible_edge_is_malformed` (shared P-check);
   - `q2_m0_read_is_unsupported`, `q2_vcc_as_a_mask_is_accepted`;
   - `q3_execnz_is_unsupported`, `q3_vccz_is_unsupported`, `q3_wrexec_is_unsupported`;
-  - `q4_a_lane_indexed_constant_mask_is_unsupported`, `q4_unequal_wave64_halves_are_unsupported`;
+  - `q4_a_lane_indexed_constant_mask_is_unsupported`, `q4_unequal_wave64_halves_are_unsupported`, `q4_a_b32_op_on_one_half_of_a_wave64_mask_is_unsupported` (Q4 refuses through `first_invalid_read`; with Q4 disabled each control must fail);
   - `q5_s_bcnt1_of_exec_is_unsupported`, `q5_a_mask_as_store_data_is_unsupported`, `q5_s_cselect_on_saveexec_scc_is_unsupported`;
   - `q6_lt_f32_compare_is_unsupported`, `q6_each_integer_compare_is_accepted` (12 cases: `eq, ne, lt, le, gt, ge` × `u32, i32`, VOPC and VOP3);
   - `q7_a_mask_write_on_a_cycle_is_unsupported`;

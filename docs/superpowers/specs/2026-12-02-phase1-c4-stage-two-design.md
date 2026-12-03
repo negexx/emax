@@ -20,7 +20,7 @@ A DXIL invocation is one RDNA lane, so it only needs **its own bit** of every la
 | `v_cmpx_<op>` | EXEC := `exec_bit ∧ cmp`. The compare result is the same value. |
 | `s_and/or/xor/andn2/orn2/not/mov_b32` and `_b64` on masks | the boolean op on bits |
 | `s_<op>_saveexec_b{32,64} sD, sS`, `<op>` ∈ `and, or, xor, andn1, andn2, orn1, orn2, nand, nor, xnor` | sD := old exec bit; EXEC := `<op>(sS_bit, old exec bit)` with the ISA's operand order. *(Builder-check call: every bitwise saveexec form is one boolean op, so all are accepted; `s_*_wrexec` forms are refused with a control.)* |
-| constant `0` / all-ones | `false` / `true`. Any other constant is lane-indexed and refused. |
+| constant `0` / all-ones | `false` / `true`. Any other constant is lane-indexed: the evaluator marks it invalid and Q4 refuses it. |
 | `s_cbranch_execz` | branch taken iff `¬exec_bit`, under rule Q13 |
 | `s_cbranch_execnz` | refused in stage two (Q3) |
 
@@ -88,7 +88,9 @@ Two scope choices were made by the owner in the discussion:
 
 Masks are evaluated symbolically into a canonical boolean form over leaves, so that equality is decidable. The leaves are entry EXEC and each compare result, ordered by SSA id. The builder picks the canonical form; a reduced ordered BDD with a fixed node cap is recommended. Exceeding the cap is `Unsupported` at the instruction that crossed it.
 
-**Wave64 pairs (corrected after the builder check).** The IR keeps a wave64 mask as two independent dword values, and a join gets one phi per dword, so "both dwords from the same instruction" cannot hold at a phi. Instead the evaluator gives each dword its own canonical expression, and a pair is a valid mask only where the low and high expressions are canonically equal: at every definition, and pairwise on every incoming edge of the two dword phis. Per invocation, a lane lives in one half, and a bitwise operation or compare writes the same per-lane predicate into both halves, so equal halves mean one bit. Unequal halves, or a `_b32` operation on one half of a wave64 mask, are refused.
+**Wave64 pairs (corrected after the builder check).** The IR keeps a wave64 mask as two independent dword values, and a join gets one phi per dword, so "both dwords from the same instruction" cannot hold at a phi. Instead the evaluator gives each dword its own canonical expression, and a pair is a valid mask only where the low and high expressions are canonically equal: at every definition, and pairwise on every incoming edge of the two dword phis. Per invocation, a lane lives in one half, and a bitwise operation or compare writes the same per-lane predicate into both halves, so equal halves mean one bit. Unequal halves, or a `_b32` operation on one half of a wave64 mask, are marked invalid by the evaluator and refused by Q4.
+
+**Who refuses (amended 2026-12-03).** `mask::evaluate` classifies; it does not refuse domain violations. It returns `Err` only for the node cap. A lane-indexed constant used as a mask, a `_b32` operation on one half of a wave64 mask, and unequal wave64 halves where a single bit is required are recorded in the `MaskMap` as invalid, with the instruction that produced them. Q4, at its place in the rule order, refuses at the first such instruction that is read as a mask. This keeps Q1–Q3 refusing first, and makes Q4 load-bearing: disabling Q4 makes its `q4_…` controls fail.
 
 **Uniformity (builder-check call).** `ir/uniformity.rs` today reports every `S0..105` value as uniform, including saveexec destinations and VOP3 compare results written to SGPRs. Stage two fixes it: any SGPR value that the mask evaluator classifies as a mask, and any value computed from one, is per-lane. The Q5 and Q8 checks use this analysis, so a per-lane SGPR can never feed a scalar branch, address or arithmetic as if it were uniform. Stage one's results must not change for programs without masks (pinned by its existing tests).
 
@@ -118,7 +120,7 @@ Stage two's proof runs these rules in this order before anything is emitted. Sta
 
 - **Layout.** Stage one's back end does the layout: reverse postorder, phis, shared return. Root inputs and `v0` are materialized in the entry (`dominate_inputs` with `local = true` where `v0` is read).
 - **Liveness (corrected after the builder check).** Stage two computes its own phi liveness, in which a phi is live when read through `reads`, `exec_mask` (as a mask) or `preserved` / the reaching definition (as a `select` else-value or a skip-edge phi). Mask phis become `i1` phis; data phis stay `i32`. Stage one's `live_phis`, and its pinned test `a_phi_read_only_as_a_preserved_value_is_not_materialized`, are untouched.
-- **Branches.** An execz/execnz exit becomes `CondBr(bit, taken, not_taken)`, with the bit negated for execz. Taking the not-taken edge of an execz adds the bit to the target's path condition.
+- **Branches.** An execz exit becomes `CondBr(¬bit, taken, not_taken)`. (`s_cbranch_execnz` is refused by Q3, so it never reaches emission.) Taking the not-taken edge of an execz adds the bit to the target's path condition.
 - **Mask operations** lower to `i1` operations. Masks are never materialized as integers.
 - **Guarded VALU.** A VALU instruction whose guard is implied by the path condition lowers as stage one does. Otherwise it is computed unconditionally, and each written dword becomes `select(guard, new, old)`, where `old` is the reaching definition defined under "The idea". It is never treated as undefined.
 - **Guarded memory.** A memory instruction whose guard is not implied splits the DXIL block into `if (guard) { op }` plus a join, with a phi for a load's result against its preserved value.
