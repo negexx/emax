@@ -276,10 +276,10 @@ impl fmt::Display for RunError {
             Self::Environment { name } => write!(f, "the environment has no {name}"),
             Self::Boot(error) => write!(f, "{error}"),
             Self::Spawn(error) => write!(f, "{error}"),
-            Self::ScratchInsideTitle { path } => write!(
+            Self::ScratchInsideTitle { .. } => write!(
                 f,
-                "refusing to use {} as the run's scratch directory: it is inside the title folder",
-                file_name_only(path)
+                "refusing to use a scratch directory under TEMP as the run's scratch directory: \
+                 it is inside the title folder"
             ),
         }
     }
@@ -415,7 +415,16 @@ pub(crate) fn resolve_image(title_dir: &Path, exe: Option<&str>) -> Result<PathB
             .extension()
             .and_then(|extension| extension.to_str())
             .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"));
-        if !is_bare_file_name(exe) || !is_exe || !path.is_file() {
+        if !is_bare_file_name(exe) {
+            return Err(RunError::Image {
+                dir: title_dir.to_path_buf(),
+                message: format!(
+                    "an --exe must be a bare file name, not a path: {}",
+                    file_name_only(Path::new(exe))
+                ),
+            });
+        }
+        if !is_exe || !path.is_file() {
             return Err(RunError::Image {
                 dir: title_dir.to_path_buf(),
                 message: format!(
@@ -1103,6 +1112,43 @@ note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace";
                 "{escape}: {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_exe_with_a_directory_part_reports_the_bare_file_rule() {
+        // `--exe bin\game.exe` with game.exe present in the root is refused because an --exe is a bare file name,
+        // not because game.exe is not an .exe: the message must state the rule that was broken.
+        let dir = ScratchDir::new("run-bare-exe");
+        dir.write("title/game.exe", b"x");
+
+        let error = resolve_image(&dir.path().join("title"), Some(r"bin\game.exe"))
+            .expect_err("an --exe with a directory part is refused");
+        let shown = error.to_string();
+        assert!(shown.contains("bare file name"), "{shown}");
+        assert!(
+            !shown.contains("game.exe is not an .exe"),
+            "the refusal claims game.exe is missing from the root: {shown}"
+        );
+    }
+
+    #[test]
+    fn a_scratch_inside_the_title_names_temp_without_the_run_nonce() {
+        let nonce = "4242-1700000000000000000-0";
+        let error = RunError::ScratchInsideTitle {
+            path: PathBuf::from("C:\\Temp").join("emax-run").join(nonce),
+        };
+
+        let shown = error.to_string();
+
+        assert!(shown.contains("TEMP"), "{shown}");
+        assert!(
+            !shown.contains(nonce),
+            "the message shows the run nonce: {shown}"
+        );
+        assert!(
+            !shown.contains("emax-run"),
+            "the message shows the scratch path: {shown}"
+        );
     }
 
     #[test]

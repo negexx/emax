@@ -410,7 +410,7 @@ fn run_title<W: Write, E: Write>(
     if !title_dir.is_dir() {
         return Err(CliError::Usage(format!(
             "not a title folder: {}",
-            title_dir.display()
+            file_name_only(title_dir)
         )));
     }
     check_out(title_dir, out)?;
@@ -2373,6 +2373,7 @@ mod tests {
         let title = dir.path().join("title");
         dir.write("title/a.exe", b"MZ");
         dir.write("title/b.exe", b"MZ");
+        dir.write("single/only.exe", b"MZ");
         let missing = dir.path().join("missing");
         let secret_file = dir.path().join("reports").join("run-report.json");
         let not_found = || std::io::Error::from(std::io::ErrorKind::NotFound);
@@ -2490,18 +2491,35 @@ mod tests {
             ),
             ("summary alias", Box::new(summary_alias_error(&secret_file))),
             (
-                "run at the site",
+                "run title",
                 Box::new(
-                    run::run_title(
-                        &title,
+                    run_title(
+                        &missing,
                         None,
-                        Path::new("emax-host.exe"),
-                        &title.join("scratch"),
+                        Path::new("run-report.json"),
                         run::RunOptions::default(),
+                        None,
+                        &mut Vec::new(),
+                        &mut Vec::new(),
                     )
-                    .expect_err("a scratch inside the title folder is refused"),
+                    .expect_err("a missing title folder is refused"),
                 ),
             ),
+            ("run at the site", {
+                let error = run::run_title(
+                    &dir.path().join("single"),
+                    None,
+                    Path::new("emax-host.exe"),
+                    &dir.path().join("single").join("scratch"),
+                    run::RunOptions::default(),
+                )
+                .expect_err("a scratch inside the title folder is refused");
+                assert!(
+                    matches!(error, RunError::ScratchInsideTitle { .. }),
+                    "the case must exercise the scratch guard: {error:?}"
+                );
+                Box::new(error)
+            }),
             (
                 "inspect io at the site",
                 Box::new(
@@ -2511,10 +2529,15 @@ mod tests {
         ];
         let named = run::resolve_image(&title, Some("zzsecret\\outside\\a.exe"))
             .expect_err("an --exe with a directory part is refused");
+        let named_shown = named.to_string();
         generated.push(("named image", Box::new(named)));
         for (what, error) in &generated {
             assert_chain_without(&**error, MARKER, what);
         }
+        assert!(
+            named_shown.contains("bare file name"),
+            "the refusal must state the rule: {named_shown}"
+        );
 
         // The several-exe refusal names the count, not every image in the title folder.
         let several = run::resolve_image(&title, None).expect_err("two exes need a name");
