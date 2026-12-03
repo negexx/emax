@@ -71,7 +71,8 @@ struct State {
 }
 
 /// Real title memory for tests. Every allocation is freed on drop, unless a pin is still live:
-/// then the drop leaks the state (a release build logs it) instead of freeing memory a pin names.
+/// a debug build asserts, and a release build logs and leaks the state instead of freeing memory
+/// a pin names.
 #[doc(hidden)]
 pub struct TestTitleMemory {
     state: Mutex<State>,
@@ -334,10 +335,11 @@ impl TestTitleMemory {
     ///
     /// # Safety
     ///
-    /// The caller must arrange that every open consuming the lied pin fails before it creates or
-    /// uses a GPU object over the over-claimed range, and that any heap or view the failed open
-    /// made is released before the pin. An open that succeeded would back a heap with memory
-    /// outside the double's owned range.
+    /// The caller must arrange that every open consuming the lied pin fails before any GPU work
+    /// is recorded or executed against the reported range, that any heap or view the failed open
+    /// made is released before the pin, and that no GPU object is used over the part of the range
+    /// the double does not own. An open that succeeded would back a heap with memory outside the
+    /// double's owned range.
     #[doc(hidden)]
     pub unsafe fn lie_next_range(&self, range: TitleRange) {
         self.lock().lie_range = Some(range);
@@ -363,7 +365,10 @@ impl TestTitleMemory {
 }
 
 // SAFETY: every range the double allocates is owned by it and protected by the one `Mutex`:
-// `try_pin` validates the range and records the pin before it returns, and `free_whole`,
+// `try_pin` validates the range and records the pin before it returns, except through the unsafe
+// `lie_next` and `lie_next_range` seams, whose callers accept the guarantee their `# Safety`
+// states: the consuming open fails before any GPU work is recorded or executed against the
+// reported range, and any heap or view it made is released before the pin. `free_whole`,
 // `free_private` and `close_section` refuse any range a pin holds, so a mutation either wins
 // before the acquire (and `try_pin` reports `None`) or waits for the release. A whole allocation
 // and a private part stay committed and uniformly protected until freed, which only happens after

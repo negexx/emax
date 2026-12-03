@@ -360,7 +360,7 @@ fn allocations_refuse_without_headroom_and_commit_nothing() {
 fn drop_leaks_instead_of_freeing_a_pinned_range_in_release() {
     let memory = TestTitleMemory::new();
     let whole = memory.alloc_whole(MIB).expect("a whole allocation");
-    let range = memory
+    let _range = memory
         .try_pin(whole, MIB)
         .expect("the allocated range must pin");
     let probe = memory.leak_probe_for_test();
@@ -373,5 +373,4 @@ fn drop_leaks_instead_of_freeing_a_pinned_range_in_release() {
         1,
         "the drop must leak a range a live pin still names"
     );
-    drop(range);
 }
