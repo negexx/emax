@@ -474,8 +474,7 @@ mod tests {
             span.record("field", second);
         });
 
-        let stored = text.lock().expect("text lock").clone();
-        stored
+        text.lock().expect("text lock").clone()
     }
 
     #[test]

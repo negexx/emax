@@ -4602,7 +4602,7 @@ jobs:
         let (head, tail) = title_parts();
         let text = format!(
             "      - run: |\n          {head} {}\n            -E {tail}\n",
-            "\\".repeat(1)
+            "\\"
         );
         exact_allowed_and_changed_flagged(&text);
     }
@@ -4612,7 +4612,7 @@ jobs:
         let (head, tail) = title_parts();
         let text = format!(
             "      - run: >-\n          {head} {}\n            -E {tail}\n",
-            "\\".repeat(1)
+            "\\"
         );
         exact_allowed_and_changed_flagged(&text);
     }
@@ -4622,7 +4622,7 @@ jobs:
         let (head, tail) = title_parts();
         let text = format!(
             "      - run: |\n          if [ -n \"$CI\" ]; then\n            {head} {}\n              -E {tail}\n          fi\n",
-            "\\".repeat(1)
+            "\\"
         );
         exact_allowed_and_changed_flagged(&text);
     }
@@ -4675,7 +4675,7 @@ jobs:
         let (head, tail) = title_parts();
         let text = format!(
             "      - run: >-\n          {head} {}\n\n          -E {tail}\n",
-            "\\".repeat(1)
+            "\\"
         );
         exact_allowed_and_changed_flagged(&text);
     }
@@ -4698,7 +4698,7 @@ jobs:
         for marker in ['\\', '`'] {
             let odd = format!(
                 "      - run: |\n          {head} {}\n            -E {tail}\n",
-                marker.to_string().repeat(1)
+                marker
             );
             exact_allowed_and_changed_flagged(&odd);
             let even = format!(
