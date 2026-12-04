@@ -4643,6 +4643,12 @@ jobs:
             .expect("TITLE_CMD contains an -E filter")
     }
 
+    fn game_parts() -> (&'static str, &'static str) {
+        GAME_CMD
+            .split_once(" -E ")
+            .expect("GAME_CMD contains an -E filter")
+    }
+
     fn exact_allowed_and_changed_flagged_with(text: &str, needle: &str, replacement: &str) {
         assert!(
             kinds(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
@@ -4770,6 +4776,20 @@ jobs:
     }
 
     #[test]
+    fn exact_game_command_in_an_anchored_block_with_a_continuation_is_parsed() {
+        let (head, tail) = game_parts();
+        let text = format!("      - run: &a |\n          {head} \\\n            -E {tail}\n");
+        exact_game_allowed_and_changed_flagged(&text);
+    }
+
+    #[test]
+    fn exact_game_command_in_a_tagged_block_with_a_continuation_is_parsed() {
+        let (head, tail) = game_parts();
+        let text = format!("      - run: !tag |\n          {head} \\\n            -E {tail}\n");
+        exact_game_allowed_and_changed_flagged(&text);
+    }
+
+    #[test]
     fn exact_hosted_command_marker_parity_is_parsed() {
         let (head, tail) = title_parts();
         for marker in ['\\', '`'] {
@@ -4801,6 +4821,26 @@ jobs:
 
     #[test]
     fn exact_hosted_command_with_a_redirection_is_one_finding() {
+        assert_eq!(
+            shell_commands("a 2>&1 b").len(),
+            1,
+            "2>&1 is a redirection, not a command boundary"
+        );
+        assert_eq!(
+            shell_commands("a >&2 b").len(),
+            1,
+            ">&2 is a redirection, not a command boundary"
+        );
+        assert_eq!(
+            shell_commands("a &> b").len(),
+            1,
+            "&> is a redirection, not a command boundary"
+        );
+        assert_eq!(
+            shell_commands("a & b").len(),
+            2,
+            "a bare & is a command boundary"
+        );
         for redirect in ["> out.txt", "2>&1"] {
             let text = format!("      - run: {TITLE_CMD} {redirect}\n");
             assert_eq!(
@@ -4820,10 +4860,15 @@ jobs:
 
     #[test]
     fn quoted_filter_special_characters_do_not_split_the_command() {
-        let special = TITLE_CMD.replace("test_title", "test_title#;&&");
+        let special = TITLE_CMD.replace("test_title", "test_title #;&&");
         let text = format!("      - run: |\n          {special}\n");
         let lines = workflow_lines(&text);
         let block = run_block(&lines, 1);
+        assert!(
+            block.text.contains("#;&&"),
+            "a quote-aware comment strip must keep the # inside the filter: {:?}",
+            block.text
+        );
         assert_eq!(
             shell_commands(&block.text).len(),
             1,
