@@ -64,12 +64,6 @@ jobs:
         shell: pwsh
         run: cargo build -p emax-gpu --examples
 
-      # The launcher's spawned-host tests locate target/<profile>/emax-host.exe. Nextest builds
-      # test binaries only, so build the host beside them before the test run.
-      - name: Build host binary (launcher tests spawn it)
-        shell: pwsh
-        run: cargo build -p emax-launcher --bin emax-host
-
       # The LLVM MC test needs the pinned AMD ISA XML and MC files, which are fetched later in
       # this job. On a cold cache it would take its pin-absent skip here, and this step runs with
       # `CI` set (where the test fails instead of skipping), so it is excluded and enforced by the
