@@ -2,8 +2,11 @@
 //!
 //! The console allocator pair `XMemAllocDefault`/`XMemFreeDefault` is implemented over a private Win32 heap and the
 //! process title-memory registry; `XMemAlloc`/`XMemFree` call the default pair because the title installs no
-//! allocation hooks. The remaining entry points are counted stubs that return their documented failure value: a
-//! title call is visible in the trace and never silently does nothing.
+//! allocation hooks. The physical-page calls are backed by page-file sections mapped as aliased views. The queries
+//! answer from the public contract: tools memory is unavailable on the host, and working-set statistics refuse
+//! because their structure is not publicly documented. `XMemTransferMemory` is the one counted stub that remains,
+//! because its page is authorization-restricted. Every entry point records a counted event, so a title call is
+//! visible in the trace and never silently does nothing.
 //!
 //! Entry-point signatures follow Microsoft's public GDK reference for the XMem API (docs.xbox.com, the current home
 //! of the GDK documentation that learn.microsoft.com redirects to). The allocation-attributes layout is the
@@ -133,6 +136,19 @@ static REFUSED_FREES: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 /// A test-only count of 2 MiB page-mode refusals, so a test can prove the refusal path ran.
 #[cfg(test)]
 static REFUSED_2MB_PAGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A test-only count of working-set statistic refusals, so a test can prove the refusal path ran.
+#[cfg(test)]
+static REFUSED_WORKING_SET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A test-only count of `XMemTransferMemory` stub calls, so a test can prove the counted path ran.
+#[cfg(test)]
+static REFUSED_TRANSFER_MEMORY: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// A test-only count of `XMemIsToolsMemAvailable` answers, so a test can prove the counted path ran.
+#[cfg(test)]
+static TOOLS_MEMORY_CHECKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// A section handle owned by the physical-page table. The `windows` crate at this version names
 /// its owner `Owned<HANDLE>` rather than `OwnedHandle`; the token closes the section on drop.
@@ -654,6 +670,21 @@ fn stub(function: &'static str) {
     unsafe { SetLastError(ERROR_NOT_SUPPORTED) };
 }
 
+/// Refuses one working-set statistics call: a counted event with fixed text and numbers only, and
+/// the documented failure code. No caller memory is read or written.
+fn refuse_working_set(reason: &'static str, error: WIN32_ERROR) -> i32 {
+    tracing::warn!(
+        function = "XMemGetWorkingSetStatistics",
+        reason,
+        "xmem working-set statistics call refused"
+    );
+    #[cfg(test)]
+    REFUSED_WORKING_SET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: `SetLastError` writes this thread's last-error value only.
+    unsafe { SetLastError(error) };
+    0
+}
+
 /// The lowest set bit of `value`, or 0 when `value` is 0. A refusal reports the bit the public
 /// documentation does not describe, never the whole word.
 fn first_bit(value: u32) -> u32 {
@@ -1109,22 +1140,44 @@ pub unsafe extern "system" fn XMemFreePhysicalPages(count: usize, pages: *mut us
 /// Reports working-set statistics, page `XMemGetWorkingSetStatistics`:
 /// `BOOL XMemGetWorkingSetStatistics(DWORD WorkingSetFlags, PXMEM_WORKING_SET_STATISTICS Statistics)`.
 ///
+/// The public page documents the call and the `XMEM_WORKING_SET_*` flag names, but the linked
+/// `XMEM_WORKING_SET_STATISTICS` structure page is authorization-restricted on both
+/// learn.microsoft.com and docs.xbox.com: no public page gives the structure's fields, their
+/// order or its size. Writing a guessed layout into the title's buffer would hand it invented
+/// numbers, so the function refuses instead of guessing. A null `statistics` is the documented
+/// invalid-parameter refusal; any other call reports `ERROR_NOT_SUPPORTED` and leaves the
+/// caller's buffer provably untouched, since it never writes through `statistics`.
+///
 /// # Safety
 /// As the public contract: `statistics` is null or points to writable storage for the structure.
+/// The call never dereferences it.
 pub unsafe extern "system" fn XMemGetWorkingSetStatistics(
     _flags: u32,
-    _statistics: *mut c_void,
+    statistics: *mut c_void,
 ) -> i32 {
-    stub("XMemGetWorkingSetStatistics");
-    0
+    if statistics.is_null() {
+        return refuse_working_set("the statistics pointer is null", ERROR_INVALID_PARAMETER);
+    }
+    refuse_working_set(
+        "the XMEM_WORKING_SET_STATISTICS structure is not publicly documented",
+        ERROR_NOT_SUPPORTED,
+    )
 }
 
 /// Reports whether tools memory is available, page `XMemIsToolsMemAvailable`: `BOOL XMemIsToolsMemAvailable(void)`.
 ///
+/// The public page says the answer is `TRUE` only in profiling mode with tools memory present;
+/// a PC host has no tools partition, so the documented retail answer is `FALSE`.
+///
 /// # Safety
 /// The function takes no arguments and touches no caller memory.
 pub unsafe extern "system" fn XMemIsToolsMemAvailable() -> i32 {
-    stub("XMemIsToolsMemAvailable");
+    tracing::warn!(
+        function = "XMemIsToolsMemAvailable",
+        "xmem tools memory is unavailable on the host"
+    );
+    #[cfg(test)]
+    TOOLS_MEMORY_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     0
 }
 
@@ -1435,6 +1488,8 @@ fn aligned_address(address: *mut c_void) -> Option<usize> {
 /// The function takes only scalar arguments and touches no caller memory.
 pub unsafe extern "system" fn XMemTransferMemory(_direction: u32, _size: usize) -> i32 {
     stub("XMemTransferMemory");
+    #[cfg(test)]
+    REFUSED_TRANSFER_MEMORY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     0
 }
 
@@ -2151,6 +2206,18 @@ mod tests {
 
     fn refused_physical() -> usize {
         REFUSED_PHYSICAL.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn refused_working_set() -> usize {
+        REFUSED_WORKING_SET.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn refused_transfer_memory() -> usize {
+        REFUSED_TRANSFER_MEMORY.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn tools_memory_checks() -> usize {
+        TOOLS_MEMORY_CHECKS.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Allocates `count` pages through the public entry point and returns the page array.
@@ -3306,5 +3373,100 @@ mod tests {
         assert_eq!(unmap(placeholder, 1), placeholder);
         assert_ne!(free_physical(&mut mapped), 0, "the unmapped page frees");
         release(placeholder);
+    }
+
+    #[test]
+    fn tools_memory_is_unavailable() {
+        let before = tools_memory_checks();
+        // SAFETY: the call takes no arguments and touches no caller memory.
+        let available = unsafe { XMemIsToolsMemAvailable() };
+        assert_eq!(
+            available, 0,
+            "a PC host has no tools partition, which the public page documents as FALSE"
+        );
+        assert_eq!(
+            tools_memory_checks(),
+            before + 1,
+            "the answer is recorded as a counted event"
+        );
+    }
+
+    #[test]
+    fn working_set_refuses_null_out() {
+        let before = refused_working_set();
+        // SAFETY: the null out-pointer is exactly the refusal this call documents; the function
+        // must not dereference it.
+        let result = unsafe { XMemGetWorkingSetStatistics(0, std::ptr::null_mut()) };
+        assert_eq!(result, 0, "a null statistics pointer is refused");
+        // SAFETY: reading this thread's last-error code.
+        assert_eq!(unsafe { GetLastError() }, ERROR_INVALID_PARAMETER);
+        assert_eq!(
+            refused_working_set(),
+            before + 1,
+            "the null-pointer refusal is counted"
+        );
+    }
+
+    #[test]
+    fn working_set_does_not_touch_the_caller_buffer() {
+        const SIZE: usize = 256;
+        const PATTERN: u8 = 0xA7;
+        let mut buffer = [PATTERN; SIZE];
+        let before = refused_working_set();
+        // SAFETY: `buffer` is a live writable array of `SIZE` bytes and the call must leave every
+        // byte alone; that is the property under test.
+        let result =
+            unsafe { XMemGetWorkingSetStatistics(0, buffer.as_mut_ptr().cast::<c_void>()) };
+        assert_eq!(result, 0, "the call refuses");
+        // SAFETY: reading this thread's last-error code.
+        assert_eq!(unsafe { GetLastError() }, ERROR_NOT_SUPPORTED);
+        assert_eq!(
+            buffer, [PATTERN; SIZE],
+            "the caller's buffer is provably untouched"
+        );
+        assert_eq!(
+            refused_working_set(),
+            before + 1,
+            "the refusal is recorded as a counted event"
+        );
+    }
+
+    #[test]
+    fn working_set_refuses_every_flag_set() {
+        // The public `XMemGetWorkingSetStatistics` page names the `XMEM_WORKING_SET_*` partitions
+        // but gives no numeric values; a refusal must not depend on the word. The named
+        // all-partitions flag is exercised through arbitrary words too.
+        for flags in [0u32, 1, 0x1f, 0x8000_0000, u32::MAX] {
+            let mut buffer = [0u8; 64];
+            let before = refused_working_set();
+            // SAFETY: `buffer` is a live writable array the call must not write; that is the
+            // property under test.
+            let result =
+                unsafe { XMemGetWorkingSetStatistics(flags, buffer.as_mut_ptr().cast::<c_void>()) };
+            assert_eq!(result, 0, "flag word {flags:#x} is refused");
+            // SAFETY: reading this thread's last-error code.
+            assert_eq!(unsafe { GetLastError() }, ERROR_NOT_SUPPORTED);
+            assert_eq!(buffer, [0u8; 64], "flag word {flags:#x} writes nothing");
+            assert_eq!(
+                refused_working_set(),
+                before + 1,
+                "flag word {flags:#x} is counted"
+            );
+        }
+    }
+
+    #[test]
+    fn transfer_memory_is_a_counted_stub() {
+        let before = refused_transfer_memory();
+        // SAFETY: the call takes only scalar arguments and touches no caller memory.
+        let result = unsafe { XMemTransferMemory(0, 4096) };
+        assert_eq!(result, 0, "the authorization-restricted call refuses");
+        // SAFETY: reading this thread's last-error code.
+        assert_eq!(unsafe { GetLastError() }, ERROR_NOT_SUPPORTED);
+        assert_eq!(
+            refused_transfer_memory(),
+            before + 1,
+            "the stub call is counted"
+        );
     }
 }
