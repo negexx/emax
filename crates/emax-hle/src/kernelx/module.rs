@@ -1070,6 +1070,15 @@ mod tests {
         let system_root = std::env::var("SystemRoot").expect("SystemRoot is set on Windows");
         let path = wide(&format!(r"{system_root}\System32\version.dll"));
         // SAFETY: `path` is NUL-terminated and outlives the call; the file handle is null and no flags are set.
+        let win32 = unsafe { kernel32::LoadLibraryExW(path.as_ptr(), ptr::null_mut(), 0) };
+        assert!(
+            !win32.is_null(),
+            "the premise: Win32 loads an absolute System32 path"
+        );
+        // SAFETY: `win32` is the reference just loaded.
+        assert_ne!(unsafe { kernel32::FreeLibrary(win32) }, 0);
+
+        // SAFETY: `path` is NUL-terminated and outlives the call; the file handle is null and no flags are set.
         let loaded = unsafe { load_library_ex_w_for(None, path.as_ptr(), ptr::null_mut(), 0) };
         assert!(
             loaded.is_null(),
@@ -1092,6 +1101,28 @@ mod tests {
         let _cleanup = RemoveFileOnDrop(copy.clone());
         std::fs::copy(&source, &copy)
             .expect("a loadable System32 module copies beside the executable");
+
+        // Prove the premise first: Win32's default search finds the copy beside the test executable.
+        let bare = wide(&name);
+        // SAFETY: `bare` is NUL-terminated and outlives the call; a null file handle and no flags are the default
+        // search order.
+        let win32 = unsafe { kernel32::LoadLibraryExW(bare.as_ptr(), ptr::null_mut(), 0) };
+        assert!(
+            !win32.is_null(),
+            "the premise: Win32's default search loads the beside-binary copy"
+        );
+        let mut found = vec![0u16; 260];
+        // SAFETY: `found` is writable for its whole length, which is what the call is told; `win32` is live.
+        let found_length =
+            unsafe { kernel32::GetModuleFileNameW(win32, found.as_mut_ptr(), found.len() as u32) };
+        assert!(found_length > 0, "the loaded module has a path");
+        let found = String::from_utf16_lossy(&found[..found_length as usize]);
+        assert!(
+            found.eq_ignore_ascii_case(&copy.to_string_lossy()),
+            "Win32 loaded {found}, which is the beside-binary copy"
+        );
+        // SAFETY: `win32` is the reference just loaded by this test.
+        assert_ne!(unsafe { kernel32::FreeLibrary(win32) }, 0);
 
         let name = wide(&name);
         // SAFETY: `name` is NUL-terminated and outlives the call; the file handle is null and no flags are set.
