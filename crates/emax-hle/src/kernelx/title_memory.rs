@@ -20,9 +20,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use emax_core::TitleVa;
 use emax_gpu::memory::{Backing, TitleMemory, TitleRange};
 
-use super::xmem::ConsoleBits;
-
-use windows::Win32::Foundation::{ERROR_BUSY, ERROR_INVALID_PARAMETER, GetLastError, SetLastError};
+use windows::Win32::Foundation::{
+    ERROR_BUSY, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, GetLastError, SetLastError,
+};
 use windows::Win32::System::Memory::{
     MEM_COMMIT, MEM_PRIVATE, MEM_RELEASE, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
     MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, PAGE_READWRITE, VIRTUAL_ALLOCATION_TYPE,
@@ -34,6 +34,24 @@ const PAGE: usize = 0x1000;
 
 /// `VirtualAlloc2` placeholder reservations are laid out on the 64 KiB allocation granularity.
 const PLACEHOLDER: usize = 0x1_0000;
+
+/// The console-only bits of one `XMemVirtualAlloc` request, kept for phase 2.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct ConsoleBits {
+    /// The raw 64-bit `XMemVirtualAlloc` attribute word, recorded opaquely. The public
+    /// `XMemMapPhysicalPages` page names the `XMEM_*` attributes but no public page gives their
+    /// numeric values, so no bit of this word is interpreted or acted on. Zero for requests that
+    /// came through another entry point.
+    pub(super) attributes: u64,
+    /// The console page mode, or `None` for an ordinary host allocation.
+    pub(super) page_size: Option<usize>,
+    /// The `PAGE_GRAPHICS_*` protection bits the title passed.
+    pub(super) graphics_protect: u32,
+    /// The translated host base protection without the guard/nocache modifiers, so a later
+    /// physical-page map can use the protection the title asked for. `PAGE_NOACCESS` when only
+    /// graphics bits remain; zero for requests that did not come through `XMemVirtualAlloc`.
+    pub(super) base_protect: u32,
+}
 
 /// The one registry a child host process uses for its one title.
 static REGISTRY: OnceLock<Arc<TitleMemoryRegistry>> = OnceLock::new();
@@ -353,6 +371,13 @@ impl TitleMemoryRegistry {
             .map(|entry| entry.console)
     }
 
+    /// The number of entries the registry currently tracks, for tests that assert a refused
+    /// operation registers nothing.
+    #[cfg(test)]
+    pub(super) fn entry_count(&self) -> usize {
+        self.lock_state().entries.len()
+    }
+
     /// The end and console bits of the placeholder reservation starting at `base`.
     #[allow(dead_code)]
     pub(super) fn placeholder(&self, base: usize) -> Option<(usize, ConsoleBits)> {
@@ -389,7 +414,9 @@ impl TitleMemoryRegistry {
     }
 
     /// [`TitleMemoryRegistry::reserve_placeholder`] with the console-only bits of the request
-    /// recorded on the placeholder entry.
+    /// recorded on the placeholder entry. A native reservation that is not 64 KiB-aligned or
+    /// whose extent overflows is released before returning null, so a caller never receives an
+    /// address the registry does not know.
     ///
     /// # Safety
     /// As `VirtualAlloc2`: `address` is null or a 64 KiB-aligned free address in this process and
@@ -410,6 +437,7 @@ impl TitleMemoryRegistry {
         } else {
             PageRange::of(address, size)
         };
+        let mut untracked = false;
         let outcome = self.guarded(
             touched,
             || {
@@ -431,11 +459,25 @@ impl TitleMemoryRegistry {
                 }
             },
             |allocated| {
-                let base = *allocated as usize;
-                if allocated.is_null() || base & (PLACEHOLDER - 1) != 0 {
+                if allocated.is_null() {
                     return None;
                 }
-                Some((base, base.checked_add(size)?))
+                let base = *allocated as usize;
+                let Some(end) = base
+                    .checked_add(size)
+                    .filter(|_| base & (PLACEHOLDER - 1) == 0)
+                else {
+                    // A direct caller must never receive a reservation the registry does not
+                    // know; release it before returning null.
+                    untracked = true;
+                    // SAFETY: `allocated` is the reservation this call just created; it is not
+                    // registered and no pin can name it, so this release cannot be refused.
+                    unsafe {
+                        native::VirtualFree(*allocated, 0, MEM_RELEASE.0);
+                    }
+                    return None;
+                };
+                Some((base, end))
             },
             |state, extent| {
                 if let Some((base, end)) = extent {
@@ -446,6 +488,11 @@ impl TitleMemoryRegistry {
                 }
             },
         );
+        if untracked {
+            // SAFETY: `SetLastError` writes this thread's last-error value only.
+            unsafe { SetLastError(ERROR_NOT_SUPPORTED) };
+            return std::ptr::null_mut();
+        }
         outcome.unwrap_or(std::ptr::null_mut())
     }
 
@@ -1151,5 +1198,84 @@ mod tests {
         // SAFETY: `pinned` is the one armed token.
         unsafe { registry.unpin(&pinned) };
         release(&registry, fresh);
+    }
+
+    #[test]
+    fn placeholder_over_a_pinned_range_is_refused() {
+        let registry = TitleMemoryRegistry::default();
+        let base = whole(&registry, 0x2000);
+        assert!(!base.is_null(), "a whole private allocation is created");
+        let address = va(base);
+        let pinned = registry
+            .try_pin(address, 0x2000)
+            .expect("the whole allocation pins");
+        let entries = registry.entry_count();
+
+        // SAFETY: `base` is a live allocation and the pin above covers it; the registry must
+        // refuse before `VirtualAlloc2` runs, so no placeholder is created.
+        let refused = unsafe { registry.reserve_placeholder(base, 0x1_0000) };
+        assert!(
+            refused.is_null(),
+            "a placeholder over a pinned range is refused"
+        );
+        // SAFETY: reading this thread's last-error code.
+        assert_eq!(unsafe { GetLastError() }, ERROR_BUSY);
+        assert!(
+            registry.placeholder(base as usize).is_none(),
+            "the refused reservation registers no placeholder"
+        );
+        assert_eq!(
+            registry.entry_count(),
+            entries,
+            "the refused reservation adds no entry"
+        );
+
+        let again = registry
+            .try_pin(address, 0x2000)
+            .expect("the pin still stands after the refusal");
+        // SAFETY: `pinned` and `again` are the armed tokens of their successful pins.
+        unsafe {
+            registry.unpin(&again);
+            registry.unpin(&pinned);
+        }
+        release(&registry, base);
+    }
+
+    #[test]
+    fn placeholder_native_failure_registers_nothing() {
+        let registry = TitleMemoryRegistry::default();
+        let entries = registry.entry_count();
+        // 4 KiB is below `VirtualAlloc2`'s 64 KiB allocation granularity, so a non-null
+        // reservation at this address is rejected natively without creating a range.
+        let invalid = 0x1000usize as *mut c_void;
+        // SAFETY: the address is never dereferenced; the native call rejects it because it is
+        // not allocation-granularity aligned.
+        let failed = unsafe { registry.reserve_placeholder(invalid, 0x1_0000) };
+        assert!(failed.is_null(), "the native rejection returns null");
+        assert!(
+            registry.placeholder(invalid as usize).is_none(),
+            "the failed reservation registers no placeholder"
+        );
+        assert_eq!(
+            registry.entry_count(),
+            entries,
+            "the failed reservation adds no entry"
+        );
+        assert!(
+            registry.lock_state().mutation.is_none(),
+            "the native failure clears the mutation marker"
+        );
+
+        // SAFETY: a null address lets Windows choose the region; released below.
+        let reserved = unsafe { registry.reserve_placeholder(std::ptr::null_mut(), 0x1_0000) };
+        assert!(
+            !reserved.is_null(),
+            "a reservation after the failed mutation succeeds"
+        );
+        assert!(
+            registry.placeholder(reserved as usize).is_some(),
+            "the following reservation is registered"
+        );
+        release(&registry, reserved);
     }
 }

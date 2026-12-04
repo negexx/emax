@@ -14,6 +14,8 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+use super::title_memory::ConsoleBits;
+
 use windows::Win32::Foundation::{
     ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, HANDLE, SetLastError,
 };
@@ -50,15 +52,6 @@ const PAGE_SIZE_64KB: usize = 0x1_0000;
 const PAGE_SIZE_4MB: usize = 0x40_0000;
 /// The highest documented `XALLOC_MEMTYPE`: `XALLOC_MEMTYPE_PHYSICAL_3`.
 const MAX_DOCUMENTED_MEMORY_TYPE: u64 = 9;
-
-/// `XMemVirtualAlloc` attribute bits. The public `XMemMapPhysicalPages` page names `XMEM_CPU`,
-/// `XMEM_GPU` and `XMEM_MAPPABLE`. The numeric values are reconstructed from the public call
-/// table for the retail title: reservations that take physical pages pass `0x23`, CPU-only
-/// reservations `0x21`, and ordinary allocations `0x3`.
-const XMEM_CPU: u64 = 0x1;
-const XMEM_GPU: u64 = 0x2;
-const XMEM_MAPPABLE: u64 = 0x20;
-const XMEM_ATTRIBUTES_MASK: u64 = XMEM_CPU | XMEM_GPU | XMEM_MAPPABLE;
 
 /// The console page-size mode in `XMemVirtualAlloc`'s allocation type. The public
 /// `XMemMapPhysicalPages` page names `MEM_64K_PAGES` and `MEM_2MB_PAGES`; the values are the
@@ -104,6 +97,10 @@ static HEAP: OnceLock<Option<usize>> = OnceLock::new();
 /// A test-only count of frees this allocator refused, so a test can prove the refusal path ran.
 #[cfg(test)]
 static REFUSED_FREES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A test-only count of 2 MiB page-mode refusals, so a test can prove the refusal path ran.
+#[cfg(test)]
+static REFUSED_2MB_PAGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The fields of the 64-bit `XALLOC_ATTRIBUTES` word the default allocator acts on.
 ///
@@ -155,17 +152,6 @@ impl Attributes {
             _ => self.alignment,
         }
     }
-}
-
-/// The console-only bits `XMemVirtualAlloc` strips from a request and keeps for phase 2.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct ConsoleBits {
-    /// The `XMEM_*` attribute bits the title passed.
-    pub(super) attributes: u64,
-    /// The console page mode, or `None` for an ordinary host allocation.
-    pub(super) page_size: Option<usize>,
-    /// The `PAGE_GRAPHICS_*` protection bits the title passed.
-    pub(super) graphics_protect: u32,
 }
 
 /// Where one allocation actually came from.
@@ -335,22 +321,14 @@ fn first_bit(value: u32) -> u32 {
     value & value.wrapping_neg()
 }
 
-/// The documented `XMEM_*` attribute bits, or the lowest undocumented bit.
-fn console_attributes(attributes: u64) -> Result<u64, u64> {
-    let unknown = attributes & !XMEM_ATTRIBUTES_MASK;
-    if unknown == 0 {
-        Ok(attributes)
-    } else {
-        Err(unknown & unknown.wrapping_neg())
-    }
-}
-
 /// Translates `XMemVirtualAlloc`'s allocation type and protection into the host's values and the
 /// console-only bits of the request.
 ///
 /// The public `XMemMapPhysicalPages` page names the page modes and `Memory Protection Constants`
 /// names the graphics protections. An undocumented bit is refused with that bit, never ignored:
-/// the layer does not guess at console flag semantics.
+/// the layer does not guess at console flag semantics. The `XMemVirtualAlloc` attribute word is
+/// not a parameter here: its numeric values are not publicly documented, so the caller records
+/// the word opaquely in [`ConsoleBits`] and this translation never inspects it.
 pub(super) fn translate_flags(
     allocation_type: u32,
     protect: u32,
@@ -389,6 +367,7 @@ pub(super) fn translate_flags(
             attributes: 0,
             page_size,
             graphics_protect: graphics,
+            base_protect: host_protect & BASE_PROTECTION_MASK,
         },
     ))
 }
@@ -618,10 +597,15 @@ pub unsafe extern "system" fn XMemTransferMemory(_direction: u32, _size: usize) 
 /// `PVOID XMemVirtualAlloc(PVOID Address, SIZE_T Size, DWORD AllocationType, ULONGLONG XMemFlags, DWORD Protect)`.
 ///
 /// The five-argument shape is the one the public `XMemMapPhysicalPages` page uses in its example.
+/// The 64-bit attribute word is recorded opaquely: the public pages name the `XMEM_*` attributes
+/// but not their numeric values, so no bit of the word is interpreted, used to reject the call or
+/// used to change the host allocation. A physical-page reservation is selected by the documented
+/// structure alone: `MEM_RESERVE` without `MEM_COMMIT` under the 64 KiB page mode, the shape the
+/// public `XMemMapPhysicalPages` page requires for a mappable reservation.
 ///
 /// # Safety
-/// As `XMemVirtualAlloc`: `address` is null or a free/committed range, `size` a region size, and the type, flags
-/// and protection are documented console values.
+/// As `XMemVirtualAlloc`: `address` is null or a free/committed range, `size` a region size, and the type,
+/// flags and protection are documented console values.
 pub unsafe extern "system" fn XMemVirtualAlloc(
     address: *mut c_void,
     size: usize,
@@ -629,20 +613,6 @@ pub unsafe extern "system" fn XMemVirtualAlloc(
     attributes: u64,
     protect: u32,
 ) -> *mut c_void {
-    let attributes = match console_attributes(attributes) {
-        Ok(attributes) => attributes,
-        Err(bit) => {
-            tracing::warn!(
-                attributes,
-                bit,
-                "XMemVirtualAlloc refused an undocumented allocation attribute bit"
-            );
-            // SAFETY: `SetLastError` writes this thread's last-error value only.
-            unsafe { SetLastError(ERROR_INVALID_PARAMETER) };
-            return std::ptr::null_mut();
-        }
-    };
-
     let (host_type, host_protect, mut console) = match translate_flags(allocation_type, protect) {
         Ok(flags) => flags,
         Err(bit) => {
@@ -657,11 +627,14 @@ pub unsafe extern "system" fn XMemVirtualAlloc(
             return std::ptr::null_mut();
         }
     };
+    // The attribute word is opaque: recorded verbatim, never interpreted.
     console.attributes = attributes;
 
     // The host cannot promise a 2 MiB-aligned reservation through this path, and a misaligned
     // one would silently break the physical-page contract.
     if console.page_size == Some(PAGE_SIZE_2MB) {
+        #[cfg(test)]
+        REFUSED_2MB_PAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tracing::warn!(
             size,
             allocation_type,
@@ -672,44 +645,22 @@ pub unsafe extern "system" fn XMemVirtualAlloc(
         return std::ptr::null_mut();
     }
 
-    if attributes & XMEM_MAPPABLE != 0 {
-        if host_type != MEM_RESERVE.0 || console.page_size != Some(PAGE_SIZE_64KB) {
-            tracing::warn!(
-                size,
-                allocation_type,
-                attributes,
-                "XMemVirtualAlloc refused a mappable request that is not a 64 KiB reservation"
-            );
-            // SAFETY: `SetLastError` writes this thread's last-error value only.
-            unsafe { SetLastError(ERROR_INVALID_PARAMETER) };
-            return std::ptr::null_mut();
-        }
+    // `XMemMapPhysicalPages` documents that a mappable reservation is reserved without being
+    // committed, at the 64 KiB page size. No attribute bit selects or refuses it.
+    if host_type == MEM_RESERVE.0 && console.page_size == Some(PAGE_SIZE_64KB) {
         // SAFETY: the caller upholds `XMemVirtualAlloc`'s contract; the registry validates the
-        // placeholder shape and refuses a reservation overlapping a live pin.
+        // placeholder shape against a live pin before its native call and frees a native
+        // reservation it cannot register.
         let reserved = unsafe {
             super::title_memory::registry().reserve_placeholder_with_console(address, size, console)
         };
-        if reserved.is_null() {
-            return reserved;
-        }
-        if reserved as usize & (PAGE_SIZE_64KB - 1) != 0 {
-            // SAFETY: `reserved` is the placeholder just created and no pin can hold it yet.
-            unsafe {
-                super::title_memory::registry().virtual_free(reserved, 0, MEM_RELEASE.0);
-            }
-            tracing::warn!(
+        if !reserved.is_null() {
+            tracing::debug!(
                 size,
-                "XMemVirtualAlloc refused a placeholder the host did not 64 KiB-align"
+                page_size = PAGE_SIZE_64KB,
+                "XMemVirtualAlloc reserved a physical-page placeholder"
             );
-            // SAFETY: `SetLastError` writes this thread's last-error value only.
-            unsafe { SetLastError(ERROR_NOT_SUPPORTED) };
-            return std::ptr::null_mut();
         }
-        tracing::debug!(
-            size,
-            page_size = PAGE_SIZE_64KB,
-            "XMemVirtualAlloc reserved a physical-page placeholder"
-        );
         return reserved;
     }
 
@@ -747,6 +698,7 @@ mod tests {
 
     use emax_core::TitleVa;
     use emax_gpu::memory::Backing;
+    use windows::Win32::Foundation::GetLastError;
     use windows::Win32::System::Memory::{
         MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
         PAGE_GUARD, PAGE_NOCACHE, PAGE_READONLY, VirtualQuery,
@@ -784,6 +736,10 @@ mod tests {
 
     fn refused_frees() -> usize {
         REFUSED_FREES.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn refused_2mb_pages() -> usize {
+        REFUSED_2MB_PAGES.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[test]
@@ -1000,13 +956,22 @@ mod tests {
 
     #[test]
     fn translate_flags_table() {
-        // Ordinary reserve-and-commit read-write keeps its host bits and records no console bits.
+        // Ordinary reserve-and-commit read-write keeps its host bits and records no console bits
+        // beyond the translated base protection.
         let (allocation_type, protect, console) =
             translate_flags(MEM_RESERVE.0 | MEM_COMMIT.0, PAGE_READWRITE.0)
                 .expect("ordinary Win32 flags translate");
         assert_eq!(allocation_type, MEM_RESERVE.0 | MEM_COMMIT.0);
         assert_eq!(protect, PAGE_READWRITE.0);
-        assert_eq!(console, ConsoleBits::default());
+        assert_eq!(
+            console,
+            ConsoleBits {
+                attributes: 0,
+                page_size: None,
+                graphics_protect: 0,
+                base_protect: PAGE_READWRITE.0,
+            }
+        );
 
         // The two documented console page modes are stripped and recorded.
         for (asked, page_size) in [
@@ -1017,6 +982,7 @@ mod tests {
                 .expect("a documented page mode translates");
             assert_eq!(host_type, asked & HOST_ALLOCATION_MASK);
             assert_eq!(console.page_size, Some(page_size));
+            assert_eq!(console.base_protect, PAGE_READWRITE.0);
         }
 
         // Every documented graphics protection is stripped from the host call and recorded.
@@ -1035,12 +1001,15 @@ mod tests {
                     .expect("a documented graphics protection translates");
             assert_eq!(host_protect, host, "graphics protection {graphics:#x}");
             assert_eq!(console.graphics_protect, graphics);
+            assert_eq!(console.base_protect, host & BASE_PROTECTION_MASK);
         }
 
-        // A graphics-only base still names a host page the CPU cannot reach.
-        let (_, host_protect, _) =
+        // A graphics-only base still names a host page the CPU cannot reach, and the base
+        // protection records that for a later view.
+        let (_, host_protect, console) =
             translate_flags(MEM_RESERVE.0, PAGE_GRAPHICS_READONLY).expect("graphics-only works");
         assert_eq!(host_protect, PAGE_NOACCESS.0);
+        assert_eq!(console.base_protect, PAGE_NOACCESS.0);
 
         // Write-combine becomes PAGE_READWRITE, with or without a CPU base and with a graphics bit.
         for protect in [
@@ -1048,34 +1017,69 @@ mod tests {
             PAGE_WRITECOMBINE.0 | PAGE_READWRITE.0,
             PAGE_GRAPHICS_READWRITE | PAGE_WRITECOMBINE.0 | PAGE_READWRITE.0,
         ] {
-            let (_, host_protect, _) =
+            let (_, host_protect, console) =
                 translate_flags(MEM_RESERVE.0, protect).expect("write-combine translates");
             assert_eq!(host_protect, PAGE_READWRITE.0, "protect {protect:#x}");
+            assert_eq!(console.base_protect, PAGE_READWRITE.0);
         }
 
-        // The host's own modifiers stay beside the base protection.
-        for (protect, expected) in [
+        // The host's own modifiers stay beside the base protection, which drops them.
+        for (protect, expected, expected_base) in [
             (
                 PAGE_READONLY.0 | PAGE_GUARD.0,
                 PAGE_READONLY.0 | PAGE_GUARD.0,
+                PAGE_READONLY.0,
             ),
             (
                 PAGE_READWRITE.0 | PAGE_NOCACHE.0,
                 PAGE_READWRITE.0 | PAGE_NOCACHE.0,
+                PAGE_READWRITE.0,
             ),
         ] {
-            let (_, host_protect, _) =
+            let (_, host_protect, console) =
                 translate_flags(MEM_RESERVE.0, protect).expect("a host modifier translates");
             assert_eq!(host_protect, expected);
+            assert_eq!(console.base_protect, expected_base);
         }
 
-        // The documented attribute bits are accepted; an undocumented bit is named in the refusal.
+        // The XMem attribute word is opaque: no public page gives its numeric values, so any
+        // 64-bit word is recorded verbatim and never changes the host translation.
+        const ATTRIBUTES: u64 = 0xA5A5_A5A5_A5A5_A5A5;
+        let (_, host_protect, console) =
+            translate_flags(MEM_RESERVE.0 | MEM_COMMIT.0, PAGE_READWRITE.0)
+                .expect("documented flags translate");
+        assert_eq!(host_protect, PAGE_READWRITE.0);
         assert_eq!(
-            console_attributes(XMEM_CPU | XMEM_GPU | XMEM_MAPPABLE),
-            Ok(XMEM_CPU | XMEM_GPU | XMEM_MAPPABLE)
+            console.attributes, 0,
+            "the translation never sees the attribute word"
         );
-        assert_eq!(console_attributes(0x4), Err(0x4));
-        assert_eq!(console_attributes(0x8000_0000), Err(0x8000_0000));
+        // SAFETY: a null address lets Windows choose the region; the test releases it below.
+        let address = unsafe {
+            XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                0x2000,
+                MEM_RESERVE.0 | MEM_COMMIT.0,
+                ATTRIBUTES,
+                PAGE_READWRITE.0,
+            )
+        };
+        assert!(
+            !address.is_null(),
+            "an arbitrary attribute word is accepted"
+        );
+        assert_eq!(
+            crate::kernelx::title_memory::registry().console_bits(address as usize),
+            Some(ConsoleBits {
+                attributes: ATTRIBUTES,
+                page_size: None,
+                graphics_protect: 0,
+                base_protect: PAGE_READWRITE.0,
+            }),
+            "the attribute word is recorded verbatim"
+        );
+        // SAFETY: the allocation just created, unpinned, and this is its only release.
+        let released = unsafe { crate::kernelx::VirtualFree(address, 0, MEM_RELEASE.0) };
+        assert_ne!(released, 0, "the test releases its allocation");
 
         // Undocumented allocation and protection bits are refused with that bit.
         assert_eq!(
@@ -1093,13 +1097,14 @@ mod tests {
 
     #[test]
     fn virtual_alloc_registers_through_the_registry() {
+        const ATTRIBUTES: u64 = 0x1234_5678_9abc_def0;
         // SAFETY: a null address lets Windows choose the region; the test releases it below.
         let address = unsafe {
             XMemVirtualAlloc(
                 std::ptr::null_mut(),
                 0x2000,
                 MEM_RESERVE.0 | MEM_COMMIT.0,
-                XMEM_CPU | XMEM_GPU,
+                ATTRIBUTES,
                 PAGE_READWRITE.0,
             )
         };
@@ -1116,11 +1121,12 @@ mod tests {
         assert_eq!(
             crate::kernelx::title_memory::registry().console_bits(address as usize),
             Some(ConsoleBits {
-                attributes: XMEM_CPU | XMEM_GPU,
+                attributes: ATTRIBUTES,
                 page_size: None,
                 graphics_protect: 0,
+                base_protect: PAGE_READWRITE.0,
             }),
-            "the console attribute bits are recorded"
+            "the opaque attribute word is recorded"
         );
 
         // SAFETY: `pinned` is the one token the successful call armed.
@@ -1133,56 +1139,140 @@ mod tests {
     #[test]
     fn physical_reservation_is_a_placeholder() {
         const SIZE: usize = 0x1_0000;
+        let registry = crate::kernelx::title_memory::registry();
+        // The attribute word is opaque and never selects the placeholder. Both a retail-shaped
+        // word and a word with none of the low bits are placeholders because the shape is
+        // `MEM_RESERVE` without `MEM_COMMIT` under the 64 KiB page mode, which is what the
+        // public `XMemMapPhysicalPages` page requires for a mappable reservation.
+        for attributes in [0x21u64, 0x1_0000_0000] {
+            // SAFETY: a null address lets Windows choose the region; released below.
+            let address = unsafe {
+                XMemVirtualAlloc(
+                    std::ptr::null_mut(),
+                    SIZE,
+                    MEM_RESERVE.0 | MEM_64K_PAGES,
+                    attributes,
+                    PAGE_READWRITE.0,
+                )
+            };
+            assert!(
+                !address.is_null(),
+                "a 64 KiB reservation succeeds with attribute word {attributes:#x}"
+            );
+
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: `info` is a valid out structure and `address` is the live reservation.
+            let written = unsafe {
+                VirtualQuery(
+                    Some(address.cast_const()),
+                    &mut info,
+                    size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            assert_eq!(written, size_of::<MEMORY_BASIC_INFORMATION>());
+            assert_eq!(info.State, MEM_RESERVE, "the reservation is not committed");
+
+            assert_eq!(
+                registry.placeholder(address as usize),
+                Some((
+                    address as usize + SIZE,
+                    ConsoleBits {
+                        attributes,
+                        page_size: Some(PAGE_SIZE_64KB),
+                        graphics_protect: 0,
+                        base_protect: PAGE_READWRITE.0,
+                    },
+                )),
+                "the registry lists the reservation as a placeholder"
+            );
+            assert!(
+                crate::kernelx::title_memory()
+                    .try_pin(TitleVa::new(address as usize as u64), SIZE as u64)
+                    .is_none(),
+                "a placeholder is not a whole allocation"
+            );
+
+            // SAFETY: `address` is the placeholder just created, unpinned, and this is its only release.
+            let released = unsafe { crate::kernelx::VirtualFree(address, 0, MEM_RELEASE.0) };
+            assert_ne!(released, 0, "the test releases the placeholder");
+            assert!(
+                registry.placeholder(address as usize).is_none(),
+                "the released placeholder leaves the registry"
+            );
+        }
+    }
+
+    #[test]
+    fn virtual_alloc_64k_page_is_aligned() {
+        const SIZE: usize = 0x2000;
+        const ATTRIBUTES: u64 = 0xA5A5_0000_0000_0021;
         // SAFETY: a null address lets Windows choose the region; the test releases it below.
         let address = unsafe {
             XMemVirtualAlloc(
                 std::ptr::null_mut(),
                 SIZE,
-                MEM_RESERVE.0 | MEM_64K_PAGES,
-                XMEM_CPU | XMEM_MAPPABLE,
+                MEM_RESERVE.0 | MEM_COMMIT.0 | MEM_64K_PAGES,
+                ATTRIBUTES,
                 PAGE_READWRITE.0,
             )
         };
-        assert!(!address.is_null(), "a 64 KiB mappable reservation succeeds");
+        assert!(!address.is_null(), "a 64 KiB-page allocation succeeds");
+        assert_eq!(
+            address as usize & (PAGE_SIZE_64KB - 1),
+            0,
+            "the allocation is 64 KiB-aligned"
+        );
 
-        let mut info = MEMORY_BASIC_INFORMATION::default();
-        // SAFETY: `info` is a valid out structure and `address` is the live reservation.
-        let written = unsafe {
-            VirtualQuery(
-                Some(address.cast_const()),
-                &mut info,
-                size_of::<MEMORY_BASIC_INFORMATION>(),
+        let provider = crate::kernelx::title_memory();
+        let pinned = provider
+            .try_pin(TitleVa::new(address as usize as u64), SIZE as u64)
+            .expect("the allocation pins as a whole allocation");
+        assert_eq!(pinned.backing, Backing::WholeAllocation);
+        assert_eq!(
+            crate::kernelx::title_memory::registry().console_bits(address as usize),
+            Some(ConsoleBits {
+                attributes: ATTRIBUTES,
+                page_size: Some(PAGE_SIZE_64KB),
+                graphics_protect: 0,
+                base_protect: PAGE_READWRITE.0,
+            }),
+            "the page mode and opaque attribute word are recorded"
+        );
+
+        // SAFETY: `pinned` is the one token the successful call armed.
+        unsafe { provider.unpin(&pinned) };
+        // SAFETY: the allocation just created, now unpinned, and this is its only release.
+        let released = unsafe { crate::kernelx::VirtualFree(address, 0, MEM_RELEASE.0) };
+        assert_ne!(released, 0, "the test releases its allocation");
+    }
+
+    #[test]
+    fn two_megabyte_page_mode_is_refused() {
+        let registry = crate::kernelx::title_memory::registry();
+        let entries = registry.entry_count();
+        let before = refused_2mb_pages();
+        // SAFETY: the request must be refused before any native call; the null address is unused.
+        let address = unsafe {
+            XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                PAGE_SIZE_2MB,
+                MEM_RESERVE.0 | MEM_2MB_PAGES,
+                0x21,
+                PAGE_READWRITE.0,
             )
         };
-        assert_eq!(written, size_of::<MEMORY_BASIC_INFORMATION>());
-        assert_eq!(info.State, MEM_RESERVE, "the reservation is not committed");
-
-        let registry = crate::kernelx::title_memory::registry();
+        assert!(address.is_null(), "the 2 MiB page mode is refused");
+        // SAFETY: reading this thread's last-error code.
+        assert_eq!(unsafe { GetLastError() }, ERROR_NOT_SUPPORTED);
         assert_eq!(
-            registry.placeholder(address as usize),
-            Some((
-                address as usize + SIZE,
-                ConsoleBits {
-                    attributes: XMEM_CPU | XMEM_MAPPABLE,
-                    page_size: Some(PAGE_SIZE_64KB),
-                    graphics_protect: 0,
-                },
-            )),
-            "the registry lists the reservation as a placeholder"
+            refused_2mb_pages(),
+            before + 1,
+            "the refusal is recorded as a counted event"
         );
-        assert!(
-            crate::kernelx::title_memory()
-                .try_pin(TitleVa::new(address as usize as u64), SIZE as u64)
-                .is_none(),
-            "a placeholder is not a whole allocation"
-        );
-
-        // SAFETY: `address` is the placeholder just created, unpinned, and this is its only release.
-        let released = unsafe { crate::kernelx::VirtualFree(address, 0, MEM_RELEASE.0) };
-        assert_ne!(released, 0, "the test releases the placeholder");
-        assert!(
-            registry.placeholder(address as usize).is_none(),
-            "the released placeholder leaves the registry"
+        assert_eq!(
+            registry.entry_count(),
+            entries,
+            "the refusal registers nothing"
         );
     }
 }
