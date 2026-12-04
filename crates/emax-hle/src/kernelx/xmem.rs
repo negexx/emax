@@ -3388,17 +3388,16 @@ mod tests {
         released.is_ok().then_some(reservation)
     }
 
-    #[test]
-    fn unmap_never_merges_an_adjacent_reservation() {
+    /// Two adjacent 64 KiB placeholder reservations, forced rather than hoped for.
+    ///
+    /// Back-to-back null-address reservations are only sometimes adjacent, so this reserves and
+    /// releases 128 KiB to pin the address down, then reserves each half explicitly, retrying if
+    /// another thread takes one. Returns `None` after 8 attempts.
+    fn adjacent_placeholders() -> Option<(*mut c_void, *mut c_void)> {
         const PAGE: usize = PAGE_SIZE_64KB;
         let registry = crate::kernelx::title_memory::registry();
-        let mut pages = allocate_physical(MEM_64K_PAGES_FLAGS, 1).expect("a physical page");
-
-        let mut adjacent = None;
         for _ in 0..8 {
-            let Some(range) = free_aligned_range(2 * PAGE) else {
-                continue;
-            };
+            let range = free_aligned_range(2 * PAGE)?;
             let base = range as usize;
             // SAFETY: `base` was just free and 64 KiB-aligned; each call reserves 64 KiB there.
             let first = unsafe { registry.reserve_placeholder(range, PAGE) };
@@ -3415,10 +3414,66 @@ mod tests {
                 continue;
             }
             assert_eq!(second as usize, base + PAGE, "the two reservations abut");
-            adjacent = Some((first, second));
-            break;
+            return Some((first, second));
         }
-        let Some((first, second)) = adjacent else {
+        None
+    }
+
+    #[test]
+    fn unmap_never_merges_a_left_adjacent_reservation() {
+        const PAGE: usize = PAGE_SIZE_64KB;
+        let registry = crate::kernelx::title_memory::registry();
+        let mut pages = allocate_physical(MEM_64K_PAGES_FLAGS, 1).expect("a physical page");
+        let Some((first, second)) = adjacent_placeholders() else {
+            assert_ne!(
+                free_physical(&mut pages),
+                0,
+                "the page frees when no adjacent pair was found"
+            );
+            panic!("could not force two adjacent 64 KiB placeholder reservations in 8 tries");
+        };
+        let first_base = first as usize;
+        let second_base = second as usize;
+
+        // The view sits in the right-hand reservation, so its left neighbour is the other one.
+        assert_eq!(
+            map(second, &mut pages),
+            second,
+            "the second reservation maps"
+        );
+        assert_eq!(unmap(second, 1), second, "the second reservation unmaps");
+
+        assert_eq!(
+            registry.placeholder(first_base).map(|(end, _)| end),
+            Some(first_base + PAGE),
+            "the left reservation keeps its own extent"
+        );
+        assert_eq!(
+            registry.placeholder(second_base).map(|(end, _)| end),
+            Some(second_base + PAGE),
+            "the unmapped reservation is not merged into its left neighbour"
+        );
+
+        // SAFETY: `first` is the placeholder this test reserved, never mapped.
+        let released = unsafe { crate::kernelx::VirtualFree(first, 0, MEM_RELEASE.0) };
+        assert_ne!(released, 0, "the left reservation releases on its own");
+        assert_eq!(
+            state_at(second),
+            MEM_RESERVE,
+            "releasing the left neighbour leaves the second reservation reserved"
+        );
+
+        assert_ne!(free_physical(&mut pages), 0, "the page frees");
+        release(second);
+    }
+
+    #[test]
+    fn unmap_never_merges_an_adjacent_reservation() {
+        const PAGE: usize = PAGE_SIZE_64KB;
+        let registry = crate::kernelx::title_memory::registry();
+        let mut pages = allocate_physical(MEM_64K_PAGES_FLAGS, 1).expect("a physical page");
+
+        let Some((first, second)) = adjacent_placeholders() else {
             assert_ne!(
                 free_physical(&mut pages),
                 0,
