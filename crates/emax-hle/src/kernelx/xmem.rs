@@ -729,19 +729,26 @@ pub(super) fn translate_flags(
     if unknown != 0 {
         return Err(first_bit(unknown));
     }
+    // A base protection is one value, not a mask: 0x14 sets PAGE_READONLY and PAGE_READWRITE at
+    // once and names no single protection `VirtualAlloc` or `MapViewOfFile3` accepts.
+    let base = protect & BASE_PROTECTION_MASK;
+    if base != 0 && base & base.wrapping_sub(1) != 0 {
+        return Err(first_bit(base));
+    }
     let graphics = protect & GRAPHICS_PROTECTION_MASK;
-    let host_protect = if protect & PAGE_WRITECOMBINE.0 != 0 {
+    // Write-combine is a cache modifier, not a protection: it is stripped so the title's base
+    // access survives (read-only stays read-only, execute stays executable). With no other
+    // access asked for, the range is ordinary read-write.
+    let cpu = protect & HOST_PROTECTION_MASK & !PAGE_WRITECOMBINE.0;
+    let host_protect = if base != 0 {
+        cpu
+    } else if protect & PAGE_WRITECOMBINE.0 != 0 {
         PAGE_READWRITE.0
+    } else if graphics != 0 {
+        // The title asked only for GPU access; the CPU may not touch the range.
+        PAGE_NOACCESS.0
     } else {
-        let cpu = protect & HOST_PROTECTION_MASK;
-        if cpu & BASE_PROTECTION_MASK != 0 {
-            cpu
-        } else if graphics != 0 {
-            // The title asked only for GPU access; the CPU may not touch the range.
-            PAGE_NOACCESS.0
-        } else {
-            return Err(first_bit(cpu));
-        }
+        return Err(first_bit(cpu));
     };
 
     Ok((
@@ -2151,6 +2158,73 @@ mod tests {
         );
         assert_eq!(translate_flags(0, 0x0008_0000), Err(0x0008_0000));
         assert_eq!(translate_flags(MEM_RESERVE.0, 0), Err(0));
+    }
+
+    #[test]
+    fn translate_flags_strips_write_combine() {
+        // Write-combine is a cache modifier, not a protection: it is stripped and the base
+        // protection that remains is kept, so read-only stays read-only and execute survives.
+        for (protect, expected) in [
+            (PAGE_READONLY.0 | PAGE_WRITECOMBINE.0, PAGE_READONLY.0),
+            (PAGE_READWRITE.0 | PAGE_WRITECOMBINE.0, PAGE_READWRITE.0),
+            (
+                PAGE_EXECUTE_READWRITE.0 | PAGE_WRITECOMBINE.0,
+                PAGE_EXECUTE_READWRITE.0,
+            ),
+            (PAGE_WRITECOMBINE.0, PAGE_READWRITE.0),
+            (
+                PAGE_GRAPHICS_READWRITE | PAGE_WRITECOMBINE.0,
+                PAGE_READWRITE.0,
+            ),
+        ] {
+            let (_, host_protect, console) =
+                translate_flags(MEM_RESERVE.0 | MEM_64K_PAGES, protect)
+                    .unwrap_or_else(|bit| panic!("protect {protect:#x} refused at {bit:#x}"));
+            assert_eq!(host_protect, expected, "protect {protect:#x}");
+            assert_eq!(console.base_protect, expected & BASE_PROTECTION_MASK);
+        }
+
+        // Two base protection bits at once name no single protection.
+        assert_eq!(
+            translate_flags(MEM_RESERVE.0 | MEM_64K_PAGES, 0x14),
+            Err(first_bit(0x14))
+        );
+    }
+
+    #[test]
+    fn map_into_readonly_and_graphics_only_placeholders() {
+        let registry = crate::kernelx::title_memory::registry();
+        let mut pages = allocate_physical(MEM_64K_PAGES_FLAGS, 1).expect("a physical page");
+
+        // A read-only placeholder.
+        let read_only = reserve_with_protect(PAGE_SIZE_64KB, PAGE_READONLY.0);
+        assert!(!read_only.is_null(), "the read-only reservation succeeds");
+        assert_eq!(map(read_only, &mut pages), read_only, "the view maps");
+        assert_eq!(unmap(read_only, 1), read_only, "the view unmaps");
+        release(read_only);
+
+        // A graphics-only protection records host PAGE_NOACCESS.
+        let graphics_only = reserve_with_protect(PAGE_SIZE_64KB, PAGE_GRAPHICS_READONLY);
+        assert!(
+            !graphics_only.is_null(),
+            "the graphics-only reservation succeeds"
+        );
+        assert_eq!(
+            registry
+                .placeholder(graphics_only as usize)
+                .map(|(_, console)| console.base_protect),
+            Some(PAGE_NOACCESS.0),
+            "the recording is PAGE_NOACCESS"
+        );
+        assert_eq!(
+            map(graphics_only, &mut pages),
+            graphics_only,
+            "a view maps into a graphics-only placeholder"
+        );
+        assert_eq!(unmap(graphics_only, 1), graphics_only, "the view unmaps");
+        release(graphics_only);
+
+        assert_ne!(free_physical(&mut pages), 0, "the page frees");
     }
 
     #[test]
