@@ -77,6 +77,9 @@ pub enum BindError {
     /// there (`code` is that call's Win32 error). A missing DLL or symbol is not this: it binds a reported stub, so
     /// this is the one passthrough failure no stub can paper over.
     SystemDll { dll: String, code: i32 },
+    /// An overlay boot's image imports `symbol` from `dll`, which the overlay cannot bind until slice F routes the
+    /// handle contract through the file hooks. Nothing was bound.
+    OverlayUnsupportedImport { dll: String, symbol: String },
     /// Reserving or protecting the thunk page failed (`code` is the Win32 error). Never a size limit: the page is
     /// sized from the thunks it must hold.
     ThunkPage(i32),
@@ -175,6 +178,10 @@ impl fmt::Display for BindError {
             Self::SystemDll { dll, code } => write!(
                 f,
                 "cannot name the System32 directory to look for {dll} (Win32 error {code})"
+            ),
+            Self::OverlayUnsupportedImport { dll, symbol } => write!(
+                f,
+                "the overlay boot cannot import {dll}!{symbol}: slice F must route the handle contract through the file hooks first"
             ),
             Self::ThunkPage(code) => {
                 write!(f, "cannot build the thunk page (Win32 error {code})")
@@ -294,6 +301,7 @@ impl Error for BindError {
         match self {
             Self::ImportTable(error) => Some(error),
             Self::SystemDll { .. }
+            | Self::OverlayUnsupportedImport { .. }
             | Self::ThunkPage(_)
             | Self::ThunkSetTooLarge { .. }
             | Self::IatOutOfRange { .. }
@@ -406,6 +414,14 @@ mod tests {
             BindError::SystemDll {
                 dll: "xaudio2_9.dll".to_owned(),
                 code: 2,
+            }
+            .source()
+            .is_none()
+        );
+        assert!(
+            BindError::OverlayUnsupportedImport {
+                dll: "api-ms-win-core-handle-l1-1-0".to_owned(),
+                symbol: "CloseHandle".to_owned(),
             }
             .source()
             .is_none()
@@ -626,6 +642,13 @@ mod tests {
         assert!(retained.to_string().contains("67108864"), "{retained}");
         let plan = BindError::Allocate { size: 0x1000 };
         assert!(plan.to_string().contains("0x1000"), "{plan}");
+        let overlay = BindError::OverlayUnsupportedImport {
+            dll: "api-ms-win-core-handle-l1-1-0".to_owned(),
+            symbol: "CloseHandle".to_owned(),
+        };
+        assert!(overlay.to_string().contains("CloseHandle"), "{overlay}");
+        assert!(overlay.to_string().contains("overlay"), "{overlay}");
+        assert!(overlay.to_string().contains("slice F"), "{overlay}");
     }
 
     #[test]

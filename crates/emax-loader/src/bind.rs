@@ -68,7 +68,49 @@ pub(crate) fn bind_imports_with_overlay(
     sink: &'static dyn EventSink,
     telemetry: Telemetry,
 ) -> Result<BoundImports, BindError> {
+    refuse_overlay_unsupported_import(pe)?;
     bind_imports_with(pe, image, sink, lookup_with_file_hooks, telemetry)
+}
+
+/// The handle contract whose `CloseHandle` cannot be bound under an overlay boot until slice F routes it through the
+/// file hooks.
+const OVERLAY_UNSUPPORTED_DLL: &str = "api-ms-win-core-handle-l1-1-0";
+/// The handle contract's close entry point; a forwarded close can drop a native handle the overlay registry owns.
+const OVERLAY_UNSUPPORTED_SYMBOL: &str = "CloseHandle";
+
+/// Refuses an overlay boot whose normal or delay import table names `handle-l1-1-0!CloseHandle`, before a rule is
+/// resolved or an address-table slot is written. Slice F routes the contract through the file hooks.
+fn refuse_overlay_unsupported_import(pe: &PeImage<'_>) -> Result<(), BindError> {
+    let normal = pe.imports().map_err(BindError::ImportTable)?;
+    let delay = pe.delay_imports().map_err(BindError::ImportTable)?;
+    for module in normal.iter().chain(delay.iter()) {
+        if !names_dll(&module.dll, OVERLAY_UNSUPPORTED_DLL) {
+            continue;
+        }
+        let imports_close_handle = module.entries.iter().any(|entry| {
+            matches!(
+                entry,
+                ImportEntry::ByName { name, .. } if name == OVERLAY_UNSUPPORTED_SYMBOL
+            )
+        });
+        if imports_close_handle {
+            return Err(BindError::OverlayUnsupportedImport {
+                dll: module.dll.clone(),
+                symbol: OVERLAY_UNSUPPORTED_SYMBOL.to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Whether `dll` names `stem` under the binder's ASCII case-insensitive, optional-`.dll` convention.
+fn names_dll(dll: &str, stem: &str) -> bool {
+    let keep = dll.len().saturating_sub(".dll".len());
+    let named = match dll.get(keep..) {
+        Some(tail) if tail.eq_ignore_ascii_case(".dll") => &dll[..keep],
+        _ => dll,
+    };
+    named.eq_ignore_ascii_case(stem)
 }
 
 /// The opted-in lookup: the file-hook bridge answers its six supported imports; everything else is the shipped
@@ -3115,13 +3157,76 @@ mod tests {
         );
 
         for overlay in [false, true] {
-            let (rule, _) = contract_binding(overlay, HANDLE, "CloseHandle");
+            let source = lookup(HANDLE, ImportKey::Name("CloseHandle"))
+                .expect("the rule table owns CloseHandle under the handle contract");
             assert_eq!(
-                rule,
-                BindRule::SystemDll,
-                "CloseHandle forwards to Kernel32 under the handle contract (overlay: {overlay})"
+                source.rule,
+                Rule::RequiredSystemDll {
+                    dll: "kernel32.dll",
+                    symbol: "CloseHandle",
+                },
+                "the rule table forwards CloseHandle to Kernel32 (overlay: {overlay}); the overlay binder refuses this import before binding, so an overlay boot never reaches the forward"
             );
         }
+    }
+
+    #[test]
+    fn overlay_binder_refuses_a_close_handle_contract_import() {
+        let sink = sink();
+        let bytes = api_set_import_image("api-ms-win-core-handle-l1-1-0.dll", "CloseHandle");
+        let pe = PeImage::parse(&bytes).expect("the fixture parses");
+        let image = map(&pe, true).expect("the fixture maps elsewhere");
+
+        let error = bind_imports_with_overlay(&pe, &image, sink, Telemetry::detached())
+            .expect_err("an overlay boot that imports CloseHandle is refused");
+
+        assert!(
+            matches!(
+                &error,
+                BindError::OverlayUnsupportedImport { dll, symbol }
+                    if dll == "api-ms-win-core-handle-l1-1-0.dll" && symbol == "CloseHandle"
+            ),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("slice F"), "{error}");
+        assert!(sink.events().is_empty(), "nothing was bound");
+    }
+
+    #[test]
+    fn close_handle_contract_import_binds_without_the_overlay() {
+        let sink = sink();
+        let bytes = api_set_import_image("api-ms-win-core-handle-l1-1-0.dll", "CloseHandle");
+        let pe = PeImage::parse(&bytes).expect("the fixture parses");
+        let image = map(&pe, true).expect("the fixture maps elsewhere");
+
+        let bound = bind_imports_with_telemetry(&pe, &image, sink, Telemetry::detached())
+            .expect("a boot without the overlay binds the forward");
+
+        assert_eq!(bound.manifest().entries()[0].rule, BindRule::SystemDll);
+        assert!(sink.events().iter().any(|event| matches!(
+            event,
+            Event::Bound {
+                dll,
+                import,
+                rule: "system_dll",
+            } if dll == "api-ms-win-core-handle-l1-1-0.dll" && import == "CloseHandle"
+        )));
+    }
+
+    #[test]
+    fn overlay_binder_binds_a_fixture_without_close_handle() {
+        let sink = sink();
+        let bytes = api_set_import_image(
+            "api-ms-win-core-processthreads-l1-1-0.dll",
+            "GetCurrentProcessId",
+        );
+        let pe = PeImage::parse(&bytes).expect("the fixture parses");
+        let image = map(&pe, true).expect("the fixture maps elsewhere");
+
+        let bound = bind_imports_with_overlay(&pe, &image, sink, Telemetry::detached())
+            .expect("an unrelated import does not trip the overlay refusal");
+
+        assert_eq!(bound.manifest().entries()[0].rule, BindRule::SystemDll);
     }
 
     // --- hand-built PE32+ fixtures -------------------------------------------------------------------------------

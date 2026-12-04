@@ -633,7 +633,8 @@ pub(super) static ROWS: RuleTable = RuleTable(&[
         },
     },
     // Under `--overlay` this forward can close an overlay-registry handle; slice F routes it through the hooks before
-    // any overlay observation. Overlay boots stay unsupported until slice F lands.
+    // any overlay observation. `bind_imports_with_overlay` refuses a boot that imports this row, so the forward is
+    // never reached under an overlay until slice F lands.
     ImportRule {
         dll: "api-ms-win-core-handle-l1-1-0",
         key: Key::Name("CloseHandle"),
