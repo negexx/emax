@@ -478,6 +478,9 @@ pub unsafe extern "C-unwind" fn cxx_throw_exception(
 
 #[cfg(test)]
 mod tests {
+    // Several tests write the process-global ARGV, ARGC and ARGV_POINTER cells, and one publishes the process-global
+    // title. They rely on cargo nextest's one-process-per-test model, which the project mandates, and would depend on
+    // test order under plain `cargo test`.
     use std::ffi::{CStr, c_void};
     use std::path::Path;
 

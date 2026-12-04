@@ -1486,7 +1486,7 @@ mod tests {
         ] {
             assert_startup_import_traps(RUNTIME, symbol);
         }
-        // The math error handler would register a guest callback in shared CRT state.
+        // `_matherr` is the user-supplied math-error hook a title may define itself; it stays unbound so it traps.
         assert_startup_import_traps("api-ms-win-crt-math-l1-1-0.dll", "_matherr");
     }
 
