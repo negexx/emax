@@ -437,13 +437,25 @@ impl PathRefusal {
 
 /// The number of title paths the translator has refused.
 ///
-/// `emax-loader` has no `tracing` dependency, so a refusal is counted here instead of emitting a tracing event.
-/// The count is the whole record: the refusal variant carries the class, and no path, file name or title string is
-/// kept.
+/// The count and the event are the whole record: a refusal carries only its class, and no path, file name or title
+/// string enters either.
 static REFUSALS: AtomicU64 = AtomicU64::new(0);
 
-fn record_refusal() {
+fn record_refusal(refusal: PathRefusal) {
     REFUSALS.fetch_add(1, Ordering::Relaxed);
+    match refusal {
+        PathRefusal::Drive(letter) => tracing::debug!(
+            class = "drive",
+            drive = %char::from_u32(u32::from(letter)).unwrap_or('?'),
+            "title path refused"
+        ),
+        PathRefusal::Unc => tracing::debug!(class = "unc", "title path refused"),
+        PathRefusal::Device => tracing::debug!(class = "device", "title path refused"),
+        PathRefusal::RelativeUp => tracing::debug!(class = "relative-up", "title path refused"),
+        PathRefusal::Invalid(code) => {
+            tracing::debug!(class = "invalid", code, "title path refused")
+        }
+    }
 }
 
 /// The refusal count, for tests of the counted-event contract.
@@ -457,12 +469,12 @@ pub(crate) fn refusal_events() -> u64 {
 /// A path under the title's own absolute directory, or under a [`CONSOLE_DRIVES`] mount, is stripped to its
 /// remainder; an already relative path is passed through. Every other root is refused with
 /// [`ERROR_PATH_NOT_FOUND`](PathRefusal::win32), except a remainder the core's path validator rejects, whose own
-/// code is passed through. A refusal is counted once, and no path text enters the count.
+/// code is passed through. A refusal is counted and emits one event, and no path text enters either.
 #[allow(dead_code)] // Consumed by the file hooks in the next task.
 pub(crate) fn translate(raw: &[u16], title_dir: &Path) -> Result<OverlayPath, PathRefusal> {
     let result = translate_inner(raw, title_dir);
-    if result.is_err() {
-        record_refusal();
+    if let Err(refusal) = &result {
+        record_refusal(*refusal);
     }
     result
 }
@@ -1112,6 +1124,103 @@ mod tests {
         assert!(
             refusal_events() >= before + 3,
             "every refusal records one event"
+        );
+    }
+
+    /// A minimal subscriber that records one event's fields as text in a shared buffer.
+    struct EventLog {
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl tracing::Subscriber for EventLog {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = FieldText(String::new());
+            event.record(&mut fields);
+            lock(&self.events).push(fields.0);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// Renders every field of one event as `name=value;`.
+    struct FieldText(String);
+
+    impl tracing::field::Visit for FieldText {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            use std::fmt::Write as _;
+            let _ = write!(self.0, "{}={};", field.name(), value);
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            use std::fmt::Write as _;
+            let _ = write!(self.0, "{}={:?};", field.name(), value);
+        }
+    }
+
+    #[test]
+    fn refusals_emit_one_event_without_path_text() {
+        let title = Path::new(r"C:\Games\T");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = EventLog {
+            events: Arc::clone(&events),
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            assert_eq!(
+                translate_text(r"D:\secret-project\build\payload.bin", title),
+                Err(PathRefusal::Drive(b'D' as u16)),
+                "an unmapped drive is refused"
+            );
+        });
+        let recorded = lock(&events);
+        assert_eq!(recorded.len(), 1, "one event per refusal");
+        assert!(recorded[0].contains("class=drive"), "{}", recorded[0]);
+        assert!(recorded[0].contains("drive=D"), "{}", recorded[0]);
+        for leaked in [r"D:\", "secret", "build", "payload", "Games"] {
+            assert!(
+                !recorded[0].contains(leaked),
+                "the event must not carry path text: {}",
+                recorded[0]
+            );
+        }
+        drop(recorded);
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = EventLog {
+            events: Arc::clone(&events),
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            assert_eq!(
+                translate_text("secret.bin:stream", title),
+                Err(PathRefusal::Invalid(ERROR_INVALID_NAME.0)),
+                "an alternate stream name is refused as invalid"
+            );
+        });
+        let recorded = lock(&events);
+        assert_eq!(recorded.len(), 1, "one event per refusal");
+        assert!(recorded[0].contains("class=invalid"), "{}", recorded[0]);
+        assert!(
+            recorded[0].contains(&format!("code={}", ERROR_INVALID_NAME.0)),
+            "{}",
+            recorded[0]
+        );
+        assert!(
+            !recorded[0].contains("secret"),
+            "the event must not carry path text: {}",
+            recorded[0]
         );
     }
 
