@@ -708,14 +708,59 @@ fn real_export(module: *mut c_void, symbol: &str) -> *mut c_void {
     unsafe { kernel32::GetProcAddress(module, name.as_ptr()) }
 }
 
-/// The HLE-owned or denied symbol that `module` really exports at `address`, if any.
-fn refused_export_at(module: *mut c_void, address: *mut c_void) -> Option<&'static str> {
+/// What the queried module's real export at a forwarded address is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportMatch {
+    /// An HLE-owned name, answered with its HLE entry.
+    Owned(&'static str),
+    /// A deny-only sensitive name, refused.
+    Denied(&'static str),
+}
+
+/// The HLE-owned or deny-only symbol that `module` really exports at `address`, if any. An owned name wins when the
+/// same address is also in the deny set, since the HLE owns it either way.
+fn refused_export_at(module: *mut c_void, address: *mut c_void) -> Option<ExportMatch> {
     let owned = imports::hle_names().find(|symbol| real_export(module, symbol) == address);
-    let denied = SENSITIVE_EXPORTS
+    if let Some(symbol) = owned {
+        return Some(ExportMatch::Owned(symbol));
+    }
+    SENSITIVE_EXPORTS
         .iter()
         .find(|symbol| real_export(module, symbol) == address)
-        .copied();
-    owned.or(denied)
+        .copied()
+        .map(ExportMatch::Denied)
+}
+
+/// What `GetProcAddress` answers for a forwarded `address`: an HLE-owned export keeps the forwarded call's last error
+/// and is answered with its HLE entry, a deny-only one is refused, and an unrestricted one is returned unchanged.
+fn resolve_forwarded(module: *mut c_void, address: *mut c_void, error: u32) -> *mut c_void {
+    match refused_export_at(module, address) {
+        Some(ExportMatch::Owned(symbol)) => {
+            // `hle_names` and `hle_owner` read the same rows, so an owned name always has an entry.
+            if let Some(entry) = imports::hle_owner(symbol) {
+                tracing::debug!(symbol, "GetProcAddress answered an HLE-owned export");
+                // SAFETY: `SetLastError` only writes the calling thread's error slot.
+                unsafe { kernel32::SetLastError(error) };
+                return entry as usize as *mut c_void;
+            }
+            tracing::warn!(
+                symbol,
+                "GetProcAddress refused an HLE-owned export without an entry"
+            );
+        }
+        Some(ExportMatch::Denied(symbol)) => {
+            tracing::warn!(symbol, "GetProcAddress refused a sensitive export");
+        }
+        None => {
+            // The comparisons above called `GetProcAddress` again, so restore the forwarded call's real last error.
+            // SAFETY: `SetLastError` only writes the calling thread's error slot.
+            unsafe { kernel32::SetLastError(error) };
+            return address;
+        }
+    }
+    // SAFETY: `SetLastError` only writes the calling thread's error slot.
+    unsafe { kernel32::SetLastError(ERROR_PROC_NOT_FOUND) };
+    ptr::null_mut()
 }
 
 /// `GetProcAddress`'s decision for a known or absent title.
@@ -746,16 +791,7 @@ unsafe fn get_proc_address_for(
         }
         // SAFETY: `GetLastError` only reads the calling thread's error slot.
         let error = unsafe { kernel32::GetLastError() };
-        if let Some(symbol) = refused_export_at(module, address) {
-            tracing::warn!(symbol, "GetProcAddress refused a sensitive export");
-            // SAFETY: `SetLastError` only writes the calling thread's error slot.
-            unsafe { kernel32::SetLastError(ERROR_PROC_NOT_FOUND) };
-            return ptr::null_mut();
-        }
-        // The comparisons above called `GetProcAddress` again, so restore the forwarded call's real last error.
-        // SAFETY: `SetLastError` only writes the calling thread's error slot.
-        unsafe { kernel32::SetLastError(error) };
-        return address;
+        return resolve_forwarded(module, address, error);
     }
     // SAFETY: the caller guarantees a non-ordinal name is a readable NUL-terminated ANSI string.
     let symbol = unsafe { std::ffi::CStr::from_ptr(name.cast()) }.to_bytes();
@@ -778,16 +814,7 @@ unsafe fn get_proc_address_for(
     }
     // SAFETY: `GetLastError` only reads the calling thread's error slot.
     let error = unsafe { kernel32::GetLastError() };
-    if let Some(symbol) = refused_export_at(module, address) {
-        tracing::warn!(symbol, "GetProcAddress refused a sensitive export");
-        // SAFETY: `SetLastError` only writes the calling thread's error slot.
-        unsafe { kernel32::SetLastError(ERROR_PROC_NOT_FOUND) };
-        return ptr::null_mut();
-    }
-    // The comparisons above called `GetProcAddress` again, so restore the forward's real last error.
-    // SAFETY: `SetLastError` only writes the calling thread's error slot.
-    unsafe { kernel32::SetLastError(error) };
-    address
+    resolve_forwarded(module, address, error)
 }
 
 /// `FreeLibrary`'s decision for a known or absent title.
@@ -888,8 +915,8 @@ pub unsafe extern "system" fn LoadLibraryW(name: *const u16) -> *mut c_void {
     unsafe { load_library_w_for(crate::title::module(), name) }
 }
 
-/// Answers an HLE-owned name with its HLE entry, refuses the loader's sensitive exports and any alias of one, and
-/// forwards every other query unchanged.
+/// Answers an HLE-owned name, an alias of one, or its ordinal with its HLE entry; refuses a deny-only sensitive
+/// export and any alias of one; and forwards every other query unchanged.
 ///
 /// # Safety
 /// As `GetProcAddress`: `module` is a module handle, and `name` is null or a low-word ordinal (high word zero), or a
@@ -1594,7 +1621,7 @@ mod tests {
     }
 
     #[test]
-    fn get_proc_address_refuses_the_ordinal_of_an_owned_export() {
+    fn get_proc_address_answers_the_ordinal_of_an_owned_export_with_hle() {
         let name = wide("kernel32.dll");
         // SAFETY: `name` is NUL-terminated and outlives the call; no title is published.
         let kernel32 = unsafe { get_module_handle_w_for(None, name.as_ptr()) };
@@ -1604,7 +1631,8 @@ mod tests {
         let real = unsafe { kernel32::GetProcAddress(kernel32, owned.as_ptr().cast()) };
         assert!(!real.is_null(), "the named export exists");
 
-        // kernel32 exports `LoadLibraryExW` at a low ordinal; find that ordinal rather than hard-coding it.
+        // kernel32 exports `LoadLibraryExW` at ordinal 1021; find that ordinal in the first 2000 rather than
+        // hard-coding it.
         let ordinal = (1..=2000u16)
             .map(|ordinal| ordinal as usize as *const u8)
             .find(|&ordinal| {
@@ -1615,9 +1643,42 @@ mod tests {
 
         // SAFETY: `ordinal` is the low-word ordinal found above.
         let ours = unsafe { get_proc_address_for(None, kernel32, ordinal) };
+        assert_eq!(
+            ours, LoadLibraryExW as *const () as *mut c_void,
+            "the ordinal of an HLE-owned export is answered by its HLE entry"
+        );
+        assert_ne!(ours, real, "the ordinal must not leave as the raw export");
+    }
+
+    #[test]
+    fn get_proc_address_refuses_the_ordinal_of_a_deny_only_export() {
+        let name = wide("ntdll.dll");
+        // SAFETY: `name` is NUL-terminated and outlives the call; no title is published.
+        let ntdll = unsafe { get_module_handle_w_for(None, name.as_ptr()) };
+        assert!(!ntdll.is_null());
+        let denied = CString::new("LdrLoadDll").expect("the name has no NUL");
+        // SAFETY: `ntdll` is live and `denied` is a NUL-terminated ANSI string.
+        let real = unsafe { kernel32::GetProcAddress(ntdll, denied.as_ptr().cast()) };
+        assert!(!real.is_null(), "the named export exists");
+        assert!(
+            imports::hle_owner("LdrLoadDll").is_none(),
+            "the premise: LdrLoadDll has no HLE owner"
+        );
+
+        // ntdll exports `LdrLoadDll` at ordinal 149; find that ordinal in the first 2000 rather than hard-coding it.
+        let ordinal = (1..=2000u16)
+            .map(|ordinal| ordinal as usize as *const u8)
+            .find(|&ordinal| {
+                // SAFETY: a pointer with a zero high word is `GetProcAddress`'s ordinal form, and `ntdll` is live.
+                (unsafe { kernel32::GetProcAddress(ntdll, ordinal) }) == real
+            })
+            .expect("ntdll exports LdrLoadDll by ordinal");
+
+        // SAFETY: `ordinal` is the low-word ordinal found above.
+        let ours = unsafe { get_proc_address_for(None, ntdll, ordinal) };
         assert!(
             ours.is_null(),
-            "the ordinal of an HLE-owned export is refused"
+            "the ordinal of a deny-only export is refused"
         );
         assert_eq!(last_error(), ERROR_PROC_NOT_FOUND);
     }
