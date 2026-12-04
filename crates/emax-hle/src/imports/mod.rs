@@ -163,22 +163,6 @@ fn strip_dll_suffix(name: &str) -> &str {
     }
 }
 
-/// The plain Windows DLLs the `system` family owns, as the import table spells their stems.
-const SYSTEM_DLLS: [&str; 6] = [
-    "ws2_32",
-    "winhttp",
-    "bcrypt",
-    "advapi32",
-    "mfplat",
-    "mfreadwrite",
-];
-
-/// True when `dll` names one of the plain Windows DLLs the `system` family owns, ignoring ASCII case and an optional
-/// `.dll` suffix.
-pub fn is_system_dll(dll: &str) -> bool {
-    SYSTEM_DLLS.iter().any(|stem| dll_matches(stem, dll))
-}
-
 fn key_matches(table: &Key, queried: ImportKey<'_>) -> bool {
     match (table, queried) {
         (Key::Name(table), ImportKey::Name(queried)) => *table == queried,
@@ -414,6 +398,22 @@ mod tests {
 
     /// A family file's name, its rows, and the predicate naming the DLLs it owns.
     type Family = (&'static str, &'static RuleTable, fn(&str) -> bool);
+
+    /// The plain Windows DLLs the `system` family owns, as the import table spells their stems.
+    const SYSTEM_DLLS: [&str; 6] = [
+        "ws2_32",
+        "winhttp",
+        "bcrypt",
+        "advapi32",
+        "mfplat",
+        "mfreadwrite",
+    ];
+
+    /// True when `dll` names one of the plain Windows DLLs the `system` family owns, ignoring ASCII case and an optional
+    /// `.dll` suffix.
+    fn is_system_dll(dll: &str) -> bool {
+        SYSTEM_DLLS.iter().any(|stem| dll_matches(stem, dll))
+    }
 
     fn is_api_set(dll: &str) -> bool {
         let dll = dll.to_ascii_lowercase();
