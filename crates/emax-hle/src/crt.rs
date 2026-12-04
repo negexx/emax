@@ -69,7 +69,7 @@ mod kernel32 {
 
     windows::core::link!("kernel32.dll" "system" fn GetLastError() -> u32);
 
-    windows::core::link!("kernel32.dll" "system" fn RaiseException(
+    windows::core::link!("kernel32.dll" "system-unwind" fn RaiseException(
         dwexceptioncode: u32,
         dwexceptionflags: u32,
         nnumberofarguments: u32,
@@ -440,11 +440,17 @@ pub fn throw_arguments(
 /// Chen, "Decoding the parameters of a thrown C++ exception (0xE06D7363)", and Microsoft Learn `RaiseException` and
 /// `RtlPcToFileHeader`.
 ///
+/// The entry point is `extern "C-unwind"` because the raised exception must unwind through this frame into the title's
+/// handler; a non-unwinding ABI would make that unwind undefined behaviour.
+///
 /// # Safety
 /// The loader installs this address in the title's import slot, so the call comes from the title's own code. `object`
 /// and `throw_info` must be the thrown object and its descriptor for the duration of the dispatch, as the MSVC ABI
 /// requires; nothing here reads through them.
-pub unsafe extern "C" fn cxx_throw_exception(object: *mut c_void, throw_info: *const c_void) -> ! {
+pub unsafe extern "C-unwind" fn cxx_throw_exception(
+    object: *mut c_void,
+    throw_info: *const c_void,
+) -> ! {
     let arguments = throw_arguments(object, throw_info, title::module(), |address| {
         let mut module_base = std::ptr::null_mut();
         // SAFETY: `RtlPcToFileHeader` only reads the process's loaded-module list; the address is never dereferenced
@@ -455,8 +461,10 @@ pub unsafe extern "C" fn cxx_throw_exception(object: *mut c_void, throw_info: *c
         base as usize
     });
     // SAFETY: the four parameters describe the thrown object and its `ThrowInfo`, which the title owns for the whole
-    // dispatch, and `RaiseException` only reads them. The noncontinuable flag means the dispatch never resumes at the
-    // throw site: the call returns only if no handler runs, and `unreachable!` below names that invariant.
+    // dispatch, and `RaiseException` only reads them. The raised C++ exception is expected to unwind through this frame
+    // to the title's handler, and this frame holds no Rust values with destructors at the call; the `system-unwind` ABI
+    // makes that unwinding defined. The noncontinuable flag means the dispatch never resumes at the throw site: the
+    // call returns only if no handler runs, and `unreachable!` below names that invariant.
     unsafe {
         kernel32::RaiseException(
             arguments.code,

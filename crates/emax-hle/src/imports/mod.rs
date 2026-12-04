@@ -26,7 +26,8 @@ pub enum ImportKey<'a> {
 /// How one import is satisfied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rule {
-    /// The address of an `extern "system"` function in this process (a forward in [`crate::kernelx`] for A1).
+    /// The address of an `extern "system"` or `extern "C"` function in this process, or the `-unwind` form of either;
+    /// all share the Windows x64 calling convention (a forward in [`crate::kernelx`] for A1).
     Hle(*const ()),
     /// Load `dll` from System32 and take `symbol` from it, stubbing an unavailable export with `E_FAIL`.
     SystemDll {
@@ -93,9 +94,9 @@ struct ImportRule {
 /// The table wrapped so it can be a `static`: a slice holding raw function pointers is not `Sync` on its own.
 struct RuleTable(&'static [ImportRule]);
 
-// SAFETY: every `Hle` rule holds the address of an `extern "system"` function in this process (a forward in
-// `kernelx`). Code addresses are immutable for the process's lifetime, and nothing writes the rows after they are
-// compiled, so concurrent reads of the table are sound.
+// SAFETY: every `Hle` rule holds the address of an `extern "system"` or `extern "C"` function in this process, or the
+// `-unwind` form of either; all share the Windows x64 calling convention. Code addresses are immutable for the
+// process's lifetime, and nothing writes the rows after they are compiled, so concurrent reads of the table are sound.
 unsafe impl Sync for RuleTable {}
 
 mod api_core;
