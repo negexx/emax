@@ -232,16 +232,111 @@ pub(super) fn runs_on_is_hosted(value: &str) -> bool {
     is_hosted_runner_label(value)
 }
 
+/// Every `runs-on` key on a line, with its value. `None` means the key is present but its value
+/// is empty or cannot be extracted cleanly; both fail closed. The key may be quoted, have spaces
+/// before the colon, or sit inside a flow mapping.
+fn runs_on_key_values(line: &str) -> Vec<Option<String>> {
+    let line = strip_yaml_comment(line);
+    let lower = line.to_ascii_lowercase();
+    let bytes = line.as_bytes();
+    let mut values = Vec::new();
+    let mut from = 0;
+    while let Some(relative) = lower[from..].find("runs-on") {
+        let at = from + relative;
+        let mut cursor = at + "runs-on".len();
+        if matches!(bytes.get(cursor), Some(b'"' | b'\'')) {
+            cursor += 1;
+        }
+        while bytes
+            .get(cursor)
+            .is_some_and(|byte| byte.is_ascii_whitespace())
+        {
+            cursor += 1;
+        }
+        if bytes.get(cursor) != Some(&b':') {
+            from = at + "runs-on".len();
+            continue;
+        }
+        cursor += 1;
+        while bytes
+            .get(cursor)
+            .is_some_and(|byte| byte.is_ascii_whitespace())
+        {
+            cursor += 1;
+        }
+        let (value, next) = runs_on_value(line, cursor);
+        values.push(value);
+        from = next.max(at + "runs-on".len());
+    }
+    if values.is_empty() && lower.contains("runs-on") {
+        // The text names the key but no `key:` shape could be read; fail closed.
+        values.push(None);
+    }
+    values
+}
+
+/// Reads one `runs-on` value from `start`. A flow value ends at the next top-level `,` or `}`;
+/// a block value runs to the end of the line. Nested brackets and quotes are skipped. An empty
+/// value is `None` (the block-list or `group:`/`labels:` form), which fails closed.
+fn runs_on_value(line: &str, start: usize) -> (Option<String>, usize) {
+    let bytes = line.as_bytes();
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut end = line.len();
+    let mut index = start;
+    while index < line.len() {
+        let byte = bytes[index];
+        if let Some(open) = quote {
+            if byte == b'\\' {
+                index += 2;
+                continue;
+            }
+            if byte == open {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'\'' | b'"' => quote = Some(byte),
+            b'[' | b'{' | b'(' => depth += 1,
+            b']' | b'}' | b')' => {
+                if depth == 0 {
+                    end = index;
+                    break;
+                }
+                depth -= 1;
+            }
+            b',' if depth == 0 => {
+                end = index;
+                break;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    let value = line[start..end].trim();
+    let next = if end < line.len() { end + 1 } else { end };
+    (
+        if value.is_empty() {
+            None
+        } else {
+            Some(value.to_owned())
+        },
+        next,
+    )
+}
+
 pub(super) fn workflow_may_be_self_hosted(lines: &[&str]) -> bool {
     for line in lines {
         if line_mentions_self_hosted(line) {
             return true;
         }
-        let Some(value) = line.trim().strip_prefix("runs-on:") else {
-            continue;
-        };
-        if !runs_on_is_hosted(value) {
-            return true;
+        for value in runs_on_key_values(line) {
+            match value {
+                Some(value) if runs_on_is_hosted(&value) => {}
+                _ => return true,
+            }
         }
     }
     false

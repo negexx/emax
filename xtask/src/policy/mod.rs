@@ -2224,6 +2224,114 @@ jobs:
     }
 
     #[test]
+    fn flags_a_quoted_runs_on_key() {
+        let text = "\
+on:
+  push:
+    branches: [main]
+jobs:
+  gpu:
+    \"runs-on\": ${{ vars.GPU }}
+    if: github.repository == 'negexx/emax' && github.event_name != 'pull_request'
+    steps:
+      - uses: actions/upload-artifact@v4
+";
+        assert!(
+            kinds(".github/workflows/gpu.yml", text.as_bytes()).contains(
+                &FindingKind::SelfHostedGuardrail("uploads artifacts".to_owned())
+            )
+        );
+    }
+
+    #[test]
+    fn flags_a_runs_on_key_with_space_before_colon() {
+        let text = "\
+on:
+  push:
+    branches: [main]
+jobs:
+  gpu:
+    runs-on : ${{ vars.GPU }}
+    if: github.repository == 'negexx/emax' && github.event_name != 'pull_request'
+    steps:
+      - uses: actions/upload-artifact@v4
+";
+        assert!(
+            kinds(".github/workflows/gpu.yml", text.as_bytes()).contains(
+                &FindingKind::SelfHostedGuardrail("uploads artifacts".to_owned())
+            )
+        );
+    }
+
+    #[test]
+    fn flags_a_flow_style_runs_on_with_a_variable() {
+        let text = "\
+on:
+  push:
+    branches: [main]
+jobs: {gpu: {runs-on: ${{ vars.X }}, steps: [{uses: actions/upload-artifact@v4}]}}
+";
+        assert!(
+            kinds(".github/workflows/gpu.yml", text.as_bytes()).contains(
+                &FindingKind::SelfHostedGuardrail("uploads artifacts".to_owned())
+            )
+        );
+    }
+
+    #[test]
+    fn flags_a_block_list_runs_on_as_self_hosted() {
+        let text = "\
+on:
+  push:
+    branches: [main]
+jobs:
+  gpu:
+    runs-on:
+      - self-hosted
+      - windows
+    if: github.repository == 'negexx/emax' && github.event_name != 'pull_request'
+    steps:
+      - uses: actions/upload-artifact@v4
+";
+        assert!(
+            kinds(".github/workflows/gpu.yml", text.as_bytes()).contains(
+                &FindingKind::SelfHostedGuardrail("uploads artifacts".to_owned())
+            )
+        );
+    }
+
+    #[test]
+    fn flags_a_mixed_hosted_and_variable_list_as_self_hosted() {
+        let text = "\
+on:
+  push:
+    branches: [main]
+jobs:
+  gpu:
+    runs-on: [windows-latest, ${{ matrix.x }}]
+    if: github.repository == 'negexx/emax' && github.event_name != 'pull_request'
+    steps:
+      - uses: actions/upload-artifact@v4
+";
+        assert!(
+            kinds(".github/workflows/gpu.yml", text.as_bytes()).contains(
+                &FindingKind::SelfHostedGuardrail("uploads artifacts".to_owned())
+            )
+        );
+    }
+
+    #[test]
+    fn allows_a_hosted_flow_style_job_without_flags() {
+        let text = "\
+on:
+  push:
+    branches: [main]
+jobs: {gpu: {runs-on: windows-latest, steps: []}}
+";
+        assert!(kinds(".github/workflows/gpu.yml", text.as_bytes()).is_empty());
+    }
+
+    #[test]
     fn allows_a_plain_hosted_windows_job_with_no_flags() {
         let text = "\
 on:
