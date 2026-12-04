@@ -4487,12 +4487,18 @@ jobs:
         );
     }
 
-    fn exact_allowed_and_changed_flagged(text: &str) {
+    fn title_parts() -> (&'static str, &'static str) {
+        TITLE_CMD
+            .split_once(" -E ")
+            .expect("TITLE_CMD contains an -E filter")
+    }
+
+    fn exact_allowed_and_changed_flagged_with(text: &str, needle: &str, replacement: &str) {
         assert!(
             kinds(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
             "the exact hosted command must be clean: {text:?}"
         );
-        let changed = text.replace("test_title", "test_titlX");
+        let changed = text.replace(needle, replacement);
         assert_eq!(
             kinds(".github/workflows/test-title.yml", changed.as_bytes()),
             vec![FindingKind::UnfilteredRunIgnored],
@@ -4500,81 +4506,176 @@ jobs:
         );
     }
 
+    fn exact_allowed_and_changed_flagged(text: &str) {
+        exact_allowed_and_changed_flagged_with(text, "test_title", "test_titlX");
+    }
+
+    fn exact_game_allowed_and_changed_flagged(text: &str) {
+        exact_allowed_and_changed_flagged_with(text, "game_data_", "game_datX_");
+    }
+
+    fn title_folded(indent: &str) -> String {
+        let (head, tail) = title_parts();
+        format!("{indent}- run: >-\n{indent}    {head}\n{indent}    -E {tail}\n")
+    }
+
     #[test]
     fn exact_hosted_command_in_a_folded_block_is_parsed() {
-        let text = "\
-      - run: >-
-          cargo nextest run --workspace --profile ci --run-ignored only
-          -E 'test(/test_title/)' --no-tests=fail
-";
-        exact_allowed_and_changed_flagged(text);
+        exact_allowed_and_changed_flagged(&title_folded("      "));
     }
 
     #[test]
     fn exact_hosted_command_in_a_literal_continuation_is_parsed() {
-        let text = "\
-      - run: |
-          cargo nextest run --workspace --profile ci --run-ignored only \\
-            -E 'test(/test_title/)' --no-tests=fail
-";
-        exact_allowed_and_changed_flagged(text);
+        let (head, tail) = title_parts();
+        let text = format!(
+            "      - run: |\n          {head} {}\n            -E {tail}\n",
+            "\\".repeat(1)
+        );
+        exact_allowed_and_changed_flagged(&text);
     }
 
     #[test]
     fn exact_hosted_command_after_a_more_indented_backslash_is_parsed() {
-        let text = "\
-      - run: >-
-          cargo nextest run --workspace --profile ci --run-ignored only \\
-            -E 'test(/test_title/)' --no-tests=fail
-";
-        exact_allowed_and_changed_flagged(text);
+        let (head, tail) = title_parts();
+        let text = format!(
+            "      - run: >-\n          {head} {}\n            -E {tail}\n",
+            "\\".repeat(1)
+        );
+        exact_allowed_and_changed_flagged(&text);
     }
 
     #[test]
     fn exact_hosted_command_nested_in_an_if_is_parsed() {
-        let text = "\
-      - run: |
-          if [ -n \"$CI\" ]; then
-            cargo nextest run --workspace --profile ci --run-ignored only \\
-              -E 'test(/test_title/)' --no-tests=fail
-          fi
-";
-        exact_allowed_and_changed_flagged(text);
+        let (head, tail) = title_parts();
+        let text = format!(
+            "      - run: |\n          if [ -n \"$CI\" ]; then\n            {head} {}\n              -E {tail}\n          fi\n",
+            "\\".repeat(1)
+        );
+        exact_allowed_and_changed_flagged(&text);
     }
 
     #[test]
     fn exact_hosted_command_in_an_inline_quoted_scalar_is_parsed() {
-        let text = "      - run: \"cargo nextest run --workspace --profile ci --run-ignored only -E 'test(/test_title/)' --no-tests=fail\"\n";
-        exact_allowed_and_changed_flagged(text);
+        let text = format!("      - run: \"{TITLE_CMD}\"\n");
+        exact_allowed_and_changed_flagged(&text);
     }
 
     #[test]
     fn exact_hosted_command_after_a_comment_marker_is_parsed() {
-        let text = "\
-      - run: |
-          # hosted test-title selection
-          cargo nextest run --workspace --profile ci --run-ignored only -E 'test(/test_title/)' --no-tests=fail
-";
-        exact_allowed_and_changed_flagged(text);
+        let text = format!(
+            "      - run: |\n          # hosted test-title selection\n          {TITLE_CMD}\n"
+        );
+        exact_allowed_and_changed_flagged(&text);
     }
 
     #[test]
-    fn exact_hosted_command_with_a_sibling_comment_is_parsed() {
-        let text = "\
-  - run: >-
-      cargo nextest run --workspace --profile ci --run-ignored only
-      -E 'test(/test_title/)' --no-tests=fail
-    # Not part of the block.
-";
-        exact_allowed_and_changed_flagged(text);
+    fn exact_hosted_command_ignores_a_sibling_key() {
+        let (head, tail) = title_parts();
+        // The sibling line holds command text, not a `#` comment: shell-comment stripping would
+        // hide a comment even if the block-end check missed it, so this test would pass either way.
+        let sibling = tail.replace("test_title", "test_titlX");
+        let text = format!("  - run: >-\n      {head}\n      -E {tail}\n    -E {sibling}\n");
+        exact_allowed_and_changed_flagged(&text);
     }
 
     #[test]
     fn exact_hosted_command_with_a_trailing_shell_comment_is_parsed() {
-        let text = "\
-      - run: |
-          cargo nextest run --workspace --profile ci --run-ignored only -E 'test(/test_title/)' --no-tests=fail # hosted selection
-";
-        exact_allowed_and_changed_flagged(text);
+        let text = format!("      - run: |\n          {TITLE_CMD} # hosted selection\n");
+        exact_allowed_and_changed_flagged(&text);
+    }
+
+    #[test]
+    fn exact_hosted_command_with_a_trailing_yaml_comment_is_parsed() {
+        let text = format!("      - run: {TITLE_CMD} # hosted selection\n");
+        exact_allowed_and_changed_flagged(&text);
+    }
+
+    #[test]
+    fn exact_hosted_command_in_a_plain_multiline_scalar_is_parsed() {
+        let (head, tail) = title_parts();
+        let text = format!("      - run: {head}\n          -E {tail}\n");
+        exact_allowed_and_changed_flagged(&text);
+    }
+
+    #[test]
+    fn exact_hosted_command_across_a_folded_blank_line_is_parsed() {
+        let (head, tail) = title_parts();
+        let text = format!(
+            "      - run: >-\n          {head} {}\n\n          -E {tail}\n",
+            "\\".repeat(1)
+        );
+        exact_allowed_and_changed_flagged(&text);
+    }
+
+    #[test]
+    fn exact_game_command_in_an_anchored_block_is_parsed() {
+        let text = format!("      - run: &a |\n          {GAME_CMD}\n");
+        exact_game_allowed_and_changed_flagged(&text);
+    }
+
+    #[test]
+    fn exact_game_command_in_a_tagged_block_is_parsed() {
+        let text = format!("      - run: !tag |\n          {GAME_CMD}\n");
+        exact_game_allowed_and_changed_flagged(&text);
+    }
+
+    #[test]
+    fn exact_hosted_command_marker_parity_is_parsed() {
+        let (head, tail) = title_parts();
+        for marker in ['\\', '`'] {
+            let odd = format!(
+                "      - run: |\n          {head} {}\n            -E {tail}\n",
+                marker.to_string().repeat(1)
+            );
+            exact_allowed_and_changed_flagged(&odd);
+            let even = format!(
+                "      - run: |\n          {head} {}\n            -E {tail}\n",
+                marker.to_string().repeat(2)
+            );
+            assert_eq!(
+                unfiltered_findings(".github/workflows/test-title.yml", even.as_bytes()),
+                vec![2],
+                "two {marker:?} markers escape each other, so the first command is unfiltered"
+            );
+            let original_odd = format!(
+                "      - run: |\n          {head} {}\n            -E {tail}\n",
+                marker.to_string().repeat(3)
+            );
+            assert_eq!(
+                unfiltered_findings(".github/workflows/test-title.yml", original_odd.as_bytes()),
+                vec![2],
+                "three {marker:?} markers join, but leave one literal marker, so the command is not exact"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_hosted_command_with_a_redirection_is_one_finding() {
+        for redirect in ["> out.txt", "2>&1"] {
+            let text = format!("      - run: {TITLE_CMD} {redirect}\n");
+            assert_eq!(
+                unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()),
+                vec![1],
+                "{redirect} must not split the command into a clean allowlisted one"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_hosted_command_one_column_past_the_key_is_parsed() {
+        let (head, tail) = title_parts();
+        let text = format!("  - run: >-\n     {head}\n     -E {tail}\n");
+        exact_allowed_and_changed_flagged(&text);
+    }
+
+    #[test]
+    fn quoted_filter_special_characters_do_not_split_the_command() {
+        let special = TITLE_CMD.replace("test_title", "test_title#;&&");
+        let text = format!("      - run: |\n          {special}\n");
+        assert_eq!(
+            unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()),
+            vec![2],
+            "the quoted #, ; and && stay inside one filter and one finding"
+        );
     }
 }

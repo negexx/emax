@@ -161,6 +161,8 @@ pub(super) fn check_run_ignored(path: &Path, bytes: &[u8]) -> Vec<Finding> {
                     .split_whitespace()
                     .collect::<Vec<_>>()
                     .join(" ");
+                // Defence in depth: every allowlisted command is filtered today, but keep the
+                // per-command check so a future entry that forgets a filter cannot be a bypass.
                 let allowed = ALLOWED_IGNORED_COMMANDS
                     .iter()
                     .any(|allowed| *allowed == normalized)
