@@ -602,7 +602,7 @@ unsafe fn load_library_ex_w_for(
     } else {
         // SAFETY: the caller guarantees `name` is non-null and NUL-terminated, which is `wide_name`'s contract.
         let Some(units) = (unsafe { wide_name(name) }) else {
-            tracing::debug!("module load refused: outside System32");
+            tracing::debug!("module load refused: the name is unterminated or too long");
             // SAFETY: `SetLastError` only writes the calling thread's error slot.
             unsafe { kernel32::SetLastError(ERROR_MOD_NOT_FOUND) };
             return ptr::null_mut();

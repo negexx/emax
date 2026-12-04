@@ -6,8 +6,10 @@
 //! therefore no-ops that hand back a token and never call the routine, and unregister accepts every token so the
 //! title's shutdown code proceeds unchanged.
 //!
-//! Neither pair exists as a desktop export: on 2026-12-03, Windows 11 26100's `kernel32.dll` and `kernel.appcore.dll`
-//! lacked all four entry points, so this module supplies them instead of forwarding.
+//! The entry points do exist as desktop exports: on 2026-12-04, both the `api-ms-win-core-psm-appnotify-l1-1-0` and
+//! `api-ms-win-core-psm-appnotify-l1-1-1` contracts resolved all four to `twinapi.appcore.dll`. This module still
+//! answers them instead of forwarding: a desktop Win32 host never receives the PLM suspend or constrain transition, so
+//! the system implementation would register for transitions that never arrive.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
