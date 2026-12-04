@@ -1,7 +1,7 @@
 # ADR 0009 — G1 title-memory windows and copy measurements
 
-**Status:** Proposed
-**Date:** 2026-11-29 (drafted), 2026-12-04 (committed)
+**Status:** Accepted
+**Date:** 2026-11-29 (drafted), 2026-12-04 (committed, accepted 2026-12-04)
 **Amends:** ADR 0003 decision 1, in two places: the aligned-base follow-up, and the shader addressing rule
 
 Drafted on 2026-11-29 as ADR 0006, before that number went to the launch-protocol ADR. The G1 design and plan (`docs/superpowers/specs/2026-11-27-emax-gpu-g1-memory-submission-design.md`, `docs/superpowers/plans/2026-11-27-gpu-g1-memory-submission.md`) call it ADR 0005, and the A2–G1 lifetime spec (`docs/superpowers/specs/2026-11-29-phase1-a2-g1-memory-lifetime-design.md`) calls it ADR 0006, as do other specs and plans of 28–29/11 that mention the memory ADR. All mean this ADR.

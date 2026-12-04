@@ -7,7 +7,7 @@ paths:
 # GPU backend — D3D12
 
 - Title memory ownership is per resource, never per page: CPU-written and streamed data in place (`OpenExistingHeapFromAddress` heaps), GPU-only and GPU-hot data in VRAM as 64 KiB pages, shared resources moved only at fence boundaries.
-- Opened heaps are split into windows under 4 GiB (measured: 4,294,901,760 bytes, i.e. 4,096 MiB − 64 KiB, on RDNA2 — ADR 0003; re-probe per adapter with `cargo xtask probe`). Shaders select the window from the address's high 32 bits.
+- Opened heaps are split into windows under 4 GiB (measured: 4,294,901,760 bytes, i.e. 4,096 MiB − 64 KiB, on RDNA2 — ADR 0003; re-probe per adapter with `cargo xtask probe`). Each window is one whole allocation placed at its 4 GiB boundary, with the stride's last 64 KiB reserved as a separate allocation (ADR 0009). The address's high 32 bits pick a candidate window; the exact window base decides, and offsets subtract that base. Title addresses below 4 GiB need a separately validated mapping (ADR 0009).
 - An opened heap pins its pages: the title can no longer decommit or reprotect them. Track that state; don't open ranges the title will later reprotect.
 - Section views must not be enabled in any shipping policy until the unmap moves to the last pin owner (for example, the view moves into `RangePin`, or the unmap is deferred until the final lease drops).
 - Never map tiles into a heap opened from an address — it removes the device.
