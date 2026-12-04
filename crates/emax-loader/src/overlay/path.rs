@@ -98,7 +98,6 @@ impl OverlayPath {
     }
 
     /// The case-mapped key shared by leases, whiteout markers and enumeration.
-    #[allow(dead_code)] // Consumed by the lease, marker and enumeration tasks.
     pub(crate) fn identity(&self) -> &str {
         &self.identity
     }

@@ -65,18 +65,20 @@ static INSTALLED: OnceLock<FileHooks> = OnceLock::new();
 
 /// How one boot serves the title's file calls.
 pub(crate) enum Mode {
-    /// Copy-on-write through a mounted overlay, over the overlay's base installation.
-    Overlay(Overlay),
+    /// Copy-on-write through a mounted overlay. `root` is the title directory exactly as the operator's descriptor
+    /// spelled it, which is the prefix the title builds its absolute paths from; the overlay's verified base is the
+    /// same directory in its final long spelling, so a translation accepts either.
+    Overlay { overlay: Overlay, root: PathBuf },
     /// Native reads under `root`, with every write refused before it reaches the installation.
     ReadOnly { root: PathBuf },
 }
 
 impl Mode {
-    /// The title directory every title path is translated against.
-    fn title_dir(&self) -> &Path {
+    /// Maps one title path against this boot's roots.
+    fn translate_path(&self, raw: &[u16]) -> Result<OverlayPath, PathRefusal> {
         match self {
-            Self::Overlay(overlay) => overlay.base(),
-            Self::ReadOnly { root } => root,
+            Self::Overlay { overlay, root } => translate_roots(raw, root, Some(overlay.base())),
+            Self::ReadOnly { root } => translate(raw, root),
         }
     }
 }
@@ -212,9 +214,13 @@ impl FileHooks {
         }
     }
 
-    /// The title directory every title path is translated against.
-    fn title_dir(&self) -> &Path {
-        self.mode.title_dir()
+    /// Maps one title path against this boot's roots.
+    ///
+    /// The title's own spelling comes first because that is what the title's absolute paths carry; an overlay boot's
+    /// verified long spelling is the fallback for an image the filesystem resolves differently (a junction, an 8.3
+    /// alias, or a non-normalised path).
+    fn translate(&self, raw: &[u16]) -> Result<OverlayPath, PathRefusal> {
+        self.mode.translate_path(raw)
     }
 
     /// The shared body of `CreateFileW`: validate the tuple and flags, translate the path, then open through the boot
@@ -257,12 +263,12 @@ impl FileHooks {
             Ok(raw) => raw,
             Err(code) => return fail_handle(code),
         };
-        let path = match translate(raw, self.title_dir()) {
+        let path = match self.translate(raw) {
             Ok(path) => path,
             Err(refusal) => return fail_handle(refusal.win32()),
         };
         match &self.mode {
-            Mode::Overlay(overlay) => {
+            Mode::Overlay { overlay, .. } => {
                 self.overlay_create(overlay, &path, desired_access, share_mode, disposition)
             }
             Mode::ReadOnly { root } => {
@@ -559,12 +565,12 @@ impl FileHooks {
             Ok(raw) => raw,
             Err(code) => return fail_bool(code),
         };
-        let path = match translate(raw, self.title_dir()) {
+        let path = match self.translate(raw) {
             Ok(path) => path,
             Err(refusal) => return fail_bool(refusal.win32()),
         };
         match &self.mode {
-            Mode::Overlay(overlay) => match overlay.delete_file(&path) {
+            Mode::Overlay { overlay, .. } => match overlay.delete_file(&path) {
                 Ok(()) => 1,
                 Err(error) => {
                     let code = match &error {
@@ -603,12 +609,12 @@ impl FileHooks {
             Ok(raw) => raw,
             Err(code) => return fail_bool(code),
         };
-        let path = match translate(raw, self.title_dir()) {
+        let path = match self.translate(raw) {
             Ok(path) => path,
             Err(refusal) => return fail_bool(refusal.win32()),
         };
         match &self.mode {
-            Mode::Overlay(overlay) => match overlay.create_dir(&path) {
+            Mode::Overlay { overlay, .. } => match overlay.create_dir(&path) {
                 Ok(()) => 1,
                 Err(error) => {
                     let code = match &error {
@@ -643,12 +649,12 @@ impl FileHooks {
             Ok(raw) => raw,
             Err(code) => return fail_bool(code),
         };
-        let path = match translate(raw, self.title_dir()) {
+        let path = match self.translate(raw) {
             Ok(path) => path,
             Err(refusal) => return fail_bool(refusal.win32()),
         };
         match &self.mode {
-            Mode::Overlay(overlay) => {
+            Mode::Overlay { overlay, .. } => {
                 if path.is_root() {
                     return fail_bool(ERROR_ACCESS_DENIED.0);
                 }
@@ -685,12 +691,12 @@ impl FileHooks {
             Ok(raw) => raw,
             Err(code) => return fail_attributes(code),
         };
-        let path = match translate(raw, self.title_dir()) {
+        let path = match self.translate(raw) {
             Ok(path) => path,
             Err(refusal) => return fail_attributes(refusal.win32()),
         };
         match &self.mode {
-            Mode::Overlay(overlay) => match overlay.attributes(&path) {
+            Mode::Overlay { overlay, .. } => match overlay.attributes(&path) {
                 Ok(info) => info.attributes,
                 Err(error) => {
                     let code = win32_code(&error);
@@ -753,12 +759,12 @@ impl FileHooks {
             Ok(raw) => raw,
             Err(code) => return fail_bool(code),
         };
-        let path = match translate(raw, self.title_dir()) {
+        let path = match self.translate(raw) {
             Ok(path) => path,
             Err(refusal) => return fail_bool(refusal.win32()),
         };
         match &self.mode {
-            Mode::Overlay(overlay) => match overlay.attributes(&path) {
+            Mode::Overlay { overlay, .. } => match overlay.attributes(&path) {
                 Ok(file) => {
                     let data = WIN32_FILE_ATTRIBUTE_DATA {
                         dwFileAttributes: file.attributes,
@@ -810,12 +816,12 @@ impl FileHooks {
             Ok(raw) => raw,
             Err(code) => return fail_bool(code),
         };
-        let path = match translate(raw, self.title_dir()) {
+        let path = match self.translate(raw) {
             Ok(path) => path,
             Err(refusal) => return fail_bool(refusal.win32()),
         };
         match &self.mode {
-            Mode::Overlay(overlay) => match overlay.set_attributes(&path, attributes) {
+            Mode::Overlay { overlay, .. } => match overlay.set_attributes(&path, attributes) {
                 Ok(()) => 1,
                 Err(error) => {
                     let code = win32_code(&error);
@@ -855,16 +861,16 @@ impl FileHooks {
             Ok(raw) => raw,
             Err(code) => return fail_bool(code),
         };
-        let from = match translate(from_raw, self.title_dir()) {
+        let from = match self.translate(from_raw) {
             Ok(path) => path,
             Err(refusal) => return fail_bool(refusal.win32()),
         };
-        let to = match translate(to_raw, self.title_dir()) {
+        let to = match self.translate(to_raw) {
             Ok(path) => path,
             Err(refusal) => return fail_bool(refusal.win32()),
         };
         match &self.mode {
-            Mode::Overlay(overlay) => {
+            Mode::Overlay { overlay, .. } => {
                 if flags & !MOVE_FILE_ALLOWED != 0 {
                     return fail_bool(ERROR_NOT_SUPPORTED.0);
                 }
@@ -905,11 +911,11 @@ impl FileHooks {
             Ok(raw) => raw,
             Err(code) => return fail_bool(code),
         };
-        if let Err(refusal) = translate(raw, self.title_dir()) {
+        if let Err(refusal) = self.translate(raw) {
             return fail_bool(refusal.win32());
         }
         let volume = match &self.mode {
-            Mode::Overlay(overlay) => overlay.session().data().to_path_buf(),
+            Mode::Overlay { overlay, .. } => overlay.session().data().to_path_buf(),
             Mode::ReadOnly { root } => root.clone(),
         };
         let volume = wide_path(&volume);
@@ -957,12 +963,12 @@ impl FileHooks {
             Ok(raw) => raw,
             Err(code) => return fail_handle(code),
         };
-        let (directory, pattern) = match find_split(raw, self.title_dir()) {
+        let (directory, pattern) = match find_split(raw, self) {
             Ok(parts) => parts,
             Err(code) => return fail_handle(code),
         };
         let records = match &self.mode {
-            Mode::Overlay(overlay) => overlay_find_records(overlay, &directory, pattern),
+            Mode::Overlay { overlay, .. } => overlay_find_records(overlay, &directory, pattern),
             Mode::ReadOnly { root } => read_only_find_records(root, &directory, pattern),
         };
         let records = match records {
@@ -1272,20 +1278,41 @@ pub(crate) fn write_refusal_events() -> u64 {
 
 /// Maps one title path to the title-relative overlay path it names.
 ///
-/// A path under the title's own absolute directory, or under a [`CONSOLE_DRIVES`] mount, is stripped to its
-/// remainder; an already relative path is passed through. Every other root is refused with
-/// [`ERROR_PATH_NOT_FOUND`](PathRefusal::win32), except a remainder the core's path validator rejects, whose own
-/// code is passed through. A refusal is counted and emits one event, and no path text enters either.
+/// A path under the title's own absolute directory, under the overlay's verified spelling of it, or under a
+/// [`CONSOLE_DRIVES`] mount is stripped to its remainder; an already relative path is passed through. Every other
+/// root is refused with [`ERROR_PATH_NOT_FOUND`](PathRefusal::win32), except a remainder the core's path validator
+/// rejects, whose own code is passed through. A refusal is counted and emits one event, and no path text enters
+/// either.
 pub(crate) fn translate(raw: &[u16], title_dir: &Path) -> Result<OverlayPath, PathRefusal> {
-    let result = translate_inner(raw, title_dir);
+    translate_roots(raw, title_dir, None)
+}
+
+/// Maps one title path against the title's own spelling of its directory and, for an overlay boot, the verified
+/// final long spelling of the same directory.
+///
+/// The two spellings name one directory; a title builds its absolute paths from the operator's descriptor, which a
+/// junction, an 8.3 alias or a non-normalised spelling can leave different from the verified path. Both are tried,
+/// in that order, so the remainder is the same whichever spelling the title used.
+fn translate_roots(
+    raw: &[u16],
+    title_dir: &Path,
+    verified: Option<&Path>,
+) -> Result<OverlayPath, PathRefusal> {
+    let result = translate_inner(raw, title_dir, verified);
     if let Err(refusal) = &result {
         record_refusal(*refusal);
     }
     result
 }
 
-fn translate_inner(raw: &[u16], title_dir: &Path) -> Result<OverlayPath, PathRefusal> {
-    if let Some(remainder) = strip_title_dir(raw, title_dir) {
+fn translate_inner(
+    raw: &[u16],
+    title_dir: &Path,
+    verified: Option<&Path>,
+) -> Result<OverlayPath, PathRefusal> {
+    let stripped =
+        strip_title_dir(raw, title_dir).or_else(|| verified.and_then(|v| strip_title_dir(raw, v)));
+    if let Some(remainder) = stripped {
         return if remainder.is_empty() {
             Ok(OverlayPath::root())
         } else {
@@ -1539,9 +1566,10 @@ fn find_key(handle: HANDLE) -> usize {
 /// Splits a `FindFirstFileW` name at its last separator into the directory to enumerate and the pattern to apply.
 ///
 /// An empty prefix is the title root and a bare drive prefix is that drive's root, so the translator sees an
-/// absolute path. The pattern is returned untouched: it is a wildcard expression, never a title path, so a wildcard
-/// in it is expected and a wildcard in the prefix is left for [`translate`] to refuse.
-fn find_split<'a>(raw: &'a [u16], title_dir: &Path) -> Result<(OverlayPath, &'a [u16]), u32> {
+/// absolute path. The prefix goes through the boot's translator, so it accepts the same roots as every other path
+/// call. The pattern is returned untouched: it is a wildcard expression, never a title path, so a wildcard in it is
+/// expected and a wildcard in the prefix is left for [`translate_roots`] to refuse.
+fn find_split<'a>(raw: &'a [u16], hooks: &FileHooks) -> Result<(OverlayPath, &'a [u16]), u32> {
     let (prefix, pattern) = match raw.iter().rposition(|unit| is_separator(*unit)) {
         Some(index) => (&raw[..index], &raw[index + 1..]),
         None => (&raw[..0], raw),
@@ -1556,9 +1584,11 @@ fn find_split<'a>(raw: &'a [u16], title_dir: &Path) -> Result<(OverlayPath, &'a 
         let mut absolute = Vec::with_capacity(3);
         absolute.extend_from_slice(prefix);
         absolute.push(b'\\' as u16);
-        translate(&absolute, title_dir).map_err(|refusal| refusal.win32())?
+        hooks
+            .translate(&absolute)
+            .map_err(|refusal| refusal.win32())?
     } else {
-        translate(prefix, title_dir).map_err(|refusal| refusal.win32())?
+        hooks.translate(prefix).map_err(|refusal| refusal.win32())?
     };
     Ok((directory, pattern))
 }
@@ -2264,7 +2294,21 @@ mod tests {
             Ok(overlay) => overlay,
             Err(error) => panic!("opening the fixture overlay failed: {error}"),
         };
-        FileHooks::new(Mode::Overlay(overlay))
+        FileHooks::new(Mode::Overlay {
+            overlay,
+            root: base,
+        })
+    }
+
+    /// Hook state over `base` whose raw title root is `root`, so a test can pin the two-root translation with a
+    /// spelling the filesystem would normalise differently.
+    fn hooks_with_root(tree: &TempTree, base: &Path, root: PathBuf) -> FileHooks {
+        let overlay_dir = tree.dir("overlay");
+        let overlay = match Overlay::open(base, &overlay_dir) {
+            Ok(overlay) => overlay,
+            Err(error) => panic!("opening the fixture overlay failed: {error}"),
+        };
+        FileHooks::new(Mode::Overlay { overlay, root })
     }
 
     fn read_only_hooks(root: &Path) -> FileHooks {
@@ -2567,6 +2611,7 @@ mod tests {
             count: usize,
             stream: *mut c_void,
         ) -> usize);
+        windows::core::link!("ucrtbase.dll" "C" fn fclose(stream: *mut c_void) -> i32);
         windows::core::link!("ucrtbase.dll" "C" fn _errno() -> *mut i32);
     }
 
@@ -2607,7 +2652,7 @@ mod tests {
             !stream.is_null(),
             "fopen(w) opens through the hooked CreateFileW"
         );
-        // SAFETY: the payload is live for the call and the stream is the tracked FILE* the entry point returned.
+        // SAFETY: the payload is live for the call and the stream is the live FILE* the entry point returned.
         assert_eq!(
             unsafe { ucrt::fwrite(payload.as_ptr().cast(), 1, payload.len(), stream) },
             payload.len(),
@@ -2621,7 +2666,7 @@ mod tests {
             "the reopen succeeds because fclose released the write lease"
         );
         let mut buffer = [0u8; 16];
-        // SAFETY: the buffer is live for the call and the stream is the tracked FILE*.
+        // SAFETY: the buffer is live for the call and the stream is the live FILE*.
         let read = unsafe { ucrt::fread(buffer.as_mut_ptr().cast(), 1, buffer.len(), stream) };
         assert_eq!(
             &buffer[..read],
@@ -2691,7 +2736,7 @@ mod tests {
         let stream = unsafe { emax_hle::crt::fiopen_wide(name.as_ptr(), 0x01 | 0x20, 0) };
         assert!(!stream.is_null(), "in|binary opens the CRLF file");
         let mut buffer = [0u8; 8];
-        // SAFETY: the buffer is live for the call and the stream is the tracked FILE*.
+        // SAFETY: the buffer is live for the call and the stream is the live FILE*.
         let read = unsafe { ucrt::fread(buffer.as_mut_ptr().cast(), 1, buffer.len(), stream) };
         assert_eq!(
             (read, &buffer[..read]),
@@ -2729,7 +2774,7 @@ mod tests {
         let stream = unsafe { emax_hle::crt::_wfopen(name.as_ptr(), mode.as_ptr()) };
         assert!(!stream.is_null(), "_wfopen opens a UTF-16 title path");
         let mut buffer = [0u8; 16];
-        // SAFETY: the buffer is live for the call and the stream is the tracked FILE*.
+        // SAFETY: the buffer is live for the call and the stream is the live FILE*.
         let read = unsafe { ucrt::fread(buffer.as_mut_ptr().cast(), 1, buffer.len(), stream) };
         assert_eq!(
             &buffer[..read],
@@ -2752,30 +2797,264 @@ mod tests {
     }
 
     #[test]
-    fn fopen_second_writer_reports_eacces() {
+    fn fopen_stream_does_not_hold_the_overlay_lease() {
+        // The hooked original is closed as soon as UCRT owns the duplicate, so the write lease is released at open:
+        // a stream the CRT closes natively can never hold it, and a second stream opens while the first is live.
         let tree = TempTree::new("file-hooks-crt-lease");
         tree.file("base/seed.bin", b"seed");
         let base_before = tree.manifest("base");
         install_overlay(&tree);
 
         let first = crt_open("leased.bin", "w");
-        assert!(!first.is_null(), "the first writer takes the lease");
+        assert!(!first.is_null(), "the first writer opens the overlay copy");
         let second = crt_open("leased.bin", "w");
         assert!(
-            second.is_null(),
-            "the second writer is refused while the lease is held"
-        );
-        // SAFETY: `_errno` returns the calling thread's live errno slot.
-        assert_eq!(
-            unsafe { *ucrt::_errno() },
-            13,
-            "EACCES for the overlay's ERROR_SHARING_VIOLATION"
+            !second.is_null(),
+            "the lease is released at open, so a second stream opens: error {}",
+            last_error()
         );
         assert_eq!(crt_close(first), 0);
+        assert_eq!(crt_close(second), 0);
         assert_eq!(
             tree.manifest("base"),
             base_before,
-            "the refused writer leaves the base tree unchanged"
+            "the leases and closes leave the base tree unchanged"
+        );
+    }
+
+    #[test]
+    fn fiopen_stream_closed_natively_releases_the_lease_and_the_registry() {
+        let tree = TempTree::new("file-hooks-crt-native-close");
+        tree.file("base/seed.bin", b"seed");
+        let base_before = tree.manifest("base");
+        install_overlay(&tree);
+
+        let name = wide("native.bin");
+        // SAFETY: the path and the mode bits are live values; the entry point owns the returned stream.
+        let stream = unsafe { emax_hle::crt::fiopen_wide(name.as_ptr(), 0x02 | 0x20, 0) };
+        assert!(
+            !stream.is_null(),
+            "out|binary creates the file through the hooks"
+        );
+        let payload = b"native";
+        // SAFETY: the payload is live for the call and the stream is the FILE* the entry point returned.
+        assert_eq!(
+            unsafe { ucrt::fwrite(payload.as_ptr().cast(), 1, payload.len(), stream) },
+            payload.len(),
+            "fwrite reaches the overlay copy"
+        );
+        // `msvcp140` closes its streams inside the CRT DLL, where only the native `fclose` is visible; the stream
+        // must survive that path without leaving a registry entry or a write lease behind.
+        // SAFETY: `stream` is the live FILE* the entry point returned and is closed exactly once here.
+        assert_eq!(unsafe { ucrt::fclose(stream) }, 0);
+
+        let hooks = INSTALLED
+            .get()
+            .expect("this test installed the hook table before opening the stream");
+        assert!(
+            lock(&hooks.registry).is_empty(),
+            "a natively closed stream leaves no registry entry"
+        );
+
+        let reopened = crt_open("native.bin", "w");
+        assert!(
+            !reopened.is_null(),
+            "a later open of the same path succeeds without the lease: error {}",
+            last_error()
+        );
+        assert_eq!(crt_close(reopened), 0);
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the native close and the reopen leave the base tree unchanged"
+        );
+    }
+
+    #[test]
+    fn wstat64_reports_the_merged_view() {
+        // `sys/stat.h` type and permission bits, as UCRT's `convert_to_stat_mode` produces them.
+        const S_IFDIR: u16 = 0x4000;
+        const S_IFREG: u16 = 0x8000;
+        const S_IREAD: u16 = 0x0100;
+        const S_IWRITE: u16 = 0x0080;
+        let propagate = |bits: u16| bits | (bits >> 3) | (bits >> 6);
+
+        let tree = TempTree::new("file-hooks-crt-wstat64");
+        tree.file("base/data/a.bin", b"base bytes");
+        tree.file("base/folder/child.bin", b"child");
+        tree.file("base/readonly.bin", b"read only");
+        let base_before = tree.manifest("base");
+        install_overlay(&tree);
+        let hooks = INSTALLED
+            .get()
+            .expect("this test installed the hook table before the queries");
+
+        let (ok, info) = attributes_ex(hooks, r"G:\data\a.bin", 0);
+        assert_eq!(ok, 1, "GetFileAttributesExW answers for the visible file");
+        let mut stat = emax_hle::crt::Stat64::default();
+        let name = wide(r"G:\data\a.bin");
+        // SAFETY: `name` is NUL-terminated and `stat` is a live writable output.
+        assert_eq!(
+            unsafe { emax_hle::crt::_wstat64(name.as_ptr(), &mut stat) },
+            0,
+            "_wstat64 answers for the same visible file"
+        );
+        let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+        assert_eq!(stat.st_size, i64::try_from(size).unwrap_or(i64::MAX));
+        assert_eq!(
+            stat.st_mode,
+            S_IFREG | propagate(S_IREAD | S_IWRITE),
+            "a writable regular file is read | write, propagated"
+        );
+        let ticks = (u64::from(info.ftLastWriteTime.dwHighDateTime) << 32)
+            | u64::from(info.ftLastWriteTime.dwLowDateTime);
+        let seconds = i64::try_from(ticks / 10_000_000).unwrap_or(i64::MAX) - 11_644_473_600;
+        assert_eq!(stat.st_mtime, seconds, "the write time is the attributes'");
+
+        let directory = wide(r"G:\folder");
+        let mut directory_stat = emax_hle::crt::Stat64::default();
+        // SAFETY: `directory` is NUL-terminated and `directory_stat` is a live writable output.
+        assert_eq!(
+            unsafe { emax_hle::crt::_wstat64(directory.as_ptr(), &mut directory_stat) },
+            0,
+            "_wstat64 answers for a visible directory"
+        );
+        assert_eq!(
+            directory_stat.st_mode & 0xF000,
+            S_IFDIR,
+            "a visible directory carries _S_IFDIR"
+        );
+
+        assert_eq!(
+            set_attributes(hooks, r"G:\readonly.bin", FILE_ATTRIBUTE_READONLY.0),
+            1,
+            "SetFileAttributesW copies the base file up before it changes anything"
+        );
+        let readonly = wide(r"G:\readonly.bin");
+        let mut readonly_stat = emax_hle::crt::Stat64::default();
+        // SAFETY: `readonly` is NUL-terminated and `readonly_stat` is a live writable output.
+        assert_eq!(
+            unsafe { emax_hle::crt::_wstat64(readonly.as_ptr(), &mut readonly_stat) },
+            0
+        );
+        assert_eq!(
+            readonly_stat.st_mode,
+            S_IFREG | propagate(S_IREAD),
+            "FILE_ATTRIBUTE_READONLY clears _S_IWRITE in the merged view"
+        );
+
+        let gone = wide(r"G:\data\a.bin");
+        // SAFETY: `gone` is a live NUL-terminated UTF-16 name.
+        assert_eq!(unsafe { hooks.delete_file(gone.as_ptr()) }, 1);
+        let mut gone_stat = emax_hle::crt::Stat64::default();
+        // SAFETY: `name` is NUL-terminated and `gone_stat` is a live writable output.
+        assert_eq!(
+            unsafe { emax_hle::crt::_wstat64(name.as_ptr(), &mut gone_stat) },
+            -1,
+            "a whiteouted file has no stat"
+        );
+        // SAFETY: `_errno` returns the calling thread's live errno slot.
+        assert_eq!(unsafe { *ucrt::_errno() }, 2, "ENOENT");
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the stat and attribute queries leave the base tree unchanged"
+        );
+    }
+
+    #[test]
+    fn remove_whiteouts_a_base_file_through_the_hooks() {
+        let tree = TempTree::new("file-hooks-crt-remove");
+        tree.file("base/data/gone.bin", b"gone");
+        let base_before = tree.manifest("base");
+        install_overlay(&tree);
+        let hooks = INSTALLED
+            .get()
+            .expect("this test installed the hook table before the delete");
+
+        let name = CString::new(r"G:\data\gone.bin").expect("the test name has no NUL");
+        // SAFETY: `name` is NUL-terminated and outlives the call.
+        assert_eq!(
+            unsafe { emax_hle::crt::remove(name.as_ptr()) },
+            0,
+            "remove deletes through the loader's delete hook"
+        );
+        assert!(
+            tree.join("overlay/whiteouts/data/gone.bin").is_file(),
+            "the delete published the exact whiteout marker"
+        );
+        assert_eq!(
+            attributes_w(hooks, r"G:\data\gone.bin"),
+            INVALID_FILE_ATTRIBUTES,
+            "the merged view no longer has the name"
+        );
+        assert_eq!(last_error(), ERROR_FILE_NOT_FOUND.0);
+        assert_eq!(
+            tree.read("base/data/gone.bin"),
+            b"gone",
+            "the base file still holds its bytes"
+        );
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "remove never writes the base tree"
+        );
+    }
+
+    /// The Critical's regression: an overlay boot carries the title's own spelling of its directory beside the
+    /// overlay's verified one, and a path under either maps to the same remainder.
+    #[test]
+    fn translate_accepts_the_raw_title_root_and_the_verified_base() {
+        let tree = TempTree::new("file-hooks-two-roots");
+        tree.file("base/data/a.bin", b"a");
+        let base = tree.dir("base");
+        // A normalisation difference rather than a junction: `base\sub\..` names the same directory the filesystem
+        // reports as `base`, and `sub` need not exist for the comparison.
+        let raw_root = base.join("sub").join("..");
+        let hooks = hooks_with_root(&tree, &base, raw_root.clone());
+        let overlay = match &hooks.mode {
+            Mode::Overlay { overlay, .. } => overlay,
+            Mode::ReadOnly { .. } => panic!("the fixture is an overlay boot"),
+        };
+
+        let raw_input = format!(r"{}\data\a.bin", raw_root.display());
+        let raw_units: Vec<u16> = raw_input.encode_utf16().collect();
+        let mapped = match hooks.translate(&raw_units) {
+            Ok(path) => path,
+            Err(refusal) => panic!("a path under the title's own root must map: {refusal:?}"),
+        };
+        assert_eq!(
+            mapped.as_relative_path(),
+            Path::new(r"data\a.bin"),
+            "the raw title root is stripped to the same remainder"
+        );
+
+        let verified_input = format!(r"{}\data\a.bin", overlay.base().display());
+        let verified_units: Vec<u16> = verified_input.encode_utf16().collect();
+        let mapped = match hooks.translate(&verified_units) {
+            Ok(path) => path,
+            Err(refusal) => panic!("a path under the verified base must map: {refusal:?}"),
+        };
+        assert_eq!(
+            mapped.as_relative_path(),
+            Path::new(r"data\a.bin"),
+            "the verified spelling maps to the same remainder"
+        );
+
+        let outside: Vec<u16> = r"C:\Elsewhere\data\a.bin".encode_utf16().collect();
+        assert_eq!(
+            hooks.translate(&outside),
+            Err(PathRefusal::Drive(b'C' as u16)),
+            "a path under neither root is still refused with its drive class"
+        );
+
+        let console: Vec<u16> = r"G:\data\a.bin".encode_utf16().collect();
+        assert_eq!(
+            hooks
+                .translate(&console)
+                .map(|path| path.as_relative_path().to_path_buf()),
+            Ok(PathBuf::from(r"data\a.bin")),
+            "CONSOLE_DRIVES still applies"
         );
     }
 
@@ -4419,7 +4698,10 @@ mod tests {
             Err(error) => panic!("opening the fixture overlay failed: {error}"),
         };
         let session = Arc::clone(overlay.session());
-        let hooks = FileHooks::new(Mode::Overlay(overlay));
+        let hooks = FileHooks::new(Mode::Overlay {
+            overlay,
+            root: base.clone(),
+        });
 
         let handle = opened(
             &hooks,
@@ -4781,7 +5063,10 @@ mod tests {
             Err(error) => panic!("the ABI child cannot open its fixture: {error}"),
         };
         assert!(
-            install(FileHooks::new(Mode::Overlay(overlay))),
+            install(FileHooks::new(Mode::Overlay {
+                overlay,
+                root: base.clone()
+            })),
             "the first publication must be accepted"
         );
 
@@ -4802,7 +5087,10 @@ mod tests {
             Err(error) => panic!("the ABI child cannot open its second fixture: {error}"),
         };
         assert!(
-            !install(FileHooks::new(Mode::Overlay(second))),
+            !install(FileHooks::new(Mode::Overlay {
+                overlay: second,
+                root: second_base.clone(),
+            })),
             "a second publication must be refused"
         );
 

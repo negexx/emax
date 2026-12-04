@@ -15,15 +15,14 @@
 //! The file entry points (`fopen`, `_wfopen`, both `_Fiopen` overloads, `fclose`, `remove` and `_wstat64`) open and
 //! delete through the loader-published [`crate::title::FileApi`], so a title file stream obeys the same copy-on-write
 //! or read-only policy as every other file call. UCRT receives a `DuplicateHandle` of the hooked handle through
-//! `_open_osfhandle` and `_fdopen`; `fclose` closes that duplicate and then the hooked original, which releases the
-//! path lease.
+//! `_open_osfhandle` and `_fdopen`; the hooked original closes as soon as that duplicate is live, so the overlay path
+//! lease is released at open and the stream itself holds only a plain native handle.
 
-use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use crate::title::{self, TitleModule, TitleVa};
 
@@ -672,19 +671,6 @@ impl OpenMode {
     }
 }
 
-/// The tracked streams: each `FILE*` this module opened, mapped to the hooked handle that owns the path lease.
-static TRACKED: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
-
-fn tracked() -> &'static Mutex<HashMap<usize, usize>> {
-    TRACKED.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 /// Sets the calling thread's `errno` and `_doserrno`, as UCRT's own file entry points do.
 fn set_errno(errno: i32, doserrno: u32) {
     // SAFETY: both accessors return the calling thread's live slots for the life of the thread.
@@ -1054,8 +1040,10 @@ fn filetime_seconds(time: FileTime) -> i64 {
 
 /// Opens one title path through the published hooks and hands UCRT a duplicate of the hooked handle.
 ///
-/// The hooked handle stays the registry entry that owns the path lease; UCRT owns the duplicate through the
-/// descriptor `_open_osfhandle` wraps. `fclose` releases both.
+/// The hooked handle owns the path lease and closes as soon as UCRT's duplicate is live: the hook close runs before
+/// this function returns, so the lease is released at open and no close path can leak it. The stream then holds a
+/// plain native handle that only UCRT closes, whether through this module's `fclose` or a `fclose` the CRT DLL calls
+/// itself; nothing tracks the `FILE*`, so nothing can go stale behind a native close.
 fn open_stream(name: &[u16], mode: OpenMode) -> *mut c_void {
     if name.last() != Some(&0) {
         set_errno(EINVAL, 0);
@@ -1129,18 +1117,28 @@ fn open_stream(name: &[u16], mode: OpenMode) -> *mut c_void {
         set_errno(EMFILE, 0);
         return std::ptr::null_mut();
     }
+    // UCRT now owns the duplicate, so the hooked original has done its work. Closing it immediately releases the
+    // registry entry and the overlay path lease before any stream exists; the stream itself holds only a plain
+    // native handle, which is why a `fclose` called from inside the CRT DLL cannot leave a lease or entry behind.
+    // SAFETY: `handle` is the hook's live handle and this is its one close.
+    let closed = unsafe { (api.close_handle)(handle) };
+    if closed == 0 {
+        let error = win32_error();
+        // SAFETY: the descriptor owns the live duplicate and its stream has not been created, so this is its one
+        // close.
+        let _ = unsafe { ucrtbase::_close(descriptor) };
+        set_errno_from_win32(error);
+        return std::ptr::null_mut();
+    }
     // SAFETY: `descriptor` is the live descriptor `_open_osfhandle` returned, and the mode string is NUL-terminated
     // and consistent with the descriptor's flags.
     let stream = unsafe { ucrtbase::_fdopen(descriptor, mode.fdopen_mode().as_ptr()) };
     if stream.is_null() {
-        // SAFETY: `_fdopen` failed, so the descriptor still owns the duplicate and must be closed.
+        // SAFETY: `_fdopen` failed, so the descriptor still holds the duplicate and is closed exactly once here.
         let _ = unsafe { ucrtbase::_close(descriptor) };
-        // SAFETY: `handle` is the hook's live handle and this is its one close.
-        let _ = unsafe { (api.close_handle)(handle) };
         set_errno(EBADF, 0);
         return std::ptr::null_mut();
     }
-    lock(tracked()).insert(stream as usize, handle as usize);
     stream
 }
 
@@ -1217,36 +1215,20 @@ pub unsafe extern "C" fn _wfopen(name: *const u16, mode: *const u16) -> *mut c_v
     open_stream(&wide, open)
 }
 
-/// `fclose`: closes a tracked stream through UCRT, then releases its hooked handle; any other stream is UCRT's.
+/// `fclose`: closes the stream through UCRT.
+///
+/// Every stream this module opened holds only a plain native handle (the hooked original closed at open), and every
+/// other `FILE*` is UCRT's own, so the close is always UCRT's and there is nothing left to release.
 ///
 /// # Safety
-/// `stream` is null or a live `FILE*`; a tracked one is closed exactly once here.
+/// `stream` is null or a live `FILE*`, closed exactly once here.
 pub unsafe extern "C" fn fclose(stream: *mut c_void) -> i32 {
     if stream.is_null() {
         set_errno(EINVAL, 0);
         return -1;
     }
-    let original = lock(tracked()).remove(&(stream as usize));
     // SAFETY: the caller guarantees `stream` is a live FILE*; UCRT closes it exactly once here.
-    let closed = unsafe { ucrtbase::fclose(stream) };
-    let Some(original) = original else {
-        return closed;
-    };
-    let Some(api) = title::file_api() else {
-        set_errno(EIO, 0);
-        return -1;
-    };
-    // SAFETY: `original` is the hooked handle this stream was opened with, and this is its one close.
-    let released = unsafe { (api.close_handle)(original as *mut c_void) };
-    let error = (released == 0).then(win32_error);
-    if closed != 0 {
-        return -1;
-    }
-    if let Some(error) = error {
-        set_errno_from_win32(error);
-        return -1;
-    }
-    0
+    unsafe { ucrtbase::fclose(stream) }
 }
 
 /// `remove`: deletes a title file through the loader's delete hook.
@@ -2489,7 +2471,7 @@ mod tests {
             let stream = unsafe { fiopen_wide(wide_name.as_ptr(), OUT | mode, 0) };
             assert!(!stream.is_null(), "out|{mode:#x} creates a missing name");
             let payload = b"kept";
-            // SAFETY: the payload is live for the call and the stream is the tracked FILE*.
+            // SAFETY: the payload is live for the call and the stream is the live FILE*.
             assert_eq!(
                 unsafe { ucrt::fwrite(payload.as_ptr().cast(), 1, payload.len(), stream) },
                 payload.len(),

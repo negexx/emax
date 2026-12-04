@@ -7,8 +7,8 @@ pub(super) static ROWS: RuleTable = RuleTable(&[
     // The MSVC startup runtime (`2026-12-02-phase1-boot-startup-imports-design.md`): `mainCRTStartup` →
     // `pre_c_initialization` → `_initterm_e`/`_initterm` passes through to the process's own UCRT. Every row is
     // required because these functions return `void` or a pointer the caller dereferences, so the optional `E_FAIL`
-    // stub would read as success. The terminating paths stay out of the table (their tests are the negative
-    // controls); the slice-F file rows bind as HLE in `crt.rs`.
+    // stub would read as success. The terminating paths and the slice-F file names stay out of the table (their tests
+    // are the negative controls).
     ImportRule {
         dll: "api-ms-win-crt-runtime-l1-1-0",
         key: Key::Name("_initterm_e"),
@@ -650,8 +650,7 @@ pub(super) static ROWS: RuleTable = RuleTable(&[
             symbol: "_set_errno",
         },
     },
-    // Before slice F only the standard streams existed, and the formatting family touches caller buffers; the host
-    // pipes capture output.
+    // Before slice F only the standard streams exist, and the formatting family touches caller buffers; the host pipes capture output.
     ImportRule {
         dll: "api-ms-win-crt-stdio-l1-1-0",
         key: Key::Name("__acrt_iob_func"),

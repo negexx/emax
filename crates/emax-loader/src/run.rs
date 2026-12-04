@@ -824,9 +824,15 @@ fn prepare_with_reader(
         }
         None => {
             // Without an overlay, the image's parent directory is the read-only root the translated paths are opened
-            // under. A relative image names its directory relative to the working directory; a parentless one
-            // (`C:\`) has no title directory to map under.
-            let root = path.parent().unwrap_or_else(|| Path::new(""));
+            // under. A parentless descriptor (`C:\`) names no title directory to map under, and an empty root would
+            // resolve every read against the process's working directory, so it is refused like any other backing
+            // that cannot be a title root.
+            let Some(root) = path.parent() else {
+                return Err(LoaderError::Overlay(OverlayError::UnsupportedBacking {
+                    path: path.to_path_buf(),
+                    fault: crate::overlay::BackingFault::NotDirectory,
+                }));
+            };
             let hooks = FileHooks::new(Mode::ReadOnly {
                 root: root.to_path_buf(),
             });
@@ -858,12 +864,17 @@ fn prepare_with_reader(
 ///
 /// This is the exact mount [`boot_with_channels_and_overlay`] takes, kept as a narrow seam so the refusal cases can be
 /// tested without a second process-global boot: every failure is `LoaderError::Overlay` with the core's typed detail.
+/// `base` is the title directory as the descriptor spelled it, which is the prefix the title builds its own absolute
+/// paths from; the mounted overlay supplies the same directory's verified long spelling as the second root.
 fn mount_overlay(
     base: &Path,
     overlay_root: &Path,
 ) -> Result<crate::file_hooks::FileHooks, LoaderError> {
     let overlay = Overlay::open(base, overlay_root).map_err(LoaderError::Overlay)?;
-    Ok(crate::file_hooks::FileHooks::new(Mode::Overlay(overlay)))
+    Ok(crate::file_hooks::FileHooks::new(Mode::Overlay {
+        overlay,
+        root: base.to_path_buf(),
+    }))
 }
 
 /// Publishes the mounted hook state for the process's life.
@@ -2540,6 +2551,49 @@ mod tests {
             MEM_FREE,
             "the preferred range held during the choice was released"
         );
+    }
+
+    #[test]
+    fn read_only_boot_refuses_a_parentless_image() {
+        // `C:\` has no parent, so there is no title directory to resolve translated reads under. An empty root would
+        // silently resolve every relative title path against the process's working directory, so the boot refuses
+        // with the same typed backing error an overlay mount uses for a non-directory.
+        let spare = spare_range(0x2000);
+        let base = spare as usize as u64;
+        let bytes = text_image_at(base, 0x6000_0020, 0x1000);
+        let mut reader = FakeReader::new(bytes);
+        release(spare);
+        let sink: &'static RecordingSink = Box::leak(Box::new(RecordingSink::new()));
+
+        let error = prepare_with_reader(
+            BootOptions {
+                image: std::path::Path::new(r"C:\"),
+                scratch: &std::env::temp_dir(),
+                base_policy: BasePolicy::AllowRelocate,
+            },
+            &mut reader,
+            sink,
+            BootChannels::detached(),
+            None,
+        )
+        .expect_err("a parentless image names no title directory");
+
+        assert!(
+            matches!(
+                error,
+                LoaderError::Overlay(OverlayError::UnsupportedBacking {
+                    fault: BackingFault::NotDirectory,
+                    ..
+                })
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            state_at(base),
+            MEM_FREE,
+            "the refusal released the image reservation"
+        );
+        assert!(sink.events().is_empty(), "nothing was reported");
     }
 
     #[test]

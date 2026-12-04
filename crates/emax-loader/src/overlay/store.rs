@@ -275,7 +275,6 @@ impl Overlay {
     }
 
     /// The session shared with the file handles opened from this overlay.
-    #[allow(dead_code)] // Consumed by the resolver and writable-open tasks.
     pub(crate) fn session(&self) -> &Arc<Session> {
         &self.session
     }
