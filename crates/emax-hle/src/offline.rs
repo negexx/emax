@@ -115,17 +115,17 @@ pub unsafe extern "system" fn gethostbyname(name: *const u8) -> *mut c_void {
     ptr::null_mut()
 }
 
-/// Answers the fixed host name `localhost`, never the PC's name. A buffer shorter than the name with its terminator
-/// returns `SOCKET_ERROR` with `WSAEFAULT` and writes nothing.
+/// Answers the fixed host name `localhost`, never the PC's name. A null buffer, or a buffer shorter than the name with
+/// its terminator, returns `SOCKET_ERROR` with `WSAEFAULT` and writes nothing.
 ///
 /// # Safety
-/// The Winsock `gethostname` ABI: `name` is a writable buffer and `len` its length in bytes; when `len` is at least 10
-/// the buffer holds 10 writable bytes.
+/// The Winsock `gethostname` ABI: `name` is null or a writable buffer of `len` bytes; when non-null and `len` is at
+/// least 10, the buffer holds 10 writable bytes.
 pub unsafe extern "system" fn gethostname(name: *mut u8, len: i32) -> i32 {
-    if len < LOCAL_HOST_NAME.len() as i32 {
+    if name.is_null() || len < LOCAL_HOST_NAME.len() as i32 {
         tracing::debug!(
             api = "gethostname",
-            "the title is offline: host name buffer too small"
+            "the title is offline: host name buffer missing or too small"
         );
         // SAFETY: `WSASetLastError` only stores its `i32` argument as the calling thread's Winsock error.
         unsafe { ws2_32::WSASetLastError(WSAEFAULT) };
@@ -401,6 +401,21 @@ mod tests {
         assert!(
             buffer[..writable_len].iter().all(|&byte| byte == 0xFF),
             "gethostname writes nothing into a too-small buffer"
+        );
+    }
+
+    #[test]
+    fn gethostname_null_buffer() {
+        // SAFETY: WSASetLastError only stores its `i32` argument as the calling thread's Winsock error.
+        unsafe { WSASetLastError(0) };
+        // SAFETY: the null buffer is the tested invalid pointer; the HLE must not write through it.
+        let status = unsafe { gethostname(ptr::null_mut(), 64) };
+        assert_eq!(status, -1, "gethostname reports SOCKET_ERROR");
+        // SAFETY: WSAGetLastError reads the calling thread's Winsock error and has no preconditions.
+        assert_eq!(
+            unsafe { WSAGetLastError() },
+            10014,
+            "gethostname reports WSAEFAULT"
         );
     }
 
