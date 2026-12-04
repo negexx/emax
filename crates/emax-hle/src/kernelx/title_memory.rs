@@ -582,8 +582,10 @@ impl TitleMemoryRegistry {
 
     /// Whether one placeholder entry covers `[start, end)`, as its recorded base protection.
     ///
-    /// Scatter validates every run's coverage with this before mapping any run, so a later run
-    /// that no single placeholder covers refuses the whole call with nothing mapped.
+    /// Scatter validates every run's coverage with this before mapping any run. A run that no
+    /// single placeholder covers, and that does not depend on an earlier zero entry of the same
+    /// call, refuses the whole call with nothing mapped; the runs that do depend on an earlier
+    /// zero entry are checked by [`TitleMemoryRegistry::map_section`] when they map.
     pub(super) fn placeholder_coverage(&self, start: usize, end: usize) -> Option<u32> {
         let state = self.lock_state();
         state

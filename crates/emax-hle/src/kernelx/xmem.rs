@@ -1592,8 +1592,9 @@ pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(
         }
     }
 
-    // Mappings run in address order; a zero entry between two runs unmaps the view covering that
-    // address, which a later run never depends on because every run was validated above.
+    // Zero entries and map runs execute in array order. A run that depends on an earlier zero
+    // entry was accepted in phase 1 because it lies in that entry's view, and `map_section` checks
+    // it again when it maps.
     let mut next_run = 0;
     index = 0;
     while index < count {
@@ -1676,7 +1677,7 @@ pub unsafe extern "system" fn XMemVirtualAlloc(
                 allocation_type,
                 protect,
                 bit,
-                "XMemVirtualAlloc refused an undocumented flag bit"
+                "XMemVirtualAlloc refused an undocumented flag bit or an invalid protection combination"
             );
             // SAFETY: `SetLastError` writes this thread's last-error value only.
             unsafe { SetLastError(ERROR_INVALID_PARAMETER) };
