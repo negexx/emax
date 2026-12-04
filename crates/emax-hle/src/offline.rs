@@ -594,27 +594,22 @@ mod tests {
 
     #[test]
     fn predefined_keys_in_both_spellings() {
-        const UNSIGNED: [u64; 10] = [
-            0x8000_0000,
-            0x8000_0001,
-            0x8000_0002,
-            0x8000_0003,
-            0x8000_0004,
-            0x8000_0005,
-            0x8000_0006,
-            0x8000_0007,
-            0x8000_0050,
-            0x8000_0060,
-        ];
-        for key in UNSIGNED {
+        const BASE: u64 = 0x8000_0000;
+        for offset in 0..=7u64 {
+            let key = BASE + offset;
             assert!(super::is_predefined_key(key as isize), "unsigned {key:#x}");
-            let signed = (0xFFFF_FFFF_0000_0000u64 | key) as isize;
+            let signed = (key as u32 as i32) as isize;
+            assert!(super::is_predefined_key(signed), "sign-extended {key:#x}");
+        }
+        for key in [BASE + 0x50, BASE + 0x60] {
+            assert!(super::is_predefined_key(key as isize), "unsigned {key:#x}");
+            let signed = (key as u32 as i32) as isize;
             assert!(super::is_predefined_key(signed), "sign-extended {key:#x}");
         }
         assert!(super::is_predefined_key(0));
-        for key in [0x8000_0008u64, 0x8000_0051, 0x1234] {
+        for key in [BASE + 8, BASE + 0x51, 0x1234] {
             assert!(!super::is_predefined_key(key as isize), "unsigned {key:#x}");
-            let signed = (0xFFFF_FFFF_0000_0000u64 | key) as isize;
+            let signed = (key as u32 as i32) as isize;
             assert!(!super::is_predefined_key(signed), "sign-extended {key:#x}");
         }
     }
