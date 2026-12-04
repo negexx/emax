@@ -1474,23 +1474,20 @@ mod tests {
     fn crt_shared_environment_and_argv_setup_remain_unbound() {
         const RUNTIME: &str = "api-ms-win-crt-runtime-l1-1-0.dll";
         for symbol in [
-            // The environment initializer/getter pairs and the argv configurators would expose the host's inherited
-            // environment and expand wildcards through the host's filesystem path.
-            "_initialize_narrow_environment",
+            // The wide environment initializer and the narrow/wide environment getters would expose the host's
+            // inherited environment; the wide argv configurators would expand wildcards through the host's
+            // filesystem path.
             "_initialize_wide_environment",
             "_get_initial_narrow_environment",
             "_get_initial_wide_environment",
-            "_configure_narrow_argv",
             "_configure_wide_argv",
-            // The argc/argv pointer getters hand out the same shared startup state.
-            "__p___argc",
-            "__p___argv",
+            // The wide argc/argv pointer getter hands out the same shared startup state.
             "__p___wargv",
         ] {
             assert_startup_import_traps(RUNTIME, symbol);
         }
-        // The math error handler would register a guest callback in shared CRT state.
-        assert_startup_import_traps("api-ms-win-crt-math-l1-1-0.dll", "__setusermatherr");
+        // `_matherr` is the user-supplied math-error hook a title may define itself; it stays unbound so it traps.
+        assert_startup_import_traps("api-ms-win-crt-math-l1-1-0.dll", "_matherr");
     }
 
     #[test]

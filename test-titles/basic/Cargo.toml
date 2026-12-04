@@ -29,3 +29,4 @@ graphics-fixture = []
 # The startup-entry variant: the two `api-ms-win-crt-runtime-l1-1-0` imports and the `startup-entry` mode. A fourth
 # artifact directory keeps the baseline, overlay and graphics images free of the runtime imports.
 startup-fixture = []
+runtime-fixture = []

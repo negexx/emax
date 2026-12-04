@@ -1,8 +1,9 @@
-//! Builds the synthetic test title under `test-titles/` four times: the baseline image to
+//! Builds the synthetic test title under `test-titles/` five times: the baseline image to
 //! `target/test-titles/basic/basic.exe`, the `overlay-fixture` variant to
 //! `target/test-titles/overlay/basic.exe`, the `graphics-fixture` variant to
-//! `target/test-titles/graphics/basic.exe`, and the `startup-fixture` variant to
-//! `target/test-titles/startup/basic.exe`, each from its own build directory. The builds are
+//! `target/test-titles/graphics/basic.exe`, the `startup-fixture` variant to
+//! `target/test-titles/startup/basic.exe`, and the `runtime-fixture` variant to
+//! `target/test-titles/runtime/basic.exe`, each from its own build directory. The builds are
 //! distinct so the baseline artifact never carries a variant's imports.
 //!
 //! The copied image is not the linker's output verbatim: [`patch_delay_import`] appends one read-write section
@@ -40,6 +41,11 @@ const GRAPHICS_FEATURE: &str = "graphics-fixture";
 const STARTUP_BUILD_DIR: &str = "target/test-titles-build-startup";
 /// The feature that adds the startup-entry mode and the two `api-ms-win-crt-runtime-l1-1-0` imports.
 const STARTUP_FEATURE: &str = "startup-fixture";
+/// The runtime variant's own build directory: a distinct tree, so its feature's three argv imports never leak into
+/// the baseline, overlay, graphics or startup images.
+const RUNTIME_BUILD_DIR: &str = "target/test-titles-build-runtime";
+/// The feature that adds the argv mode and the three `api-ms-win-crt-runtime-l1-1-0` argv imports.
+const RUNTIME_FEATURE: &str = "runtime-fixture";
 
 /// The 8-byte marker the fixture's `DELAY_IAT_RVA` static holds until this generator replaces it. The two constants
 /// are the same number on purpose: the fixture cannot share a constant with this crate, and a mismatch fails loudly
@@ -187,7 +193,7 @@ const GUARD_CF_DLL_CHARACTERISTIC: u16 = 0x4000;
 /// `IMAGE_REL_BASED_DIR64` and `IMAGE_REL_BASED_ABSOLUTE` (`winnt.h`).
 const KIND_DIR64: u16 = 10;
 
-/// The seven artifacts one generator run produces.
+/// The eight artifacts one generator run produces.
 pub struct Artifacts {
     /// `target/test-titles/basic/basic.exe`: the baseline title, with its current build options and import table.
     pub baseline: PathBuf,
@@ -202,6 +208,13 @@ pub struct Artifacts {
         reason = "the launcher test consumes the installed artifact, not this return field"
     )]
     pub startup: PathBuf,
+    /// `target/test-titles/runtime/basic.exe`: the same title built with [`RUNTIME_FEATURE`]. The launcher's
+    /// `run_test_title_argv_is_title_owned` test reads the installed file directly.
+    #[expect(
+        dead_code,
+        reason = "the launcher test consumes the installed artifact, not this return field"
+    )]
+    pub runtime: PathBuf,
     /// `target/test-titles/guarded/basic.exe`: the baseline bytes with the accepted inactive guard table profile.
     pub guarded: PathBuf,
     /// `target/test-titles/guarded-active/basic.exe`: the same image with `GuardFlags = 0x100`.
@@ -223,6 +236,8 @@ pub fn run(root: &Path) -> Result<Artifacts, Box<dyn Error>> {
     )?;
     let (startup_built, startup_bytes) =
         build(&root, Some(STARTUP_FEATURE), STARTUP_BUILD_DIR, "startup")?;
+    let (runtime_built, runtime_bytes) =
+        build(&root, Some(RUNTIME_FEATURE), RUNTIME_BUILD_DIR, "runtime")?;
 
     // Patch all three guard variants before installing anything: a failed patch leaves the last complete artifact set
     // in place instead of a fresh baseline/overlay beside stale guard artifacts.
@@ -238,6 +253,7 @@ pub fn run(root: &Path) -> Result<Artifacts, Box<dyn Error>> {
     let overlay = install_bytes(&overlay_bytes, &overlay_built, &out_dir("overlay"))?;
     let graphics = install_bytes(&graphics_bytes, &graphics_built, &out_dir("graphics"))?;
     let startup = install_bytes(&startup_bytes, &startup_built, &out_dir("startup"))?;
+    let runtime = install_bytes(&runtime_bytes, &runtime_built, &out_dir("runtime"))?;
     let guarded = install_bytes(&guarded_bytes, &baseline_built, &out_dir("guarded"))?;
     let guarded_active = install_bytes(
         &guarded_active_bytes,
@@ -255,6 +271,7 @@ pub fn run(root: &Path) -> Result<Artifacts, Box<dyn Error>> {
         overlay,
         graphics,
         startup,
+        runtime,
         guarded,
         guarded_active,
         guarded_zero_table,
@@ -1616,6 +1633,63 @@ mod tests {
             assert!(
                 contains_ignore_ascii_case(&overlay, name.as_bytes()),
                 "the overlay artifact imports {name}"
+            );
+        }
+
+        // The runtime variant is its own build, so the other four images keep the import tables their features own:
+        // none carries an argv name, and the startup and graphics images keep their own contract names. The runtime
+        // image carries the three argv names and the module they come from.
+        const RUNTIME_DLL: &[u8] = b"api-ms-win-crt-runtime-l1-1-0.dll";
+        const ARGV_IMPORTS: [&[u8]; 3] = [b"_configure_narrow_argv", b"__p___argc", b"__p___argv"];
+        let graphics = fs::read(&artifacts.graphics).expect("read the graphics artifact");
+        let installed = |name: &str| {
+            root.join("target")
+                .join("test-titles")
+                .join(name)
+                .join("basic.exe")
+        };
+        let startup = fs::read(installed("startup")).expect("read the startup artifact");
+        for (name, image) in [
+            ("baseline", bytes.as_slice()),
+            ("overlay", overlay.as_slice()),
+            ("graphics", graphics.as_slice()),
+            ("startup", startup.as_slice()),
+        ] {
+            for import in ARGV_IMPORTS {
+                assert!(
+                    !contains_ignore_ascii_case(image, import),
+                    "the {name} artifact carries no argv import {import:?}"
+                );
+            }
+        }
+        assert!(
+            !contains_ignore_ascii_case(&bytes, RUNTIME_DLL),
+            "the baseline artifact never imports from the runtime contract"
+        );
+        assert!(
+            contains_ignore_ascii_case(&startup, RUNTIME_DLL)
+                && contains_ignore_ascii_case(&startup, b"_initterm_e")
+                && contains_ignore_ascii_case(&startup, b"_crt_atexit"),
+            "the startup artifact keeps its own runtime-contract imports"
+        );
+        for name in [
+            "D3D12XboxCreateDevice",
+            "EmaxSyntheticUnknownGraphicsImport",
+        ] {
+            assert!(
+                contains_ignore_ascii_case(&graphics, name.as_bytes()),
+                "the graphics artifact imports {name}"
+            );
+        }
+        let runtime = fs::read(installed("runtime")).expect("read the runtime artifact");
+        assert!(
+            contains_ignore_ascii_case(&runtime, RUNTIME_DLL),
+            "the runtime artifact imports from the runtime contract"
+        );
+        for import in ARGV_IMPORTS {
+            assert!(
+                contains_ignore_ascii_case(&runtime, import),
+                "the runtime artifact imports {import:?}"
             );
         }
 
