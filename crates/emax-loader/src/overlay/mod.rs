@@ -14,7 +14,7 @@ mod recovery_tests;
 mod resolve;
 mod store;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 #[allow(dead_code)] // Consumed by the session, resolver, writer and directory tasks.
 mod winfs;
 mod write;

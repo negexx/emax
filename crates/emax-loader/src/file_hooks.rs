@@ -1,9 +1,10 @@
 //! Synchronous KERNELBASE file hooks over the copy-on-write overlay or a read-only title tree.
 //!
 //! The six `kernelbase` imports (`CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, `DeleteFileW` and
-//! `GetLastError`), four `api-ms-win-core-file-l1-1-0` file-contract names (`CreateFileW`, `ReadFile`, `WriteFile`
-//! and `DeleteFileW`) and the `api-ms-win-core-handle-l1-1-0` handle contract's `CloseHandle` are bound to the
-//! wrappers here in every boot. Under an overlay, a successful open keeps the
+//! `GetLastError`), the `api-ms-win-core-file-l1-1-0` file-contract names (`CreateFileW`, `ReadFile`, `WriteFile`,
+//! `DeleteFileW`, the directory and attribute calls and `GetDiskFreeSpaceExW`), the file-l2 `MoveFileExW` and the
+//! `api-ms-win-core-handle-l1-1-0` handle contract's `CloseHandle` are bound to the wrappers here in every boot.
+//! Under an overlay, a successful open keeps the
 //! core's [`OverlayFile`] in a process-local registry keyed by the real synchronous Win32 handle value, so the title's
 //! own handle is both the registry key and the handle the native I/O calls use. Without an overlay, reads are opened
 //! natively under the title directory and every create, write and delete is refused with `ERROR_ACCESS_DENIED` before
@@ -27,18 +28,21 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use emax_hle::imports::{ImportKey, Rule, RuleKind, RuleSource};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILENAME_EXCED_RANGE, ERROR_GEN_FAILURE,
-    ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND,
-    GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
-    SetLastError, WIN32_ERROR,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_DIRECTORY,
+    ERROR_FILENAME_EXCED_RANGE, ERROR_GEN_FAILURE, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
+    ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, FILETIME, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE,
+    GetLastError, HANDLE, INVALID_HANDLE_VALUE, SetLastError, WIN32_ERROR,
 };
 use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows::Win32::Storage::FileSystem::{
     CREATE_NEW, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED,
-    FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, OPEN_EXISTING,
-    WRITE_DAC, WRITE_OWNER,
+    FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, GetDiskFreeSpaceExW,
+    GetFileAttributesExW, GetFileAttributesW, GetFileExInfoStandard, INVALID_FILE_ATTRIBUTES,
+    MOVEFILE_COPY_ALLOWED, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING,
+    WIN32_FILE_ATTRIBUTE_DATA, WRITE_DAC, WRITE_OWNER,
 };
 use windows::Win32::System::SystemServices::MAXIMUM_ALLOWED;
+use windows::core::PCWSTR;
 
 use crate::overlay::{
     Overlay, OverlayError, OverlayFile, OverlayPath, WriteAccess, WriteDisposition,
@@ -127,6 +131,14 @@ enum OpenPlan {
     /// `GENERIC_READ | GENERIC_WRITE` + no sharing + `CREATE_NEW`.
     ReadWriteCreateNew,
 }
+
+/// `CP_ACP` (`winnls.h`): the system's ANSI code page, which `GetFileAttributesA` converts through.
+const CP_ACP: u32 = 0;
+
+/// The `MoveFileExW` flags the overlay rename accepts; any other bit, including `MOVEFILE_DELAY_UNTIL_REBOOT`, is
+/// `ERROR_NOT_SUPPORTED`.
+const MOVE_FILE_ALLOWED: u32 =
+    MOVEFILE_REPLACE_EXISTING.0 | MOVEFILE_COPY_ALLOWED.0 | MOVEFILE_WRITE_THROUGH.0;
 
 /// The access rights a read-only boot refuses: each one can create, write, delete or re-permission the file, and
 /// `MAXIMUM_ALLOWED` could be resolved to any of them.
@@ -485,7 +497,10 @@ impl FileHooks {
             Mode::Overlay(overlay) => match overlay.delete_file(&path) {
                 Ok(()) => 1,
                 Err(error) => {
-                    let code = win32_code(&error);
+                    let code = match &error {
+                        OverlayError::Unsupported { .. } => ERROR_ACCESS_DENIED.0,
+                        _ => win32_code(&error),
+                    };
                     drop(error);
                     fail_bool(code)
                 }
@@ -493,6 +508,356 @@ impl FileHooks {
             Mode::ReadOnly { .. } => {
                 record_write_refusal("delete");
                 fail_bool(ERROR_ACCESS_DENIED.0)
+            }
+        }
+    }
+
+    /// The shared body of `CreateDirectoryW`: path validation, then the overlay's directory creation in an overlay
+    /// boot or one counted refusal in a read-only boot.
+    ///
+    /// An overlay name visible in the merged view is `ERROR_ALREADY_EXISTS` (183), the documented
+    /// `CreateDirectoryW` answer, rather than the core's `ERROR_FILE_EXISTS` (80), which is `CreateFileW`'s.
+    ///
+    /// # Safety
+    /// `name` is null or points to a NUL-terminated UTF-16 string; `security` is never dereferenced.
+    pub(crate) unsafe fn create_directory(
+        &self,
+        name: *const u16,
+        _security: *const c_void,
+    ) -> i32 {
+        if name.is_null() {
+            return fail_bool(ERROR_INVALID_PARAMETER.0);
+        }
+        // SAFETY: the caller supplies a NUL-terminated UTF-16 title path.
+        let raw = match unsafe { scan_path(name) } {
+            Ok(raw) => raw,
+            Err(code) => return fail_bool(code),
+        };
+        let path = match translate(raw, self.title_dir()) {
+            Ok(path) => path,
+            Err(refusal) => return fail_bool(refusal.win32()),
+        };
+        match &self.mode {
+            Mode::Overlay(overlay) => match overlay.create_dir(&path) {
+                Ok(()) => 1,
+                Err(error) => {
+                    let code = match &error {
+                        OverlayError::AlreadyExists { .. } => ERROR_ALREADY_EXISTS.0,
+                        _ => win32_code(&error),
+                    };
+                    drop(error);
+                    fail_bool(code)
+                }
+            },
+            Mode::ReadOnly { .. } => {
+                record_write_refusal("create-directory");
+                fail_bool(ERROR_ACCESS_DENIED.0)
+            }
+        }
+    }
+
+    /// The shared body of `RemoveDirectoryW`: the overlay removes a visible empty directory, a read-only boot
+    /// refuses the removal, and the namespace root always answers `ERROR_ACCESS_DENIED`.
+    ///
+    /// A regular file is `ERROR_DIRECTORY` (267), the documented `RemoveDirectoryW` answer; the core's
+    /// `ERROR_INVALID_PARAMETER` is `CreateDirectoryW`'s mapping, not this hook's.
+    ///
+    /// # Safety
+    /// `name` is null or points to a NUL-terminated UTF-16 string.
+    pub(crate) unsafe fn remove_directory(&self, name: *const u16) -> i32 {
+        if name.is_null() {
+            return fail_bool(ERROR_INVALID_PARAMETER.0);
+        }
+        // SAFETY: the caller supplies a NUL-terminated UTF-16 title path.
+        let raw = match unsafe { scan_path(name) } {
+            Ok(raw) => raw,
+            Err(code) => return fail_bool(code),
+        };
+        let path = match translate(raw, self.title_dir()) {
+            Ok(path) => path,
+            Err(refusal) => return fail_bool(refusal.win32()),
+        };
+        match &self.mode {
+            Mode::Overlay(overlay) => {
+                if path.is_root() {
+                    return fail_bool(ERROR_ACCESS_DENIED.0);
+                }
+                match overlay.remove_dir(&path) {
+                    Ok(()) => 1,
+                    Err(error) => {
+                        let code = match &error {
+                            OverlayError::NotADirectory { .. } => ERROR_DIRECTORY.0,
+                            _ => win32_code(&error),
+                        };
+                        drop(error);
+                        fail_bool(code)
+                    }
+                }
+            }
+            Mode::ReadOnly { .. } => {
+                record_write_refusal("remove-directory");
+                fail_bool(ERROR_ACCESS_DENIED.0)
+            }
+        }
+    }
+
+    /// The shared body of `GetFileAttributesW`: the merged view in an overlay boot, the mapped path natively in a
+    /// read-only boot. A failure returns [`INVALID_FILE_ATTRIBUTES`] with the mapped Win32 error set.
+    ///
+    /// # Safety
+    /// `name` is null or points to a NUL-terminated UTF-16 string.
+    pub(crate) unsafe fn get_file_attributes(&self, name: *const u16) -> u32 {
+        if name.is_null() {
+            return fail_attributes(ERROR_INVALID_PARAMETER.0);
+        }
+        // SAFETY: the caller supplies a NUL-terminated UTF-16 title path.
+        let raw = match unsafe { scan_path(name) } {
+            Ok(raw) => raw,
+            Err(code) => return fail_attributes(code),
+        };
+        let path = match translate(raw, self.title_dir()) {
+            Ok(path) => path,
+            Err(refusal) => return fail_attributes(refusal.win32()),
+        };
+        match &self.mode {
+            Mode::Overlay(overlay) => match overlay.attributes(&path) {
+                Ok(info) => info.attributes,
+                Err(error) => {
+                    let code = win32_code(&error);
+                    drop(error);
+                    fail_attributes(code)
+                }
+            },
+            Mode::ReadOnly { root } => {
+                let native = wide_path(&root.join(path.as_relative_path()));
+                // SAFETY: `native` is a live NUL-terminated UTF-16 path.
+                let attributes = unsafe { GetFileAttributesW(PCWSTR(native.as_ptr())) };
+                if attributes == INVALID_FILE_ATTRIBUTES {
+                    // SAFETY: GetLastError reads only the calling thread's error code.
+                    return fail_attributes(unsafe { GetLastError() }.0);
+                }
+                attributes
+            }
+        }
+    }
+
+    /// The shared body of `GetFileAttributesA`: convert through `CP_ACP` exactly as K's `GetModuleFileNameA` does,
+    /// bounded by the path limit, then use the wide path.
+    ///
+    /// # Safety
+    /// `name` is null or points to a NUL-terminated ANSI string.
+    pub(crate) unsafe fn get_file_attributes_a(&self, name: *const u8) -> u32 {
+        if name.is_null() {
+            return fail_attributes(ERROR_INVALID_PARAMETER.0);
+        }
+        // SAFETY: the caller supplies a NUL-terminated ANSI title path.
+        if let Err(code) = unsafe { scan_ansi(name) } {
+            return fail_attributes(code);
+        }
+        // SAFETY: the scan above proved a NUL-terminated ANSI title path.
+        let wide = match unsafe { ansi_to_wide(name) } {
+            Ok(wide) => wide,
+            Err(code) => return fail_attributes(code),
+        };
+        // SAFETY: `wide` is a NUL-terminated UTF-16 title path.
+        unsafe { self.get_file_attributes(wide.as_ptr()) }
+    }
+
+    /// The shared body of `GetFileAttributesExW`: only `GetFileExInfoStandard` and a non-null output are accepted;
+    /// the overlay fills the record from its merged view, a read-only boot queries the mapped path natively.
+    ///
+    /// # Safety
+    /// `name` is null or points to a NUL-terminated UTF-16 string, and `info` is null or points to a live writable
+    /// `WIN32_FILE_ATTRIBUTE_DATA`.
+    pub(crate) unsafe fn get_file_attributes_ex(
+        &self,
+        name: *const u16,
+        level: i32,
+        info: *mut c_void,
+    ) -> i32 {
+        if name.is_null() || info.is_null() || level != GetFileExInfoStandard.0 {
+            return fail_bool(ERROR_INVALID_PARAMETER.0);
+        }
+        // SAFETY: the caller supplies a NUL-terminated UTF-16 title path.
+        let raw = match unsafe { scan_path(name) } {
+            Ok(raw) => raw,
+            Err(code) => return fail_bool(code),
+        };
+        let path = match translate(raw, self.title_dir()) {
+            Ok(path) => path,
+            Err(refusal) => return fail_bool(refusal.win32()),
+        };
+        match &self.mode {
+            Mode::Overlay(overlay) => match overlay.attributes(&path) {
+                Ok(file) => {
+                    let data = WIN32_FILE_ATTRIBUTE_DATA {
+                        dwFileAttributes: file.attributes,
+                        ftCreationTime: filetime(file.creation),
+                        ftLastAccessTime: filetime(file.access),
+                        ftLastWriteTime: filetime(file.write),
+                        nFileSizeHigh: (file.size >> 32) as u32,
+                        nFileSizeLow: file.size as u32,
+                    };
+                    // SAFETY: `info` is non-null and the caller contract makes it a writable
+                    // `WIN32_FILE_ATTRIBUTE_DATA`.
+                    unsafe { info.cast::<WIN32_FILE_ATTRIBUTE_DATA>().write(data) };
+                    1
+                }
+                Err(error) => {
+                    let code = win32_code(&error);
+                    drop(error);
+                    fail_bool(code)
+                }
+            },
+            Mode::ReadOnly { root } => {
+                let native = wide_path(&root.join(path.as_relative_path()));
+                // SAFETY: `native` is NUL-terminated and `info` is a live output buffer; only level 0 was accepted.
+                match unsafe {
+                    GetFileAttributesExW(PCWSTR(native.as_ptr()), GetFileExInfoStandard, info)
+                } {
+                    Ok(()) => 1,
+                    Err(_) => {
+                        // SAFETY: GetLastError reads only the calling thread's error code.
+                        fail_bool(unsafe { GetLastError() }.0)
+                    }
+                }
+            }
+        }
+    }
+
+    /// The shared body of `SetFileAttributesW`: the overlay sets the supported attributes on a file, a read-only
+    /// boot refuses the change with one counted event, and a directory stays `ERROR_INVALID_PARAMETER` (87) because
+    /// the overlay's attribute operation is file-only.
+    ///
+    /// # Safety
+    /// `name` is null or points to a NUL-terminated UTF-16 string.
+    pub(crate) unsafe fn set_file_attributes(&self, name: *const u16, attributes: u32) -> i32 {
+        if name.is_null() {
+            return fail_bool(ERROR_INVALID_PARAMETER.0);
+        }
+        // SAFETY: the caller supplies a NUL-terminated UTF-16 title path.
+        let raw = match unsafe { scan_path(name) } {
+            Ok(raw) => raw,
+            Err(code) => return fail_bool(code),
+        };
+        let path = match translate(raw, self.title_dir()) {
+            Ok(path) => path,
+            Err(refusal) => return fail_bool(refusal.win32()),
+        };
+        match &self.mode {
+            Mode::Overlay(overlay) => match overlay.set_attributes(&path, attributes) {
+                Ok(()) => 1,
+                Err(error) => {
+                    let code = win32_code(&error);
+                    drop(error);
+                    fail_bool(code)
+                }
+            },
+            Mode::ReadOnly { .. } => {
+                record_write_refusal("set-attributes");
+                fail_bool(ERROR_ACCESS_DENIED.0)
+            }
+        }
+    }
+
+    /// The shared body of `MoveFileExW`: both paths are validated first; an overlay boot accepts only
+    /// `MOVEFILE_REPLACE_EXISTING`, `MOVEFILE_COPY_ALLOWED` and `MOVEFILE_WRITE_THROUGH`, and a read-only boot
+    /// refuses the move with one counted event.
+    ///
+    /// # Safety
+    /// `existing` and `new` are null or point to NUL-terminated UTF-16 strings.
+    pub(crate) unsafe fn move_file_ex(
+        &self,
+        existing: *const u16,
+        new: *const u16,
+        flags: u32,
+    ) -> i32 {
+        if existing.is_null() || new.is_null() {
+            return fail_bool(ERROR_INVALID_PARAMETER.0);
+        }
+        // SAFETY: the caller supplies NUL-terminated UTF-16 title paths.
+        let from_raw = match unsafe { scan_path(existing) } {
+            Ok(raw) => raw,
+            Err(code) => return fail_bool(code),
+        };
+        // SAFETY: the caller supplies NUL-terminated UTF-16 title paths.
+        let to_raw = match unsafe { scan_path(new) } {
+            Ok(raw) => raw,
+            Err(code) => return fail_bool(code),
+        };
+        let from = match translate(from_raw, self.title_dir()) {
+            Ok(path) => path,
+            Err(refusal) => return fail_bool(refusal.win32()),
+        };
+        let to = match translate(to_raw, self.title_dir()) {
+            Ok(path) => path,
+            Err(refusal) => return fail_bool(refusal.win32()),
+        };
+        match &self.mode {
+            Mode::Overlay(overlay) => {
+                if flags & !MOVE_FILE_ALLOWED != 0 {
+                    return fail_bool(ERROR_NOT_SUPPORTED.0);
+                }
+                let replace = flags & MOVEFILE_REPLACE_EXISTING.0 != 0;
+                match overlay.rename(&from, &to, replace) {
+                    Ok(()) => 1,
+                    Err(error) => {
+                        let code = win32_code(&error);
+                        drop(error);
+                        fail_bool(code)
+                    }
+                }
+            }
+            Mode::ReadOnly { .. } => {
+                record_write_refusal("move");
+                fail_bool(ERROR_ACCESS_DENIED.0)
+            }
+        }
+    }
+
+    /// The shared body of `GetDiskFreeSpaceExW`: translate the mapped path, then query the volume that holds the
+    /// overlay data area (overlay boot) or the title directory (read-only boot). Null outputs are left unwritten.
+    ///
+    /// # Safety
+    /// `name` is null or points to a NUL-terminated UTF-16 string, and each output is null or a live writable `u64`.
+    pub(crate) unsafe fn disk_free_space(
+        &self,
+        name: *const u16,
+        free_available: *mut u64,
+        total: *mut u64,
+        total_free: *mut u64,
+    ) -> i32 {
+        if name.is_null() {
+            return fail_bool(ERROR_INVALID_PARAMETER.0);
+        }
+        // SAFETY: the caller supplies a NUL-terminated UTF-16 title path.
+        let raw = match unsafe { scan_path(name) } {
+            Ok(raw) => raw,
+            Err(code) => return fail_bool(code),
+        };
+        if let Err(refusal) = translate(raw, self.title_dir()) {
+            return fail_bool(refusal.win32());
+        }
+        let volume = match &self.mode {
+            Mode::Overlay(overlay) => overlay.session().data().to_path_buf(),
+            Mode::ReadOnly { root } => root.clone(),
+        };
+        let volume = wide_path(&volume);
+        // SAFETY: `volume` is a live NUL-terminated directory path; each output is either null or the caller's live
+        // writable `u64`.
+        let result = unsafe {
+            GetDiskFreeSpaceExW(
+                PCWSTR(volume.as_ptr()),
+                (!free_available.is_null()).then_some(free_available),
+                (!total.is_null()).then_some(total),
+                (!total_free.is_null()).then_some(total_free),
+            )
+        };
+        match result {
+            Ok(()) => 1,
+            Err(_) => {
+                // SAFETY: GetLastError reads only the calling thread's error code.
+                fail_bool(unsafe { GetLastError() }.0)
             }
         }
     }
@@ -527,20 +892,21 @@ pub(crate) fn install(hooks: FileHooks) -> bool {
     INSTALLED.set(hooks).is_ok()
 }
 
-/// Resolves the six `kernelbase` imports, four file-contract names and the handle contract's `CloseHandle` to their
-/// hook addresses in every boot mode.
+/// Resolves the six `kernelbase` imports, the file contracts' path calls and the handle contract's `CloseHandle` to
+/// their hook addresses in every boot mode.
 ///
 /// DLL names follow the binder's ASCII case-insensitive, optional-`.dll` convention. The file contract is
-/// `api-ms-win-core-file-l1-1-0`, whose four names are `CreateFileW`, `ReadFile`, `WriteFile` and `DeleteFileW`; the
-/// handle contract is `api-ms-win-core-handle-l1-1-0`, whose only answered name is `CloseHandle`. `GetLastError` stays
+/// `api-ms-win-core-file-l1-1-0`; `api-ms-win-core-file-l2-1-0` answers only `MoveFileExW`; the handle contract is
+/// `api-ms-win-core-handle-l1-1-0`, whose only answered name is `CloseHandle`. `GetLastError` stays
 /// `kernelbase`-only, and no other name under the handle contract resolves. Names are compared exactly and ordinals
 /// never match. Every other DLL, spelling or symbol is `None`, so the caller keeps its existing lookup and
 /// unresolved-import behaviour.
 pub(crate) fn lookup(dll: &str, key: ImportKey<'_>) -> Option<RuleSource> {
     let kernelbase = is_kernelbase(dll);
     let file_contract = names_dll(dll, "api-ms-win-core-file-l1-1-0");
+    let file_l2_contract = names_dll(dll, "api-ms-win-core-file-l2-1-0");
     let handle_contract = names_dll(dll, "api-ms-win-core-handle-l1-1-0");
-    if !kernelbase && !file_contract && !handle_contract {
+    if !kernelbase && !file_contract && !file_l2_contract && !handle_contract {
         return None;
     }
     let address = match key {
@@ -552,6 +918,24 @@ pub(crate) fn lookup(dll: &str, key: ImportKey<'_>) -> Option<RuleSource> {
         }
         ImportKey::Name("DeleteFileW") if kernelbase || file_contract => delete_file_w as *const (),
         ImportKey::Name("GetLastError") if kernelbase => get_last_error_w as *const (),
+        ImportKey::Name("CreateDirectoryW") if file_contract => create_directory_w as *const (),
+        ImportKey::Name("RemoveDirectoryW") if file_contract => remove_directory_w as *const (),
+        ImportKey::Name("GetFileAttributesW") if file_contract => {
+            get_file_attributes_w as *const ()
+        }
+        ImportKey::Name("GetFileAttributesA") if file_contract => {
+            get_file_attributes_a_w as *const ()
+        }
+        ImportKey::Name("GetFileAttributesExW") if file_contract => {
+            get_file_attributes_ex_w as *const ()
+        }
+        ImportKey::Name("SetFileAttributesW") if file_contract => {
+            set_file_attributes_w as *const ()
+        }
+        ImportKey::Name("MoveFileExW") if file_l2_contract => move_file_ex_w as *const (),
+        ImportKey::Name("GetDiskFreeSpaceExW") if file_contract => {
+            get_disk_free_space_ex_w as *const ()
+        }
         ImportKey::Name(_) | ImportKey::Ordinal(_) => return None,
     };
     Some(RuleSource {
@@ -844,6 +1228,71 @@ unsafe fn scan_path<'a>(name: *const u16) -> Result<&'a [u16], u32> {
     Ok(unsafe { std::slice::from_raw_parts(name, length) })
 }
 
+/// Scans a NUL-terminated ANSI title path, bounded by the core's path limit in bytes, and returns the bytes before
+/// the terminator.
+///
+/// # Safety
+/// `name` is non-null and points to a readable, NUL-terminated byte string that stays live for the returned borrow.
+unsafe fn scan_ansi<'a>(name: *const u8) -> Result<&'a [u8], u32> {
+    let mut length = 0usize;
+    loop {
+        if length > OverlayPath::MAX_PATH_UNITS {
+            return Err(ERROR_FILENAME_EXCED_RANGE.0);
+        }
+        // SAFETY: the bounded scan reads at most the core limit plus its terminator from the caller's string.
+        if unsafe { *name.add(length) } == 0 {
+            break;
+        }
+        length += 1;
+    }
+    // SAFETY: the scan proved that `length` readable bytes precede the terminator; the caller keeps the string live
+    // for the whole call and the borrow is consumed before it ends.
+    Ok(unsafe { std::slice::from_raw_parts(name, length) })
+}
+
+/// Converts one ANSI title path to a NUL-terminated UTF-16 buffer through `CP_ACP`, the way K's `GetModuleFileNameA`
+/// does.
+///
+/// # Safety
+/// `name` is non-null and points to a readable, NUL-terminated ANSI string.
+unsafe fn ansi_to_wide(name: *const u8) -> Result<Vec<u16>, u32> {
+    // SAFETY: the caller guarantees a NUL-terminated ANSI string; a null output with a zero length is the size query.
+    let required =
+        unsafe { kernel32::MultiByteToWideChar(CP_ACP, 0, name, -1, ptr::null_mut(), 0) };
+    if required <= 0 {
+        return Err(ERROR_INVALID_PARAMETER.0);
+    }
+    let mut wide = vec![0u16; required as usize];
+    // SAFETY: `wide` is writable for its whole length, which the call is told.
+    let written = unsafe {
+        kernel32::MultiByteToWideChar(CP_ACP, 0, name, -1, wide.as_mut_ptr(), wide.len() as i32)
+    };
+    if written <= 0 {
+        return Err(ERROR_INVALID_PARAMETER.0);
+    }
+    wide.truncate(written as usize);
+    if wide.last() != Some(&0) {
+        return Err(ERROR_INVALID_PARAMETER.0);
+    }
+    Ok(wide)
+}
+
+/// `path` as a NUL-terminated UTF-16 buffer for a native call.
+fn wide_path(path: &Path) -> Vec<u16> {
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// One raw `FILETIME` value as the Win32 record spells it.
+fn filetime(value: u64) -> FILETIME {
+    FILETIME {
+        dwLowDateTime: value as u32,
+        dwHighDateTime: (value >> 32) as u32,
+    }
+}
+
 /// Maps one typed core failure to the subset's Win32 error.
 fn win32_code(error: &OverlayError) -> u32 {
     error.win32()
@@ -863,6 +1312,11 @@ fn fail_handle(code: u32) -> HANDLE {
 fn fail_bool(code: u32) -> i32 {
     set_last_error(code);
     0
+}
+
+fn fail_attributes(code: u32) -> u32 {
+    set_last_error(code);
+    INVALID_FILE_ATTRIBUTES
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -944,6 +1398,87 @@ unsafe extern "system" fn delete_file_w(name: *const u16) -> i32 {
     }
 }
 
+unsafe extern "system" fn create_directory_w(name: *const u16, security: *const c_void) -> i32 {
+    match INSTALLED.get() {
+        // SAFETY: the title calls this through its import table with the CreateDirectoryW x64 ABI; the hook validates
+        // the path and never dereferences `security`.
+        Some(hooks) => unsafe { hooks.create_directory(name, security) },
+        None => fail_bool(ERROR_NOT_SUPPORTED.0),
+    }
+}
+
+unsafe extern "system" fn remove_directory_w(name: *const u16) -> i32 {
+    match INSTALLED.get() {
+        // SAFETY: the title calls this through its import table with the RemoveDirectoryW x64 ABI; the hook validates
+        // the path before touching core state.
+        Some(hooks) => unsafe { hooks.remove_directory(name) },
+        None => fail_bool(ERROR_NOT_SUPPORTED.0),
+    }
+}
+
+unsafe extern "system" fn get_file_attributes_w(name: *const u16) -> u32 {
+    match INSTALLED.get() {
+        // SAFETY: the title calls this through its import table with the GetFileAttributesW x64 ABI; the hook
+        // validates the path before touching core state.
+        Some(hooks) => unsafe { hooks.get_file_attributes(name) },
+        None => fail_attributes(ERROR_NOT_SUPPORTED.0),
+    }
+}
+
+unsafe extern "system" fn get_file_attributes_a_w(name: *const u8) -> u32 {
+    match INSTALLED.get() {
+        // SAFETY: the title calls this through its import table with the GetFileAttributesA x64 ABI; the hook
+        // validates the ANSI path before converting it.
+        Some(hooks) => unsafe { hooks.get_file_attributes_a(name) },
+        None => fail_attributes(ERROR_NOT_SUPPORTED.0),
+    }
+}
+
+unsafe extern "system" fn get_file_attributes_ex_w(
+    name: *const u16,
+    level: i32,
+    info: *mut c_void,
+) -> i32 {
+    match INSTALLED.get() {
+        // SAFETY: the title calls this through its import table with the GetFileAttributesExW x64 ABI; the hook
+        // validates the path, level and output before touching core state.
+        Some(hooks) => unsafe { hooks.get_file_attributes_ex(name, level, info) },
+        None => fail_bool(ERROR_NOT_SUPPORTED.0),
+    }
+}
+
+unsafe extern "system" fn set_file_attributes_w(name: *const u16, attributes: u32) -> i32 {
+    match INSTALLED.get() {
+        // SAFETY: the title calls this through its import table with the SetFileAttributesW x64 ABI; the hook
+        // validates the path before touching core state.
+        Some(hooks) => unsafe { hooks.set_file_attributes(name, attributes) },
+        None => fail_bool(ERROR_NOT_SUPPORTED.0),
+    }
+}
+
+unsafe extern "system" fn move_file_ex_w(existing: *const u16, new: *const u16, flags: u32) -> i32 {
+    match INSTALLED.get() {
+        // SAFETY: the title calls this through its import table with the MoveFileExW x64 ABI; the hook validates both
+        // paths before touching core state.
+        Some(hooks) => unsafe { hooks.move_file_ex(existing, new, flags) },
+        None => fail_bool(ERROR_NOT_SUPPORTED.0),
+    }
+}
+
+unsafe extern "system" fn get_disk_free_space_ex_w(
+    name: *const u16,
+    free_available: *mut u64,
+    total: *mut u64,
+    total_free: *mut u64,
+) -> i32 {
+    match INSTALLED.get() {
+        // SAFETY: the title calls this through its import table with the GetDiskFreeSpaceExW x64 ABI; the hook
+        // validates the path and only writes the outputs the caller supplied.
+        Some(hooks) => unsafe { hooks.disk_free_space(name, free_available, total, total_free) },
+        None => fail_bool(ERROR_NOT_SUPPORTED.0),
+    }
+}
+
 extern "system" fn get_last_error_w() -> u32 {
     // SAFETY: GetLastError takes no pointer arguments and reads only the calling thread's error code.
     unsafe { GetLastError() }.0
@@ -978,6 +1513,14 @@ mod kernel32 {
         nnumberofbytestowrite: u32,
         lpnumberofbyteswritten: *mut u32,
         lpoverlapped: *mut c_void,
+    ) -> i32);
+    windows::core::link!("kernel32.dll" "system" fn MultiByteToWideChar(
+        codepage: u32,
+        dwflags: u32,
+        lpmultibytestring: *const u8,
+        cbmultibyte: i32,
+        lpwidecharstring: *mut u16,
+        cchwidechar: i32,
     ) -> i32);
 }
 
@@ -1039,29 +1582,32 @@ mod tests {
     use std::ffi::c_void;
     use std::fs::{self, OpenOptions};
     use std::io::{Read, Seek, SeekFrom, Write};
-    use std::os::windows::fs::MetadataExt;
     use std::os::windows::io::{AsRawHandle, IntoRawHandle};
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, ExitStatus, Stdio};
     use std::ptr;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc::{self, RecvTimeoutError};
     use std::thread;
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant};
 
     use emax_pe::ImportEntry;
     use windows::Win32::Foundation::{
-        ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME, ERROR_SHARING_VIOLATION,
-        GetHandleInformation, GetLastError as native_get_last_error,
+        ERROR_ALREADY_EXISTS, ERROR_DIR_NOT_EMPTY, ERROR_DIRECTORY, ERROR_FILE_EXISTS,
+        ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME, ERROR_SHARING_VIOLATION, GetHandleInformation,
+        GetLastError as native_get_last_error,
     };
+    use windows::Win32::Globalization::GetACP;
     use windows::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OVERLAPPED, OPEN_ALWAYS,
-        TRUNCATE_EXISTING,
+        FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_BEGIN, FILE_FLAG_OVERLAPPED,
+        GetFileSizeEx, INVALID_FILE_ATTRIBUTES, MOVEFILE_COPY_ALLOWED, MOVEFILE_DELAY_UNTIL_REBOOT,
+        MOVEFILE_WRITE_THROUGH, OPEN_ALWAYS, SetFilePointerEx, TRUNCATE_EXISTING,
+        WIN32_FILE_ATTRIBUTE_DATA,
     };
 
     use crate::bind::classify_default_import;
     use crate::events::BindRule;
+    use crate::overlay::test_support::{TempTree, manifest};
 
     use super::test_seam::IoStall;
     use super::*;
@@ -1213,6 +1759,81 @@ mod tests {
         })
     }
 
+    fn make_directory(hooks: &FileHooks, name: &str) -> i32 {
+        let name = wide(name);
+        // SAFETY: the name is a live NUL-terminated UTF-16 string and the security pointer is null.
+        unsafe { hooks.create_directory(name.as_ptr(), ptr::null()) }
+    }
+
+    fn remove_directory(hooks: &FileHooks, name: &str) -> i32 {
+        let name = wide(name);
+        // SAFETY: the name is a live NUL-terminated UTF-16 string.
+        unsafe { hooks.remove_directory(name.as_ptr()) }
+    }
+
+    fn attributes_w(hooks: &FileHooks, name: &str) -> u32 {
+        let name = wide(name);
+        // SAFETY: the name is a live NUL-terminated UTF-16 string.
+        unsafe { hooks.get_file_attributes(name.as_ptr()) }
+    }
+
+    fn attributes_a(hooks: &FileHooks, name: &[u8]) -> u32 {
+        // SAFETY: the name is a live NUL-terminated ANSI string.
+        unsafe { hooks.get_file_attributes_a(name.as_ptr()) }
+    }
+
+    fn attributes_ex(
+        hooks: &FileHooks,
+        name: &str,
+        level: i32,
+    ) -> (i32, WIN32_FILE_ATTRIBUTE_DATA) {
+        let name = wide(name);
+        let mut info = WIN32_FILE_ATTRIBUTE_DATA::default();
+        // SAFETY: the name is a live NUL-terminated UTF-16 string and `info` is a live writable output buffer.
+        let ok = unsafe {
+            hooks.get_file_attributes_ex(name.as_ptr(), level, ptr::addr_of_mut!(info).cast())
+        };
+        (ok, info)
+    }
+
+    fn set_attributes(hooks: &FileHooks, name: &str, attributes: u32) -> i32 {
+        let name = wide(name);
+        // SAFETY: the name is a live NUL-terminated UTF-16 string.
+        unsafe { hooks.set_file_attributes(name.as_ptr(), attributes) }
+    }
+
+    fn move_file(hooks: &FileHooks, from: &str, to: &str, flags: u32) -> i32 {
+        let from = wide(from);
+        let to = wide(to);
+        // SAFETY: both names are live NUL-terminated UTF-16 strings.
+        unsafe { hooks.move_file_ex(from.as_ptr(), to.as_ptr(), flags) }
+    }
+
+    fn disk_free(hooks: &FileHooks, name: &str) -> (i32, u64, u64, u64) {
+        let name = wide(name);
+        let mut free = 0u64;
+        let mut total = 0u64;
+        let mut total_free = 0u64;
+        // SAFETY: the name is a live NUL-terminated UTF-16 string and all three outputs are live writable u64s.
+        let ok =
+            unsafe { hooks.disk_free_space(name.as_ptr(), &mut free, &mut total, &mut total_free) };
+        (ok, free, total, total_free)
+    }
+
+    /// The ASCII plus code-page-1252 bytes of a title path, with a terminator; only `é` is non-ASCII.
+    fn ansi_path(name: &str) -> Vec<u8> {
+        let mut bytes: Vec<u8> = name
+            .encode_utf16()
+            .map(|unit| match u8::try_from(unit) {
+                Ok(byte) => byte,
+                Err(_) if unit == 0x00E9 => 0xE9,
+                Err(_) => panic!("{name:?} is not representable in code page 1252"),
+            })
+            .collect();
+        bytes.push(0);
+        bytes
+    }
+
     #[test]
     fn read_only_mode_reads_natively() {
         let tree = TempTree::new("file-hooks-read-only-read");
@@ -1362,6 +1983,385 @@ mod tests {
         );
         assert_eq!(&buffer[..6], b"second");
         assert_eq!(hooks.close_handle(second), 1);
+    }
+
+    #[test]
+    fn path_hooks_roundtrip_under_overlay() {
+        let tree = TempTree::new("file-hooks-path-roundtrip");
+        tree.file("base/data/source.bin", b"source bytes");
+        let hooks = hooks_for(&tree);
+        let base_before = tree.manifest("base");
+        let attributes = FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_HIDDEN.0;
+
+        assert_eq!(
+            make_directory(&hooks, r"G:\created"),
+            1,
+            "CreateDirectoryW materializes an overlay directory"
+        );
+        assert!(
+            tree.join("overlay/data/created").is_dir(),
+            "the directory is published under the overlay data area"
+        );
+        assert!(
+            !tree.join("base/created").exists(),
+            "CreateDirectoryW never writes the base tree"
+        );
+
+        assert_eq!(
+            set_attributes(&hooks, r"G:\data\source.bin", attributes),
+            1,
+            "SetFileAttributesW copies up the base file and sets its attributes"
+        );
+        let observed = attributes_w(&hooks, r"G:\data\source.bin");
+        assert!(
+            observed & attributes == attributes,
+            "GetFileAttributesW reads the attributes back: {observed:#x}"
+        );
+
+        assert_eq!(
+            move_file(&hooks, r"G:\data\source.bin", r"G:\data\renamed.bin", 0),
+            1,
+            "MoveFileExW renames the visible file"
+        );
+        assert_eq!(
+            attributes_w(&hooks, r"G:\data\source.bin"),
+            INVALID_FILE_ATTRIBUTES,
+            "the source name is gone"
+        );
+        assert_eq!(last_error(), ERROR_FILE_NOT_FOUND.0);
+
+        let (ok, info) = attributes_ex(&hooks, r"G:\data\renamed.bin", 0);
+        assert_eq!(ok, 1, "GetFileAttributesExW answers for the moved file");
+        assert_eq!(
+            info.dwFileAttributes & attributes,
+            attributes,
+            "the extended attributes agree with the plain query"
+        );
+        assert_eq!(
+            (info.nFileSizeHigh, info.nFileSizeLow),
+            (0, 12),
+            "the extended information carries the visible size"
+        );
+        assert!(
+            info.ftLastWriteTime.dwLowDateTime != 0 || info.ftLastWriteTime.dwHighDateTime != 0,
+            "the extended information carries a last-write FILETIME"
+        );
+
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the path hook workload never changes the base"
+        );
+    }
+
+    #[test]
+    fn create_directory_on_an_existing_name_reports_already_exists() {
+        let tree = TempTree::new("file-hooks-create-dir-exists");
+        tree.file("base/data/a.bin", b"a");
+        let hooks = hooks_for(&tree);
+        let base_before = tree.manifest("base");
+
+        assert_eq!(make_directory(&hooks, r"G:\data"), 0);
+        assert_eq!(
+            last_error(),
+            ERROR_ALREADY_EXISTS.0,
+            "an existing visible directory is ERROR_ALREADY_EXISTS, not CreateFileW's code"
+        );
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "a refused CreateDirectoryW changes nothing"
+        );
+    }
+
+    #[test]
+    fn remove_directory_maps_its_operation_specific_errors() {
+        let tree = TempTree::new("file-hooks-remove-dir-errors");
+        tree.file("base/data/a.bin", b"a");
+        tree.file("base/full/child.bin", b"child");
+        let hooks = hooks_for(&tree);
+        let base_before = tree.manifest("base");
+
+        assert_eq!(remove_directory(&hooks, r"G:\data\a.bin"), 0);
+        assert_eq!(
+            last_error(),
+            ERROR_DIRECTORY.0,
+            "a regular file is ERROR_DIRECTORY for RemoveDirectoryW"
+        );
+        let directory = wide(r"G:\data");
+        // SAFETY: `directory` is a live NUL-terminated UTF-16 name.
+        assert_eq!(unsafe { hooks.delete_file(directory.as_ptr()) }, 0);
+        assert_eq!(
+            last_error(),
+            ERROR_ACCESS_DENIED.0,
+            "DeleteFileW on a directory is access denied, not the core's not-supported code"
+        );
+        assert_eq!(
+            set_attributes(&hooks, r"G:\data", FILE_ATTRIBUTE_HIDDEN.0),
+            0
+        );
+        assert_eq!(
+            last_error(),
+            ERROR_INVALID_PARAMETER.0,
+            "SetFileAttributesW on a directory stays ERROR_INVALID_PARAMETER"
+        );
+        assert_eq!(remove_directory(&hooks, r"G:\"), 0);
+        assert_eq!(
+            last_error(),
+            ERROR_ACCESS_DENIED.0,
+            "the title root cannot be removed"
+        );
+        assert_eq!(remove_directory(&hooks, r"G:\full"), 0);
+        assert_eq!(
+            last_error(),
+            ERROR_DIR_NOT_EMPTY.0,
+            "a non-empty directory is ERROR_DIR_NOT_EMPTY"
+        );
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the refused removals change nothing"
+        );
+    }
+
+    #[test]
+    fn move_file_ex_refuses_delay_until_reboot_and_accepts_the_reviewed_flags() {
+        let tree = TempTree::new("file-hooks-move-flags");
+        tree.file("base/data/source.bin", b"source");
+        tree.file("base/data/copy.bin", b"copy");
+        let hooks = hooks_for(&tree);
+        let base_before = tree.manifest("base");
+
+        for flags in [
+            MOVEFILE_DELAY_UNTIL_REBOOT.0,
+            MOVEFILE_DELAY_UNTIL_REBOOT.0 | 0x10,
+        ] {
+            assert_eq!(
+                move_file(&hooks, r"G:\data\source.bin", r"G:\data\target.bin", flags),
+                0,
+                "flags {flags:#x} are not supported"
+            );
+            assert_eq!(last_error(), ERROR_NOT_SUPPORTED.0);
+        }
+        assert!(
+            !tree.join("overlay/data/data/target.bin").exists(),
+            "a refused MoveFileExW publishes nothing"
+        );
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "a refused MoveFileExW changes nothing"
+        );
+
+        assert_eq!(
+            move_file(
+                &hooks,
+                r"G:\data\copy.bin",
+                r"G:\data\moved.bin",
+                MOVEFILE_COPY_ALLOWED.0 | MOVEFILE_WRITE_THROUGH.0
+            ),
+            1,
+            "MOVEFILE_COPY_ALLOWED and MOVEFILE_WRITE_THROUGH are accepted"
+        );
+        assert_eq!(
+            tree.read("overlay/data/data/moved.bin"),
+            b"copy",
+            "the accepted move carries the visible bytes"
+        );
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the accepted move never changes the base"
+        );
+    }
+
+    #[test]
+    fn get_file_attributes_ex_accepts_only_the_standard_level() {
+        let tree = TempTree::new("file-hooks-attributes-ex-level");
+        tree.file("base/a.bin", b"a");
+        let hooks = hooks_for(&tree);
+        let base_before = tree.manifest("base");
+
+        let (ok, _) = attributes_ex(&hooks, r"G:\a.bin", 1);
+        assert_eq!(ok, 0, "level 1 is not the standard information level");
+        assert_eq!(last_error(), ERROR_INVALID_PARAMETER.0);
+
+        let name = wide(r"G:\a.bin");
+        // SAFETY: the name is a live NUL-terminated UTF-16 string; the null output is the invalid shape under test.
+        let ok = unsafe { hooks.get_file_attributes_ex(name.as_ptr(), 0, ptr::null_mut()) };
+        assert_eq!(ok, 0, "a null output buffer is refused");
+        assert_eq!(last_error(), ERROR_INVALID_PARAMETER.0);
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "a refused GetFileAttributesExW changes nothing"
+        );
+    }
+
+    #[test]
+    fn disk_free_space_reports_the_overlay_volume() {
+        let tree = TempTree::new("file-hooks-disk-free");
+        tree.file("base/a.bin", b"a");
+        let hooks = hooks_for(&tree);
+
+        let (ok, free, total, total_free) = disk_free(&hooks, r"G:\a.bin");
+        assert_eq!(ok, 1, "GetDiskFreeSpaceExW answers for a mapped file");
+        assert!(free > 0, "the volume has free bytes available: {free}");
+        assert!(total >= free, "total {total} is at least free {free}");
+        assert!(
+            total_free > 0,
+            "the volume has total free bytes: {total_free}"
+        );
+
+        let (ok, _, missing_total, _) = disk_free(&hooks, r"G:\missing.bin");
+        assert_eq!(
+            ok, 1,
+            "the query names a volume, so a mapped path that does not exist still answers"
+        );
+        assert_eq!(
+            missing_total, total,
+            "a missing name reports the same volume as an existing one"
+        );
+
+        let name = wide(r"G:\");
+        let mut total_only = 0u64;
+        // SAFETY: the name is live and the only non-null output is a live writable u64.
+        let ok = unsafe {
+            hooks.disk_free_space(
+                name.as_ptr(),
+                ptr::null_mut(),
+                &mut total_only,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(ok, 1, "null outputs are accepted");
+        assert!(total_only > 0, "the requested total is written");
+    }
+
+    #[test]
+    fn get_file_attributes_a_converts_through_the_ansi_code_page() {
+        assert_eq!(
+            // SAFETY: GetACP takes no arguments and returns the system ANSI code page.
+            unsafe { GetACP() },
+            1252,
+            "this test pins code page 1252; the environment reports a different ANSI code page"
+        );
+        let tree = TempTree::new("file-hooks-attributes-a");
+        tree.file("base/café.bin", b"cafe");
+        let hooks = hooks_for(&tree);
+        let base_before = tree.manifest("base");
+
+        let ansi = ansi_path(r"G:\café.bin");
+        let observed = attributes_a(&hooks, &ansi);
+        assert_ne!(
+            observed,
+            INVALID_FILE_ATTRIBUTES,
+            "the A hook converts through CP_ACP: error {}",
+            last_error()
+        );
+        assert_eq!(
+            observed,
+            attributes_w(&hooks, r"G:\café.bin"),
+            "the A and W hooks agree on the converted name"
+        );
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "an attribute query changes nothing"
+        );
+    }
+
+    #[test]
+    fn read_only_path_hooks_refuse_writes_and_answer_queries() {
+        let tree = TempTree::new("file-hooks-read-only-path");
+        tree.file("base/data/a.bin", b"base bytes");
+        tree.dir("base/folder");
+        let base = tree.dir("base");
+        let hooks = read_only_hooks(&base);
+        let base_before = tree.manifest("base");
+        let refusals_before = write_refusal_events();
+
+        assert_eq!(make_directory(&hooks, r"G:\created"), 0);
+        assert_eq!(last_error(), ERROR_ACCESS_DENIED.0);
+        assert_eq!(remove_directory(&hooks, r"G:\folder"), 0);
+        assert_eq!(last_error(), ERROR_ACCESS_DENIED.0);
+        assert_eq!(
+            set_attributes(&hooks, r"G:\data\a.bin", FILE_ATTRIBUTE_HIDDEN.0),
+            0
+        );
+        assert_eq!(last_error(), ERROR_ACCESS_DENIED.0);
+        assert_eq!(move_file(&hooks, r"G:\data\a.bin", r"G:\data\b.bin", 0), 0);
+        assert_eq!(last_error(), ERROR_ACCESS_DENIED.0);
+
+        let observed = attributes_w(&hooks, r"G:\data\a.bin");
+        assert_ne!(
+            observed, INVALID_FILE_ATTRIBUTES,
+            "GetFileAttributesW answers natively"
+        );
+        assert_eq!(observed & FILE_ATTRIBUTE_HIDDEN.0, 0);
+        assert_eq!(
+            attributes_a(&hooks, b"G:\\data\\a.bin\0"),
+            observed,
+            "GetFileAttributesA shares the W path"
+        );
+        let (ok, info) = attributes_ex(&hooks, r"G:\data\a.bin", 0);
+        assert_eq!(ok, 1, "GetFileAttributesExW answers natively");
+        assert_eq!(
+            (info.nFileSizeHigh, info.nFileSizeLow),
+            (0, 10),
+            "the extended information carries the base size"
+        );
+        let (ok, free, total, _) = disk_free(&hooks, r"G:\data\a.bin");
+        assert_eq!(ok, 1, "GetDiskFreeSpaceExW answers natively");
+        assert!(free > 0, "the title volume has free bytes: {free}");
+        assert!(total >= free, "total {total} is at least free {free}");
+
+        assert_eq!(
+            write_refusal_events(),
+            refusals_before + 4,
+            "every refused write emits one counted event"
+        );
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the read-only path hooks leave the base byte-identical"
+        );
+    }
+
+    #[test]
+    fn handle_calls_work_on_hook_handles() {
+        let tree = TempTree::new("file-hooks-handle-calls");
+        let hooks = hooks_for(&tree);
+        let base_before = tree.manifest("base");
+        let handle = opened(
+            &hooks,
+            "handle.bin",
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            0,
+            CREATE_NEW.0,
+        );
+        assert_eq!(write(&hooks, handle, b"ABC"), (1, 3));
+
+        // SAFETY: `handle` is a live handle the hook issued, and no output pointer is requested.
+        let seek = unsafe { SetFilePointerEx(handle, 0, None, FILE_BEGIN) };
+        assert!(
+            seek.is_ok(),
+            "native SetFilePointerEx works on a hook handle: {seek:?}"
+        );
+        let mut size = -1i64;
+        // SAFETY: `handle` is live and `size` is a live writable i64.
+        let size_result = unsafe { GetFileSizeEx(handle, &mut size) };
+        assert!(
+            size_result.is_ok(),
+            "native GetFileSizeEx works on a hook handle: {size_result:?}"
+        );
+        assert_eq!(size, 3, "the native size is the bytes the hook wrote");
+        assert_eq!(hooks.close_handle(handle), 1);
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the handle calls changed nothing outside the overlay"
+        );
     }
 
     #[test]
@@ -2578,10 +3578,60 @@ mod tests {
             }
         }
 
+        for name in [
+            "CreateDirectoryW",
+            "RemoveDirectoryW",
+            "GetFileAttributesW",
+            "GetFileAttributesA",
+            "GetFileAttributesExW",
+            "SetFileAttributesW",
+            "GetDiskFreeSpaceExW",
+        ] {
+            assert!(
+                matches!(
+                    lookup(CONTRACT, ImportKey::Name(name)),
+                    Some(RuleSource {
+                        kind: RuleKind::Hle,
+                        ..
+                    })
+                ),
+                "{CONTRACT}!{name} must resolve to its path hook"
+            );
+            assert_eq!(
+                lookup("kernel32", ImportKey::Name(name)),
+                None,
+                "{name} is answered under the file contract only"
+            );
+        }
+        const FILE_L2_CONTRACT: &str = "api-ms-win-core-file-l2-1-0";
+        let move_file_hook = lookup(FILE_L2_CONTRACT, ImportKey::Name("MoveFileExW"));
+        assert!(
+            matches!(
+                move_file_hook,
+                Some(RuleSource {
+                    kind: RuleKind::Hle,
+                    ..
+                })
+            ),
+            "the file-l2 contract's MoveFileExW is a hook, got {move_file_hook:?}"
+        );
+        for spelling in [
+            "API-MS-WIN-CORE-FILE-L2-1-0",
+            "api-ms-win-core-file-l2-1-0.dll",
+            "API-MS-WIN-CORE-FILE-L2-1-0.DLL",
+        ] {
+            assert_eq!(
+                lookup(spelling, ImportKey::Name("MoveFileExW")),
+                move_file_hook,
+                "{spelling}!MoveFileExW must resolve to the move hook"
+            );
+        }
+
         for (dll, key) in [
             (CONTRACT, ImportKey::Name("CloseHandle")),
             (CONTRACT, ImportKey::Name("GetLastError")),
             (CONTRACT, ImportKey::Name("CreateFileA")),
+            (CONTRACT, ImportKey::Name("GetFileType")),
             (CONTRACT, ImportKey::Name("FindFirstFileW")),
             (
                 "api-ms-win-core-file-l1-2-0",
@@ -2676,121 +3726,6 @@ mod tests {
                 }
                 Ok(None) => thread::sleep(CHILD_POLL),
                 Err(error) => panic!("waiting for the ABI child failed: {error}"),
-            }
-        }
-    }
-
-    struct TempTree {
-        root: PathBuf,
-    }
-
-    impl TempTree {
-        fn new(label: &str) -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_nanos())
-                .unwrap_or(0);
-            let name = format!(
-                "emax-file-hooks-{label}-{}-{nanos}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            );
-            let root = std::env::temp_dir().join(name);
-            if let Err(error) = fs::create_dir_all(&root) {
-                panic!("creating the fixture tree failed: {error}");
-            }
-            Self { root }
-        }
-
-        fn join(&self, relative: &str) -> PathBuf {
-            self.root.join(relative)
-        }
-
-        fn dir(&self, relative: &str) -> PathBuf {
-            let path = self.join(relative);
-            if let Err(error) = fs::create_dir_all(&path) {
-                panic!("creating {} failed: {error}", path.display());
-            }
-            path
-        }
-
-        fn file(&self, relative: &str, bytes: &[u8]) -> PathBuf {
-            let path = self.join(relative);
-            if let Some(parent) = path.parent()
-                && let Err(error) = fs::create_dir_all(parent)
-            {
-                panic!("creating {} failed: {error}", parent.display());
-            }
-            if let Err(error) = fs::write(&path, bytes) {
-                panic!("writing {} failed: {error}", path.display());
-            }
-            path
-        }
-
-        fn read(&self, relative: &str) -> Vec<u8> {
-            let path = self.join(relative);
-            match fs::read(&path) {
-                Ok(bytes) => bytes,
-                Err(error) => panic!("reading {} failed: {error}", path.display()),
-            }
-        }
-
-        fn manifest(&self, relative: &str) -> Vec<(String, Option<Vec<u8>>)> {
-            manifest(&self.join(relative))
-        }
-    }
-
-    impl Drop for TempTree {
-        fn drop(&mut self) {
-            remove_tree(&self.root);
-        }
-    }
-
-    fn remove_tree(path: &Path) {
-        let Ok(metadata) = fs::symlink_metadata(path) else {
-            return;
-        };
-        let reparse = metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
-        if metadata.is_dir() && !reparse {
-            if let Ok(children) = fs::read_dir(path) {
-                for child in children.flatten() {
-                    remove_tree(&child.path());
-                }
-            }
-            let _ = fs::remove_dir(path);
-        } else if metadata.is_dir() {
-            let _ = fs::remove_dir(path);
-        } else {
-            let _ = fs::remove_file(path);
-        }
-    }
-
-    fn manifest(root: &Path) -> Vec<(String, Option<Vec<u8>>)> {
-        let mut entries = Vec::new();
-        collect(root, root, &mut entries);
-        entries.sort_by(|left, right| left.0.cmp(&right.0));
-        entries
-    }
-
-    fn collect(root: &Path, directory: &Path, entries: &mut Vec<(String, Option<Vec<u8>>)>) {
-        let Ok(children) = fs::read_dir(directory) else {
-            return;
-        };
-        for child in children.flatten() {
-            let path = child.path();
-            let attributes = fs::symlink_metadata(&path)
-                .map(|metadata| metadata.file_attributes())
-                .unwrap_or(0);
-            let relative = path.strip_prefix(root).unwrap_or(path.as_path());
-            let name = relative.to_string_lossy().replace('/', "\\");
-            if attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-                entries.push((name, None));
-            } else if path.is_dir() {
-                entries.push((name, None));
-                collect(root, &path, entries);
-            } else {
-                entries.push((name, fs::read(&path).ok()));
             }
         }
     }
