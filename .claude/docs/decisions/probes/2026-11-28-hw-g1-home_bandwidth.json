@@ -1,0 +1,48 @@
+{
+  "adapter": "hw",
+  "debug_layer": false,
+  "machine": {
+    "adapter_name": "AMD Radeon RX 6650 XT",
+    "dedicated_vram": 8541929472,
+    "device_id": 29679,
+    "driver_version": "32.0.21045.29003",
+    "os_build": "10.0.26300.9974",
+    "runtime": "agility 1.620.2 (SDKVersion 620)",
+    "vendor_id": 4098
+  },
+  "measurements": {
+    "copy_bytes": 268435456,
+    "custom_l0_home": "CreateHeap CUSTOM/WRITE_BACK/L0, placed buffer",
+    "custom_l0_read_gbps_median": 14.17772932775595,
+    "custom_l0_read_gbps_min": 14.134579651842415,
+    "custom_l0_write_gbps_median": 14.127587048966358,
+    "custom_l0_write_gbps_min": 14.121819643360674,
+    "default_home": "committed DEFAULT heap (VRAM)",
+    "default_read_gbps_median": 121.37613311629589,
+    "default_read_gbps_min": 120.85372327972772,
+    "default_write_gbps_median": 121.11982962441569,
+    "default_write_gbps_min": 120.64514876404495,
+    "gpu_upload_home": "committed GPU_UPLOAD heap",
+    "gpu_upload_read_gbps_median": 120.96482209163992,
+    "gpu_upload_read_gbps_min": 120.43297022773359,
+    "gpu_upload_write_gbps_median": 121.31031091829357,
+    "gpu_upload_write_gbps_min": 121.02590441839496,
+    "imported_home": "whole VirtualAlloc allocation, OpenExistingHeapFromAddress",
+    "imported_read_gbps_median": 14.181534319640415,
+    "imported_read_gbps_min": 14.143270531245703,
+    "imported_write_gbps_median": 14.11068464577608,
+    "imported_write_gbps_min": 14.094740268877842,
+    "options16_gpu_upload_heap": true,
+    "read_direction": "home -> DEFAULT staging buffer",
+    "runs": 5,
+    "write_direction": "DEFAULT staging buffer -> home"
+  },
+  "pins": {
+    "agility_package": "1.620.2",
+    "agility_sdk_version": 620,
+    "runtime": "agility 1.620.2 (SDKVersion 620)"
+  },
+  "run_at": "2026-11-28T23:28:29Z",
+  "schema_version": 1,
+  "subcommand": "home_bandwidth"
+}

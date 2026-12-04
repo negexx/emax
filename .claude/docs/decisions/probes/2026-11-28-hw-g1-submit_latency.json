@@ -1,0 +1,27 @@
+{
+  "adapter": "hw",
+  "debug_layer": true,
+  "machine": {
+    "adapter_name": "AMD Radeon RX 6650 XT",
+    "dedicated_vram": 8541929472,
+    "device_id": 29679,
+    "driver_version": "32.0.21045.29003",
+    "os_build": "10.0.26300.9974",
+    "runtime": "agility 1.620.2 (SDKVersion 620)",
+    "vendor_id": 4098
+  },
+  "measurements": {
+    "max_us": 75.1,
+    "p50_us": 0.19999999999999998,
+    "p99_us": 0.7999999999999999,
+    "submissions": 10000
+  },
+  "pins": {
+    "agility_package": "1.620.2",
+    "agility_sdk_version": 620,
+    "runtime": "agility 1.620.2 (SDKVersion 620)"
+  },
+  "run_at": "2026-11-28T23:29:05Z",
+  "schema_version": 1,
+  "subcommand": "submit_latency"
+}
