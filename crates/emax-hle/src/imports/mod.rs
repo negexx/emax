@@ -1,6 +1,6 @@
 //! The A1 import rule table: `(dll, name-or-ordinal)` → how the loader resolves the import.
 //!
-//! One table searched linearly, kept as one file per census family (`platform`, `api_core`, `api_crt`,
+//! One table searched linearly, kept as one file per census family (`platform`, `system`, `api_core`, `api_crt`,
 //! `msvc_runtime`, `ext_ms`) so work on different families never edits the same file. The resolver's order of
 //! precedence (config alias → own HLE → pass-through → title's own DLL → allowlisted system DLL → logging stub, from
 //! `.claude/rules/loader-hle.md`) is what [`RuleKind`] names; the table has one row per `(dll, key)` across all
@@ -104,13 +104,15 @@ mod api_crt;
 mod ext_ms;
 mod msvc_runtime;
 mod platform;
+mod system;
 
 /// Every family's rows. One file per census family, so slices that grow different families never edit the same
 /// file; `lookup` searches them all, and `no_two_rows_share_a_dll_and_key_pair` keeps that search order-free. The
 /// census bucket `api_set_other` (an `api-ms-*` contract that is neither core nor crt) has no file yet: the first
 /// slice that binds one adds it here, because no existing family's ownership rule accepts it.
-static FAMILIES: [&RuleTable; 5] = [
+static FAMILIES: [&RuleTable; 6] = [
     &platform::ROWS,
+    &system::ROWS,
     &api_core::ROWS,
     &api_crt::ROWS,
     &msvc_runtime::ROWS,
@@ -161,6 +163,22 @@ fn strip_dll_suffix(name: &str) -> &str {
     }
 }
 
+/// The plain Windows DLLs the `system` family owns, as the import table spells their stems.
+const SYSTEM_DLLS: [&str; 6] = [
+    "ws2_32",
+    "winhttp",
+    "bcrypt",
+    "advapi32",
+    "mfplat",
+    "mfreadwrite",
+];
+
+/// True when `dll` names one of the plain Windows DLLs the `system` family owns, ignoring ASCII case and an optional
+/// `.dll` suffix.
+pub fn is_system_dll(dll: &str) -> bool {
+    SYSTEM_DLLS.iter().any(|stem| dll_matches(stem, dll))
+}
+
 fn key_matches(table: &Key, queried: ImportKey<'_>) -> bool {
     match (table, queried) {
         (Key::Name(table), ImportKey::Name(queried)) => *table == queried,
@@ -169,8 +187,8 @@ fn key_matches(table: &Key, queried: ImportKey<'_>) -> bool {
     }
 }
 
-/// Test support shared by the family files: whether a System32 DLL exports a name, so a forwarding row can be checked
-/// against the machine the tests run on without depending on `emax-loader`.
+/// Test support shared by the family files: whether a System32 DLL exports a name or ordinal, so a forwarding row can
+/// be checked against the machine the tests run on without depending on `emax-loader`.
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::ffi::{CString, c_void};
@@ -192,11 +210,10 @@ pub(crate) mod test_support {
     /// `LOAD_LIBRARY_SEARCH_SYSTEM32` (`libloaderapi.h`): resolve the name only in System32, as the binder does.
     const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
-    /// The address `dll` (a System32 file name such as `ucrtbase.dll`) exports under `symbol`, or `None` when the DLL is
-    /// absent or lacks the export. The module stays loaded for the rest of the test process.
-    pub(crate) fn system_export(dll: &str, symbol: &str) -> Option<usize> {
+    /// The module handle `LoadLibraryExW` returns for `dll` with the System32-only search, or `None` when the DLL is
+    /// absent. The module stays loaded for the rest of the test process.
+    fn system32_module(dll: &str) -> Option<*mut c_void> {
         let wide: Vec<u16> = dll.encode_utf16().chain(Some(0)).collect();
-        let name = CString::new(symbol).ok()?;
         // SAFETY: `wide` is a NUL-terminated UTF-16 string that outlives the call; a null file handle and the
         // System32-only flag are a documented combination.
         let module = unsafe {
@@ -206,13 +223,30 @@ pub(crate) mod test_support {
                 LOAD_LIBRARY_SEARCH_SYSTEM32,
             )
         };
-        if module.is_null() {
-            return None;
-        }
+        (!module.is_null()).then_some(module)
+    }
+
+    /// The address `dll` (a System32 file name such as `ucrtbase.dll`) exports under `symbol`, or `None` when the DLL is
+    /// absent or lacks the export.
+    pub(crate) fn system_export(dll: &str, symbol: &str) -> Option<usize> {
+        let module = system32_module(dll)?;
+        let name = CString::new(symbol).ok()?;
         // SAFETY: `module` is the live handle returned above (never freed), and `name` is a NUL-terminated ANSI string
         // that outlives the call.
         let address =
             unsafe { kernel32::GetProcAddress(module, windows::core::PCSTR(name.as_ptr().cast())) };
+        (!address.is_null()).then_some(address as usize)
+    }
+
+    /// The address `dll` exports under `ordinal`, or `None` when the DLL is absent or has no export there.
+    pub(crate) fn system_export_by_ordinal(dll: &str, ordinal: u16) -> Option<usize> {
+        let module = system32_module(dll)?;
+        // SAFETY: `GetProcAddress` reads its procedure argument as `MAKEINTRESOURCEA(ordinal)` when the pointer's high
+        // bits are zero; `ordinal` is below `0x1_0000`, so the cast builds exactly that pointer, and the module handle
+        // is live.
+        let address = unsafe {
+            kernel32::GetProcAddress(module, windows::core::PCSTR(ordinal as usize as *const u8))
+        };
         (!address.is_null()).then_some(address as usize)
     }
 
@@ -394,11 +428,12 @@ mod tests {
     }
 
     /// Each family file with the DLLs it owns: exactly the DLLs of its census bucket.
-    fn families() -> [Family; 5] {
+    fn families() -> [Family; 6] {
         [
             ("platform", &platform::ROWS, |dll| {
-                !is_api_set(dll) && !is_msvc_runtime(dll)
+                !is_api_set(dll) && !is_msvc_runtime(dll) && !is_system_dll(dll)
             }),
+            ("system", &system::ROWS, is_system_dll),
             ("api_core", &api_core::ROWS, |dll| {
                 dll.to_ascii_lowercase().starts_with("api-ms-win-core-")
             }),
@@ -447,6 +482,9 @@ mod tests {
             ("concrt140", Some("msvc_runtime")),
             ("EXT-MS-win-foo-l1-1-0", Some("ext_ms")),
             ("api-ms-win-eventing-provider-l1-1-0", None),
+            ("ws2_32", Some("system")),
+            ("advapi32", Some("system")),
+            ("mfreadwrite.dll", Some("system")),
         ] {
             let owners: Vec<&str> = families()
                 .into_iter()
@@ -454,6 +492,29 @@ mod tests {
                 .map(|(name, _, _)| name)
                 .collect();
             assert_eq!(owners, owner.into_iter().collect::<Vec<_>>(), "{dll}");
+        }
+    }
+
+    #[test]
+    fn system_family_owns_its_dlls() {
+        // Each of the six plain Windows DLLs, under the spellings the import table and the tests use, belongs to the
+        // `system` family alone: `platform` must no longer claim it.
+        for dll in [
+            "ws2_32",
+            "WS2_32.dll",
+            "winhttp",
+            "bcrypt",
+            "ADVAPI32.dll",
+            "mfplat",
+            "MFReadWrite.dll",
+        ] {
+            assert!(is_system_dll(dll), "{dll} belongs to the system family");
+            let owners: Vec<&str> = families()
+                .into_iter()
+                .filter(|(_, _, owns)| owns(dll))
+                .map(|(name, _, _)| name)
+                .collect();
+            assert_eq!(owners, ["system"], "{dll}");
         }
     }
 
