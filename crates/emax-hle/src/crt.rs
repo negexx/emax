@@ -654,10 +654,12 @@ mod tests {
         let module = TitleModule::new(TitleVa::new(0x1_4000_0000), 0x2000, path);
         assert_eq!(EXPANDED_ARGUMENTS_MODE, 2, "UCRT's expanded-arguments mode");
 
+        // The pattern matches this package's `Cargo.toml` in the test working directory, so an implementation
+        // that expanded in mode 2 would publish that name instead of the literal token.
         assert_eq!(
             configure(
                 Some(&module),
-                &utf16(r#"C:\h\host.exe -- *.dll"#),
+                &utf16(r#"C:\h\host.exe -- *.toml"#),
                 EXPANDED_ARGUMENTS_MODE
             ),
             0,
@@ -682,7 +684,7 @@ mod tests {
         // SAFETY: `argv[1]` is a live NUL-terminated string the process owns.
         assert_eq!(
             unsafe { CStr::from_ptr(*array.add(1)) }.to_bytes(),
-            b"*.dll",
+            b"*.toml",
             "the wildcard survives as a literal argument"
         );
         // SAFETY: the array is null-terminated after its `argc` strings, as the configure above published it.
