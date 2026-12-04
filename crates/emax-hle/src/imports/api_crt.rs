@@ -7,8 +7,8 @@ pub(super) static ROWS: RuleTable = RuleTable(&[
     // The MSVC startup runtime (`2026-12-02-phase1-boot-startup-imports-design.md`): `mainCRTStartup` →
     // `pre_c_initialization` → `_initterm_e`/`_initterm` passes through to the process's own UCRT. Every row is
     // required because these functions return `void` or a pointer the caller dereferences, so the optional `E_FAIL`
-    // stub would read as success. The terminating paths and the slice-F file names stay out of the table (their tests
-    // are the negative controls).
+    // stub would read as success. The terminating paths stay out of the table (their tests are the negative
+    // controls); the slice-F file rows bind as HLE in `crt.rs`.
     ImportRule {
         dll: "api-ms-win-crt-runtime-l1-1-0",
         key: Key::Name("_initterm_e"),
@@ -650,7 +650,8 @@ pub(super) static ROWS: RuleTable = RuleTable(&[
             symbol: "_set_errno",
         },
     },
-    // Before slice F only the standard streams exist, and the formatting family touches caller buffers; the host pipes capture output.
+    // Before slice F only the standard streams existed, and the formatting family touches caller buffers; the host
+    // pipes capture output.
     ImportRule {
         dll: "api-ms-win-crt-stdio-l1-1-0",
         key: Key::Name("__acrt_iob_func"),
@@ -745,14 +746,6 @@ pub(super) static ROWS: RuleTable = RuleTable(&[
         rule: Rule::RequiredSystemDll {
             dll: "ucrtbase.dll",
             symbol: "_get_stream_buffer_pointers",
-        },
-    },
-    ImportRule {
-        dll: "api-ms-win-crt-stdio-l1-1-0",
-        key: Key::Name("fclose"),
-        rule: Rule::RequiredSystemDll {
-            dll: "ucrtbase.dll",
-            symbol: "fclose",
         },
     },
     ImportRule {
@@ -1224,6 +1217,35 @@ pub(super) static ROWS: RuleTable = RuleTable(&[
         key: Key::Name("__p___argv"),
         rule: Rule::Hle(crate::crt::p_argv as *const ()),
     },
+    // The slice-F file rows (`crt.rs`, `2026-12-04-phase1-file-io-design.md` goal 8): every stream open, close and
+    // delete goes through the loader's published file hooks, so the overlay or read-only policy applies to a title's
+    // stdio and iostream access exactly as it does to its direct file calls. `fwrite` and the rest of the data path
+    // stay UCRT forwards.
+    ImportRule {
+        dll: "api-ms-win-crt-stdio-l1-1-0",
+        key: Key::Name("fopen"),
+        rule: Rule::Hle(crate::crt::fopen as *const ()),
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-stdio-l1-1-0",
+        key: Key::Name("_wfopen"),
+        rule: Rule::Hle(crate::crt::_wfopen as *const ()),
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-stdio-l1-1-0",
+        key: Key::Name("fclose"),
+        rule: Rule::Hle(crate::crt::fclose as *const ()),
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-filesystem-l1-1-0",
+        key: Key::Name("remove"),
+        rule: Rule::Hle(crate::crt::remove as *const ()),
+    },
+    ImportRule {
+        dll: "api-ms-win-crt-filesystem-l1-1-0",
+        key: Key::Name("_wstat64"),
+        rule: Rule::Hle(crate::crt::_wstat64 as *const ()),
+    },
     // Shared-state registrations this slice counts instead of forwarding (`2026-12-02-phase1-boot-startup-imports-design.md`):
     // the narrow environment initializer would expose the host's environment, and both handler registrations would
     // install a guest callback in shared CRT state. Each returns zero.
@@ -1299,9 +1321,9 @@ mod tests {
     ];
 
     /// The reviewed CRT forwards: every listed `api_set_crt` trapping row this slice forwards, minus the terminating
-    /// names, the file opens, the HLE argv rows and the shared-state stubs. Each forwards to the same-named
-    /// `ucrtbase.dll` export.
-    const CRT_FORWARDS: [(&str, &str); 128] = [
+    /// names, the file rows `crt.rs` binds as HLE, the HLE argv rows and the shared-state stubs. Each forwards to the
+    /// same-named `ucrtbase.dll` export.
+    const CRT_FORWARDS: [(&str, &str); 127] = [
         // Numeric conversions read or write caller buffers only.
         ("api-ms-win-crt-convert-l1-1-0", "_itoa"),
         ("api-ms-win-crt-convert-l1-1-0", "_strtoi64"),
@@ -1380,7 +1402,6 @@ mod tests {
         ("api-ms-win-crt-stdio-l1-1-0", "__stdio_common_vswscanf"),
         ("api-ms-win-crt-stdio-l1-1-0", "_fseeki64"),
         ("api-ms-win-crt-stdio-l1-1-0", "_get_stream_buffer_pointers"),
-        ("api-ms-win-crt-stdio-l1-1-0", "fclose"),
         ("api-ms-win-crt-stdio-l1-1-0", "fflush"),
         ("api-ms-win-crt-stdio-l1-1-0", "fgetc"),
         ("api-ms-win-crt-stdio-l1-1-0", "fgetpos"),
@@ -1448,6 +1469,15 @@ mod tests {
         ("api-ms-win-crt-runtime-l1-1-0", "_configure_narrow_argv"),
         ("api-ms-win-crt-runtime-l1-1-0", "__p___argc"),
         ("api-ms-win-crt-runtime-l1-1-0", "__p___argv"),
+    ];
+
+    /// The slice-F file rows this slice binds as HLE in `crt.rs`, in the order the rows appear in `ROWS`.
+    const CRT_HLE_FILES: [(&str, &str); 5] = [
+        ("api-ms-win-crt-stdio-l1-1-0", "fopen"),
+        ("api-ms-win-crt-stdio-l1-1-0", "_wfopen"),
+        ("api-ms-win-crt-stdio-l1-1-0", "fclose"),
+        ("api-ms-win-crt-filesystem-l1-1-0", "remove"),
+        ("api-ms-win-crt-filesystem-l1-1-0", "_wstat64"),
     ];
 
     /// The shared-state registrations this slice counts, in the order the rows appear in `ROWS`.
@@ -1566,6 +1596,9 @@ mod tests {
         for (contract, symbol) in CRT_HLE_ARGV {
             expected.push((contract, symbol, RuleKind::Hle));
         }
+        for (contract, symbol) in CRT_HLE_FILES {
+            expected.push((contract, symbol, RuleKind::Hle));
+        }
         for (contract, symbol) in CRT_SHARED_STUBS {
             expected.push((contract, symbol, RuleKind::Stub));
         }
@@ -1622,6 +1655,17 @@ mod tests {
             assert!(
                 matches!(row.rule, Rule::Hle(_)),
                 "{contract}!{symbol} binds a title-owned entry point"
+            );
+        }
+        for (contract, symbol) in CRT_HLE_FILES {
+            let row = ROWS
+                .0
+                .iter()
+                .find(|row| row.dll == contract && key_matches(&row.key, ImportKey::Name(symbol)))
+                .unwrap_or_else(|| panic!("{contract}!{symbol} has a row"));
+            assert!(
+                matches!(row.rule, Rule::Hle(_)),
+                "{contract}!{symbol} binds the file entry point in `crt.rs`"
             );
         }
         for (contract, symbol) in CRT_SHARED_STUBS {
@@ -1741,7 +1785,7 @@ mod tests {
 
     #[test]
     fn crt_kept_traps_have_no_rule() {
-        // The 13 deliberate stops: the 9 terminating names, and the 4 file calls slice F will take.
+        // The nine deliberate stops: the terminating names. The slice-F file rows bind as HLE in `crt.rs` instead.
         for (contract, symbol) in [
             ("api-ms-win-crt-runtime-l1-1-0", "exit"),
             ("api-ms-win-crt-runtime-l1-1-0", "_exit"),
@@ -1755,10 +1799,6 @@ mod tests {
                 "api-ms-win-crt-runtime-l1-1-0",
                 "_invalid_parameter_noinfo_noreturn",
             ),
-            ("api-ms-win-crt-stdio-l1-1-0", "fopen"),
-            ("api-ms-win-crt-stdio-l1-1-0", "_wfopen"),
-            ("api-ms-win-crt-filesystem-l1-1-0", "remove"),
-            ("api-ms-win-crt-filesystem-l1-1-0", "_wstat64"),
         ] {
             for variant in [
                 contract.to_owned(),
@@ -1824,12 +1864,9 @@ mod tests {
             );
         }
         for (contract, symbol) in [
-            ("api-ms-win-crt-stdio-l1-1-0", "fopen"),
-            ("api-ms-win-crt-stdio-l1-1-0", "_wfopen"),
             ("api-ms-win-crt-stdio-l1-1-0", "_wsopen_s"),
             ("api-ms-win-crt-stdio-l1-1-0", "_open"),
             ("api-ms-win-crt-stdio-l1-1-0", "_read"),
-            ("api-ms-win-crt-filesystem-l1-1-0", "remove"),
             ("api-ms-win-crt-filesystem-l1-1-0", "_wremove"),
             ("api-ms-win-crt-filesystem-l1-1-0", "_wmkdir"),
             ("api-ms-win-crt-filesystem-l1-1-0", "_access"),
@@ -1843,5 +1880,72 @@ mod tests {
                 "{contract}!{symbol} must keep the unknown-import trap"
             );
         }
+    }
+
+    #[test]
+    fn crt_file_rows_bind_the_hle_entry_points() {
+        // The seven slice-F file rows: five CRT contracts plus both `msvcp140` `_Fiopen` overloads.
+        let rows = [
+            (
+                "api-ms-win-crt-stdio-l1-1-0",
+                "fopen",
+                crate::crt::fopen as *const (),
+            ),
+            (
+                "api-ms-win-crt-stdio-l1-1-0",
+                "_wfopen",
+                crate::crt::_wfopen as *const (),
+            ),
+            (
+                "api-ms-win-crt-stdio-l1-1-0",
+                "fclose",
+                crate::crt::fclose as *const (),
+            ),
+            (
+                "api-ms-win-crt-filesystem-l1-1-0",
+                "remove",
+                crate::crt::remove as *const (),
+            ),
+            (
+                "api-ms-win-crt-filesystem-l1-1-0",
+                "_wstat64",
+                crate::crt::_wstat64 as *const (),
+            ),
+            (
+                "msvcp140",
+                "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z",
+                crate::crt::fiopen_narrow as *const (),
+            ),
+            (
+                "msvcp140",
+                "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z",
+                crate::crt::fiopen_wide as *const (),
+            ),
+        ];
+        for (dll, symbol, address) in rows {
+            for variant in [
+                dll.to_owned(),
+                format!("{dll}.dll"),
+                dll.to_ascii_uppercase(),
+                format!("{}.DLL", dll.to_ascii_uppercase()),
+            ] {
+                let source = lookup(&variant, ImportKey::Name(symbol))
+                    .unwrap_or_else(|| panic!("{variant}!{symbol} resolves"));
+                assert_eq!(source.kind, RuleKind::Hle, "{variant}!{symbol}");
+                assert_eq!(source.rule, Rule::Hle(address), "{variant}!{symbol}");
+            }
+        }
+
+        // The neighbouring write stays a forward: the stream's data path is UCRT's, not HLE's.
+        let fwrite = lookup("api-ms-win-crt-stdio-l1-1-0", ImportKey::Name("fwrite"))
+            .unwrap_or_else(|| panic!("api-ms-win-crt-stdio-l1-1-0!fwrite resolves"));
+        assert_eq!(fwrite.kind, RuleKind::SystemDll);
+        assert_eq!(
+            fwrite.rule,
+            Rule::RequiredSystemDll {
+                dll: "ucrtbase.dll",
+                symbol: "fwrite",
+            }
+        );
     }
 }

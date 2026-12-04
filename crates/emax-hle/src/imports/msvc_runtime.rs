@@ -1,11 +1,11 @@
 //! Rows for the MSVC C++ runtime DLLs (`vcruntime*`, `msvcp*`, `concrt*`) and direct `ucrtbase` imports, the census
 //! family `msvc_runtime`. Every reviewed import forwards to the same-named export of its own DLL in System32 as a
 //! required binding: the title's C++ startup, stream and exception machinery calls them as real functions, and the data
-//! exports (`??_7…` vtables, `?id@…` locale ids) hand the caller an address it reads. The four deliberate stops
-//! (`__std_terminate`, `_purecall` and both `?_Fiopen@std@@` names) keep the unknown-import trap;
-//! `_set_purecall_handler` is the family's one counted stub. `_CxxThrowException` is its one HLE row, because a
-//! forwarded throw cannot find the loader-mapped title's image base. `family_ownership` in `mod.rs` checks that
-//! every row here names one of those DLLs.
+//! exports (`??_7…` vtables, `?id@…` locale ids) hand the caller an address it reads. The two deliberate stops
+//! (`__std_terminate` and `_purecall`) keep the unknown-import trap; `_set_purecall_handler` is the family's one
+//! counted stub. `_CxxThrowException`, its one earlier HLE row, raises the exception with the title's image base, and
+//! both `?_Fiopen@std@@` overloads are HLE rows that open through the loader's file hooks. `family_ownership` in
+//! `mod.rs` checks that every row here names one of those DLLs.
 
 use super::{ImportRule, Key, Rule, RuleTable};
 
@@ -1116,6 +1116,18 @@ pub(super) static ROWS: RuleTable = RuleTable(&[
         key: Key::Name("_set_purecall_handler"),
         rule: Rule::Stub { ret: 0 },
     },
+    // The two `_Fiopen` overloads (slice F goal 8): the C++ stream open goes through the loader's file hooks exactly
+    // like `fopen`, and `fclose` releases the hooked handle behind the stream.
+    ImportRule {
+        dll: "msvcp140",
+        key: Key::Name("?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z"),
+        rule: Rule::Hle(crate::crt::fiopen_narrow as *const ()),
+    },
+    ImportRule {
+        dll: "msvcp140",
+        key: Key::Name("?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z"),
+        rule: Rule::Hle(crate::crt::fiopen_wide as *const ()),
+    },
 ]);
 
 /// The reviewed `msvc_runtime` roster: the import-table DLL (lowercase), the symbol and the System32 target file.
@@ -1671,6 +1683,16 @@ mod tests {
             "_set_purecall_handler",
             Rule::Stub { ret: 0 },
         ));
+        expected.push((
+            "msvcp140",
+            "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z",
+            Rule::Hle(crate::crt::fiopen_narrow as *const ()),
+        ));
+        expected.push((
+            "msvcp140",
+            "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z",
+            Rule::Hle(crate::crt::fiopen_wide as *const ()),
+        ));
 
         let rows: Vec<(&str, &str, Rule)> = ROWS
             .0
@@ -1742,12 +1764,10 @@ mod tests {
 
     #[test]
     fn msvc_kept_traps_have_no_rule() {
-        // The four deliberate stops: two terminating paths and the two `_Fiopen` names slice F takes.
+        // The two deliberate stops: the terminating paths. Both `_Fiopen` names bind as HLE in `crt.rs`.
         for (dll, symbol) in [
             ("vcruntime140", "__std_terminate"),
             ("vcruntime140", "_purecall"),
-            ("msvcp140", "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z"),
-            ("msvcp140", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z"),
         ] {
             for variant in [
                 dll.to_owned(),

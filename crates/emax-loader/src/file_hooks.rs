@@ -45,11 +45,12 @@ use windows::Win32::Globalization::{
     CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN, CompareStringOrdinal,
 };
 use windows::Win32::Storage::FileSystem::{
-    CREATE_NEW, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED,
-    FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, GetDiskFreeSpaceExW,
-    GetFileAttributesExW, GetFileAttributesW, GetFileExInfoStandard, INVALID_FILE_ATTRIBUTES,
-    MOVEFILE_COPY_ALLOWED, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING,
-    WIN32_FILE_ATTRIBUTE_DATA, WIN32_FIND_DATAW, WRITE_DAC, WRITE_OWNER,
+    CREATE_ALWAYS, CREATE_NEW, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL,
+    FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
+    GetDiskFreeSpaceExW, GetFileAttributesExW, GetFileAttributesW, GetFileExInfoStandard,
+    INVALID_FILE_ATTRIBUTES, MOVEFILE_COPY_ALLOWED, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH, OPEN_ALWAYS, OPEN_EXISTING, WIN32_FILE_ATTRIBUTE_DATA,
+    WIN32_FIND_DATAW, WRITE_DAC, WRITE_OWNER,
 };
 use windows::Win32::System::SystemServices::MAXIMUM_ALLOWED;
 use windows::core::PCWSTR;
@@ -145,6 +146,10 @@ enum OpenPlan {
     ReadWriteExisting,
     /// `GENERIC_READ | GENERIC_WRITE` + no sharing + `CREATE_NEW`.
     ReadWriteCreateNew,
+    /// `GENERIC_READ | GENERIC_WRITE` + no sharing + `CREATE_ALWAYS`: the CRT's `fopen(.., "w")` tuple.
+    ReadWriteReplace,
+    /// `GENERIC_READ | GENERIC_WRITE` + no sharing + `OPEN_ALWAYS`: the CRT's `fopen(.., "a")` tuple.
+    ReadWriteOpenOrCreate,
 }
 
 /// One find handle's snapshot: the records captured at `FindFirstFileW` and the cursor `FindNextFileW` advances.
@@ -297,6 +302,20 @@ impl FileHooks {
             {
                 OpenPlan::ReadWriteCreateNew
             }
+            (access, share, disposition)
+                if access == (GENERIC_READ.0 | GENERIC_WRITE.0)
+                    && share == 0
+                    && disposition == CREATE_ALWAYS.0 =>
+            {
+                OpenPlan::ReadWriteReplace
+            }
+            (access, share, disposition)
+                if access == (GENERIC_READ.0 | GENERIC_WRITE.0)
+                    && share == 0
+                    && disposition == OPEN_ALWAYS.0 =>
+            {
+                OpenPlan::ReadWriteOpenOrCreate
+            }
             _ => return fail_handle(ERROR_NOT_SUPPORTED.0),
         };
         let opened = match plan {
@@ -306,6 +325,12 @@ impl FileHooks {
             }
             OpenPlan::ReadWriteCreateNew => {
                 overlay.open_write(path, WriteDisposition::CreateNew, WriteAccess::ReadWrite)
+            }
+            OpenPlan::ReadWriteReplace => {
+                overlay.open_write(path, WriteDisposition::Replace, WriteAccess::ReadWrite)
+            }
+            OpenPlan::ReadWriteOpenOrCreate => {
+                overlay.open_write(path, WriteDisposition::OpenOrCreate, WriteAccess::ReadWrite)
             }
         };
         let file = match opened {
@@ -1094,6 +1119,56 @@ pub(crate) fn lookup(dll: &str, key: ImportKey<'_>) -> Option<RuleSource> {
         kind: RuleKind::Hle,
         rule: Rule::Hle(address),
     })
+}
+
+/// The file entry points this boot publishes to `emax-hle`, in the raw-handle shape [`emax_hle::title::FileApi`]
+/// names.
+///
+/// The pointers are the same hook wrappers the import table binds; `overlay` says which boot mode installed them. The
+/// two wrappers whose Win32 signatures carry `HANDLE` convert the published `*mut c_void` shape at the boundary, and
+/// the delete and attributes fields match directly.
+pub(crate) fn api(overlay: bool) -> emax_hle::title::FileApi {
+    emax_hle::title::FileApi {
+        create_file_w: api_create_file_w,
+        close_handle: api_close_handle,
+        delete_file_w,
+        get_file_attributes_ex_w,
+        overlay,
+    }
+}
+
+/// # Safety
+/// As `CreateFileW`: `name` is null or a NUL-terminated UTF-16 path, and `template` is a null or live handle value the
+/// hook only inspects for null.
+unsafe extern "system" fn api_create_file_w(
+    name: *const u16,
+    desired_access: u32,
+    share_mode: u32,
+    security: *const c_void,
+    disposition: u32,
+    flags: u32,
+    template: *mut c_void,
+) -> *mut c_void {
+    // SAFETY: this is the CreateFileW x64 calling convention with the template handle carried as a raw pointer, the
+    // shape `FileApi` names; `create_file_w` re-checks every argument before it touches core state.
+    unsafe {
+        create_file_w(
+            name,
+            desired_access,
+            share_mode,
+            security,
+            disposition,
+            flags,
+            HANDLE(template),
+        )
+        .0
+    }
+}
+
+/// # Safety
+/// As `CloseHandle`: `handle` is a live handle, or one the caller owns and wants closed natively.
+unsafe extern "system" fn api_close_handle(handle: *mut c_void) -> i32 {
+    close_handle_w(HANDLE(handle))
 }
 
 /// Whether `dll` names `kernelbase` under the binder's ASCII case and optional-`.dll` convention.
@@ -2015,7 +2090,7 @@ pub(crate) mod test_seam {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::c_void;
+    use std::ffi::{CString, c_void};
     use std::fs::{self, OpenOptions};
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::os::windows::io::{AsRawHandle, IntoRawHandle};
@@ -2035,11 +2110,11 @@ mod tests {
     };
     use windows::Win32::Globalization::GetACP;
     use windows::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_BEGIN,
-        FILE_FLAG_OVERLAPPED, GetFileSizeEx, INVALID_FILE_ATTRIBUTES, MOVEFILE_COPY_ALLOWED,
-        MOVEFILE_DELAY_UNTIL_REBOOT, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-        OPEN_ALWAYS, SetFilePointerEx, TRUNCATE_EXISTING, WIN32_FILE_ATTRIBUTE_DATA,
-        WIN32_FIND_DATAW,
+        CREATE_ALWAYS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY,
+        FILE_BEGIN, FILE_FLAG_OVERLAPPED, GetFileSizeEx, INVALID_FILE_ATTRIBUTES,
+        MOVEFILE_COPY_ALLOWED, MOVEFILE_DELAY_UNTIL_REBOOT, MOVEFILE_REPLACE_EXISTING,
+        MOVEFILE_WRITE_THROUGH, OPEN_ALWAYS, SetFilePointerEx, TRUNCATE_EXISTING,
+        WIN32_FILE_ATTRIBUTE_DATA, WIN32_FIND_DATAW,
     };
 
     use crate::bind::classify_default_import;
@@ -2386,6 +2461,7 @@ mod tests {
             for (access, share, disposition) in [
                 (GENERIC_WRITE.0, 0, OPEN_EXISTING.0),
                 (GENERIC_READ.0 | GENERIC_WRITE.0, 0, CREATE_NEW.0),
+                (GENERIC_READ.0 | GENERIC_WRITE.0, 0, CREATE_ALWAYS.0),
                 (GENERIC_READ.0 | GENERIC_WRITE.0, 0, OPEN_ALWAYS.0),
                 (GENERIC_READ.0 | GENERIC_WRITE.0, 0, TRUNCATE_EXISTING.0),
             ] {
@@ -2405,7 +2481,7 @@ mod tests {
         let recorded = lock(&events);
         assert_eq!(
             recorded.len(),
-            5,
+            6,
             "one counted event per refused write: {recorded:?}"
         );
         for event in recorded.iter() {
@@ -2422,7 +2498,7 @@ mod tests {
         }
         assert_eq!(
             write_refusal_events(),
-            refusals_before + 5,
+            refusals_before + 6,
             "every refused write also increments the counted stat"
         );
         assert_eq!(
@@ -2472,6 +2548,124 @@ mod tests {
         );
         assert_eq!(&buffer[..6], b"second");
         assert_eq!(hooks.close_handle(second), 1);
+    }
+
+    mod ucrt {
+        use std::ffi::c_void;
+
+        windows::core::link!("ucrtbase.dll" "C" fn fwrite(
+            buffer: *const c_void,
+            size: usize,
+            count: usize,
+            stream: *mut c_void,
+        ) -> usize);
+        windows::core::link!("ucrtbase.dll" "C" fn fread(
+            buffer: *mut c_void,
+            size: usize,
+            count: usize,
+            stream: *mut c_void,
+        ) -> usize);
+        windows::core::link!("ucrtbase.dll" "C" fn _errno() -> *mut i32);
+    }
+
+    fn crt_open(name: &str, mode: &str) -> *mut c_void {
+        let name = CString::new(name).expect("the test name has no NUL");
+        let mode = CString::new(mode).expect("the test mode has no NUL");
+        // SAFETY: both strings are NUL-terminated and outlive the call.
+        unsafe { emax_hle::crt::fopen(name.as_ptr(), mode.as_ptr()) }
+    }
+
+    fn crt_close(stream: *mut c_void) -> i32 {
+        // SAFETY: `stream` is one `crt_open` returned and is closed exactly once.
+        unsafe { emax_hle::crt::fclose(stream) }
+    }
+
+    #[test]
+    fn fopen_write_close_reopen() {
+        let tree = TempTree::new("file-hooks-crt-roundtrip");
+        tree.file("base/seed.bin", b"seed");
+        let base = tree.dir("base");
+        let overlay_dir = tree.dir("overlay");
+        let base_before = tree.manifest("base");
+        let overlay = match Overlay::open(&base, &overlay_dir) {
+            Ok(overlay) => overlay,
+            Err(error) => panic!("opening the fixture overlay failed: {error}"),
+        };
+        assert!(
+            install(FileHooks::new(Mode::Overlay(overlay))),
+            "this test process publishes the only hook table"
+        );
+        assert!(
+            emax_hle::title::publish_file_api(api(true)),
+            "this test process publishes the only file API"
+        );
+
+        let payload = b"crt bytes";
+        let stream = crt_open("x", "w");
+        assert!(
+            !stream.is_null(),
+            "fopen(w) opens through the hooked CreateFileW"
+        );
+        // SAFETY: the payload is live for the call and the stream is the tracked FILE* the entry point returned.
+        assert_eq!(
+            unsafe { ucrt::fwrite(payload.as_ptr().cast(), 1, payload.len(), stream) },
+            payload.len(),
+            "fwrite reaches the overlay copy"
+        );
+        assert_eq!(crt_close(stream), 0);
+
+        let stream = crt_open("x", "r");
+        assert!(
+            !stream.is_null(),
+            "the reopen succeeds because fclose released the write lease"
+        );
+        let mut buffer = [0u8; 16];
+        // SAFETY: the buffer is live for the call and the stream is the tracked FILE*.
+        let read = unsafe { ucrt::fread(buffer.as_mut_ptr().cast(), 1, buffer.len(), stream) };
+        assert_eq!(
+            &buffer[..read],
+            payload,
+            "the reopen reads the written bytes"
+        );
+        assert_eq!(crt_close(stream), 0);
+
+        let stream = crt_open("x", "w");
+        assert!(
+            !stream.is_null(),
+            "the write lease is free after every close"
+        );
+        assert_eq!(crt_close(stream), 0);
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the CRT write never reaches the base tree"
+        );
+    }
+
+    #[test]
+    fn fopen_write_is_refused_read_only() {
+        let tree = TempTree::new("file-hooks-crt-read-only");
+        tree.file("base/seed.bin", b"seed");
+        let base = tree.dir("base");
+        let base_before = tree.manifest("base");
+        assert!(
+            install(FileHooks::new(Mode::ReadOnly { root: base.clone() })),
+            "this test process publishes the only hook table"
+        );
+        assert!(
+            emax_hle::title::publish_file_api(api(false)),
+            "this test process publishes the only file API"
+        );
+
+        let stream = crt_open("x", "w");
+        assert!(stream.is_null(), "a read-only boot refuses the create");
+        // SAFETY: `_errno` returns the calling thread's live errno slot.
+        assert_eq!(unsafe { *ucrt::_errno() }, 13, "EACCES");
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "a refused create leaves the base tree unchanged"
+        );
     }
 
     #[test]
@@ -3728,7 +3922,7 @@ mod tests {
             "input.dat",
             GENERIC_READ.0 | GENERIC_WRITE.0,
             0,
-            OPEN_ALWAYS.0,
+            TRUNCATE_EXISTING.0,
         );
         assert!(unsupported.is_invalid());
         assert_eq!(last_error(), ERROR_NOT_SUPPORTED.0);
@@ -3736,6 +3930,33 @@ mod tests {
             tree.read("overlay/data/input.dat"),
             b"XYCD",
             "an unsupported disposition changes no published bytes"
+        );
+
+        let handle = opened(
+            &hooks,
+            "input.dat",
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            0,
+            OPEN_ALWAYS.0,
+        );
+        assert_eq!(
+            hooks.close_handle(handle),
+            1,
+            "the CRT open-or-create tuple opens the visible file"
+        );
+        let handle = opened(
+            &hooks,
+            "truncated.dat",
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            0,
+            CREATE_ALWAYS.0,
+        );
+        assert_eq!(write(&hooks, handle, b"fresh"), (1, 5));
+        assert_eq!(hooks.close_handle(handle), 1);
+        assert_eq!(
+            tree.read("overlay/data/truncated.dat"),
+            b"fresh",
+            "the CRT create-always tuple publishes a fresh overlay file"
         );
 
         let handle = opened(

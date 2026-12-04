@@ -840,6 +840,11 @@ fn prepare_with_reader(
         }
     };
 
+    // The hooks are the process's one file table at this point. Publish the same entry points to `emax-hle` before
+    // binding, so the CRT's `fopen`/`_Fiopen` and the module queries below open through this boot's overlay or
+    // read-only policy. The slot is set-once; a repeated preparation keeps the first table.
+    let _ = emax_hle::title::publish_file_api(crate::file_hooks::api(overlay_hooks));
+
     let writable = Writable {
         image: reserved.commit(&pe)?,
     };

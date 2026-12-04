@@ -11,12 +11,19 @@
 //! The throw entry point exists for the same reason: Windows' `RtlPcToFileHeader` does not know the loader-mapped
 //! title, so a forwarded `_CxxThrowException` would raise with image base 0. This module raises the same exception
 //! with the title's base instead.
+//!
+//! The file entry points (`fopen`, `_wfopen`, both `_Fiopen` overloads, `fclose`, `remove` and `_wstat64`) open and
+//! delete through the loader-published [`crate::title::FileApi`], so a title file stream obeys the same copy-on-write
+//! or read-only policy as every other file call. UCRT receives a `DuplicateHandle` of the hooked handle through
+//! `_open_osfhandle` and `_fdopen`; `fclose` closes that duplicate and then the hooked original, which releases the
+//! path lease.
 
+use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use crate::title::{self, TitleModule, TitleVa};
 
@@ -40,6 +47,71 @@ const TAB: u16 = b'\t' as u16;
 
 /// `EINVAL` (`errno.h`): the requested argument configuration cannot be satisfied.
 pub const EINVAL: i32 = 22;
+
+/// `ENOENT` (`errno.h`): a file or directory name does not exist.
+const ENOENT: i32 = 2;
+/// `EIO` (`errno.h`): an I/O failure with no more specific `errno`.
+const EIO: i32 = 5;
+/// `EACCES` (`errno.h`): the file exists but the access is refused.
+const EACCES: i32 = 13;
+/// `EEXIST` (`errno.h`): the name already exists where an exclusive create was asked for.
+const EEXIST: i32 = 17;
+/// `ENOTEMPTY` (`errno.h`): a directory removal found entries.
+const ENOTEMPTY: i32 = 41;
+
+/// The Win32 errors the file entry points map to `errno`, as UCRT's `_doserrno` table documents them.
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_PATH_NOT_FOUND: u32 = 3;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_FILE_EXISTS: u32 = 80;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_DIR_NOT_EMPTY: u32 = 145;
+const ERROR_ALREADY_EXISTS: u32 = 183;
+const ERROR_FILENAME_EXCED_RANGE: u32 = 206;
+
+/// `GENERIC_READ` (`winnt.h`).
+const GENERIC_READ: u32 = 0x8000_0000;
+/// `GENERIC_WRITE` (`winnt.h`).
+const GENERIC_WRITE: u32 = 0x4000_0000;
+/// `FILE_SHARE_READ` (`winnt.h`): a read stream shares the file with other readers.
+const FILE_SHARE_READ: u32 = 0x0000_0001;
+/// `CREATE_NEW` (`winbase.h`): the name must not exist.
+const CREATE_NEW: u32 = 1;
+/// `CREATE_ALWAYS` (`winbase.h`): create a new file or truncate the existing one.
+const CREATE_ALWAYS: u32 = 2;
+/// `OPEN_EXISTING` (`winbase.h`): the name must exist.
+const OPEN_EXISTING: u32 = 3;
+/// `OPEN_ALWAYS` (`winbase.h`): open the existing file or create it.
+const OPEN_ALWAYS: u32 = 4;
+/// `FILE_END` (`winbase.h`): seek relative to the end of the file.
+const FILE_END: u32 = 2;
+
+/// `_O_RDWR` (`fcntl.h`): the descriptor may read and write.
+const _O_RDWR: i32 = 0x0002;
+/// `_O_APPEND` (`fcntl.h`): every write goes to the end of the file.
+const _O_APPEND: i32 = 0x0008;
+/// `_O_TEXT` (`fcntl.h`): the descriptor translates CRLF.
+const _O_TEXT: i32 = 0x4000;
+/// `_O_BINARY` (`fcntl.h`): the descriptor performs no translation.
+const _O_BINARY: i32 = 0x8000;
+
+/// `FILE_ATTRIBUTE_DIRECTORY` (`winnt.h`).
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+/// `_S_IFDIR` (`sys/stat.h`): a directory's type bits.
+const _S_IFDIR: u16 = 0x4000;
+/// `_S_IFREG` (`sys/stat.h`): a regular file's type bits.
+const _S_IFREG: u16 = 0x8000;
+/// `_S_IREAD` (`sys/stat.h`).
+const _S_IREAD: u16 = 0x0100;
+/// `_S_IWRITE` (`sys/stat.h`).
+const _S_IWRITE: u16 = 0x0080;
+
+/// Seconds between the `FILETIME` epoch (1601-01-01) and the Unix epoch.
+const FILETIME_EPOCH_SECONDS: i64 = 11_644_473_600;
+/// The longest path any file entry point accepts, in ANSI bytes or UTF-16 units.
+const MAX_PATH_UNITS: usize = 0x8000;
+/// The longest `fopen` mode string the entry points accept, in units.
+const MAX_MODE_UNITS: usize = 64;
 
 /// `0xE06D7363`: the MSVC C++ exception code, what vcruntime's `_CxxThrowException` raises.
 const CXX_EXCEPTION_CODE: u32 = 0xE06D_7363;
@@ -69,6 +141,22 @@ mod kernel32 {
 
     windows::core::link!("kernel32.dll" "system" fn GetLastError() -> u32);
 
+    windows::core::link!("kernel32.dll" "system" fn MultiByteToWideChar(
+        codepage: u32,
+        dwflags: u32,
+        lpmultibytestring: *const u8,
+        cbmultibyte: i32,
+        lpwidecharstring: *mut u16,
+        cchwidechar: i32,
+    ) -> i32);
+
+    windows::core::link!("kernel32.dll" "system" fn SetFilePointerEx(
+        hfile: *mut c_void,
+        lidistancetomove: i64,
+        linewfilepointer: *mut i64,
+        dwmovemethod: u32,
+    ) -> i32);
+
     windows::core::link!("kernel32.dll" "system-unwind" fn RaiseException(
         dwexceptioncode: u32,
         dwexceptionflags: u32,
@@ -80,6 +168,19 @@ mod kernel32 {
         pcvalue: *const c_void,
         baseofimage: *mut *mut c_void,
     ) -> *mut c_void);
+}
+
+/// The Universal C runtime's stream and descriptor entry points. They are not Win32 functions, so `link!` names them
+/// directly in `ucrtbase.dll`, the same DLL the import table forwards these names to.
+mod ucrtbase {
+    use std::ffi::c_void;
+
+    windows::core::link!("ucrtbase.dll" "C" fn _open_osfhandle(osfhandle: isize, flags: i32) -> i32);
+    windows::core::link!("ucrtbase.dll" "C" fn _fdopen(fd: i32, mode: *const u8) -> *mut c_void);
+    windows::core::link!("ucrtbase.dll" "C" fn _close(fd: i32) -> i32);
+    windows::core::link!("ucrtbase.dll" "C" fn fclose(stream: *mut c_void) -> i32);
+    windows::core::link!("ucrtbase.dll" "C" fn _errno() -> *mut i32);
+    windows::core::link!("ucrtbase.dll" "C" fn __doserrno() -> *mut u32);
 }
 
 /// The tokens after the first argument equal to `--`, excluding `argv[0]`, or none when the line has no separator.
@@ -391,6 +492,712 @@ fn process_command_line() -> Vec<u16> {
     unsafe { std::slice::from_raw_parts(line.0, length) }.to_vec()
 }
 
+/// One `FILETIME` as `WIN32_FILE_ATTRIBUTE_DATA` carries it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FileTime {
+    low: u32,
+    high: u32,
+}
+
+/// `WIN32_FILE_ATTRIBUTE_DATA` (`fileapi.h`) with the field layout this crate needs. The `windows` crate gates the
+/// real type behind `Win32_Storage_FileSystem`, which this crate does not call otherwise, so the hook reads the same
+/// bytes into this shape.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FileAttributeData {
+    attributes: u32,
+    creation: FileTime,
+    access: FileTime,
+    write: FileTime,
+    size_high: u32,
+    size_low: u32,
+}
+
+/// `struct _stat64` (`sys/stat.h`) with the MSVC x64 layout, including its two internal paddings.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stat64 {
+    pub st_dev: u32,
+    pub st_ino: u16,
+    pub st_mode: u16,
+    pub st_nlink: i16,
+    pub st_uid: i16,
+    pub st_gid: i16,
+    pub st_rdev: u32,
+    pub st_size: i64,
+    pub st_atime: i64,
+    pub st_mtime: i64,
+    pub st_ctime: i64,
+}
+
+/// How a parsed `fopen` or `ios_base::openmode` opens a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OpenMode {
+    access: OpenAccess,
+    disposition: OpenDisposition,
+    append: bool,
+    binary: bool,
+}
+
+/// The access a stream requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenAccess {
+    Read,
+    Write,
+    ReadWrite,
+}
+
+/// What the open does with the name's current state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenDisposition {
+    Existing,
+    Replace,
+    OpenOrCreate,
+    CreateNew,
+}
+
+impl OpenMode {
+    /// The `CreateFileW` access and sharing the stream's access needs. A read-only stream shares the file with other
+    /// readers; a writable one takes the exclusive lease `fclose` releases.
+    fn open_tuple(self) -> (u32, u32) {
+        match self.access {
+            OpenAccess::Read => (GENERIC_READ, FILE_SHARE_READ),
+            OpenAccess::Write | OpenAccess::ReadWrite => (GENERIC_READ | GENERIC_WRITE, 0),
+        }
+    }
+
+    /// The `CreateFileW` disposition this mode maps to.
+    fn disposition_value(self) -> u32 {
+        match self.disposition {
+            OpenDisposition::Existing => OPEN_EXISTING,
+            OpenDisposition::Replace => CREATE_ALWAYS,
+            OpenDisposition::OpenOrCreate => OPEN_ALWAYS,
+            OpenDisposition::CreateNew => CREATE_NEW,
+        }
+    }
+
+    /// The `_open_osfhandle` flags that describe the descriptor to UCRT.
+    fn crt_flags(self) -> i32 {
+        let mut flags = match self.access {
+            OpenAccess::Read => 0,
+            OpenAccess::Write | OpenAccess::ReadWrite => _O_RDWR,
+        };
+        if self.append {
+            flags |= _O_APPEND;
+        }
+        flags | if self.binary { _O_BINARY } else { _O_TEXT }
+    }
+
+    /// The `_fdopen` mode string, consistent with [`Self::crt_flags`].
+    fn fdopen_mode(self) -> &'static [u8] {
+        match (self.append, self.access, self.binary) {
+            (true, OpenAccess::ReadWrite, true) => b"a+b\0",
+            (true, OpenAccess::ReadWrite, false) => b"a+t\0",
+            (true, _, true) => b"ab\0",
+            (true, _, false) => b"at\0",
+            (false, OpenAccess::Read, true) => b"rb\0",
+            (false, OpenAccess::Read, false) => b"rt\0",
+            (false, _, true) => b"r+b\0",
+            (false, _, false) => b"r+t\0",
+        }
+    }
+}
+
+/// The tracked streams: each `FILE*` this module opened, mapped to the hooked handle that owns the path lease.
+static TRACKED: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+
+fn tracked() -> &'static Mutex<HashMap<usize, usize>> {
+    TRACKED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Sets the calling thread's `errno` and `_doserrno`, as UCRT's own file entry points do.
+fn set_errno(errno: i32, doserrno: u32) {
+    // SAFETY: both accessors return the calling thread's live slots for the life of the thread.
+    unsafe {
+        let slot = ucrtbase::_errno();
+        if !slot.is_null() {
+            *slot = errno;
+        }
+        let dos = ucrtbase::__doserrno();
+        if !dos.is_null() {
+            *dos = doserrno;
+        }
+    }
+}
+
+/// The calling thread's last Win32 error.
+fn win32_error() -> u32 {
+    // SAFETY: `GetLastError` reads only the calling thread's error code.
+    unsafe { kernel32::GetLastError() }
+}
+
+/// UCRT's documented Win32-error to `errno` mapping for the file entry points.
+fn errno_for(code: u32) -> i32 {
+    match code {
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => ENOENT,
+        ERROR_ACCESS_DENIED => EACCES,
+        ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS => EEXIST,
+        ERROR_DIR_NOT_EMPTY => ENOTEMPTY,
+        ERROR_INVALID_PARAMETER => EINVAL,
+        _ => EIO,
+    }
+}
+
+fn set_errno_from_win32(code: u32) {
+    set_errno(errno_for(code), code);
+}
+
+/// Parses an `fopen` mode string (`r`, `w`, `a`, an optional `+`, `b`/`t`, and `x` with `w`).
+///
+/// Anything else, `ccs=` included, is `EINVAL`; MSVC accepts `x` only as a create-new flag on a write mode.
+pub(crate) fn parse_mode(mode: &[u16]) -> Result<OpenMode, i32> {
+    let Some(first) = mode.first().copied() else {
+        return Err(EINVAL);
+    };
+    let (access, disposition, append) = match first {
+        unit if unit == u16::from(b'r') => (OpenAccess::Read, OpenDisposition::Existing, false),
+        unit if unit == u16::from(b'w') => (OpenAccess::Write, OpenDisposition::Replace, false),
+        unit if unit == u16::from(b'a') => (OpenAccess::Write, OpenDisposition::OpenOrCreate, true),
+        _ => return Err(EINVAL),
+    };
+    let mut read_write = false;
+    let mut binary = false;
+    let mut text = false;
+    let mut exclusive = false;
+    for &unit in &mode[1..] {
+        match unit {
+            unit if unit == u16::from(b'+') => read_write = true,
+            unit if unit == u16::from(b'b') => binary = true,
+            unit if unit == u16::from(b't') => text = true,
+            unit if unit == u16::from(b'x') => exclusive = true,
+            _ => return Err(EINVAL),
+        }
+    }
+    if exclusive && first != u16::from(b'w') {
+        return Err(EINVAL);
+    }
+    let access = if read_write {
+        OpenAccess::ReadWrite
+    } else {
+        access
+    };
+    let disposition = if exclusive {
+        OpenDisposition::CreateNew
+    } else {
+        disposition
+    };
+    Ok(OpenMode {
+        access,
+        disposition,
+        append,
+        binary: binary && !text,
+    })
+}
+
+/// Maps the MSVC `ios_base::openmode` bits to the same open plan.
+fn ios_open_mode(mode: i32) -> Result<OpenMode, i32> {
+    const IOS_IN: i32 = 0x01;
+    const IOS_OUT: i32 = 0x02;
+    const IOS_APP: i32 = 0x08;
+    const IOS_TRUNC: i32 = 0x10;
+    const IOS_NOCREATE: i32 = 0x20;
+    const IOS_NOREPLACE: i32 = 0x40;
+    const IOS_BINARY: i32 = 0x80;
+
+    let input = mode & IOS_IN != 0;
+    let output = mode & IOS_OUT != 0;
+    let append = mode & IOS_APP != 0;
+    let truncate = mode & IOS_TRUNC != 0;
+    let nocreate = mode & IOS_NOCREATE != 0;
+    let noreplace = mode & IOS_NOREPLACE != 0;
+    // `app`, `trunc` and the create flags imply an output stream even when `ios_base::out` is not spelled: a caller
+    // that passes `app` alone still opens for writing, as the C++ file buffer does.
+    let writes = output || append || truncate || noreplace;
+    if !input && !writes {
+        return Err(EINVAL);
+    }
+    let access = if input && writes {
+        OpenAccess::ReadWrite
+    } else if writes {
+        OpenAccess::Write
+    } else {
+        OpenAccess::Read
+    };
+    let disposition = if append {
+        OpenDisposition::OpenOrCreate
+    } else if truncate {
+        OpenDisposition::Replace
+    } else if noreplace {
+        OpenDisposition::CreateNew
+    } else if !writes || nocreate || input {
+        OpenDisposition::Existing
+    } else {
+        OpenDisposition::Replace
+    };
+    Ok(OpenMode {
+        access,
+        disposition,
+        append,
+        binary: mode & IOS_BINARY != 0,
+    })
+}
+
+/// Copies a NUL-terminated UTF-16 string, terminator included, bounded by the Win32 path limit.
+///
+/// # Safety
+/// `pointer` is null or points to a readable NUL-terminated UTF-16 string.
+unsafe fn copy_wide(pointer: *const u16) -> Result<Vec<u16>, u32> {
+    let mut units = Vec::new();
+    let mut cursor = 0usize;
+    loop {
+        if cursor == MAX_PATH_UNITS {
+            return Err(ERROR_FILENAME_EXCED_RANGE);
+        }
+        // SAFETY: the caller guarantees a readable NUL-terminated string, and the scan has not reached the
+        // terminator before `cursor` reaches the bound.
+        let unit = unsafe { *pointer.add(cursor) };
+        units.push(unit);
+        cursor += 1;
+        if unit == 0 {
+            break;
+        }
+    }
+    if units.len() == 1 {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    Ok(units)
+}
+
+/// Copies a NUL-terminated ANSI string's units, without the terminator, bounded by the mode-string limit.
+///
+/// # Safety
+/// `pointer` is null or points to a readable NUL-terminated ANSI string.
+unsafe fn narrow_mode(pointer: *const c_char) -> Result<Vec<u16>, ()> {
+    let mut units = Vec::new();
+    for cursor in 0..MAX_MODE_UNITS {
+        // SAFETY: the caller guarantees a readable NUL-terminated string; the scan stops at the terminator.
+        let byte = unsafe { *pointer.add(cursor).cast::<u8>() };
+        if byte == 0 {
+            return if units.is_empty() { Err(()) } else { Ok(units) };
+        }
+        if byte > 0x7F {
+            return Err(());
+        }
+        units.push(u16::from(byte));
+    }
+    Err(())
+}
+
+/// Converts a NUL-terminated ANSI path to UTF-16 through `CP_ACP`, terminator included, bounded by the path limit.
+///
+/// # Safety
+/// `pointer` is null or points to a readable NUL-terminated ANSI string.
+unsafe fn ansi_to_wide(pointer: *const u8) -> Result<Vec<u16>, u32> {
+    let mut length = 0usize;
+    // SAFETY: the caller guarantees a readable NUL-terminated string; the scan stops at the terminator or the bound.
+    while length < MAX_PATH_UNITS && unsafe { *pointer.add(length) } != 0 {
+        length += 1;
+    }
+    if length == MAX_PATH_UNITS {
+        return Err(ERROR_FILENAME_EXCED_RANGE);
+    }
+    if length == 0 {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    let Ok(length) = i32::try_from(length) else {
+        return Err(ERROR_FILENAME_EXCED_RANGE);
+    };
+    // SAFETY: `pointer` is readable for `length` bytes; a null destination with a zero size is the size query.
+    let required = unsafe {
+        kernel32::MultiByteToWideChar(CP_ACP, 0, pointer, length, std::ptr::null_mut(), 0)
+    };
+    if required <= 0 {
+        return Err(win32_error());
+    }
+    let mut wide = vec![0u16; required as usize + 1];
+    // SAFETY: `wide` has room for exactly the units the size query reported, plus the terminator this module adds.
+    let written = unsafe {
+        kernel32::MultiByteToWideChar(CP_ACP, 0, pointer, length, wide.as_mut_ptr(), required)
+    };
+    if written <= 0 {
+        return Err(win32_error());
+    }
+    wide.truncate(written as usize);
+    wide.push(0);
+    Ok(wide)
+}
+
+/// The drive number of the published title path (`A` is 1), or 0 when no title is published on a drive-letter path.
+fn drive_number() -> u32 {
+    let Some(module) = title::module() else {
+        return 0;
+    };
+    match module.path().components().next() {
+        Some(std::path::Component::Prefix(prefix)) => match prefix.kind() {
+            std::path::Prefix::Disk(letter) => {
+                u32::from(letter.to_ascii_uppercase()) - u32::from(b'A') + 1
+            }
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
+/// A `FILETIME` as Unix seconds.
+fn filetime_seconds(time: FileTime) -> i64 {
+    let ticks = (u64::from(time.high) << 32) | u64::from(time.low);
+    let seconds = i64::try_from(ticks / 10_000_000).unwrap_or(i64::MAX);
+    seconds.saturating_sub(FILETIME_EPOCH_SECONDS)
+}
+
+/// Opens one title path through the published hooks and hands UCRT a duplicate of the hooked handle.
+///
+/// The hooked handle stays the registry entry that owns the path lease; UCRT owns the duplicate through the
+/// descriptor `_open_osfhandle` wraps. `fclose` releases both.
+fn open_stream(name: &[u16], mode: OpenMode) -> *mut c_void {
+    if name.last() != Some(&0) {
+        set_errno(EINVAL, 0);
+        return std::ptr::null_mut();
+    }
+    let Some(api) = title::file_api() else {
+        tracing::warn!("a CRT stream was opened before the loader published its file hooks");
+        set_errno(EIO, 0);
+        return std::ptr::null_mut();
+    };
+    let (access, share) = mode.open_tuple();
+    // SAFETY: `name` ends in a NUL unit, so its pointer is a NUL-terminated title path that outlives the call; the
+    // optional pointers are null and the tuple is one of the hook's accepted shapes.
+    let handle = unsafe {
+        (api.create_file_w)(
+            name.as_ptr(),
+            access,
+            share,
+            std::ptr::null(),
+            mode.disposition_value(),
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle as usize == usize::MAX {
+        set_errno_from_win32(win32_error());
+        return std::ptr::null_mut();
+    }
+    if mode.append {
+        // SAFETY: `handle` is the live native handle the hook just returned, and a null new-position pointer keeps
+        // `FILE_END` as the only position source.
+        let moved =
+            unsafe { kernel32::SetFilePointerEx(handle, 0, std::ptr::null_mut(), FILE_END) };
+        if moved == 0 {
+            let error = win32_error();
+            // SAFETY: `handle` is the hook's live handle and this is its one close.
+            let _ = unsafe { (api.close_handle)(handle) };
+            set_errno_from_win32(error);
+            return std::ptr::null_mut();
+        }
+    }
+    let mut duplicate = windows::Win32::Foundation::HANDLE(std::ptr::null_mut());
+    // SAFETY: both process handles are the current process's pseudo handle; `handle` is live and `duplicate` is a
+    // live out slot. `DUPLICATE_SAME_ACCESS` copies the access the hook opened with.
+    let duplicated = unsafe {
+        windows::Win32::Foundation::DuplicateHandle(
+            windows::Win32::System::Threading::GetCurrentProcess(),
+            windows::Win32::Foundation::HANDLE(handle),
+            windows::Win32::System::Threading::GetCurrentProcess(),
+            &mut duplicate,
+            0,
+            false,
+            windows::Win32::Foundation::DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if duplicated.is_err() {
+        let error = win32_error();
+        // SAFETY: `handle` is the hook's live handle and this is its one close.
+        let _ = unsafe { (api.close_handle)(handle) };
+        set_errno_from_win32(error);
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `duplicate` is a live handle with the original's access; `_open_osfhandle` takes ownership of it on
+    // success and leaves it open on failure.
+    let descriptor = unsafe { ucrtbase::_open_osfhandle(duplicate.0 as isize, mode.crt_flags()) };
+    if descriptor == -1 {
+        // SAFETY: `duplicate` is still owned here because `_open_osfhandle` failed.
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(duplicate) };
+        // SAFETY: `handle` is the hook's live handle and this is its one close.
+        let _ = unsafe { (api.close_handle)(handle) };
+        set_errno(EIO, 0);
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `descriptor` is the live descriptor `_open_osfhandle` returned, and the mode string is NUL-terminated
+    // and consistent with the descriptor's flags.
+    let stream = unsafe { ucrtbase::_fdopen(descriptor, mode.fdopen_mode().as_ptr()) };
+    if stream.is_null() {
+        // SAFETY: `_fdopen` failed, so the descriptor still owns the duplicate and must be closed.
+        let _ = unsafe { ucrtbase::_close(descriptor) };
+        // SAFETY: `handle` is the hook's live handle and this is its one close.
+        let _ = unsafe { (api.close_handle)(handle) };
+        set_errno(EIO, 0);
+        return std::ptr::null_mut();
+    }
+    lock(tracked()).insert(stream as usize, handle as usize);
+    stream
+}
+
+/// `fopen`: opens a title path through the loader's file hooks.
+///
+/// # Safety
+/// `name` and `mode` are null or NUL-terminated ANSI strings; the returned `FILE*` is closed exactly once through
+/// [`fclose`].
+pub unsafe extern "C" fn fopen(name: *const c_char, mode: *const c_char) -> *mut c_void {
+    if name.is_null() || mode.is_null() {
+        set_errno(EINVAL, 0);
+        return std::ptr::null_mut();
+    }
+    // SAFETY: the caller supplies a NUL-terminated ANSI mode string.
+    let units = match unsafe { narrow_mode(mode) } {
+        Ok(units) => units,
+        Err(()) => {
+            set_errno(EINVAL, 0);
+            return std::ptr::null_mut();
+        }
+    };
+    let open = match parse_mode(&units) {
+        Ok(open) => open,
+        Err(errno) => {
+            set_errno(errno, 0);
+            return std::ptr::null_mut();
+        }
+    };
+    // SAFETY: the caller supplies a NUL-terminated ANSI path.
+    let wide = match unsafe { ansi_to_wide(name.cast()) } {
+        Ok(wide) => wide,
+        Err(code) => {
+            set_errno_from_win32(code);
+            return std::ptr::null_mut();
+        }
+    };
+    open_stream(&wide, open)
+}
+
+/// `_wfopen`: the wide-name form of [`fopen`].
+///
+/// # Safety
+/// `name` and `mode` are null or NUL-terminated UTF-16 strings; the returned `FILE*` is closed exactly once through
+/// [`fclose`].
+pub unsafe extern "C" fn _wfopen(name: *const u16, mode: *const u16) -> *mut c_void {
+    if name.is_null() || mode.is_null() {
+        set_errno(EINVAL, 0);
+        return std::ptr::null_mut();
+    }
+    // SAFETY: the caller supplies a NUL-terminated UTF-16 mode string.
+    let units = match unsafe { copy_wide(mode) } {
+        Ok(units) => units,
+        Err(code) => {
+            set_errno_from_win32(code);
+            return std::ptr::null_mut();
+        }
+    };
+    let units = units.strip_suffix(&[0u16]).unwrap_or(&units);
+    let open = match parse_mode(units) {
+        Ok(open) => open,
+        Err(errno) => {
+            set_errno(errno, 0);
+            return std::ptr::null_mut();
+        }
+    };
+    // SAFETY: the caller supplies a NUL-terminated UTF-16 path.
+    let wide = match unsafe { copy_wide(name) } {
+        Ok(wide) => wide,
+        Err(code) => {
+            set_errno_from_win32(code);
+            return std::ptr::null_mut();
+        }
+    };
+    open_stream(&wide, open)
+}
+
+/// `fclose`: closes a tracked stream through UCRT, then releases its hooked handle; any other stream is UCRT's.
+///
+/// # Safety
+/// `stream` is null or a live `FILE*`; a tracked one is closed exactly once here.
+pub unsafe extern "C" fn fclose(stream: *mut c_void) -> i32 {
+    if stream.is_null() {
+        set_errno(EINVAL, 0);
+        return -1;
+    }
+    let original = lock(tracked()).remove(&(stream as usize));
+    // SAFETY: the caller guarantees `stream` is a live FILE*; UCRT closes it exactly once here.
+    let closed = unsafe { ucrtbase::fclose(stream) };
+    let Some(original) = original else {
+        return closed;
+    };
+    let Some(api) = title::file_api() else {
+        set_errno(EIO, 0);
+        return -1;
+    };
+    // SAFETY: `original` is the hooked handle this stream was opened with, and this is its one close.
+    let released = unsafe { (api.close_handle)(original as *mut c_void) };
+    let error = (released == 0).then(win32_error);
+    if closed != 0 {
+        return -1;
+    }
+    if let Some(error) = error {
+        set_errno_from_win32(error);
+        return -1;
+    }
+    0
+}
+
+/// `remove`: deletes a title file through the loader's delete hook.
+///
+/// # Safety
+/// `name` is null or a NUL-terminated ANSI path.
+pub unsafe extern "C" fn remove(name: *const c_char) -> i32 {
+    if name.is_null() {
+        set_errno(EINVAL, 0);
+        return -1;
+    }
+    // SAFETY: the caller supplies a NUL-terminated ANSI path.
+    let wide = match unsafe { ansi_to_wide(name.cast()) } {
+        Ok(wide) => wide,
+        Err(code) => {
+            set_errno_from_win32(code);
+            return -1;
+        }
+    };
+    let Some(api) = title::file_api() else {
+        set_errno(EIO, 0);
+        return -1;
+    };
+    // SAFETY: `wide` ends in a NUL unit, so its pointer is a NUL-terminated title path that outlives the call.
+    if unsafe { (api.delete_file_w)(wide.as_ptr()) } == 0 {
+        set_errno_from_win32(win32_error());
+        return -1;
+    }
+    0
+}
+
+/// `_wstat64`: fills `struct _stat64` from the loader's attributes hook.
+///
+/// # Safety
+/// `name` is null or a NUL-terminated UTF-16 path, and `buffer` is null or points to a live writable `Stat64`.
+pub unsafe extern "C" fn _wstat64(name: *const u16, buffer: *mut Stat64) -> i32 {
+    if name.is_null() || buffer.is_null() {
+        set_errno(EINVAL, 0);
+        return -1;
+    }
+    let Some(api) = title::file_api() else {
+        set_errno(EIO, 0);
+        return -1;
+    };
+    // SAFETY: the caller supplies a NUL-terminated UTF-16 path.
+    let wide = match unsafe { copy_wide(name) } {
+        Ok(wide) => wide,
+        Err(code) => {
+            set_errno_from_win32(code);
+            return -1;
+        }
+    };
+    let mut data = FileAttributeData::default();
+    // SAFETY: `wide` ends in a NUL unit, and `data` is a live writable `WIN32_FILE_ATTRIBUTE_DATA`-shaped output for
+    // the standard level (0).
+    let ok = unsafe {
+        (api.get_file_attributes_ex_w)(
+            wide.as_ptr(),
+            0,
+            (&mut data as *mut FileAttributeData).cast(),
+        )
+    };
+    if ok == 0 {
+        set_errno_from_win32(win32_error());
+        return -1;
+    }
+    let kind = if data.attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        _S_IFDIR
+    } else {
+        _S_IFREG
+    };
+    let drive = drive_number();
+    let size = (u64::from(data.size_high) << 32) | u64::from(data.size_low);
+    let stat = Stat64 {
+        st_dev: drive,
+        st_ino: 0,
+        st_mode: kind | _S_IREAD | _S_IWRITE,
+        st_nlink: 1,
+        st_uid: 0,
+        st_gid: 0,
+        st_rdev: drive,
+        st_size: i64::try_from(size).unwrap_or(i64::MAX),
+        st_atime: filetime_seconds(data.access),
+        st_mtime: filetime_seconds(data.write),
+        st_ctime: filetime_seconds(data.creation),
+    };
+    // SAFETY: `buffer` is non-null and the caller made it a live writable `Stat64`.
+    unsafe { buffer.write(stat) };
+    0
+}
+
+/// The narrow `_Fiopen` overload: opens a C++ stream's file through the same hooks as [`fopen`]. `prot` is ignored,
+/// as UCRT's own `_Fiopen` does.
+///
+/// # Safety
+/// `name` is null or a NUL-terminated ANSI path; the returned `FILE*` is closed exactly once through [`fclose`].
+pub unsafe extern "C" fn fiopen_narrow(name: *const c_char, mode: i32, _prot: i32) -> *mut c_void {
+    if name.is_null() {
+        set_errno(EINVAL, 0);
+        return std::ptr::null_mut();
+    }
+    let open = match ios_open_mode(mode) {
+        Ok(open) => open,
+        Err(errno) => {
+            set_errno(errno, 0);
+            return std::ptr::null_mut();
+        }
+    };
+    // SAFETY: the caller supplies a NUL-terminated ANSI path.
+    let wide = match unsafe { ansi_to_wide(name.cast()) } {
+        Ok(wide) => wide,
+        Err(code) => {
+            set_errno_from_win32(code);
+            return std::ptr::null_mut();
+        }
+    };
+    open_stream(&wide, open)
+}
+
+/// The wide `_Fiopen` overload: the wide-name form of [`fiopen_narrow`].
+///
+/// # Safety
+/// `name` is null or a NUL-terminated UTF-16 path; the returned `FILE*` is closed exactly once through [`fclose`].
+pub unsafe extern "C" fn fiopen_wide(name: *const u16, mode: i32, _prot: i32) -> *mut c_void {
+    if name.is_null() {
+        set_errno(EINVAL, 0);
+        return std::ptr::null_mut();
+    }
+    let open = match ios_open_mode(mode) {
+        Ok(open) => open,
+        Err(errno) => {
+            set_errno(errno, 0);
+            return std::ptr::null_mut();
+        }
+    };
+    // SAFETY: the caller supplies a NUL-terminated UTF-16 path.
+    let wide = match unsafe { copy_wide(name) } {
+        Ok(wide) => wide,
+        Err(code) => {
+            set_errno_from_win32(code);
+            return std::ptr::null_mut();
+        }
+    };
+    open_stream(&wide, open)
+}
+
 /// The MSVC C++ exception payload: the exception code, `EXCEPTION_NONCONTINUABLE`, and the four `RaiseException`
 /// parameters.
 pub struct ThrowArguments {
@@ -481,14 +1288,116 @@ mod tests {
     // Several tests write the process-global ARGV, ARGC and ARGV_POINTER cells, and one publishes the process-global
     // title. They rely on cargo nextest's one-process-per-test model, which the project mandates, and would depend on
     // test order under plain `cargo test`.
-    use std::ffi::{CStr, c_void};
-    use std::path::Path;
+    use std::ffi::{CStr, CString, OsString, c_void};
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicI32, Ordering as AtomicOrdering};
+    use std::sync::{Mutex, MutexGuard};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use windows::Win32::Foundation::{SetLastError, WIN32_ERROR};
 
     use super::{
-        CP_ACP, CP_UTF7, CP_UTF8, EINVAL, EXPANDED_ARGUMENTS_MODE, ThrowArguments, build_argv,
-        configure, configure_narrow_argv, p_argc, p_argv, throw_arguments, title_args, to_narrow,
+        _wstat64, CP_ACP, CP_UTF7, CP_UTF8, EINVAL, EXPANDED_ARGUMENTS_MODE, FileAttributeData,
+        FileTime, OpenAccess, OpenDisposition, OpenMode, Stat64, ThrowArguments, build_argv,
+        configure, configure_narrow_argv, fclose, fiopen_narrow, fiopen_wide, p_argc, p_argv,
+        parse_mode, remove, throw_arguments, title_args, to_narrow,
     };
-    use crate::title::{self, TitleModule, TitleVa};
+    use crate::title::{self, FileApi, TitleModule, TitleVa};
+
+    mod native {
+        use std::ffi::c_void;
+
+        windows::core::link!("kernel32.dll" "system" fn CreateFileW(
+            lpfilename: *const u16,
+            dwdesiredaccess: u32,
+            dwsharemode: u32,
+            lpsecurityattributes: *const c_void,
+            dwcreationdisposition: u32,
+            dwflagsandattributes: u32,
+            htemplatefile: *mut c_void,
+        ) -> *mut c_void);
+        windows::core::link!("kernel32.dll" "system" fn CloseHandle(handle: *mut c_void) -> i32);
+    }
+
+    mod ucrt {
+        use std::ffi::c_void;
+
+        windows::core::link!("ucrtbase.dll" "C" fn tmpfile() -> *mut c_void);
+        windows::core::link!("ucrtbase.dll" "C" fn _errno() -> *mut i32);
+    }
+
+    /// A unique temporary directory removed when the test ends.
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir()
+                .join(format!("emax-crt-{label}-{}-{nanos}", std::process::id()));
+            if let Err(error) = std::fs::create_dir_all(&path) {
+                panic!("creating the CRT fixture {label} failed: {error}");
+            }
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// The units of a NUL-terminated UTF-16 string the test owns.
+    fn wide_units(pointer: *const u16) -> Vec<u16> {
+        let mut units = Vec::new();
+        let mut cursor = 0usize;
+        // SAFETY: every test passes a live NUL-terminated string to the fakes and hooks under test.
+        while cursor < 0x8000 && unsafe { *pointer.add(cursor) } != 0 {
+            // SAFETY: the scan has not reached the terminator yet, so this unit is part of the string.
+            units.push(unsafe { *pointer.add(cursor) });
+            cursor += 1;
+        }
+        units
+    }
+
+    fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn errno() -> i32 {
+        // SAFETY: `_errno` returns the calling thread's live errno slot.
+        unsafe { *ucrt::_errno() }
+    }
+
+    fn file_time(time: SystemTime) -> FileTime {
+        let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+        let ticks = since
+            .as_secs()
+            .saturating_add(11_644_473_600)
+            .saturating_mul(10_000_000)
+            .saturating_add(u64::from(since.subsec_nanos()) / 100);
+        FileTime {
+            low: ticks as u32,
+            high: (ticks >> 32) as u32,
+        }
+    }
+
+    fn unix_seconds(time: SystemTime) -> i64 {
+        let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+        i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+    }
 
     const TITLE_BASE: u64 = 0x1_4000_0000;
     const TITLE_SIZE: u64 = 0x2000;
@@ -856,5 +1765,410 @@ mod tests {
                 br"C:\titles\a\game.exe"
             );
         }
+    }
+
+    fn drive_number(path: &Path) -> u32 {
+        match path.components().next() {
+            Some(std::path::Component::Prefix(prefix)) => match prefix.kind() {
+                std::path::Prefix::Disk(letter) => {
+                    u32::from(letter.to_ascii_uppercase()) - u32::from(b'A') + 1
+                }
+                _ => 0,
+            },
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn stat64_layout_matches_msvc_x64() {
+        assert_eq!(std::mem::size_of::<Stat64>(), 56);
+        assert_eq!(std::mem::offset_of!(Stat64, st_dev), 0);
+        assert_eq!(std::mem::offset_of!(Stat64, st_ino), 4);
+        assert_eq!(std::mem::offset_of!(Stat64, st_mode), 6);
+        assert_eq!(std::mem::offset_of!(Stat64, st_nlink), 8);
+        assert_eq!(std::mem::offset_of!(Stat64, st_uid), 10);
+        assert_eq!(std::mem::offset_of!(Stat64, st_gid), 12);
+        assert_eq!(std::mem::offset_of!(Stat64, st_rdev), 16);
+        assert_eq!(std::mem::offset_of!(Stat64, st_size), 24);
+        assert_eq!(std::mem::offset_of!(Stat64, st_atime), 32);
+        assert_eq!(std::mem::offset_of!(Stat64, st_mtime), 40);
+        assert_eq!(std::mem::offset_of!(Stat64, st_ctime), 48);
+    }
+
+    #[test]
+    fn parse_mode_table() {
+        let cases: [(&str, Result<OpenMode, i32>); 16] = [
+            (
+                "r",
+                Ok(OpenMode {
+                    access: OpenAccess::Read,
+                    disposition: OpenDisposition::Existing,
+                    append: false,
+                    binary: false,
+                }),
+            ),
+            (
+                "w",
+                Ok(OpenMode {
+                    access: OpenAccess::Write,
+                    disposition: OpenDisposition::Replace,
+                    append: false,
+                    binary: false,
+                }),
+            ),
+            (
+                "a",
+                Ok(OpenMode {
+                    access: OpenAccess::Write,
+                    disposition: OpenDisposition::OpenOrCreate,
+                    append: true,
+                    binary: false,
+                }),
+            ),
+            (
+                "r+",
+                Ok(OpenMode {
+                    access: OpenAccess::ReadWrite,
+                    disposition: OpenDisposition::Existing,
+                    append: false,
+                    binary: false,
+                }),
+            ),
+            (
+                "w+",
+                Ok(OpenMode {
+                    access: OpenAccess::ReadWrite,
+                    disposition: OpenDisposition::Replace,
+                    append: false,
+                    binary: false,
+                }),
+            ),
+            (
+                "a+",
+                Ok(OpenMode {
+                    access: OpenAccess::ReadWrite,
+                    disposition: OpenDisposition::OpenOrCreate,
+                    append: true,
+                    binary: false,
+                }),
+            ),
+            (
+                "wx",
+                Ok(OpenMode {
+                    access: OpenAccess::Write,
+                    disposition: OpenDisposition::CreateNew,
+                    append: false,
+                    binary: false,
+                }),
+            ),
+            (
+                "w+x",
+                Ok(OpenMode {
+                    access: OpenAccess::ReadWrite,
+                    disposition: OpenDisposition::CreateNew,
+                    append: false,
+                    binary: false,
+                }),
+            ),
+            (
+                "rb",
+                Ok(OpenMode {
+                    access: OpenAccess::Read,
+                    disposition: OpenDisposition::Existing,
+                    append: false,
+                    binary: true,
+                }),
+            ),
+            (
+                "rt",
+                Ok(OpenMode {
+                    access: OpenAccess::Read,
+                    disposition: OpenDisposition::Existing,
+                    append: false,
+                    binary: false,
+                }),
+            ),
+            (
+                "r+b",
+                Ok(OpenMode {
+                    access: OpenAccess::ReadWrite,
+                    disposition: OpenDisposition::Existing,
+                    append: false,
+                    binary: true,
+                }),
+            ),
+            ("ccs=UTF-8", Err(EINVAL)),
+            ("", Err(EINVAL)),
+            ("rh", Err(EINVAL)),
+            ("rx", Err(EINVAL)),
+            ("x", Err(EINVAL)),
+        ];
+        for (text, expected) in cases {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            assert_eq!(parse_mode(&units), expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn fclose_forwards_untracked_streams() {
+        // SAFETY: `tmpfile` creates and owns the anonymous stream it returns.
+        let stream = unsafe { ucrt::tmpfile() };
+        assert!(!stream.is_null(), "tmpfile creates an untracked stream");
+        // SAFETY: `stream` is the live FILE* `tmpfile` returned and is closed exactly once.
+        assert_eq!(unsafe { fclose(stream) }, 0);
+    }
+
+    #[test]
+    fn wstat64_matches_attributes() {
+        use std::os::windows::fs::MetadataExt;
+
+        unsafe extern "system" fn attributes(
+            name: *const u16,
+            level: i32,
+            info: *mut c_void,
+        ) -> i32 {
+            if name.is_null() || info.is_null() || level != 0 {
+                return 0;
+            }
+            // SAFETY: `name` is the NUL-terminated path the entry point received.
+            let units = wide_units(name);
+            let path = PathBuf::from(OsString::from_wide(&units));
+            let metadata = match std::fs::metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(_) => return 0,
+            };
+            let size = metadata.len();
+            let data = FileAttributeData {
+                attributes: metadata.file_attributes(),
+                creation: file_time(metadata.created().unwrap_or(UNIX_EPOCH)),
+                access: file_time(metadata.accessed().unwrap_or(UNIX_EPOCH)),
+                write: file_time(metadata.modified().unwrap_or(UNIX_EPOCH)),
+                size_high: (size >> 32) as u32,
+                size_low: size as u32,
+            };
+            // SAFETY: `info` is non-null and the entry point made it a live writable output.
+            unsafe { info.cast::<FileAttributeData>().write(data) };
+            1
+        }
+        unsafe extern "system" fn create(
+            _name: *const u16,
+            _access: u32,
+            _share: u32,
+            _security: *const c_void,
+            _disposition: u32,
+            _flags: u32,
+            _template: *mut c_void,
+        ) -> *mut c_void {
+            std::ptr::null_mut()
+        }
+        unsafe extern "system" fn close(_handle: *mut c_void) -> i32 {
+            0
+        }
+        unsafe extern "system" fn delete(_name: *const u16) -> i32 {
+            0
+        }
+
+        let root = TempDir::new("wstat64");
+        let file = root.path.join("file.bin");
+        let directory = root.path.join("directory");
+        std::fs::write(&file, b"1234567").expect("the fixture file is writable");
+        std::fs::create_dir(&directory).expect("the fixture directory is creatable");
+        assert!(
+            title::publish(TitleModule::new(
+                TitleVa::new(0x1_4000_0000),
+                0x2000,
+                &root.path,
+            )),
+            "this test process publishes the title once"
+        );
+        assert!(title::publish_file_api(FileApi {
+            create_file_w: create,
+            close_handle: close,
+            delete_file_w: delete,
+            get_file_attributes_ex_w: attributes,
+            overlay: false,
+        }));
+
+        let metadata = std::fs::metadata(&file).expect("the fixture file has metadata");
+        let mut stat = Stat64::default();
+        let file_name = wide(&file.to_string_lossy());
+        // SAFETY: `file_name` is NUL-terminated and `stat` is a live writable output.
+        assert_eq!(unsafe { _wstat64(file_name.as_ptr(), &mut stat) }, 0);
+        assert_eq!(stat.st_size, 7);
+        assert_eq!(stat.st_mode & 0xF000, 0x8000, "_S_IFREG");
+        assert_eq!(stat.st_mode & 0x0180, 0x0180, "_S_IREAD | _S_IWRITE");
+        assert_eq!(stat.st_nlink, 1);
+        assert_eq!(
+            stat.st_mtime,
+            unix_seconds(metadata.modified().expect("the fixture has a write time"))
+        );
+        let drive = drive_number(&root.path);
+        assert_ne!(drive, 0, "the fixture is on a drive letter");
+        assert_eq!(stat.st_dev, drive);
+        assert_eq!(stat.st_rdev, drive);
+
+        let mut directory_stat = Stat64::default();
+        let directory_name = wide(&directory.to_string_lossy());
+        // SAFETY: `directory_name` is NUL-terminated and `directory_stat` is a live writable output.
+        assert_eq!(
+            unsafe { _wstat64(directory_name.as_ptr(), &mut directory_stat) },
+            0
+        );
+        assert_eq!(directory_stat.st_mode & 0xF000, 0x4000, "_S_IFDIR");
+        assert_eq!(directory_stat.st_nlink, 1);
+    }
+
+    #[test]
+    fn remove_goes_through_the_delete_hook() {
+        static NAMES: Mutex<Vec<Vec<u16>>> = Mutex::new(Vec::new());
+        static STATUS: AtomicI32 = AtomicI32::new(1);
+
+        unsafe extern "system" fn delete(name: *const u16) -> i32 {
+            // SAFETY: `name` is the NUL-terminated path the entry point received.
+            lock(&NAMES).push(wide_units(name));
+            let status = STATUS.load(AtomicOrdering::SeqCst);
+            if status == 0 {
+                // SAFETY: `SetLastError` writes only the calling thread's error slot.
+                unsafe { SetLastError(WIN32_ERROR(5)) };
+            }
+            status
+        }
+        unsafe extern "system" fn create(
+            _name: *const u16,
+            _access: u32,
+            _share: u32,
+            _security: *const c_void,
+            _disposition: u32,
+            _flags: u32,
+            _template: *mut c_void,
+        ) -> *mut c_void {
+            std::ptr::null_mut()
+        }
+        unsafe extern "system" fn close(_handle: *mut c_void) -> i32 {
+            0
+        }
+        unsafe extern "system" fn attributes(
+            _name: *const u16,
+            _level: i32,
+            _info: *mut c_void,
+        ) -> i32 {
+            0
+        }
+
+        assert!(title::publish_file_api(FileApi {
+            create_file_w: create,
+            close_handle: close,
+            delete_file_w: delete,
+            get_file_attributes_ex_w: attributes,
+            overlay: false,
+        }));
+
+        let name = CString::new(r"C:\titles\a\gone.bin").expect("the test name has no NUL");
+        // SAFETY: `name` is NUL-terminated and outlives the call.
+        assert_eq!(unsafe { remove(name.as_ptr()) }, 0);
+        assert_eq!(
+            lock(&NAMES).as_slice(),
+            [utf16(r"C:\titles\a\gone.bin")],
+            "remove converts the ANSI name through CP_ACP and calls the delete hook"
+        );
+
+        STATUS.store(0, AtomicOrdering::SeqCst);
+        // SAFETY: `name` is NUL-terminated and outlives the call.
+        assert_eq!(unsafe { remove(name.as_ptr()) }, -1);
+        assert_eq!(errno(), super::EACCES, "a failed delete reports EACCES");
+        assert_eq!(lock(&NAMES).len(), 2, "every call reaches the hook");
+    }
+
+    #[test]
+    fn fiopen_modes() {
+        static CALLS: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
+
+        unsafe extern "system" fn create(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *const c_void,
+            disposition: u32,
+            _flags: u32,
+            _template: *mut c_void,
+        ) -> *mut c_void {
+            lock(&CALLS).push((access, share, disposition));
+            // SAFETY: `name` is the caller's NUL-terminated path; the fake forwards the tuple under test to the
+            // native open, which owns the returned handle.
+            unsafe {
+                native::CreateFileW(
+                    name,
+                    access,
+                    share,
+                    security,
+                    disposition,
+                    0,
+                    std::ptr::null_mut(),
+                )
+            }
+        }
+        unsafe extern "system" fn close_handle(handle: *mut c_void) -> i32 {
+            // SAFETY: the handle is one the fake create opened and has not closed.
+            unsafe { native::CloseHandle(handle) }
+        }
+        unsafe extern "system" fn delete(_name: *const u16) -> i32 {
+            0
+        }
+        unsafe extern "system" fn attributes(
+            _name: *const u16,
+            _level: i32,
+            _info: *mut c_void,
+        ) -> i32 {
+            0
+        }
+
+        let root = TempDir::new("fiopen");
+        let existing = root.path.join("existing.bin");
+        std::fs::write(&existing, b"existing").expect("the fixture file is writable");
+        assert!(title::publish_file_api(FileApi {
+            create_file_w: create,
+            close_handle,
+            delete_file_w: delete,
+            get_file_attributes_ex_w: attributes,
+            overlay: false,
+        }));
+
+        let read_mode = 0x01 | 0x80;
+        let read_name = wide(&existing.to_string_lossy());
+        // SAFETY: the path and the mode bits are live values; the entry point owns the returned stream.
+        let stream = unsafe { fiopen_wide(read_name.as_ptr(), read_mode, 0) };
+        assert!(!stream.is_null(), "in|binary opens the existing file");
+        // SAFETY: `stream` is the live FILE* the entry point returned.
+        assert_eq!(unsafe { fclose(stream) }, 0);
+
+        let written = root.path.join("written.bin");
+        let written_name = CString::new(written.to_string_lossy().as_bytes())
+            .expect("the fixture path has no NUL");
+        let out_trunc = 0x02 | 0x10;
+        // SAFETY: the path is NUL-terminated and the mode bits are live; the entry point owns the stream.
+        let stream = unsafe { fiopen_narrow(written_name.as_ptr(), out_trunc, 0) };
+        assert!(!stream.is_null(), "out|trunc creates the file");
+        // SAFETY: `stream` is the live FILE* the entry point returned.
+        assert_eq!(unsafe { fclose(stream) }, 0);
+        assert!(written.is_file(), "out|trunc created the file");
+
+        let appended = root.path.join("appended.bin");
+        let appended_name = wide(&appended.to_string_lossy());
+        let app = 0x08;
+        // SAFETY: the path and the mode bits are live values; the entry point owns the returned stream.
+        let stream = unsafe { fiopen_wide(appended_name.as_ptr(), app, 0) };
+        assert!(!stream.is_null(), "app creates the file");
+        // SAFETY: `stream` is the live FILE* the entry point returned.
+        assert_eq!(unsafe { fclose(stream) }, 0);
+
+        assert_eq!(
+            lock(&CALLS).as_slice(),
+            [
+                (0x8000_0000, 1, 3),
+                (0xc000_0000, 0, 2),
+                (0xc000_0000, 0, 4),
+            ],
+            "the ios_base modes map to the hook tuples"
+        );
     }
 }
