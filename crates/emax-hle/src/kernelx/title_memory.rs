@@ -28,8 +28,9 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::Memory::{
     MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_PRIVATE, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
     MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
-    MapViewOfFile3, PAGE_NOACCESS, PAGE_READWRITE, UnmapViewOfFile2, VIRTUAL_ALLOCATION_TYPE,
-    VirtualAlloc2, VirtualQuery,
+    MapViewOfFile3, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    PAGE_EXECUTE_WRITECOPY, PAGE_NOACCESS, PAGE_READWRITE, UnmapViewOfFile2,
+    VIRTUAL_ALLOCATION_TYPE, VirtualAlloc2, VirtualQuery,
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::core::Owned;
@@ -419,7 +420,7 @@ impl TitleMemoryRegistry {
     }
 
     /// The console-only bits recorded for the entry starting at `base`.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn console_bits(&self, base: usize) -> Option<ConsoleBits> {
         let state = self.lock_state();
         state
@@ -437,7 +438,7 @@ impl TitleMemoryRegistry {
     }
 
     /// The end and console bits of the placeholder reservation starting at `base`.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn placeholder(&self, base: usize) -> Option<(usize, ConsoleBits)> {
         let state = self.lock_state();
         state
@@ -449,10 +450,13 @@ impl TitleMemoryRegistry {
 
     /// Forwards to `VirtualAlloc2` and records a successful placeholder reservation.
     ///
+    /// The plan's Task 2 interface names this exact alias; production reservations go through
+    /// [`TitleMemoryRegistry::reserve_placeholder_with_console`], which carries the console bits.
+    ///
     /// # Safety
     /// As `VirtualAlloc2`: `address` is null or a 64 KiB-aligned free address in this process and
     /// `size` a region size.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) unsafe fn reserve_placeholder(
         &self,
         address: *mut c_void,
@@ -472,10 +476,10 @@ impl TitleMemoryRegistry {
         }
     }
 
-    /// [`TitleMemoryRegistry::reserve_placeholder`] with the console-only bits of the request
-    /// recorded on the placeholder entry. A native reservation that is not 64 KiB-aligned or
-    /// whose extent overflows is released before returning null, so a caller never receives an
-    /// address the registry does not know.
+    /// A placeholder reservation with the console-only bits of the request recorded on the entry.
+    /// `reserve_placeholder` is the test-only alias without them. A native reservation that is not
+    /// 64 KiB-aligned or whose extent overflows is released before returning null, so a caller
+    /// never receives an address the registry does not know.
     ///
     /// # Safety
     /// As `VirtualAlloc2`: `address` is null or a 64 KiB-aligned free address in this process and
@@ -565,6 +569,19 @@ impl TitleMemoryRegistry {
             .map(|entry| (entry.base, entry.end - entry.base))
     }
 
+    /// Whether one placeholder entry covers `[start, end)`, as its recorded base protection.
+    ///
+    /// Scatter validates every run's coverage with this before mapping any run, so a later run
+    /// that no single placeholder covers refuses the whole call with nothing mapped.
+    pub(super) fn placeholder_coverage(&self, start: usize, end: usize) -> Option<u32> {
+        let state = self.lock_state();
+        state
+            .entries
+            .iter()
+            .find(|entry| entry.placeholder && entry.base <= start && end <= entry.end)
+            .map(|entry| entry.console.base_protect)
+    }
+
     /// Maps a view of `section` at the placeholder covering `[at, at + len)`, replacing the
     /// placeholder.
     ///
@@ -573,7 +590,10 @@ impl TitleMemoryRegistry {
     /// coalesces the split pieces back and leaves the registry describing the native state. Any
     /// live pin overlapping the range refuses the call with `ERROR_BUSY` before a placeholder is
     /// touched, and a range the reservation does not cover is refused with
-    /// `ERROR_INVALID_PARAMETER` before any split.
+    /// `ERROR_INVALID_PARAMETER` before any split. A placeholder whose recorded base protection
+    /// grants execute access is refused with `ERROR_NOT_SUPPORTED` before any split: the section
+    /// is created `PAGE_READWRITE`, so an executable view would fail natively, and executable
+    /// physical-page views are deferred with the executable section shape.
     ///
     /// # Safety
     /// As `MapViewOfFile3`: `at` is a 64 KiB-aligned address of a placeholder reservation in this
@@ -617,6 +637,9 @@ impl TitleMemoryRegistry {
                 let Some((base, placeholder_end, console)) = coverage else {
                     return Err(ERROR_INVALID_PARAMETER.0);
                 };
+                if executable_base(console.base_protect) {
+                    return Err(ERROR_NOT_SUPPORTED.0);
+                }
                 outcome_ref.borrow_mut().console = console;
 
                 // Split the prefix, then the suffix, so the target itself is a placeholder of
@@ -1111,6 +1134,18 @@ fn placeholder_entry(base: usize, end: usize, console: ConsoleBits) -> Entry {
 
 fn eligible_shape(allocation_type: u32, protect: u32) -> bool {
     allocation_type == (MEM_RESERVE.0 | MEM_COMMIT.0) && protect == PAGE_READWRITE.0
+}
+
+/// Whether a base protection grants execute access: one of the four `PAGE_EXECUTE*` values in
+/// `Memory Protection Constants` (winnt.h). The physical-page sections are created
+/// `PAGE_READWRITE`, so `MapViewOfFile3` cannot give a view of one an executable protection: an
+/// executable view is deferred with the executable section shape rather than failed natively at
+/// map time.
+pub(super) fn executable_base(protect: u32) -> bool {
+    protect == PAGE_EXECUTE.0
+        || protect == PAGE_EXECUTE_READ.0
+        || protect == PAGE_EXECUTE_READWRITE.0
+        || protect == PAGE_EXECUTE_WRITECOPY.0
 }
 
 /// The page-aligned, checked extent of a whole private read-write allocation starting at

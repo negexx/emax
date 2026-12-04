@@ -5,8 +5,14 @@
 //! allocation hooks. The physical-page calls are backed by page-file sections mapped as aliased views. The queries
 //! answer from the public contract: tools memory is unavailable on the host, and working-set statistics refuse
 //! because their structure is not publicly documented. `XMemTransferMemory` is the one counted stub that remains,
-//! because its page is authorization-restricted. Every entry point records a counted event, so a title call is
-//! visible in the trace and never silently does nothing.
+//! because its page is authorization-restricted.
+//!
+//! Every entry point records a `tracing` event: a successful allocation or map is `debug`, and every refusal is a
+//! `warn` carrying fixed text and numbers only. The counters a test uses to prove a refusal path ran are
+//! `cfg(test)`, so under the default `info` filter only the `warn` events are visible — the refusals and the
+//! tools-memory answer — while a successful allocation or map leaves no trace. The `Rule::Hle` rows bind these
+//! entry points directly, so the loader-side `report.json` never sees these calls: cross-slice observability of a
+//! bound HLE call is still a gap.
 //!
 //! Entry-point signatures follow Microsoft's public GDK reference for the XMem API (docs.xbox.com, the current home
 //! of the GDK documentation that learn.microsoft.com redirects to). The allocation-attributes layout is the
@@ -569,11 +575,18 @@ fn align_up(value: usize, alignment: usize) -> Option<usize> {
 }
 
 /// Allocates one block through the private heap and records the padding needed to recover the block base.
+///
+/// The heap path is entered only with `alignment <= MIN_ALIGNMENT` (see [`allocate`]), and `HeapAlloc`
+/// returns a block on at least the platform's 16-byte boundary. The extra `alignment - 1` bytes keep
+/// the invariant structural anyway: a future caller with a larger alignment still gets a block large
+/// enough for the aligned address, and the padding recorded below covers it.
 fn heap_allocation(requested: usize, alignment: usize) -> Option<(usize, Native)> {
     let heap = private_heap()?;
-    // SAFETY: `heap` is this process's live private heap and a zero flags word with `requested` bytes is the
+    let padding = alignment.checked_sub(1)?;
+    let bytes = requested.checked_add(padding)?;
+    // SAFETY: `heap` is this process's live private heap and a zero flags word with `bytes` bytes is the
     // documented `HeapAlloc` request.
-    let block = unsafe { HeapAlloc(handle(heap), HEAP_FLAGS(0), requested) };
+    let block = unsafe { HeapAlloc(handle(heap), HEAP_FLAGS(0), bytes) };
     if block.is_null() {
         return None;
     }
@@ -655,8 +668,9 @@ fn refuse(function: &'static str, reason: &'static str) {
 }
 
 /// Refuses a free, counts it for the tests, and reports the documented invalid-parameter error.
-fn refuse_free(reason: &'static str) {
-    refuse("XMemFreeDefault", reason);
+/// `function` names the entry point the title actually called, so the trace is accurate.
+fn refuse_free(function: &'static str, reason: &'static str) {
+    refuse(function, reason);
     #[cfg(test)]
     REFUSED_FREES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: `SetLastError` writes this thread's last-error value only.
@@ -796,10 +810,12 @@ pub unsafe extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> 
 /// The GDK XMem deallocation callback, page `XMemFree`: `VOID XMemFree(PVOID Address, ULONGLONG Attributes)`.
 ///
 /// # Safety
-/// As `XMEMFREE_ROUTINE`: `address` is either null or a block this allocator returned with `attributes`.
+/// As `XMEMFREE_ROUTINE`: `address` is either null or a block this allocator returned with `attributes`. The
+/// function validates `address` against the allocation table before it dereferences anything, so an unknown
+/// pointer is refused without being read.
 pub unsafe extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
     // SAFETY: the same contract the default deallocator documents.
-    unsafe { XMemFreeDefault(address, attributes) }
+    unsafe { free_tracked("XMemFree", address, attributes) }
 }
 
 /// The default deallocation routine, page `XMemFreeDefault`: `VOID XMemFreeDefault(PVOID, ULONGLONG)`.
@@ -808,8 +824,21 @@ pub unsafe extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
 /// attributes differ from the allocation's, so such a free is refused rather than guessed at.
 ///
 /// # Safety
-/// As `XMEMFREE_ROUTINE`: `address` is either null or a block this allocator returned with `attributes`.
+/// As `XMEMFREE_ROUTINE`: `address` is either null or a block this allocator returned with `attributes`. The
+/// function validates `address` against the allocation table before it dereferences anything, so an unknown
+/// pointer is refused without being read.
 pub unsafe extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
+    // SAFETY: the same contract.
+    unsafe { free_tracked("XMemFreeDefault", address, attributes) }
+}
+
+/// The shared body of `XMemFree` and `XMemFreeDefault`. `function` names the entry point the
+/// title called, so a refusal event does not misreport a call through the GDK alias.
+///
+/// # Safety
+/// As `XMEMFREE_ROUTINE`: `address` is either null or a block this allocator returned with
+/// `attributes`. Nothing is read through `address`; it is only a table key.
+unsafe fn free_tracked(function: &'static str, address: *mut c_void, attributes: u64) {
     if address.is_null() {
         // A null free is the C no-op; the allocator never returned it.
         return;
@@ -820,19 +849,19 @@ pub unsafe extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: 
     match stored {
         None => {
             drop(table);
-            refuse_free("the address was not returned by this allocator");
+            refuse_free(function, "the address was not returned by this allocator");
             return;
         }
         Some(stored) if stored != attributes => {
             drop(table);
-            refuse_free("the attributes do not match the allocation");
+            refuse_free(function, "the attributes do not match the allocation");
             return;
         }
         Some(_) => {}
     }
     let Some(record) = table.remove(&key) else {
         drop(table);
-        refuse_free("the address was not returned by this allocator");
+        refuse_free(function, "the address was not returned by this allocator");
         return;
     };
     drop(table);
@@ -860,18 +889,19 @@ pub unsafe extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: 
 
     if released {
         tracing::debug!(
+            function,
             requested = record.requested,
             alignment = record.alignment,
             native = match record.native {
                 Native::Heap { .. } => "heap",
                 Native::Virtual { .. } => "virtual",
             },
-            "XMemFreeDefault released"
+            "xmem allocation released"
         );
     } else {
         // The native free did not happen, so the allocation is still live: keep it tracked for a later attempt.
         lock_allocations().insert(key, record);
-        refuse("XMemFreeDefault", "the native free failed");
+        refuse(function, "the native free failed");
     }
 }
 
@@ -1192,10 +1222,13 @@ pub unsafe extern "system" fn XMemIsToolsMemAvailable() -> i32 {
 /// replaced. The public page says already-mapped pages are unmapped first; this layer refuses
 /// so two concurrent maps of one placeholder cannot both succeed (Review Focus 1's
 /// exactly-one-winner rule), and the first title observation must confirm the title never
-/// remaps without unmapping. A null page array unmaps the view at `address`: `address` must be
-/// the exact view base and `NumberOfPages × 64 KiB` must equal the view's length, or the call is
-/// refused with `ERROR_INVALID_PARAMETER`. The return value is the mapped address, or null with
-/// the native error on failure.
+/// remaps without unmapping. A placeholder reserved with an executable base protection is
+/// refused with `ERROR_NOT_SUPPORTED` before it is split: the section is created
+/// `PAGE_READWRITE`, so such a view would fail natively, and executable physical-page views are
+/// deferred with the executable section shape. A null page array unmaps the view at `address`:
+/// `address` must be the exact view base and `NumberOfPages × 64 KiB` must equal the view's
+/// length, or the call is refused with `ERROR_INVALID_PARAMETER`. The return value is the
+/// mapped address, or null with the native error on failure.
 ///
 /// # Safety
 /// As the public contract: `address` is null or a range reserved through `XMemVirtualAlloc`, and
@@ -1321,10 +1354,39 @@ pub unsafe extern "system" fn XMemMapPhysicalPages(
         }
         Err(error) => {
             drop(table);
-            refuse_physical(FUNCTION, "the native map failed", WIN32_ERROR(error));
+            refuse_physical(
+                FUNCTION,
+                "the section view was not mapped",
+                WIN32_ERROR(error),
+            );
             std::ptr::null_mut()
         }
     }
+}
+
+/// Validates one scatter run's placeholder coverage before any run is mapped: the range must sit
+/// in one placeholder whose base protection is not executable. Returns the refusal and its reason
+/// for the caller's counted event.
+fn check_run(address: usize, pages: usize) -> Result<(), (u32, &'static str)> {
+    let Some(len) = pages.checked_mul(PAGE_SIZE_64KB) else {
+        return Err((ERROR_INVALID_PARAMETER.0, "the run size overflows"));
+    };
+    let Some(end) = address.checked_add(len) else {
+        return Err((ERROR_INVALID_PARAMETER.0, "the run size overflows"));
+    };
+    let Some(protect) = super::title_memory::registry().placeholder_coverage(address, end) else {
+        return Err((
+            ERROR_INVALID_PARAMETER.0,
+            "a run does not sit in one placeholder reservation",
+        ));
+    };
+    if super::title_memory::executable_base(protect) {
+        return Err((
+            ERROR_NOT_SUPPORTED.0,
+            "an executable placeholder cannot be mapped",
+        ));
+    }
+    Ok(())
 }
 
 /// Maps one physical page per address, page `XMemMapPhysicalPagesScatter`:
@@ -1332,11 +1394,16 @@ pub unsafe extern "system" fn XMemMapPhysicalPages(
 ///
 /// The arrays are parallel. A non-null page array maps each address to its page; consecutive
 /// pages landing on consecutive addresses map as one section view, so `[0, 1, 4, 5]` becomes two
-/// views. Every non-zero page number is validated before any mapping. A zero entry unmaps the
-/// whole view containing that address, and a null page array unmaps every address's view; a
+/// views. Every non-zero page number is validated before any mapping, and every run's placeholder
+/// coverage and base protection are validated before any run is mapped, so a validation refusal
+/// leaves nothing mapped. A native map failure can still leave the earlier runs mapped; that is
+/// the same partial-failure shape as the underlying `MapViewOfFile3` call. A zero entry unmaps
+/// the whole view containing that address, and a null page array unmaps every address's view; a
 /// multi-page view is never split to unmap one page of it. That whole-view behaviour is a known
-/// deviation from a partial unmap, flagged for the first title observation. The function returns
-/// `TRUE` on success and `FALSE` with the native error on failure.
+/// deviation from a partial unmap, flagged for the first title observation. A placeholder whose
+/// recorded base protection grants execute access is refused with `ERROR_NOT_SUPPORTED`, as in
+/// `XMemMapPhysicalPages`. The function returns `TRUE` on success and `FALSE` with the native
+/// error on failure.
 ///
 /// # Safety
 /// As the public contract: `addresses` points to `count` reserved addresses and `pages` to
@@ -1424,22 +1491,15 @@ pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(
         live.push(Some(page));
     }
 
+    // The runs are computed first and every map run's coverage and base protection checked before
+    // any native call, so a later run that no placeholder covers cannot leave earlier runs mapped.
+    let mut runs: Vec<(usize, usize, LivePage)> = Vec::new();
     let mut index = 0;
     while index < count {
-        let address = addresses[index] as usize;
         let Some(first) = live[index] else {
-            if let Some((view_base, view_len)) =
-                super::title_memory::registry().view_covering(address)
-                && let Err(error) = unmap_view_locked(&mut table, view_base, view_len)
-            {
-                drop(table);
-                refuse_physical(FUNCTION, "the native unmap failed", WIN32_ERROR(error));
-                return 0;
-            }
             index += 1;
             continue;
         };
-
         let mut run_end = index + 1;
         while run_end < count {
             let Some(next) = live[run_end] else { break };
@@ -1460,14 +1520,48 @@ pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(
             }
             run_end += 1;
         }
-
-        let run_pages = run_end - index;
-        if let Err(error) = map_run_locked(&mut table, address, first, run_pages) {
+        runs.push((addresses[index] as usize, run_end - index, first));
+        index = run_end;
+    }
+    for &(address, run_pages, _) in &runs {
+        if let Err((error, reason)) = check_run(address, run_pages) {
             drop(table);
-            refuse_physical(FUNCTION, "the native map failed", WIN32_ERROR(error));
+            refuse_physical(FUNCTION, reason, WIN32_ERROR(error));
             return 0;
         }
-        index = run_end;
+    }
+
+    // Mappings run in address order; a zero entry between two runs unmaps the view covering that
+    // address, which a later run never depends on because every run was validated above.
+    let mut next_run = 0;
+    index = 0;
+    while index < count {
+        let address = addresses[index] as usize;
+        if live[index].is_none() {
+            if let Some((view_base, view_len)) =
+                super::title_memory::registry().view_covering(address)
+                && let Err(error) = unmap_view_locked(&mut table, view_base, view_len)
+            {
+                drop(table);
+                refuse_physical(FUNCTION, "the native unmap failed", WIN32_ERROR(error));
+                return 0;
+            }
+            index += 1;
+            continue;
+        }
+
+        let &(run_address, run_pages, first) = &runs[next_run];
+        next_run += 1;
+        if let Err(error) = map_run_locked(&mut table, run_address, first, run_pages) {
+            drop(table);
+            refuse_physical(
+                FUNCTION,
+                "the section view was not mapped",
+                WIN32_ERROR(error),
+            );
+            return 0;
+        }
+        index += run_pages;
     }
     drop(table);
     tracing::debug!(count, "XMemMapPhysicalPagesScatter");
@@ -2378,6 +2472,213 @@ mod tests {
     }
 
     #[test]
+    fn stale_map_page_number_is_refused() {
+        let mut first = allocate_physical(MEM_64K_PAGES_FLAGS, 1).expect("the first allocation");
+        let stale = first[0];
+        assert_ne!(free_physical(&mut first), 0, "the first allocation frees");
+        let mut second = allocate_physical(MEM_64K_PAGES_FLAGS, 1).expect("the second allocation");
+        let (first_id, first_generation, _) =
+            decode(stale as u64).expect("the stale page number decodes");
+        let (second_id, second_generation, _) =
+            decode(second[0] as u64).expect("the new page number decodes");
+        assert_eq!(second_id, first_id, "the freed id slot is reused");
+        assert_ne!(
+            second_generation, first_generation,
+            "the reused slot increments its generation"
+        );
+
+        let registry = crate::kernelx::title_memory::registry();
+        let placeholder = reserve(PAGE_SIZE_64KB);
+        assert!(!placeholder.is_null(), "the reservation succeeds");
+        let base = placeholder as usize;
+        let entries = registry.entry_count();
+        let section = {
+            let table = lock_physical_pages();
+            *table.slots[second_id as usize]
+                .as_ref()
+                .expect("the new allocation is tabled")
+                .section
+        };
+
+        let before = refused_physical();
+        let mut stale_array = [stale];
+        let mapped = map(placeholder, &mut stale_array);
+        assert!(
+            mapped.is_null(),
+            "a page number from the freed allocation is not mapped"
+        );
+        // SAFETY: reading this thread's last-error code.
+        assert_eq!(unsafe { GetLastError() }, ERROR_INVALID_PARAMETER);
+        assert_eq!(refused_physical(), before + 1, "the refusal is counted");
+        assert_eq!(
+            state_at(placeholder),
+            MEM_RESERVE,
+            "the placeholder was not replaced"
+        );
+        assert_eq!(
+            registry.placeholder(base).map(|(end, _)| end),
+            Some(base + PAGE_SIZE_64KB),
+            "the placeholder extent is intact"
+        );
+        assert_eq!(
+            registry.entry_count(),
+            entries,
+            "the refusal registers nothing"
+        );
+        assert_eq!(registry.view_covering(base), None, "no view is registered");
+        {
+            let table = lock_physical_pages();
+            let allocation = table.slots[second_id as usize]
+                .as_ref()
+                .expect("the live allocation is untouched");
+            assert_eq!(allocation.mapped, 0, "the live allocation has no view");
+            assert_eq!(
+                table.mapped_pages[second_id as usize],
+                vec![0],
+                "no page is counted as mapped"
+            );
+        }
+        // SAFETY: `section` is the live section handle and `flags` is a valid out word.
+        let mut flags = 0u32;
+        assert!(
+            unsafe { GetHandleInformation(section, &mut flags) }.is_ok(),
+            "the stale refusal touches no section"
+        );
+
+        assert_ne!(free_physical(&mut second), 0, "the new allocation frees");
+        release(placeholder);
+    }
+
+    #[test]
+    fn forged_map_page_number_is_refused() {
+        let mut pages = allocate_physical(MEM_64K_PAGES_FLAGS, 1).expect("a physical page");
+        let registry = crate::kernelx::title_memory::registry();
+        let placeholder = reserve(PAGE_SIZE_64KB);
+        assert!(!placeholder.is_null(), "the reservation succeeds");
+        let base = placeholder as usize;
+        let entries = registry.entry_count();
+
+        for forged in [0usize, 0xdead_beef] {
+            let before = refused_physical();
+            let mut array = [forged];
+            let mapped = map(placeholder, &mut array);
+            assert!(mapped.is_null(), "{forged:#x} is not a page number");
+            // SAFETY: reading this thread's last-error code.
+            assert_eq!(unsafe { GetLastError() }, ERROR_INVALID_PARAMETER);
+            assert_eq!(refused_physical(), before + 1, "the refusal is counted");
+            assert_eq!(
+                state_at(placeholder),
+                MEM_RESERVE,
+                "{forged:#x} leaves the placeholder a placeholder"
+            );
+            assert_eq!(
+                registry.placeholder(base).map(|(end, _)| end),
+                Some(base + PAGE_SIZE_64KB),
+                "{forged:#x} leaves the placeholder extent intact"
+            );
+            assert_eq!(
+                registry.entry_count(),
+                entries,
+                "{forged:#x} registers nothing"
+            );
+            assert_eq!(
+                registry.view_covering(base),
+                None,
+                "{forged:#x} registers no view"
+            );
+        }
+
+        assert_ne!(free_physical(&mut pages), 0, "the page frees");
+        release(placeholder);
+    }
+
+    #[test]
+    fn executable_placeholder_map_is_refused() {
+        let registry = crate::kernelx::title_memory::registry();
+        let mut pages = allocate_physical(MEM_64K_PAGES_FLAGS, 1).expect("a physical page");
+        let placeholder = reserve_with_protect(PAGE_SIZE_64KB, PAGE_EXECUTE_READ.0);
+        assert!(
+            !placeholder.is_null(),
+            "an executable placeholder is reserved"
+        );
+        let base = placeholder as usize;
+        let entries = registry.entry_count();
+
+        let before = refused_physical();
+        let mapped = map(placeholder, &mut pages);
+        assert!(mapped.is_null(), "an executable view is refused");
+        // SAFETY: reading this thread's last-error code.
+        assert_eq!(unsafe { GetLastError() }, ERROR_NOT_SUPPORTED);
+        assert_eq!(refused_physical(), before + 1, "the refusal is counted");
+        assert_eq!(
+            state_at(placeholder),
+            MEM_RESERVE,
+            "the placeholder was not split or replaced"
+        );
+        assert_eq!(
+            registry.placeholder(base).map(|(end, _)| end),
+            Some(base + PAGE_SIZE_64KB),
+            "the placeholder extent is intact"
+        );
+        assert_eq!(
+            registry.entry_count(),
+            entries,
+            "the refusal registers nothing"
+        );
+        assert_eq!(registry.view_covering(base), None, "no view is registered");
+
+        assert_ne!(free_physical(&mut pages), 0, "the page frees");
+        release(placeholder);
+    }
+
+    #[test]
+    fn scatter_refuses_uncovered_run_before_mapping() {
+        let registry = crate::kernelx::title_memory::registry();
+        let mut pages = allocate_physical(MEM_64K_PAGES_FLAGS, 2).expect("two physical pages");
+        let (id, _, _) = decode(pages[0] as u64).expect("the page number decodes");
+        let placeholder = reserve(PAGE_SIZE_64KB);
+        assert!(
+            !placeholder.is_null(),
+            "the first run's reservation succeeds"
+        );
+        let base = placeholder as usize;
+        let entries = registry.entry_count();
+        let uncovered = (base + 4 * PAGE_SIZE_64KB) as *mut c_void;
+        let addresses = [placeholder, uncovered];
+        let mut array = [pages[0], pages[1]];
+
+        // SAFETY: the first address is a live placeholder and both page numbers are live; the
+        // second address names no reservation, which must refuse the whole call.
+        let mapped =
+            unsafe { XMemMapPhysicalPagesScatter(addresses.as_ptr(), 2, array.as_mut_ptr()) };
+        assert_eq!(mapped, 0, "the uncovered run refuses the scatter");
+        // SAFETY: reading this thread's last-error code.
+        assert_eq!(unsafe { GetLastError() }, ERROR_INVALID_PARAMETER);
+        assert_eq!(
+            registry.view_covering(base),
+            None,
+            "the covered first run was not mapped"
+        );
+        assert_eq!(
+            registry.placeholder(base).map(|(end, _)| end),
+            Some(base + PAGE_SIZE_64KB),
+            "the first run's placeholder is untouched"
+        );
+        assert_eq!(
+            registry.entry_count(),
+            entries,
+            "the refusal registers nothing"
+        );
+        assert!(
+            !lock_physical_pages().views.iter().any(|view| view.id == id),
+            "no view of this allocation is recorded"
+        );
+
+        assert_ne!(free_physical(&mut pages), 0, "the pages free");
+        release(placeholder);
+    }
+
+    #[test]
     fn page_below_floor_is_refused() {
         // The public `XMemFlags` word has no 4 KiB physical-page request: `0` and
         // `MEM_64K_PAGES` are 64 KiB pages and `XMEM_2MB_CLUSTERS` is 2 MiB. This test drives
@@ -2562,8 +2863,9 @@ mod tests {
         assert_eq!(unsafe { GetLastError() }, ERROR_INVALID_HANDLE);
     }
 
-    /// Reserves `size` bytes as the 64 KiB placeholder the public mapping contract requires.
-    fn reserve(size: usize) -> *mut c_void {
+    /// Reserves `size` bytes with `protect`, as the 64 KiB placeholder the public mapping
+    /// contract requires.
+    fn reserve_with_protect(size: usize, protect: u32) -> *mut c_void {
         // SAFETY: a null address lets Windows choose the region; the test releases it.
         unsafe {
             XMemVirtualAlloc(
@@ -2571,9 +2873,14 @@ mod tests {
                 size,
                 MEM_RESERVE.0 | MEM_64K_PAGES,
                 0x23,
-                PAGE_READWRITE.0,
+                protect,
             )
         }
+    }
+
+    /// Reserves `size` bytes as the 64 KiB placeholder the public mapping contract requires.
+    fn reserve(size: usize) -> *mut c_void {
+        reserve_with_protect(size, PAGE_READWRITE.0)
     }
 
     /// Maps `pages` at `address` through the public entry point.
