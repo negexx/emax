@@ -438,11 +438,6 @@ fn default_ansi_char(utf8: bool) -> Option<&'static [u8]> {
     if utf8 { None } else { Some(DEFAULT_ANSI_CHAR) }
 }
 
-/// `path` converted through the ANSI code page, without its terminator. `Err` is the failed conversion's Win32 error.
-fn narrow_path(path: &[u16]) -> Result<Vec<u8>, u32> {
-    narrow_path_in(CP_ACP, path)
-}
-
 /// `path` converted to `code_page`, without its terminator. `Err` is the failed conversion's Win32 error, or
 /// `ERROR_INVALID_PARAMETER` for a failure that left the error at zero.
 fn narrow_path_in(code_page: u32, path: &[u16]) -> Result<Vec<u8>, u32> {
@@ -1015,6 +1010,10 @@ mod tests {
     fn last_error() -> u32 {
         // SAFETY: `GetLastError` takes no arguments and touches no memory.
         unsafe { GetLastError() }.0
+    }
+
+    fn narrow_path(path: &[u16]) -> Result<Vec<u8>, u32> {
+        narrow_path_in(CP_ACP, path)
     }
 
     /// The ordinals `module` exports, `Base..Base + NumberOfFunctions`, read from its mapped PE image.
