@@ -209,16 +209,49 @@ pub(super) fn line_mentions_self_hosted(line: &str) -> bool {
     SELF_HOSTED_LABELS.iter().any(|label| lower.contains(label))
 }
 
-/// GitHub-hosted runner label families. A job counts as self-hosted unless every `runs-on` value
-/// is a plain literal from one of these families; `${{ ... }}`, a mapping (`group:`/`labels:`),
-/// a block list, or any other literal fails closed.
-pub(super) const HOSTED_RUNNER_PREFIXES: &[&str] = &["ubuntu-", "windows-", "macos-"];
+/// GitHub-hosted runner operating systems. A label is hosted only when it is `<os>-latest` or
+/// `<os>-<digits>[.<digits>]` with an optional single known suffix; any other label is
+/// self-hosted.
+const HOSTED_RUNNER_OSES: &[&str] = &["ubuntu", "windows", "macos"];
+const HOSTED_RUNNER_SUFFIXES: &[&str] = &["arm", "xlarge", "large"];
 
 pub(super) fn is_hosted_runner_label(label: &str) -> bool {
-    let label = label.trim().trim_matches(['"', '\'']);
-    HOSTED_RUNNER_PREFIXES
-        .iter()
-        .any(|prefix| label.starts_with(prefix))
+    let label = label.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+    let Some((os, version)) = label.split_once('-') else {
+        return false;
+    };
+    if !HOSTED_RUNNER_OSES.contains(&os) {
+        return false;
+    }
+    if version == "latest" {
+        return true;
+    }
+    let (version, suffix) = match version.rsplit_once('-') {
+        Some((version, suffix)) => (version, Some(suffix)),
+        None => (version, None),
+    };
+    if let Some(suffix) = suffix {
+        if !HOSTED_RUNNER_SUFFIXES.contains(&suffix) {
+            return false;
+        }
+    }
+    let mut parts = version.split('.');
+    let Some(major) = parts.next() else {
+        return false;
+    };
+    let minor = parts.next();
+    if parts.next().is_some() {
+        return false;
+    }
+    if major.is_empty() || !major.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    if let Some(minor) = minor {
+        if minor.is_empty() || !minor.bytes().all(|byte| byte.is_ascii_digit()) {
+            return false;
+        }
+    }
+    true
 }
 
 pub(super) fn runs_on_is_hosted(value: &str) -> bool {

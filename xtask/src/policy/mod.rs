@@ -839,7 +839,7 @@ impl fmt::Display for FindingKind {
 #[cfg(test)]
 mod tests {
     use super::shell::{block_scalar_indent, strip_shell_comment};
-    use super::workflow::ALLOWED_IGNORED_COMMANDS;
+    use super::workflow::{ALLOWED_IGNORED_COMMANDS, is_hosted_runner_label};
     use super::*;
     use crate::testdir::TempDir;
     use std::fs;
@@ -2312,6 +2312,48 @@ jobs:
     if: github.repository == 'negexx/emax' && github.event_name != 'pull_request'
     steps:
       - uses: actions/upload-artifact@v4
+";
+        assert!(
+            kinds(".github/workflows/gpu.yml", text.as_bytes()).contains(
+                &FindingKind::SelfHostedGuardrail("uploads artifacts".to_owned())
+            )
+        );
+    }
+
+    #[test]
+    fn hosted_runner_labels_are_exact_github_images() {
+        for label in [
+            "windows-latest",
+            "ubuntu-24.04",
+            "ubuntu-24.04-arm",
+            "macos-15",
+            "macos-14-xlarge",
+            "Windows-2025",
+        ] {
+            assert!(is_hosted_runner_label(label), "{label} is a hosted label");
+        }
+        for label in [
+            "windows-rdna2",
+            "windows-gpu-box",
+            "ubuntu-",
+            "windows-latest-gpu",
+            "macos-15-arm-gpu",
+            "ubuntu-24.04.1.2",
+        ] {
+            assert!(
+                !is_hosted_runner_label(label),
+                "{label} must fail closed as self-hosted"
+            );
+        }
+    }
+
+    #[test]
+    fn flags_a_flow_style_runs_on_with_a_custom_label() {
+        let text = "\
+on:
+  push:
+    branches: [main]
+jobs: {gpu: {runs-on: windows-gpu, steps: [{uses: actions/upload-artifact@v4}]}}
 ";
         assert!(
             kinds(".github/workflows/gpu.yml", text.as_bytes()).contains(
