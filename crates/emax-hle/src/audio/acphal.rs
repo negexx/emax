@@ -23,7 +23,7 @@ pub unsafe extern "system" fn AcpHalCreate(out: *mut *mut c_void) -> i32 {
 ///
 /// # Safety
 /// The `AcpHalAllocateShapeContexts` ABI: `contexts` is null or points to a writable 0x60-byte contexts struct. A null
-/// pointer gives `E_POINTER`; otherwise the six counts at +0x00 and the pointer and APU slots are written.
+/// pointer gives `E_POINTER`; otherwise the six counts at +0x00 are read and the pointer and APU slots are written.
 pub unsafe extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut c_void) -> i32 {
     first_call("AcpHalAllocateShapeContexts");
     if contexts.is_null() {
@@ -278,6 +278,25 @@ mod tests {
     }
 
     #[test]
+    fn alloc_with_null_apu_succeeds() {
+        assert_eq!(create_heap(0x10000, 0x10000), S_OK);
+        let mut va = ptr::null_mut();
+        // SAFETY: `va` is a valid out-pointer; the null `apu` is the form the title calls with, which the ABI allows.
+        assert_eq!(
+            unsafe { ApuAlloc(&mut va, ptr::null_mut(), 0x1700, 0x800, 0) },
+            S_OK
+        );
+        assert!(!va.is_null());
+        assert_eq!(va as usize % 0x800, 0);
+        let apu = map_va(va);
+        assert_ne!(apu, 0);
+        assert_eq!(map_apu(apu) as usize, va as usize);
+        assert!(bytes(va, 0x1700).iter().all(|&byte| byte == 0));
+        write_bytes(va, 0x5A, 0x1700);
+        assert!(bytes(va, 0x1700).iter().all(|&byte| byte == 0x5A));
+    }
+
+    #[test]
     fn alloc_out_of_memory() {
         assert_eq!(create_heap(0x2000, 0x1000), S_OK);
         let (result, first_va, first_apu) = allocate(0x2000, 0x10);
@@ -349,6 +368,7 @@ mod tests {
         assert_eq!(result, S_OK);
         assert!(valid(va, 0x40));
         assert!(valid(va, 0x80), "the block starts at a 64 KiB boundary");
+        assert!(valid(va, 0x800), "the block starts at a 64 KiB boundary");
         assert!(!valid(ptr::null(), 0x40));
         assert!(!valid(va, 0));
         assert!(!valid(va, 3));
@@ -357,8 +377,19 @@ mod tests {
         let inside = unsafe { va.cast::<u8>().add(0x40) }.cast::<c_void>();
         assert!(valid(inside, 0x40));
         assert!(!valid(inside, 0x80));
+        assert!(!valid(inside, 0x800));
         let past = unsafe { va.cast::<u8>().add(0x100) }.cast::<c_void>();
         assert!(!valid(past, 0x40));
+        let (result, aligned_va, _) = allocate(0x100, 0x800);
+        assert_eq!(result, S_OK);
+        assert!(valid(aligned_va, 0x800), "a block start allocated at 0x800");
+        // SAFETY: `aligned_va` names a live 0x100-byte block, so +0x40 is an address inside it.
+        let inside_aligned = unsafe { aligned_va.cast::<u8>().add(0x40) }.cast::<c_void>();
+        assert!(valid(inside_aligned, 0x40));
+        assert!(
+            !valid(inside_aligned, 0x800),
+            "inside the block but not 0x800-aligned"
+        );
         let (result, second_va, _) = allocate(0x100, 0x40);
         assert_eq!(result, S_OK);
         assert!(valid(second_va, 0x40));
