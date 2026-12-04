@@ -9,7 +9,9 @@
 //! Only a whole private allocation created by `VirtualAlloc(MEM_RESERVE | MEM_COMMIT,
 //! PAGE_READWRITE)` is eligible: registration happens after native success and a `VirtualQuery`
 //! confirms the allocation base, the committed extent and `MEM_PRIVATE`. Any other shape, or a
-//! partial or overflowing range, stays untracked and keeps ordinary Win32 behavior.
+//! partial or overflowing range, stays untracked and keeps ordinary Win32 behavior. A
+//! `VirtualAlloc2` placeholder reservation is tracked so later physical-page maps can find it,
+//! but it is never eligible for a `WholeAllocation` pin.
 
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -18,14 +20,20 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use emax_core::TitleVa;
 use emax_gpu::memory::{Backing, TitleMemory, TitleRange};
 
-use windows::Win32::Foundation::{ERROR_BUSY, GetLastError, SetLastError};
+use super::xmem::ConsoleBits;
+
+use windows::Win32::Foundation::{ERROR_BUSY, ERROR_INVALID_PARAMETER, GetLastError, SetLastError};
 use windows::Win32::System::Memory::{
-    MEM_COMMIT, MEM_PRIVATE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE,
-    VirtualQuery,
+    MEM_COMMIT, MEM_PRIVATE, MEM_RELEASE, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
+    MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, PAGE_READWRITE, VIRTUAL_ALLOCATION_TYPE,
+    VirtualAlloc2, VirtualQuery,
 };
 
 /// The page granularity `VirtualAlloc`, `VirtualFree` and `VirtualProtect` round to.
 const PAGE: usize = 0x1000;
+
+/// `VirtualAlloc2` placeholder reservations are laid out on the 64 KiB allocation granularity.
+const PLACEHOLDER: usize = 0x1_0000;
 
 /// The one registry a child host process uses for its one title.
 static REGISTRY: OnceLock<Arc<TitleMemoryRegistry>> = OnceLock::new();
@@ -68,6 +76,10 @@ struct Entry {
     end: usize,
     pins: usize,
     eligible: bool,
+    /// Whether this entry is a physical-page placeholder reservation.
+    placeholder: bool,
+    /// The console-only bits of the request that created the entry, kept for phase 2.
+    console: ConsoleBits,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,6 +202,32 @@ impl TitleMemoryRegistry {
         allocation_type: u32,
         protect: u32,
     ) -> *mut c_void {
+        // SAFETY: the caller upholds the same `VirtualAlloc` contract.
+        unsafe {
+            self.virtual_alloc_with_console(
+                address,
+                size,
+                allocation_type,
+                protect,
+                ConsoleBits::default(),
+            )
+        }
+    }
+
+    /// [`TitleMemoryRegistry::virtual_alloc`] with the console-only bits of the request recorded
+    /// on the resulting entry, for the phase-2 GPU ownership work.
+    ///
+    /// # Safety
+    /// As `VirtualAlloc`: `address` is null or an address in this process, `size` a region size,
+    /// and the allocation type and protection are the documented flags.
+    pub(super) unsafe fn virtual_alloc_with_console(
+        &self,
+        address: *mut c_void,
+        size: usize,
+        allocation_type: u32,
+        protect: u32,
+        console: ConsoleBits,
+    ) -> *mut c_void {
         let touched = if address.is_null() {
             None
         } else {
@@ -223,7 +261,7 @@ impl TitleMemoryRegistry {
                     retire_overlapping(state, touched);
                 }
                 if let Some((base, end)) = extent {
-                    register_entry(state, base, end);
+                    register_entry(state, base, end, console);
                 }
             },
         );
@@ -302,6 +340,113 @@ impl TitleMemoryRegistry {
             },
         );
         outcome.unwrap_or(0)
+    }
+
+    /// The console-only bits recorded for the entry starting at `base`.
+    #[allow(dead_code)]
+    pub(super) fn console_bits(&self, base: usize) -> Option<ConsoleBits> {
+        let state = self.lock_state();
+        state
+            .entries
+            .iter()
+            .find(|entry| entry.base == base)
+            .map(|entry| entry.console)
+    }
+
+    /// The end and console bits of the placeholder reservation starting at `base`.
+    #[allow(dead_code)]
+    pub(super) fn placeholder(&self, base: usize) -> Option<(usize, ConsoleBits)> {
+        let state = self.lock_state();
+        state
+            .entries
+            .iter()
+            .find(|entry| entry.placeholder && entry.base == base)
+            .map(|entry| (entry.end, entry.console))
+    }
+
+    /// Forwards to `VirtualAlloc2` and records a successful placeholder reservation.
+    ///
+    /// # Safety
+    /// As `VirtualAlloc2`: `address` is null or a 64 KiB-aligned free address in this process and
+    /// `size` a region size.
+    #[allow(dead_code)]
+    pub(super) unsafe fn reserve_placeholder(
+        &self,
+        address: *mut c_void,
+        size: usize,
+    ) -> *mut c_void {
+        // SAFETY: the caller upholds the same `VirtualAlloc2` contract.
+        unsafe {
+            self.reserve_placeholder_with_console(
+                address,
+                size,
+                ConsoleBits {
+                    page_size: Some(PLACEHOLDER),
+                    ..ConsoleBits::default()
+                },
+            )
+        }
+    }
+
+    /// [`TitleMemoryRegistry::reserve_placeholder`] with the console-only bits of the request
+    /// recorded on the placeholder entry.
+    ///
+    /// # Safety
+    /// As `VirtualAlloc2`: `address` is null or a 64 KiB-aligned free address in this process and
+    /// `size` a region size.
+    pub(super) unsafe fn reserve_placeholder_with_console(
+        &self,
+        address: *mut c_void,
+        size: usize,
+        console: ConsoleBits,
+    ) -> *mut c_void {
+        let Some(size) = round_up(size, PLACEHOLDER).filter(|&size| size != 0) else {
+            // SAFETY: `SetLastError` writes this thread's last-error value only.
+            unsafe { SetLastError(ERROR_INVALID_PARAMETER) };
+            return std::ptr::null_mut();
+        };
+        let touched = if address.is_null() {
+            None
+        } else {
+            PageRange::of(address, size)
+        };
+        let outcome = self.guarded(
+            touched,
+            || {
+                // SAFETY: the caller upholds `VirtualAlloc2`'s contract; a null process handle
+                // means this process, and the documented reserve pair creates a placeholder.
+                unsafe {
+                    VirtualAlloc2(
+                        None,
+                        if address.is_null() {
+                            None
+                        } else {
+                            Some(address.cast_const())
+                        },
+                        size,
+                        VIRTUAL_ALLOCATION_TYPE(MEM_RESERVE.0 | MEM_RESERVE_PLACEHOLDER.0),
+                        PAGE_NOACCESS.0,
+                        None,
+                    )
+                }
+            },
+            |allocated| {
+                let base = *allocated as usize;
+                if allocated.is_null() || base & (PLACEHOLDER - 1) != 0 {
+                    return None;
+                }
+                Some((base, base.checked_add(size)?))
+            },
+            |state, extent| {
+                if let Some((base, end)) = extent {
+                    if let Some(touched) = touched {
+                        retire_overlapping(state, touched);
+                    }
+                    register_placeholder(state, base, end, console);
+                }
+            },
+        );
+        outcome.unwrap_or(std::ptr::null_mut())
     }
 
     #[cfg(test)]
@@ -448,11 +593,20 @@ fn eligible_extent(address: *mut c_void) -> Option<(usize, usize)> {
     Some((base, end))
 }
 
-fn register_entry(state: &mut State, base: usize, end: usize) {
+/// Rounds `value` up to the next multiple of the power-of-two `alignment`.
+fn round_up(value: usize, alignment: usize) -> Option<usize> {
+    value
+        .checked_add(alignment.checked_sub(1)?)
+        .map(|last| last & !(alignment - 1))
+}
+
+fn register_entry(state: &mut State, base: usize, end: usize, console: ConsoleBits) {
     if let Some(entry) = state.entries.iter_mut().find(|entry| entry.base == base) {
         if entry.pins == 0 {
             entry.end = end;
             entry.eligible = true;
+            entry.placeholder = false;
+            entry.console = console;
         }
     } else {
         state.entries.push(Entry {
@@ -460,6 +614,28 @@ fn register_entry(state: &mut State, base: usize, end: usize) {
             end,
             pins: 0,
             eligible: true,
+            placeholder: false,
+            console,
+        });
+    }
+}
+
+fn register_placeholder(state: &mut State, base: usize, end: usize, console: ConsoleBits) {
+    if let Some(entry) = state.entries.iter_mut().find(|entry| entry.base == base) {
+        if entry.pins == 0 {
+            entry.end = end;
+            entry.eligible = false;
+            entry.placeholder = true;
+            entry.console = console;
+        }
+    } else {
+        state.entries.push(Entry {
+            base,
+            end,
+            pins: 0,
+            eligible: false,
+            placeholder: true,
+            console,
         });
     }
 }
