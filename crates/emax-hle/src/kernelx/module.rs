@@ -70,6 +70,10 @@ const SENSITIVE_EXPORTS: &[&str] = &[
     "GetModuleFileNameW",
     "GetModuleFileNameExA",
     "GetModuleFileNameExW",
+    // kernel32 exports these at its own addresses and the plain names not at all, so the by-address alias check
+    // cannot recognise them.
+    "K32GetModuleFileNameExA",
+    "K32GetModuleFileNameExW",
     "LdrLoadDll",
     "LdrUnloadDll",
     "LdrGetProcedureAddress",
@@ -1421,6 +1425,8 @@ mod tests {
             ("NtAllocateVirtualMemory", "ZwAllocateVirtualMemory"),
             ("NtProtectVirtualMemory", "ZwProtectVirtualMemory"),
             ("NtFreeVirtualMemory", "ZwFreeVirtualMemory"),
+            ("NtCreateSectionEx", "ZwCreateSectionEx"),
+            ("NtMapViewOfSectionEx", "ZwMapViewOfSectionEx"),
         ] {
             let nt = real_export(ntdll, nt_name);
             let zw = real_export(ntdll, zw_name);
@@ -1468,6 +1474,40 @@ mod tests {
                 "kernelbase.dll!{alias} must not leave as the raw alias"
             );
             assert_eq!(last_error(), ERROR_PROC_NOT_FOUND, "{alias}");
+        }
+
+        let name = wide("kernel32.dll");
+        // SAFETY: `name` is NUL-terminated and outlives the call; no title is published.
+        let kernel32 = unsafe { get_module_handle_w_for(None, name.as_ptr()) };
+        assert!(!kernel32.is_null(), "kernel32.dll is loaded");
+
+        for (plain, alias) in [
+            ("GetModuleFileNameExA", "K32GetModuleFileNameExA"),
+            ("GetModuleFileNameExW", "K32GetModuleFileNameExW"),
+        ] {
+            let raw = real_export(kernel32, alias);
+            assert!(
+                !raw.is_null(),
+                "the premise: kernel32.dll!{alias} is a real export"
+            );
+            assert!(
+                real_export(kernel32, plain).is_null(),
+                "the premise: kernel32.dll does not export {plain}, so the queried-module address comparison cannot \
+                 recognise its own {alias}"
+            );
+
+            let proc = CString::new(alias).expect("the name has no NUL");
+            // SAFETY: `kernel32` is live and `proc` is a NUL-terminated ANSI string.
+            let ours = unsafe { get_proc_address_for(None, kernel32, proc.as_ptr().cast()) };
+            assert!(
+                ours.is_null(),
+                "kernel32.dll!{alias} must not leave as the raw export"
+            );
+            assert_eq!(last_error(), ERROR_PROC_NOT_FOUND, "{alias}");
+            assert!(
+                SENSITIVE_EXPORTS.contains(&alias),
+                "{alias} is in the deny set"
+            );
         }
     }
 
