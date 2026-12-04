@@ -59,6 +59,9 @@ const SENSITIVE_EXPORTS: &[&str] = &[
     "LoadPackagedLibrary",
     "FreeLibrary",
     "FreeLibraryAndExitThread",
+    // kernel32 and kernelbase forward this to ntdll's `TpCallbackUnloadDllOnCompletion`, which neither module
+    // exports under that name, so the by-address alias check cannot recognise it.
+    "FreeLibraryWhenCallbackReturns",
     // Module handles, exports and paths.
     "GetModuleHandleA",
     "GetModuleHandleW",
@@ -1425,6 +1428,11 @@ mod tests {
             ("NtAllocateVirtualMemory", "ZwAllocateVirtualMemory"),
             ("NtProtectVirtualMemory", "ZwProtectVirtualMemory"),
             ("NtFreeVirtualMemory", "ZwFreeVirtualMemory"),
+            ("NtCreateSection", "ZwCreateSection"),
+            ("NtOpenSection", "ZwOpenSection"),
+            ("NtExtendSection", "ZwExtendSection"),
+            ("NtMapViewOfSection", "ZwMapViewOfSection"),
+            ("NtUnmapViewOfSection", "ZwUnmapViewOfSection"),
             ("NtCreateSectionEx", "ZwCreateSectionEx"),
             ("NtMapViewOfSectionEx", "ZwMapViewOfSectionEx"),
         ] {
@@ -1445,6 +1453,41 @@ mod tests {
             );
             assert_eq!(last_error(), ERROR_PROC_NOT_FOUND, "{zw_name}");
         }
+    }
+
+    #[test]
+    fn get_proc_address_refuses_the_free_library_callback_alias() {
+        let proc = CString::new("FreeLibraryWhenCallbackReturns").expect("the name has no NUL");
+        for module_name in ["kernel32.dll", "kernelbase.dll"] {
+            let name = wide(module_name);
+            // SAFETY: `name` is NUL-terminated and outlives the call; no title is published.
+            let module = unsafe { get_module_handle_w_for(None, name.as_ptr()) };
+            assert!(!module.is_null(), "{module_name} is loaded");
+
+            // SAFETY: `module` is live and `proc` is a NUL-terminated ANSI string.
+            let raw = unsafe { kernel32::GetProcAddress(module, proc.as_ptr().cast()) };
+            assert!(
+                !raw.is_null(),
+                "the premise: {module_name}!FreeLibraryWhenCallbackReturns is a real export"
+            );
+            assert!(
+                real_export(module, "TpCallbackUnloadDllOnCompletion").is_null(),
+                "the premise: {module_name} does not export TpCallbackUnloadDllOnCompletion, so the queried-module \
+                 address comparison cannot recognise its own FreeLibraryWhenCallbackReturns"
+            );
+
+            // SAFETY: as above.
+            let ours = unsafe { get_proc_address_for(None, module, proc.as_ptr().cast()) };
+            assert!(
+                ours.is_null(),
+                "{module_name}!FreeLibraryWhenCallbackReturns must not leave as the raw export"
+            );
+            assert_eq!(last_error(), ERROR_PROC_NOT_FOUND, "{module_name}");
+        }
+        assert!(
+            SENSITIVE_EXPORTS.contains(&"FreeLibraryWhenCallbackReturns"),
+            "FreeLibraryWhenCallbackReturns is in the deny set"
+        );
     }
 
     #[test]
