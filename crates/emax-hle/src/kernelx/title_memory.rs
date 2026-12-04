@@ -87,6 +87,8 @@ struct MapOutcome {
 #[derive(Default)]
 struct UnmapOutcome {
     console: ConsoleBits,
+    /// The native reservation the unmapped view belongs to.
+    reservation: usize,
     /// The placeholder pieces the native unmap and coalescing left, in ascending order.
     pieces: Vec<(usize, usize)>,
     unmapped: bool,
@@ -153,6 +155,15 @@ struct Entry {
     eligible: bool,
     /// Whether this entry is a physical-page placeholder reservation.
     placeholder: bool,
+    /// The base of the native reservation this entry belongs to.
+    ///
+    /// Windows coalesces adjacent placeholders that came from separate `VirtualAlloc2` calls, and
+    /// back-to-back null-address reservations are often adjacent. An unmap must therefore only
+    /// merge pieces of its own reservation: a merge across two reservations would leave one entry
+    /// covering both, losing the neighbour's recorded protection, making a `MEM_RELEASE` of either
+    /// range release the other, and accepting a map that spans the boundary. For a non-placeholder
+    /// entry this is simply its own base and carries no meaning.
+    reservation: usize,
     /// The mapped section view this entry is, when it is one.
     view: Option<View>,
     /// The console-only bits of the request that created the entry, kept for phase 2.
@@ -728,27 +739,35 @@ impl TitleMemoryRegistry {
         let result = self.guarded(
             Some(PageRange { start: at, end }),
             || {
-                let (left, right, console) =
-                    {
-                        let state = self.lock_state();
-                        let Some(entry) = state.entries.iter().find(|entry| {
-                            entry.view.is_some() && entry.base == at && entry.end == end
-                        }) else {
-                            return Err(ERROR_INVALID_PARAMETER.0);
-                        };
-                        let console = entry.console;
-                        let left = state
-                            .entries
-                            .iter()
-                            .find(|entry| entry.placeholder && entry.end == at)
-                            .map(|entry| (entry.base, entry.end));
-                        let right = state
-                            .entries
-                            .iter()
-                            .find(|entry| entry.placeholder && entry.base == end)
-                            .map(|entry| (entry.base, entry.end));
-                        (left, right, console)
+                let (left, right, console, reservation) = {
+                    let state = self.lock_state();
+                    let Some(entry) = state
+                        .entries
+                        .iter()
+                        .find(|entry| entry.view.is_some() && entry.base == at && entry.end == end)
+                    else {
+                        return Err(ERROR_INVALID_PARAMETER.0);
                     };
+                    let console = entry.console;
+                    let reservation = entry.reservation;
+                    let left = state
+                        .entries
+                        .iter()
+                        .find(|entry| {
+                            entry.placeholder && entry.end == at && entry.reservation == reservation
+                        })
+                        .map(|entry| (entry.base, entry.end));
+                    let right = state
+                        .entries
+                        .iter()
+                        .find(|entry| {
+                            entry.placeholder
+                                && entry.base == end
+                                && entry.reservation == reservation
+                        })
+                        .map(|entry| (entry.base, entry.end));
+                    (left, right, console, reservation)
+                };
 
                 unmap_view(at)?;
 
@@ -781,6 +800,7 @@ impl TitleMemoryRegistry {
 
                 let mut state = outcome_ref.borrow_mut();
                 state.console = console;
+                state.reservation = reservation;
                 state.pieces = pieces;
                 state.unmapped = true;
                 Ok(())
@@ -789,7 +809,14 @@ impl TitleMemoryRegistry {
             |state, _| {
                 let outcome = outcome_ref.borrow();
                 if outcome.unmapped {
-                    publish_unmap(state, at, end, outcome.console, &outcome.pieces);
+                    publish_unmap(
+                        state,
+                        at,
+                        end,
+                        outcome.console,
+                        outcome.reservation,
+                        &outcome.pieces,
+                    );
                 }
             },
         );
@@ -1044,8 +1071,9 @@ fn recover_placeholder(
 }
 
 /// Replaces the placeholder entry covering `at` with the view entry and the placeholder pieces
-/// left around it.
+/// left around it. The pieces and the view keep the reservation of the placeholder they replace.
 fn publish_view(state: &mut State, at: usize, end: usize, view: View, console: ConsoleBits) {
+    let mut reservation = at;
     if let Some(index) = state
         .entries
         .iter()
@@ -1053,14 +1081,20 @@ fn publish_view(state: &mut State, at: usize, end: usize, view: View, console: C
     {
         let base = state.entries[index].base;
         let placeholder_end = state.entries[index].end;
+        reservation = state.entries[index].reservation;
         state.entries.remove(index);
         if base < at {
-            state.entries.push(placeholder_entry(base, at, console));
-        }
-        if end < placeholder_end {
             state
                 .entries
-                .push(placeholder_entry(end, placeholder_end, console));
+                .push(placeholder_entry(base, at, reservation, console));
+        }
+        if end < placeholder_end {
+            state.entries.push(placeholder_entry(
+                end,
+                placeholder_end,
+                reservation,
+                console,
+            ));
         }
     }
     state.entries.push(Entry {
@@ -1069,6 +1103,7 @@ fn publish_view(state: &mut State, at: usize, end: usize, view: View, console: C
         pins: 0,
         eligible: false,
         placeholder: false,
+        reservation,
         view: Some(view),
         console,
     });
@@ -1082,20 +1117,25 @@ fn publish_placeholder_pieces(state: &mut State, at: usize, pieces: &[(usize, us
         .position(|entry| entry.placeholder && entry.base <= at && at < entry.end)
     {
         let console = state.entries[index].console;
+        let reservation = state.entries[index].reservation;
         state.entries.remove(index);
         for &(base, end) in pieces {
-            state.entries.push(placeholder_entry(base, end, console));
+            state
+                .entries
+                .push(placeholder_entry(base, end, reservation, console));
         }
     }
 }
 
 /// Removes the unmapped view and the placeholder neighbours it merged with, then registers the
-/// merged pieces.
+/// merged pieces. `reservation` is the view's own reservation: an adjacent foreign reservation is
+/// never removed, even if it sits inside the union bounds, so merging can never absorb it.
 fn publish_unmap(
     state: &mut State,
     at: usize,
     end: usize,
     console: ConsoleBits,
+    reservation: usize,
     pieces: &[(usize, usize)],
 ) {
     let Some(union_start) = pieces.first().map(|piece| piece.0) else {
@@ -1106,6 +1146,7 @@ fn publish_unmap(
     };
     state.entries.retain(|entry| {
         !((entry.placeholder || entry.view.is_some())
+            && entry.reservation == reservation
             && entry.base >= union_start
             && entry.end <= union_end)
     });
@@ -1116,17 +1157,18 @@ fn publish_unmap(
     for &(base, piece_end) in pieces {
         state
             .entries
-            .push(placeholder_entry(base, piece_end, console));
+            .push(placeholder_entry(base, piece_end, reservation, console));
     }
 }
 
-fn placeholder_entry(base: usize, end: usize, console: ConsoleBits) -> Entry {
+fn placeholder_entry(base: usize, end: usize, reservation: usize, console: ConsoleBits) -> Entry {
     Entry {
         base,
         end,
         pins: 0,
         eligible: false,
         placeholder: true,
+        reservation,
         view: None,
         console,
     }
@@ -1221,6 +1263,7 @@ fn register_entry(state: &mut State, base: usize, end: usize, console: ConsoleBi
             entry.end = end;
             entry.eligible = true;
             entry.placeholder = false;
+            entry.reservation = base;
             entry.view = None;
             entry.console = console;
         }
@@ -1231,6 +1274,7 @@ fn register_entry(state: &mut State, base: usize, end: usize, console: ConsoleBi
             pins: 0,
             eligible: true,
             placeholder: false,
+            reservation: base,
             view: None,
             console,
         });
@@ -1243,6 +1287,7 @@ fn register_placeholder(state: &mut State, base: usize, end: usize, console: Con
             entry.end = end;
             entry.eligible = false;
             entry.placeholder = true;
+            entry.reservation = base;
             entry.view = None;
             entry.console = console;
         }
@@ -1253,6 +1298,7 @@ fn register_placeholder(state: &mut State, base: usize, end: usize, console: Con
             pins: 0,
             eligible: false,
             placeholder: true,
+            reservation: base,
             view: None,
             console,
         });

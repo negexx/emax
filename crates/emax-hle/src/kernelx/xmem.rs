@@ -1723,7 +1723,8 @@ mod tests {
     };
     use windows::Win32::System::Memory::{
         MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
-        PAGE_GUARD, PAGE_NOCACHE, PAGE_READONLY, VIRTUAL_ALLOCATION_TYPE, VirtualQuery,
+        PAGE_GUARD, PAGE_NOCACHE, PAGE_READONLY, VIRTUAL_ALLOCATION_TYPE, VirtualAlloc,
+        VirtualFree, VirtualQuery,
     };
 
     use super::*;
@@ -3122,6 +3123,102 @@ mod tests {
             "the page frees after the unmap"
         );
         release(placeholder);
+    }
+
+    /// A free 128 KiB, 64 KiB-aligned range, found by reserving and releasing it at once.
+    ///
+    /// Windows coalesces adjacent placeholders that came from separate `VirtualAlloc2` calls, so a
+    /// test that must have two reservations next to each other has to pin the address down
+    /// instead of hoping two null-address reservations land together.
+    fn free_aligned_range(size: usize) -> Option<*mut c_void> {
+        // SAFETY: a null base lets Windows choose the region; a plain reservation is released
+        // again before the caller reserves it as a placeholder.
+        let reservation = unsafe { VirtualAlloc(None, size, MEM_RESERVE, PAGE_READWRITE) };
+        if reservation.is_null() {
+            return None;
+        }
+        // SAFETY: `reservation` is the reservation just created and this is its only release.
+        let released = unsafe { VirtualFree(reservation, 0, MEM_RELEASE) };
+        released.is_ok().then_some(reservation)
+    }
+
+    #[test]
+    fn unmap_never_merges_an_adjacent_reservation() {
+        const PAGE: usize = PAGE_SIZE_64KB;
+        let registry = crate::kernelx::title_memory::registry();
+        let mut pages = allocate_physical(MEM_64K_PAGES_FLAGS, 1).expect("a physical page");
+
+        let mut adjacent = None;
+        for _ in 0..8 {
+            let Some(range) = free_aligned_range(2 * PAGE) else {
+                continue;
+            };
+            let base = range as usize;
+            // SAFETY: `base` was just free and 64 KiB-aligned; each call reserves 64 KiB there.
+            let first = unsafe { registry.reserve_placeholder(range, PAGE) };
+            if first.is_null() {
+                continue;
+            }
+            // SAFETY: `base + PAGE` is the second half of the free range and 64 KiB-aligned.
+            let second =
+                unsafe { registry.reserve_placeholder((base + PAGE) as *mut c_void, PAGE) };
+            if second.is_null() {
+                // Another thread took the second half; give the first back and try again.
+                // SAFETY: `first` is the placeholder just reserved and no view holds it.
+                unsafe { crate::kernelx::VirtualFree(first, 0, MEM_RELEASE.0) };
+                continue;
+            }
+            assert_eq!(second as usize, base + PAGE, "the two reservations abut");
+            adjacent = Some((first, second));
+            break;
+        }
+        let Some((first, second)) = adjacent else {
+            assert_ne!(
+                free_physical(&mut pages),
+                0,
+                "the page frees when no adjacent pair was found"
+            );
+            panic!("could not force two adjacent 64 KiB placeholder reservations in 8 tries");
+        };
+        let first_base = first as usize;
+        let second_base = second as usize;
+
+        assert_eq!(map(first, &mut pages), first, "the first reservation maps");
+        assert_eq!(unmap(first, 1), first, "the first reservation unmaps");
+
+        assert_eq!(
+            registry.placeholder(first_base).map(|(end, _)| end),
+            Some(first_base + PAGE),
+            "the first reservation's placeholder keeps its own extent"
+        );
+        assert_eq!(
+            registry.placeholder(second_base).map(|(end, _)| end),
+            Some(second_base + PAGE),
+            "the adjacent reservation is not merged into the first"
+        );
+
+        let mut two = allocate_physical(MEM_64K_PAGES_FLAGS, 2).expect("two physical pages");
+        let before = refused_physical();
+        assert!(
+            map(first, &mut two).is_null(),
+            "a map spanning the two reservations is refused"
+        );
+        // SAFETY: reading this thread's last-error code.
+        assert_eq!(unsafe { GetLastError() }, ERROR_INVALID_PARAMETER);
+        assert_eq!(refused_physical(), before + 1, "the refusal is counted");
+
+        // SAFETY: `second` is the placeholder this test reserved, never mapped.
+        let released = unsafe { crate::kernelx::VirtualFree(second, 0, MEM_RELEASE.0) };
+        assert_ne!(released, 0, "the second reservation releases on its own");
+        assert_eq!(
+            state_at(first),
+            MEM_RESERVE,
+            "releasing the neighbour leaves the first reservation reserved"
+        );
+
+        assert_ne!(free_physical(&mut two), 0, "the two pages free");
+        assert_ne!(free_physical(&mut pages), 0, "the page frees");
+        release(first);
     }
 
     #[test]
