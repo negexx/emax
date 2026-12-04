@@ -1129,8 +1129,69 @@ mod tests {
         // SAFETY: as above; a second lookup still finds the host's kernel32.
         assert!(!unsafe { get_module_handle_w_for(None, name.as_ptr()) }.is_null());
 
+        // A module this test loads by hand is pinned by that reference alone: FreeLibrary must not drop it.
+        let unpinned = ["version.dll", "winhttp.dll", "dwmapi.dll", "psapi.dll"]
+            .into_iter()
+            .find(|dll| {
+                let name = wide(dll);
+                // SAFETY: `name` is NUL-terminated and outlives the call.
+                unsafe { kernel32::GetModuleHandleW(name.as_ptr()) }.is_null()
+            })
+            .expect("the test process has not loaded every candidate module");
+        let unpinned_name = wide(unpinned);
+        // SAFETY: `unpinned_name` is NUL-terminated and outlives the call; the System32-only flag keeps the search
+        // there. The returned reference belongs to this test, not to the HLE.
+        let handle = unsafe {
+            kernel32::LoadLibraryExW(
+                unpinned_name.as_ptr(),
+                ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        assert!(!handle.is_null(), "{unpinned} loads from System32");
+        assert!(
+            !lock_loaded().release(handle as usize),
+            "the raw load issued nothing in the HLE's set"
+        );
+        // SAFETY: `handle` is the live reference taken just above, not one the HLE issued.
+        assert_ne!(unsafe { free_library_for(None, handle) }, 0);
+        // SAFETY: the query reads the module table; the HLE's FreeLibrary must not have dropped the test's reference.
+        assert!(
+            !unsafe { kernel32::GetModuleHandleW(unpinned_name.as_ptr()) }.is_null(),
+            "FreeLibrary must not drop a reference it did not issue"
+        );
+        // SAFETY: `handle` is the reference this test still owns.
+        assert_ne!(unsafe { kernel32::FreeLibrary(handle) }, 0);
+
         // SAFETY: an unknown low handle value must also be a no-op rather than a Win32 call.
         assert_ne!(unsafe { free_library_for(None, ptr::dangling_mut()) }, 0);
+    }
+
+    #[test]
+    fn load_library_with_a_null_name_fails_like_win32() {
+        let title = title();
+        let base = base(&title);
+
+        // Win32's LoadLibrary never returns the executable's base for a NULL name.
+        // SAFETY: a null name is the documented NULL argument; no title memory is read.
+        let loaded = unsafe { load_library_w_for(Some(&title), ptr::null()) };
+        assert!(
+            loaded.is_null(),
+            "a NULL name is refused, not answered as the exe"
+        );
+        assert_ne!(loaded, base);
+        assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+
+        // SAFETY: as above, for the Ex form with a null name and a null file handle.
+        let loaded =
+            unsafe { load_library_ex_w_for(Some(&title), ptr::null(), ptr::null_mut(), 0) };
+        assert!(loaded.is_null(), "the Ex form refuses a NULL name too");
+        assert_ne!(loaded, base);
+        assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+        assert!(
+            !lock_loaded().release(base as usize),
+            "a refused load issues no reference"
+        );
     }
 
     #[test]
