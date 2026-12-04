@@ -52,22 +52,84 @@ pub const EINVAL: i32 = 22;
 const ENOENT: i32 = 2;
 /// `EIO` (`errno.h`): an I/O failure with no more specific `errno`.
 const EIO: i32 = 5;
+/// `E2BIG` (`errno.h`): the argument list is too long.
+const E2BIG: i32 = 7;
+/// `ENOEXEC` (`errno.h`): the image is not an executable format.
+const ENOEXEC: i32 = 8;
+/// `EBADF` (`errno.h`): a descriptor or stream is not open for the operation.
+const EBADF: i32 = 9;
+/// `ECHILD` (`errno.h`): the call found no child process.
+const ECHILD: i32 = 10;
+/// `EAGAIN` (`errno.h`): the resource is temporarily unavailable.
+const EAGAIN: i32 = 11;
+/// `ENOMEM` (`errno.h`): the system is out of memory.
+const ENOMEM: i32 = 12;
 /// `EACCES` (`errno.h`): the file exists but the access is refused.
 const EACCES: i32 = 13;
 /// `EEXIST` (`errno.h`): the name already exists where an exclusive create was asked for.
 const EEXIST: i32 = 17;
+/// `EXDEV` (`errno.h`): the operation names a different device.
+const EXDEV: i32 = 18;
+/// `EMFILE` (`errno.h`): the process has no free descriptors.
+const EMFILE: i32 = 24;
+/// `ENOSPC` (`errno.h`): the device has no free space.
+const ENOSPC: i32 = 28;
+/// `EPIPE` (`errno.h`): the pipe's other end is closed.
+const EPIPE: i32 = 32;
 /// `ENOTEMPTY` (`errno.h`): a directory removal found entries.
 const ENOTEMPTY: i32 = 41;
+/// `EILSEQ` (`errno.h`): a character cannot be encoded.
+const EILSEQ: i32 = 42;
 
-/// The Win32 errors the file entry points map to `errno`, as UCRT's `_doserrno` table documents them.
+/// The Win32 errors UCRT's `__acrt_errno_from_os_error` names, with the values in `winerror.h`.
+const ERROR_INVALID_FUNCTION: u32 = 1;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_PATH_NOT_FOUND: u32 = 3;
+const ERROR_TOO_MANY_OPEN_FILES: u32 = 4;
 const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_ARENA_TRASHED: u32 = 7;
+const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+const ERROR_INVALID_BLOCK: u32 = 9;
+const ERROR_BAD_ENVIRONMENT: u32 = 10;
+const ERROR_BAD_FORMAT: u32 = 11;
+const ERROR_INVALID_ACCESS: u32 = 12;
+const ERROR_INVALID_DATA: u32 = 13;
+const ERROR_INVALID_DRIVE: u32 = 15;
+const ERROR_CURRENT_DIRECTORY: u32 = 16;
+const ERROR_NOT_SAME_DEVICE: u32 = 17;
+const ERROR_NO_MORE_FILES: u32 = 18;
+const ERROR_WRITE_PROTECT: u32 = 19;
+const ERROR_SHARING_BUFFER_EXCEEDED: u32 = 36;
+const ERROR_BAD_NETPATH: u32 = 53;
+const ERROR_NETWORK_ACCESS_DENIED: u32 = 65;
+const ERROR_BAD_NET_NAME: u32 = 67;
 const ERROR_FILE_EXISTS: u32 = 80;
+const ERROR_CANNOT_MAKE: u32 = 82;
+const ERROR_FAIL_I24: u32 = 83;
 const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_NO_PROC_SLOTS: u32 = 89;
+const ERROR_DRIVE_LOCKED: u32 = 108;
+const ERROR_BROKEN_PIPE: u32 = 109;
+const ERROR_DISK_FULL: u32 = 112;
+const ERROR_INVALID_TARGET_HANDLE: u32 = 114;
+const ERROR_WAIT_NO_CHILDREN: u32 = 128;
+const ERROR_CHILD_NOT_COMPLETE: u32 = 129;
+const ERROR_DIRECT_ACCESS_HANDLE: u32 = 130;
+const ERROR_NEGATIVE_SEEK: u32 = 131;
+const ERROR_SEEK_ON_DEVICE: u32 = 132;
 const ERROR_DIR_NOT_EMPTY: u32 = 145;
+const ERROR_NOT_LOCKED: u32 = 158;
+const ERROR_BAD_PATHNAME: u32 = 161;
+const ERROR_MAX_THRDS_REACHED: u32 = 164;
+const ERROR_LOCK_FAILED: u32 = 167;
 const ERROR_ALREADY_EXISTS: u32 = 183;
+const ERROR_INVALID_STARTING_CODESEG: u32 = 188;
+const ERROR_INFLOOP_IN_RELOC_CHAIN: u32 = 202;
 const ERROR_FILENAME_EXCED_RANGE: u32 = 206;
+const ERROR_NESTING_NOT_ALLOWED: u32 = 215;
+const ERROR_NO_UNICODE_TRANSLATION: u32 = 1113;
+const ERROR_NOT_ENOUGH_QUOTA: u32 = 1816;
 
 /// `GENERIC_READ` (`winnt.h`).
 const GENERIC_READ: u32 = 0x8000_0000;
@@ -95,6 +157,8 @@ const _O_TEXT: i32 = 0x4000;
 /// `_O_BINARY` (`fcntl.h`): the descriptor performs no translation.
 const _O_BINARY: i32 = 0x8000;
 
+/// `FILE_ATTRIBUTE_READONLY` (`winnt.h`).
+const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
 /// `FILE_ATTRIBUTE_DIRECTORY` (`winnt.h`).
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
 /// `_S_IFDIR` (`sys/stat.h`): a directory's type bits.
@@ -537,6 +601,8 @@ pub(crate) struct OpenMode {
     access: OpenAccess,
     disposition: OpenDisposition,
     append: bool,
+    /// `ios_base::ate`: seek to the end once the file is open, without making every write append.
+    ate: bool,
     binary: bool,
 }
 
@@ -638,15 +704,53 @@ fn win32_error() -> u32 {
     unsafe { kernel32::GetLastError() }
 }
 
-/// UCRT's documented Win32-error to `errno` mapping for the file entry points.
+/// UCRT's Win32-error to `errno` mapping for the file entry points: the table, the contiguous `EACCES` range and the
+/// `ENOEXEC` range of Microsoft's UCrt `errno.cpp` (`__acrt_errno_from_os_error`), with its `EINVAL` fallback.
 fn errno_for(code: u32) -> i32 {
     match code {
-        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => ENOENT,
-        ERROR_ACCESS_DENIED => EACCES,
+        ERROR_INVALID_FUNCTION
+        | ERROR_INVALID_ACCESS
+        | ERROR_INVALID_DATA
+        | ERROR_INVALID_PARAMETER
+        | ERROR_NEGATIVE_SEEK => EINVAL,
+        ERROR_FILE_NOT_FOUND
+        | ERROR_PATH_NOT_FOUND
+        | ERROR_INVALID_DRIVE
+        | ERROR_NO_MORE_FILES
+        | ERROR_BAD_NETPATH
+        | ERROR_BAD_NET_NAME
+        | ERROR_BAD_PATHNAME
+        | ERROR_FILENAME_EXCED_RANGE => ENOENT,
+        ERROR_TOO_MANY_OPEN_FILES => EMFILE,
+        ERROR_ACCESS_DENIED
+        | ERROR_CURRENT_DIRECTORY
+        | ERROR_NETWORK_ACCESS_DENIED
+        | ERROR_CANNOT_MAKE
+        | ERROR_FAIL_I24
+        | ERROR_DRIVE_LOCKED
+        | ERROR_SEEK_ON_DEVICE
+        | ERROR_NOT_LOCKED
+        | ERROR_LOCK_FAILED => EACCES,
+        ERROR_INVALID_HANDLE | ERROR_INVALID_TARGET_HANDLE | ERROR_DIRECT_ACCESS_HANDLE => EBADF,
+        ERROR_ARENA_TRASHED
+        | ERROR_NOT_ENOUGH_MEMORY
+        | ERROR_INVALID_BLOCK
+        | ERROR_NOT_ENOUGH_QUOTA => ENOMEM,
+        ERROR_BAD_ENVIRONMENT => E2BIG,
+        ERROR_BAD_FORMAT => ENOEXEC,
+        ERROR_NOT_SAME_DEVICE => EXDEV,
         ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS => EEXIST,
+        ERROR_NO_PROC_SLOTS | ERROR_MAX_THRDS_REACHED | ERROR_NESTING_NOT_ALLOWED => EAGAIN,
+        ERROR_BROKEN_PIPE => EPIPE,
+        ERROR_DISK_FULL => ENOSPC,
+        ERROR_WAIT_NO_CHILDREN | ERROR_CHILD_NOT_COMPLETE => ECHILD,
         ERROR_DIR_NOT_EMPTY => ENOTEMPTY,
-        ERROR_INVALID_PARAMETER => EINVAL,
-        _ => EIO,
+        ERROR_NO_UNICODE_TRANSLATION => EILSEQ,
+        // The table's whole range from `ERROR_WRITE_PROTECT` through `ERROR_SHARING_BUFFER_EXCEEDED` is `EACCES`;
+        // it covers the sharing and lock violations the overlay raises.
+        ERROR_WRITE_PROTECT..=ERROR_SHARING_BUFFER_EXCEEDED => EACCES,
+        ERROR_INVALID_STARTING_CODESEG..=ERROR_INFLOOP_IN_RELOC_CHAIN => ENOEXEC,
+        _ => EINVAL,
     }
 }
 
@@ -697,22 +801,28 @@ pub(crate) fn parse_mode(mode: &[u16]) -> Result<OpenMode, i32> {
         access,
         disposition,
         append,
+        ate: false,
         binary: binary && !text,
     })
 }
 
 /// Maps the MSVC `ios_base::openmode` bits to the same open plan.
+///
+/// The bits are MSVC's own (`<xiosbase>`: `in` 0x01, `out` 0x02, `ate` 0x04, `app` 0x08, `trunc` 0x10, `binary` 0x20,
+/// `_Nocreate` 0x40, `_Noreplace` 0x80), not the C `fopen` letters.
 fn ios_open_mode(mode: i32) -> Result<OpenMode, i32> {
     const IOS_IN: i32 = 0x01;
     const IOS_OUT: i32 = 0x02;
+    const IOS_ATE: i32 = 0x04;
     const IOS_APP: i32 = 0x08;
     const IOS_TRUNC: i32 = 0x10;
-    const IOS_NOCREATE: i32 = 0x20;
-    const IOS_NOREPLACE: i32 = 0x40;
-    const IOS_BINARY: i32 = 0x80;
+    const IOS_BINARY: i32 = 0x20;
+    const IOS_NOCREATE: i32 = 0x40;
+    const IOS_NOREPLACE: i32 = 0x80;
 
     let input = mode & IOS_IN != 0;
     let output = mode & IOS_OUT != 0;
+    let ate = mode & IOS_ATE != 0;
     let append = mode & IOS_APP != 0;
     let truncate = mode & IOS_TRUNC != 0;
     let nocreate = mode & IOS_NOCREATE != 0;
@@ -745,6 +855,7 @@ fn ios_open_mode(mode: i32) -> Result<OpenMode, i32> {
         access,
         disposition,
         append,
+        ate,
         binary: mode & IOS_BINARY != 0,
     })
 }
@@ -889,7 +1000,7 @@ fn open_stream(name: &[u16], mode: OpenMode) -> *mut c_void {
         set_errno_from_win32(win32_error());
         return std::ptr::null_mut();
     }
-    if mode.append {
+    if mode.append || mode.ate {
         // SAFETY: `handle` is the live native handle the hook just returned, and a null new-position pointer keeps
         // `FILE_END` as the only position source.
         let moved =
@@ -931,7 +1042,7 @@ fn open_stream(name: &[u16], mode: OpenMode) -> *mut c_void {
         let _ = unsafe { windows::Win32::Foundation::CloseHandle(duplicate) };
         // SAFETY: `handle` is the hook's live handle and this is its one close.
         let _ = unsafe { (api.close_handle)(handle) };
-        set_errno(EIO, 0);
+        set_errno(EMFILE, 0);
         return std::ptr::null_mut();
     }
     // SAFETY: `descriptor` is the live descriptor `_open_osfhandle` returned, and the mode string is NUL-terminated
@@ -942,7 +1053,7 @@ fn open_stream(name: &[u16], mode: OpenMode) -> *mut c_void {
         let _ = unsafe { ucrtbase::_close(descriptor) };
         // SAFETY: `handle` is the hook's live handle and this is its one close.
         let _ = unsafe { (api.close_handle)(handle) };
-        set_errno(EIO, 0);
+        set_errno(EBADF, 0);
         return std::ptr::null_mut();
     }
     lock(tracked()).insert(stream as usize, handle as usize);
@@ -1123,12 +1234,17 @@ pub unsafe extern "C" fn _wstat64(name: *const u16, buffer: *mut Stat64) -> i32 
     } else {
         _S_IFREG
     };
+    let permissions = if data.attributes & FILE_ATTRIBUTE_READONLY != 0 {
+        _S_IREAD
+    } else {
+        _S_IREAD | _S_IWRITE
+    };
     let drive = drive_number();
     let size = (u64::from(data.size_high) << 32) | u64::from(data.size_low);
     let stat = Stat64 {
         st_dev: drive,
         st_ino: 0,
-        st_mode: kind | _S_IREAD | _S_IWRITE,
+        st_mode: kind | permissions,
         st_nlink: 1,
         st_uid: 0,
         st_gid: 0,
@@ -1298,10 +1414,12 @@ mod tests {
     use windows::Win32::Foundation::{SetLastError, WIN32_ERROR};
 
     use super::{
-        _wstat64, CP_ACP, CP_UTF7, CP_UTF8, EINVAL, EXPANDED_ARGUMENTS_MODE, FileAttributeData,
-        FileTime, OpenAccess, OpenDisposition, OpenMode, Stat64, ThrowArguments, build_argv,
-        configure, configure_narrow_argv, fclose, fiopen_narrow, fiopen_wide, p_argc, p_argv,
-        parse_mode, remove, throw_arguments, title_args, to_narrow,
+        _wstat64, CP_ACP, CP_UTF7, CP_UTF8, E2BIG, EACCES, EAGAIN, EBADF, ECHILD, EEXIST, EILSEQ,
+        EINVAL, EMFILE, ENOENT, ENOEXEC, ENOMEM, ENOSPC, ENOTEMPTY, EPIPE, EXDEV,
+        EXPANDED_ARGUMENTS_MODE, FileAttributeData, FileTime, OpenAccess, OpenDisposition,
+        OpenMode, Stat64, ThrowArguments, build_argv, configure, configure_narrow_argv, errno_for,
+        fclose, fiopen_narrow, fiopen_wide, p_argc, p_argv, parse_mode, remove, throw_arguments,
+        title_args, to_narrow,
     };
     use crate::title::{self, FileApi, TitleModule, TitleVa};
 
@@ -1324,6 +1442,12 @@ mod tests {
         use std::ffi::c_void;
 
         windows::core::link!("ucrtbase.dll" "C" fn tmpfile() -> *mut c_void);
+        windows::core::link!("ucrtbase.dll" "C" fn fread(
+            buffer: *mut c_void,
+            size: usize,
+            count: usize,
+            stream: *mut c_void,
+        ) -> usize);
         windows::core::link!("ucrtbase.dll" "C" fn _errno() -> *mut i32);
     }
 
@@ -1804,6 +1928,7 @@ mod tests {
                     access: OpenAccess::Read,
                     disposition: OpenDisposition::Existing,
                     append: false,
+                    ate: false,
                     binary: false,
                 }),
             ),
@@ -1813,6 +1938,7 @@ mod tests {
                     access: OpenAccess::Write,
                     disposition: OpenDisposition::Replace,
                     append: false,
+                    ate: false,
                     binary: false,
                 }),
             ),
@@ -1822,6 +1948,7 @@ mod tests {
                     access: OpenAccess::Write,
                     disposition: OpenDisposition::OpenOrCreate,
                     append: true,
+                    ate: false,
                     binary: false,
                 }),
             ),
@@ -1831,6 +1958,7 @@ mod tests {
                     access: OpenAccess::ReadWrite,
                     disposition: OpenDisposition::Existing,
                     append: false,
+                    ate: false,
                     binary: false,
                 }),
             ),
@@ -1840,6 +1968,7 @@ mod tests {
                     access: OpenAccess::ReadWrite,
                     disposition: OpenDisposition::Replace,
                     append: false,
+                    ate: false,
                     binary: false,
                 }),
             ),
@@ -1849,6 +1978,7 @@ mod tests {
                     access: OpenAccess::ReadWrite,
                     disposition: OpenDisposition::OpenOrCreate,
                     append: true,
+                    ate: false,
                     binary: false,
                 }),
             ),
@@ -1858,6 +1988,7 @@ mod tests {
                     access: OpenAccess::Write,
                     disposition: OpenDisposition::CreateNew,
                     append: false,
+                    ate: false,
                     binary: false,
                 }),
             ),
@@ -1867,6 +1998,7 @@ mod tests {
                     access: OpenAccess::ReadWrite,
                     disposition: OpenDisposition::CreateNew,
                     append: false,
+                    ate: false,
                     binary: false,
                 }),
             ),
@@ -1876,6 +2008,7 @@ mod tests {
                     access: OpenAccess::Read,
                     disposition: OpenDisposition::Existing,
                     append: false,
+                    ate: false,
                     binary: true,
                 }),
             ),
@@ -1885,6 +2018,7 @@ mod tests {
                     access: OpenAccess::Read,
                     disposition: OpenDisposition::Existing,
                     append: false,
+                    ate: false,
                     binary: false,
                 }),
             ),
@@ -1894,6 +2028,7 @@ mod tests {
                     access: OpenAccess::ReadWrite,
                     disposition: OpenDisposition::Existing,
                     append: false,
+                    ate: false,
                     binary: true,
                 }),
             ),
@@ -1910,6 +2045,69 @@ mod tests {
     }
 
     #[test]
+    fn errno_table_follows_ucrt() {
+        // Microsoft's UCrt `errno.cpp`, `__acrt_errno_from_os_error`: the table entries this module can produce,
+        // its contiguous EACCES range (19..=36), and the EINVAL fallback.
+        let cases: [(u32, i32); 52] = [
+            (1, EINVAL),
+            (2, ENOENT),
+            (3, ENOENT),
+            (4, EMFILE),
+            (5, EACCES),
+            (6, EBADF),
+            (7, ENOMEM),
+            (8, ENOMEM),
+            (9, ENOMEM),
+            (10, E2BIG),
+            (11, ENOEXEC),
+            (12, EINVAL),
+            (13, EINVAL),
+            (14, EINVAL), // ERROR_OUTOFMEMORY: absent from the table, so the EINVAL fallback applies
+            (15, ENOENT),
+            (16, EACCES),
+            (17, EXDEV),
+            (18, ENOENT),
+            (19, EACCES),
+            (32, EACCES),
+            (33, EACCES),
+            (36, EACCES),
+            (53, ENOENT),
+            (65, EACCES),
+            (67, ENOENT),
+            (80, EEXIST),
+            (82, EACCES),
+            (83, EACCES),
+            (87, EINVAL),
+            (89, EAGAIN),
+            (108, EACCES),
+            (109, EPIPE),
+            (112, ENOSPC),
+            (114, EBADF),
+            (128, ECHILD),
+            (129, ECHILD),
+            (130, EBADF),
+            (131, EINVAL),
+            (132, EACCES),
+            (145, ENOTEMPTY),
+            (158, EACCES),
+            (161, ENOENT),
+            (164, EAGAIN),
+            (167, EACCES),
+            (183, EEXIST),
+            (206, ENOENT),
+            (215, EAGAIN),
+            (1113, EILSEQ),
+            (1816, ENOMEM),
+            (188, ENOEXEC), // the ENOEXEC range starts at ERROR_INVALID_STARTING_CODESEG
+            (202, ENOEXEC), // and ends at ERROR_INFLOOP_IN_RELOC_CHAIN
+            (9999, EINVAL),
+        ];
+        for (code, expected) in cases {
+            assert_eq!(errno_for(code), expected, "Win32 error {code}");
+        }
+    }
+
+    #[test]
     fn fclose_forwards_untracked_streams() {
         // SAFETY: `tmpfile` creates and owns the anonymous stream it returns.
         let stream = unsafe { ucrt::tmpfile() };
@@ -1919,6 +2117,9 @@ mod tests {
     }
 
     #[test]
+    // Windows only: clearing the flag removes FILE_ATTRIBUTE_READONLY before the fixture is deleted, and the
+    // project builds for Windows alone.
+    #[allow(clippy::permissions_set_readonly_false)]
     fn wstat64_matches_attributes() {
         use std::os::windows::fs::MetadataExt;
 
@@ -1971,8 +2172,16 @@ mod tests {
         let root = TempDir::new("wstat64");
         let file = root.path.join("file.bin");
         let directory = root.path.join("directory");
+        let readonly = root.path.join("readonly.bin");
         std::fs::write(&file, b"1234567").expect("the fixture file is writable");
+        std::fs::write(&readonly, b"ro").expect("the read-only fixture is writable");
         std::fs::create_dir(&directory).expect("the fixture directory is creatable");
+        let mut permissions = std::fs::metadata(&readonly)
+            .expect("the read-only fixture has metadata")
+            .permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&readonly, permissions)
+            .expect("the fixture attribute is settable");
         assert!(
             title::publish(TitleModule::new(
                 TitleVa::new(0x1_4000_0000),
@@ -2016,6 +2225,25 @@ mod tests {
         );
         assert_eq!(directory_stat.st_mode & 0xF000, 0x4000, "_S_IFDIR");
         assert_eq!(directory_stat.st_nlink, 1);
+
+        let mut readonly_stat = Stat64::default();
+        let readonly_name = wide(&readonly.to_string_lossy());
+        // SAFETY: `readonly_name` is NUL-terminated and `readonly_stat` is a live writable output.
+        assert_eq!(
+            unsafe { _wstat64(readonly_name.as_ptr(), &mut readonly_stat) },
+            0
+        );
+        assert_eq!(
+            readonly_stat.st_mode & 0x0180,
+            0x0100,
+            "FILE_ATTRIBUTE_READONLY clears _S_IWRITE"
+        );
+        let mut permissions = std::fs::metadata(&readonly)
+            .expect("the read-only fixture has metadata")
+            .permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&readonly, permissions)
+            .expect("the fixture attribute is clearable");
     }
 
     #[test]
@@ -2133,11 +2361,22 @@ mod tests {
             overlay: false,
         }));
 
-        let read_mode = 0x01 | 0x80;
+        let read_mode = 0x01 | 0x20;
         let read_name = wide(&existing.to_string_lossy());
         // SAFETY: the path and the mode bits are live values; the entry point owns the returned stream.
         let stream = unsafe { fiopen_wide(read_name.as_ptr(), read_mode, 0) };
         assert!(!stream.is_null(), "in|binary opens the existing file");
+        // SAFETY: `stream` is the live FILE* the entry point returned.
+        assert_eq!(unsafe { fclose(stream) }, 0);
+
+        let mut buffer = [0u8; 8];
+        let ate_mode = 0x01 | 0x04;
+        // SAFETY: the path and the mode bits are live values; the entry point owns the returned stream.
+        let stream = unsafe { fiopen_wide(read_name.as_ptr(), ate_mode, 0) };
+        assert!(!stream.is_null(), "in|ate opens the existing file");
+        // SAFETY: `buffer` is live for the call and `stream` is the live FILE* the entry point returned.
+        let read = unsafe { ucrt::fread(buffer.as_mut_ptr().cast(), 1, buffer.len(), stream) };
+        assert_eq!(read, 0, "in|ate starts the stream at the end");
         // SAFETY: `stream` is the live FILE* the entry point returned.
         assert_eq!(unsafe { fclose(stream) }, 0);
 
@@ -2161,12 +2400,42 @@ mod tests {
         // SAFETY: `stream` is the live FILE* the entry point returned.
         assert_eq!(unsafe { fclose(stream) }, 0);
 
+        let binary = root.path.join("binary.bin");
+        let binary_name = wide(&binary.to_string_lossy());
+        let out_binary = 0x02 | 0x20;
+        // SAFETY: the path and the mode bits are live values; the entry point owns the returned stream.
+        let stream = unsafe { fiopen_wide(binary_name.as_ptr(), out_binary, 0) };
+        assert!(!stream.is_null(), "out|binary creates a missing file");
+        // SAFETY: `stream` is the live FILE* the entry point returned.
+        assert_eq!(unsafe { fclose(stream) }, 0);
+        assert!(binary.is_file(), "out|binary created the file");
+
+        let exclusive = root.path.join("exclusive.bin");
+        let exclusive_name = wide(&exclusive.to_string_lossy());
+        let out_noreplace = 0x02 | 0x80;
+        // SAFETY: the path and the mode bits are live values; the entry point owns the returned stream.
+        let stream = unsafe { fiopen_wide(exclusive_name.as_ptr(), out_noreplace, 0) };
+        assert!(!stream.is_null(), "out|_Noreplace creates a missing file");
+        // SAFETY: `stream` is the live FILE* the entry point returned.
+        assert_eq!(unsafe { fclose(stream) }, 0);
+        // SAFETY: the path and the mode bits are live values; the entry point owns the returned stream.
+        let stream = unsafe { fiopen_wide(exclusive_name.as_ptr(), out_noreplace, 0) };
+        assert!(
+            stream.is_null(),
+            "out|_Noreplace refuses a name that now exists"
+        );
+        assert_eq!(errno(), EEXIST, "the refused create reports EEXIST");
+
         assert_eq!(
             lock(&CALLS).as_slice(),
             [
                 (0x8000_0000, 1, 3),
+                (0x8000_0000, 1, 3),
                 (0xc000_0000, 0, 2),
                 (0xc000_0000, 0, 4),
+                (0xc000_0000, 0, 2),
+                (0xc000_0000, 0, 1),
+                (0xc000_0000, 0, 1),
             ],
             "the ios_base modes map to the hook tuples"
         );

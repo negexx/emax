@@ -2580,6 +2580,18 @@ mod tests {
         unsafe { emax_hle::crt::fclose(stream) }
     }
 
+    /// Installs the fixture tree's overlay hooks and publishes them as this process's file API.
+    fn install_overlay(tree: &TempTree) {
+        assert!(
+            install(hooks_for(tree)),
+            "this test process publishes the only hook table"
+        );
+        assert!(
+            emax_hle::title::publish_file_api(api(true)),
+            "this test process publishes the only file API"
+        );
+    }
+
     #[test]
     fn fopen_write_close_reopen() {
         let tree = TempTree::new("file-hooks-crt-roundtrip");
@@ -2661,10 +2673,146 @@ mod tests {
         assert!(stream.is_null(), "a read-only boot refuses the create");
         // SAFETY: `_errno` returns the calling thread's live errno slot.
         assert_eq!(unsafe { *ucrt::_errno() }, 13, "EACCES");
+        assert!(
+            lock(
+                &INSTALLED
+                    .get()
+                    .expect("this test installed the hook table")
+                    .registry
+            )
+            .is_empty(),
+            "a refused create publishes no registry entry"
+        );
         assert_eq!(
             tree.manifest("base"),
             base_before,
             "a refused create leaves the base tree unchanged"
+        );
+    }
+
+    #[test]
+    fn fiopen_binary_preserves_crlf_and_creates_missing() {
+        let tree = TempTree::new("file-hooks-crt-fiopen-binary");
+        tree.file("base/text.bin", b"a\r\nb");
+        let base_before = tree.manifest("base");
+        install_overlay(&tree);
+
+        let name = wide("text.bin");
+        // SAFETY: the path and the mode bits are live values; the entry point owns the returned stream.
+        let stream = unsafe { emax_hle::crt::fiopen_wide(name.as_ptr(), 0x01 | 0x20, 0) };
+        assert!(!stream.is_null(), "in|binary opens the CRLF file");
+        let mut buffer = [0u8; 8];
+        // SAFETY: the buffer is live for the call and the stream is the tracked FILE*.
+        let read = unsafe { ucrt::fread(buffer.as_mut_ptr().cast(), 1, buffer.len(), stream) };
+        assert_eq!(
+            (read, &buffer[..read]),
+            (4, &b"a\r\nb"[..]),
+            "binary mode keeps the carriage return"
+        );
+        assert_eq!(crt_close(stream), 0);
+
+        let missing = wide("missing.bin");
+        // SAFETY: the path and the mode bits are live values; the entry point owns the returned stream.
+        let stream = unsafe { emax_hle::crt::fiopen_wide(missing.as_ptr(), 0x02 | 0x20, 0) };
+        assert!(!stream.is_null(), "out|binary creates the missing file");
+        assert_eq!(crt_close(stream), 0);
+        assert!(
+            tree.join("overlay/data/missing.bin").is_file(),
+            "out|binary publishes the new file in the overlay"
+        );
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the CRT binary opens never reach the base tree"
+        );
+    }
+
+    #[test]
+    fn wfopen_reads_a_wide_name_and_rejects_an_empty_mode() {
+        let tree = TempTree::new("file-hooks-crt-wfopen");
+        tree.file("base/wide.bin", b"wide bytes");
+        let base_before = tree.manifest("base");
+        install_overlay(&tree);
+
+        let name = wide("wide.bin");
+        let mode = wide("rb");
+        // SAFETY: both strings are NUL-terminated and outlive the call; the entry point owns the stream.
+        let stream = unsafe { emax_hle::crt::_wfopen(name.as_ptr(), mode.as_ptr()) };
+        assert!(!stream.is_null(), "_wfopen opens a UTF-16 title path");
+        let mut buffer = [0u8; 16];
+        // SAFETY: the buffer is live for the call and the stream is the tracked FILE*.
+        let read = unsafe { ucrt::fread(buffer.as_mut_ptr().cast(), 1, buffer.len(), stream) };
+        assert_eq!(
+            &buffer[..read],
+            b"wide bytes",
+            "the wide open reads the file's bytes"
+        );
+        assert_eq!(crt_close(stream), 0);
+
+        let empty = wide("");
+        // SAFETY: both strings are NUL-terminated and outlive the call; the entry point owns the stream.
+        let stream = unsafe { emax_hle::crt::_wfopen(name.as_ptr(), empty.as_ptr()) };
+        assert!(stream.is_null(), "an empty mode is refused");
+        // SAFETY: `_errno` returns the calling thread's live errno slot.
+        assert_eq!(unsafe { *ucrt::_errno() }, 22, "EINVAL");
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the wide opens never reach the base tree"
+        );
+    }
+
+    #[test]
+    fn fopen_second_writer_reports_eacces() {
+        let tree = TempTree::new("file-hooks-crt-lease");
+        tree.file("base/seed.bin", b"seed");
+        let base_before = tree.manifest("base");
+        install_overlay(&tree);
+
+        let first = crt_open("leased.bin", "w");
+        assert!(!first.is_null(), "the first writer takes the lease");
+        let second = crt_open("leased.bin", "w");
+        assert!(
+            second.is_null(),
+            "the second writer is refused while the lease is held"
+        );
+        // SAFETY: `_errno` returns the calling thread's live errno slot.
+        assert_eq!(
+            unsafe { *ucrt::_errno() },
+            13,
+            "EACCES for the overlay's ERROR_SHARING_VIOLATION"
+        );
+        assert_eq!(crt_close(first), 0);
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the refused writer leaves the base tree unchanged"
+        );
+    }
+
+    #[test]
+    fn fopen_over_long_name_reports_enoent() {
+        let tree = TempTree::new("file-hooks-crt-long-name");
+        tree.file("base/seed.bin", b"seed");
+        let base_before = tree.manifest("base");
+        install_overlay(&tree);
+
+        let name = "a".repeat(0x8000);
+        let stream = crt_open(&name, "r");
+        assert!(
+            stream.is_null(),
+            "the path conversion refuses the over-long name"
+        );
+        // SAFETY: `_errno` returns the calling thread's live errno slot.
+        assert_eq!(
+            unsafe { *ucrt::_errno() },
+            2,
+            "ENOENT for ERROR_FILENAME_EXCED_RANGE"
+        );
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the refused open leaves the base tree unchanged"
         );
     }
 
