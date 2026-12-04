@@ -1828,8 +1828,10 @@ mod tests {
             prop::collection::btree_set(0x1000u32..0x1040, 2..16).prop_map(|bounds| {
                 let bounds: Vec<u32> = bounds.into_iter().collect();
                 bounds
-                    .chunks_exact(2)
-                    .map(|pair| (pair[0], pair[1], RECORD_RVA))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|[begin, end]| (*begin, *end, RECORD_RVA))
                     .collect()
             })
         }
