@@ -1573,9 +1573,18 @@ pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(
             refuse_physical(FUNCTION, refusal.1, WIN32_ERROR(refusal.0));
             return 0;
         };
-        let inside_an_unmapped_view = earlier_views.iter().any(|&(view_base, view_len)| {
-            view_base <= address && address + len <= view_base + view_len
-        });
+        // An overflowing run is one of `check_run`'s refusals, so the fallback below must not
+        // compute `address + len` unchecked: this code runs precisely when validation failed.
+        let Some(run_end) = address.checked_add(len) else {
+            drop(table);
+            refuse_physical(FUNCTION, refusal.1, WIN32_ERROR(refusal.0));
+            return 0;
+        };
+        // `view_base + view_len` cannot overflow: both come from a registered view entry, whose
+        // extent was itself checked when it was mapped.
+        let inside_an_unmapped_view = earlier_views
+            .iter()
+            .any(|&(view_base, view_len)| view_base <= address && run_end <= view_base + view_len);
         if !inside_an_unmapped_view {
             drop(table);
             refuse_physical(FUNCTION, refusal.1, WIN32_ERROR(refusal.0));
@@ -2831,6 +2840,41 @@ mod tests {
 
         assert_eq!(unmap(placeholder, 1), placeholder, "the view unmaps");
         assert_ne!(free_physical(&mut pages), 0, "the pages free");
+        release(placeholder);
+    }
+
+    #[test]
+    fn scatter_overflowing_run_after_a_zero_entry_is_refused() {
+        let registry = crate::kernelx::title_memory::registry();
+        let mut pages = allocate_physical(MEM_64K_PAGES_FLAGS, 1).expect("a physical page");
+        let placeholder = reserve(PAGE_SIZE_64KB);
+        assert!(!placeholder.is_null(), "the reservation succeeds");
+        let base = placeholder as usize;
+
+        // SAFETY: `placeholder` is a live placeholder and the page number is live and unmapped.
+        let mut first = [pages[0]];
+        let mapped = unsafe { XMemMapPhysicalPagesScatter(&placeholder, 1, first.as_mut_ptr()) };
+        assert_ne!(mapped, 0, "the page maps");
+
+        // The second address is 64 KiB-aligned but its run length overflows the address space, so
+        // the run must be refused before any native call — including the zero entry's unmap.
+        let addresses = [placeholder, 0xFFFF_FFFF_FFFF_0000usize as *mut c_void];
+        let mut pages_array = [0usize, pages[0]];
+        // SAFETY: the first address is the live view and the second is scalar-only input the
+        // validation must refuse; both page numbers are valid scalars.
+        let refused =
+            unsafe { XMemMapPhysicalPagesScatter(addresses.as_ptr(), 2, pages_array.as_mut_ptr()) };
+        assert_eq!(refused, 0, "an overflowing run is refused");
+        // SAFETY: reading this thread's last-error code.
+        assert_eq!(unsafe { GetLastError() }, ERROR_INVALID_PARAMETER);
+        assert_eq!(
+            registry.view_covering(base),
+            Some((base, PAGE_SIZE_64KB)),
+            "nothing was unmapped"
+        );
+
+        assert_eq!(unmap(placeholder, 1), placeholder, "the view unmaps");
+        assert_ne!(free_physical(&mut pages), 0, "the page frees");
         release(placeholder);
     }
 
