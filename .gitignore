@@ -9,8 +9,8 @@ target/
 # `report.json`, `run-report.json` and `a5-summary.json` default to the current working
 # directory; `census-detail.json` is a `--detail` path, `emax-boot.json` goes in the
 # scratch directory, and `.emax-summary-*.tmp` is created beside whatever `--out` names.
-# Match at any depth; the fixture exemptions keep a future
-# `tests/fixtures/report_schema.json` visible to git.
+# Match these names at any depth: they stay private wherever they are written, and the
+# policy rejects them there too, so fixtures must use different names.
 report*.json
 run-report*
 census-detail*
@@ -18,8 +18,6 @@ census*.json
 a5-summary*
 emax-boot*
 .emax-summary-*.tmp
-!tests/fixtures/**
-!**/tests/fixtures/**
 
 # Python research scripts
 __pycache__/
