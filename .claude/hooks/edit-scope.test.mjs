@@ -121,6 +121,46 @@ test('EMAX_GAME_DIR with ".." still protects the folder it names', () => {
   assert.equal(edit(d, path.join(d, 'crates', 'emax-gpu', 'lib.rs'), env).denied, false);
 });
 
+test('EMAX_GAME_DIR of link/../title protects both readings of ".."', (t) => {
+  const d = project();
+  const external = fs.mkdtempSync(path.join(os.tmpdir(), 'edit-scope-ext-'));
+  fs.mkdirSync(path.join(external, 'nested'));
+  fs.mkdirSync(path.join(external, 'title'));
+  fs.mkdirSync(path.join(d, 'title'));
+  try {
+    fs.symlinkSync(path.join(external, 'nested'), path.join(d, 'link'), process.platform === 'win32' ? 'junction' : 'dir');
+  } catch (e) {
+    t.skip(`cannot create links here: ${e.code}`);
+    return;
+  }
+  const env = { EMAX_GAME_DIR: ['link', '..', 'title'].join('/') };
+  // POSIX reading: through the link, external/title.
+  assert.equal(edit(d, path.join(external, 'title', 'x.bin'), env).denied, true);
+  // Win32 reading: lexical, <repo>/title.
+  assert.equal(edit(d, path.join(d, 'title', 'x.bin'), env).denied, true);
+  assert.equal(edit(d, path.join(d, 'crates', 'emax-gpu', 'lib.rs'), env).denied, false);
+});
+
+test('a scope entry of link/../dir admits only the overlap of both readings', (t) => {
+  const d = project();
+  const external = fs.mkdtempSync(path.join(os.tmpdir(), 'edit-scope-ext-'));
+  fs.mkdirSync(path.join(external, 'nested'));
+  fs.mkdirSync(path.join(external, 'work'));
+  fs.mkdirSync(path.join(d, 'work'));
+  try {
+    fs.symlinkSync(path.join(external, 'nested'), path.join(d, 'link'), process.platform === 'win32' ? 'junction' : 'dir');
+  } catch (e) {
+    t.skip(`cannot create links here: ${e.code}`);
+    return;
+  }
+  // Written straight to the state file: `set` resolves the path lexically before storing it.
+  fs.mkdirSync(path.join(d, '.claude', 'state'), { recursive: true });
+  fs.writeFileSync(path.join(d, '.claude', 'state', 'edit-scope'), `${d}${path.sep}link${path.sep}..${path.sep}work\n`);
+  // The two readings (<repo>/work and external/work) don't overlap, so nothing is admitted.
+  assert.equal(edit(d, path.join(d, 'work', 'a.rs')).denied, true);
+  assert.equal(edit(d, path.join(external, 'work', 'a.rs')).denied, true);
+});
+
 test('a scope given with ".." is resolved, not dropped', () => {
   const d = project();
   run(d, { args: ['set', 'crates/emax-gpu/../emax-shader'] });

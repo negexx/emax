@@ -81,20 +81,55 @@ function norm(p, base = projectDir) {
 
 // Configured directories (the game dirs, EMAX_GAME_DIR, the scope) are the user's own
 // settings, not tool input, so they are resolved rather than refused: ".." is allowed and
-// links are followed. Returns null only for a UNC/device dir, which no accepted target can be
-// inside, since norm() refuses UNC/device targets.
+// links are followed. Returns every reading of the dir (see below); none for a UNC/device dir,
+// which no accepted target can be inside, since norm() refuses UNC/device targets.
 function normDir(p) {
   let s = fromMsys(p);
   if (win) {
     const bs = String.fromCharCode(92); // a backslash
     s = s.split(bs).join('/');
     if (s.startsWith('//?/') && /^[a-zA-Z]:/.test(s.slice(4))) s = s.slice(4); // //?/C:/... -> C:/...
-    if (s.startsWith('//')) return null; // UNC or device path
+    if (s.startsWith('//')) return []; // UNC or device path: no accepted target is inside it
     // Win32 strips trailing dots and spaces from each name; match what the OS will open.
     s = s.split('/').map((seg) => (seg === '.' || seg === '..' ? seg : seg.replace(/[. ]+$/, ''))).join('/');
   }
-  const abs = realish(path.resolve(projectDir, s));
-  return win ? abs.toLowerCase() : abs;
+  // Two readings of a "..": Win32 collapses it lexically before touching the disk, POSIX
+  // applies it after following the link before it. Keep both; callers treat a game dir as
+  // every reading and a scope entry as the overlap of its readings.
+  const lexical = realish(path.resolve(projectDir, s));
+  const readings = [lexical];
+  if (s.split(/[\\/]/).includes('..')) readings.push(resolveStepwise(s));
+  return [...new Set(win ? readings.map((r) => r.toLowerCase()) : readings)];
+}
+
+// Resolve a path one component at a time, following each link before applying the next
+// component, which is how POSIX interprets "link/..".
+function resolveStepwise(s) {
+  const joined = path.isAbsolute(s) ? s : `${projectDir}${path.sep}${s}`;
+  const parts = joined.split(/[\\/]/);
+  let cur = win ? `${parts.shift()}${path.sep}` : (parts.shift(), path.sep);
+  for (const seg of parts) {
+    if (seg === '' || seg === '.') continue;
+    if (seg === '..') {
+      cur = path.dirname(cur);
+      continue;
+    }
+    const next = path.join(cur, seg);
+    try {
+      cur = fs.realpathSync.native(next);
+    } catch (e) {
+      if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') throw e;
+      let st = null;
+      try {
+        st = fs.lstatSync(next);
+      } catch (le) {
+        if (le.code !== 'ENOENT' && le.code !== 'ENOTDIR') throw le;
+      }
+      if (st && st.isSymbolicLink()) throw new Unsafe(`configured path goes through a dangling link: ${next}`);
+      cur = next; // does not exist: not a link, so later ".." is lexical from here
+    }
+  }
+  return cur;
 }
 
 function isInside(target, dir) {
@@ -177,15 +212,20 @@ function check(raw) {
   const base = typeof input.cwd === 'string' && input.cwd ? path.resolve(fromMsys(input.cwd)) : projectDir;
   const target = norm(file, base);
 
-  const gameDirs = [normDir('game'), normDir('dumps')];
-  if (process.env.EMAX_GAME_DIR) gameDirs.push(normDir(process.env.EMAX_GAME_DIR));
-  if (gameDirs.some((d) => d !== null && isInside(target, d))) {
+  const gameDirs = [...normDir('game'), ...normDir('dumps')];
+  if (process.env.EMAX_GAME_DIR) gameDirs.push(...normDir(process.env.EMAX_GAME_DIR));
+  if (gameDirs.some((d) => isInside(target, d))) {
     deny(`edit-scope: ${file} is inside the game folder, which is read-only. Writes go through the copy-on-write overlay, never the edit tools.`);
   }
 
   const scope = readScope();
-  // An unusable scope entry (null) matches nothing, so a bad scope blocks rather than opens.
-  if (scope.length && !scope.some((d) => { const n = normDir(d); return n !== null && isInside(target, n); })) {
+  // A scope entry admits a target only inside every reading of it; an unusable entry (no
+  // readings) admits nothing, so a bad scope blocks rather than opens.
+  const admits = (d) => {
+    const readings = normDir(d);
+    return readings.length > 0 && readings.every((r) => isInside(target, r));
+  };
+  if (scope.length && !scope.some(admits)) {
     deny(`edit-scope: ${file} is outside the edit scope (${scope.join(', ')}). Stay inside the scope, or ask the user to run /unfreeze or widen it with /freeze.`);
   }
   process.exit(0);
