@@ -2596,21 +2596,8 @@ mod tests {
     fn fopen_write_close_reopen() {
         let tree = TempTree::new("file-hooks-crt-roundtrip");
         tree.file("base/seed.bin", b"seed");
-        let base = tree.dir("base");
-        let overlay_dir = tree.dir("overlay");
         let base_before = tree.manifest("base");
-        let overlay = match Overlay::open(&base, &overlay_dir) {
-            Ok(overlay) => overlay,
-            Err(error) => panic!("opening the fixture overlay failed: {error}"),
-        };
-        assert!(
-            install(FileHooks::new(Mode::Overlay(overlay))),
-            "this test process publishes the only hook table"
-        );
-        assert!(
-            emax_hle::title::publish_file_api(api(true)),
-            "this test process publishes the only file API"
-        );
+        install_overlay(&tree);
 
         let payload = b"crt bytes";
         let stream = crt_open("x", "w");

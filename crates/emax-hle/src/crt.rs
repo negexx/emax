@@ -169,6 +169,8 @@ const _S_IFREG: u16 = 0x8000;
 const _S_IREAD: u16 = 0x0100;
 /// `_S_IWRITE` (`sys/stat.h`).
 const _S_IWRITE: u16 = 0x0080;
+/// `_S_IEXEC` (`sys/stat.h`): the execute/search permission bit, owner.
+const _S_IEXEC: u16 = 0x0040;
 
 /// Seconds between the `FILETIME` epoch (1601-01-01) and the Unix epoch.
 const FILETIME_EPOCH_SECONDS: i64 = 11_644_473_600;
@@ -810,6 +812,10 @@ pub(crate) fn parse_mode(mode: &[u16]) -> Result<OpenMode, i32> {
 ///
 /// The bits are MSVC's own (`<xiosbase>`: `in` 0x01, `out` 0x02, `ate` 0x04, `app` 0x08, `trunc` 0x10, `binary` 0x20,
 /// `_Nocreate` 0x40, `_Noreplace` 0x80), not the C `fopen` letters.
+///
+/// MSVC's `valid[]` table (`crt\src\stl\fiopen.cpp`) decides which combinations a stream open accepts: `_Nocreate`
+/// first becomes `in`, `app` implies `out`, `ate` is dropped, and the result must match one of that table's entries.
+/// Any other combination returns `EINVAL` without touching the filesystem.
 fn ios_open_mode(mode: i32) -> Result<OpenMode, i32> {
     const IOS_IN: i32 = 0x01;
     const IOS_OUT: i32 = 0x02;
@@ -820,19 +826,48 @@ fn ios_open_mode(mode: i32) -> Result<OpenMode, i32> {
     const IOS_NOCREATE: i32 = 0x40;
     const IOS_NOREPLACE: i32 = 0x80;
 
-    let input = mode & IOS_IN != 0;
-    let output = mode & IOS_OUT != 0;
+    /// MSVC's `valid[]` table, in its own order, after `_Nocreate` and `app` are folded in.
+    const VALID: [i32; 20] = [
+        IOS_IN,
+        IOS_OUT,
+        IOS_OUT | IOS_TRUNC,
+        IOS_OUT | IOS_APP,
+        IOS_IN | IOS_BINARY,
+        IOS_OUT | IOS_BINARY,
+        IOS_OUT | IOS_TRUNC | IOS_BINARY,
+        IOS_OUT | IOS_APP | IOS_BINARY,
+        IOS_IN | IOS_OUT,
+        IOS_IN | IOS_OUT | IOS_TRUNC,
+        IOS_IN | IOS_OUT | IOS_APP,
+        IOS_IN | IOS_OUT | IOS_BINARY,
+        IOS_IN | IOS_OUT | IOS_TRUNC | IOS_BINARY,
+        IOS_IN | IOS_OUT | IOS_APP | IOS_BINARY,
+        IOS_OUT | IOS_NOREPLACE,
+        IOS_OUT | IOS_TRUNC | IOS_NOREPLACE,
+        IOS_OUT | IOS_IN | IOS_TRUNC | IOS_NOREPLACE,
+        IOS_OUT | IOS_BINARY | IOS_NOREPLACE,
+        IOS_OUT | IOS_BINARY | IOS_TRUNC | IOS_NOREPLACE,
+        IOS_OUT | IOS_IN | IOS_TRUNC | IOS_BINARY | IOS_NOREPLACE,
+    ];
+
     let ate = mode & IOS_ATE != 0;
-    let append = mode & IOS_APP != 0;
-    let truncate = mode & IOS_TRUNC != 0;
-    let nocreate = mode & IOS_NOCREATE != 0;
-    let noreplace = mode & IOS_NOREPLACE != 0;
-    // `app`, `trunc` and the create flags imply an output stream even when `ios_base::out` is not spelled: a caller
-    // that passes `app` alone still opens for writing, as the C++ file buffer does.
-    let writes = output || append || truncate || noreplace;
-    if !input && !writes {
+    let mut mode = mode;
+    if mode & IOS_NOCREATE != 0 {
+        mode |= IOS_IN; // the file must exist
+    }
+    if mode & IOS_APP != 0 {
+        mode |= IOS_OUT; // `app` implies `out`
+    }
+    let mode = mode & !(IOS_ATE | IOS_NOCREATE);
+    if !VALID.contains(&mode) {
         return Err(EINVAL);
     }
+    let input = mode & IOS_IN != 0;
+    let output = mode & IOS_OUT != 0;
+    let append = mode & IOS_APP != 0;
+    let truncate = mode & IOS_TRUNC != 0;
+    let noreplace = mode & IOS_NOREPLACE != 0;
+    let writes = output || append || truncate || noreplace;
     let access = if input && writes {
         OpenAccess::ReadWrite
     } else if writes {
@@ -840,13 +875,15 @@ fn ios_open_mode(mode: i32) -> Result<OpenMode, i32> {
     } else {
         OpenAccess::Read
     };
-    let disposition = if append {
+    // `_Noreplace` is checked before `trunc`: MSVC's table collapses every `_Noreplace` combination onto
+    // `wx`/`w+x`/`wbx`, so `out|trunc|_Noreplace` must refuse an existing name, never truncate it.
+    let disposition = if noreplace {
+        OpenDisposition::CreateNew
+    } else if append {
         OpenDisposition::OpenOrCreate
     } else if truncate {
         OpenDisposition::Replace
-    } else if noreplace {
-        OpenDisposition::CreateNew
-    } else if !writes || nocreate || input {
+    } else if !writes || input {
         OpenDisposition::Existing
     } else {
         OpenDisposition::Replace
@@ -959,6 +996,53 @@ fn drive_number() -> u32 {
         },
         _ => 0,
     }
+}
+
+/// Whether `path` (UTF-16 units, terminator optional) ends in one of UCRT's executable extensions.
+///
+/// UCRT's `has_executable_extension` takes the last `.` anywhere in the path and compares the rest case-insensitively
+/// against `.exe`, `.cmd`, `.bat` and `.com` (`filesystem\stat.cpp`).
+fn has_executable_extension(path: &[u16]) -> bool {
+    let used = path
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(path.len());
+    let Some(dot) = path[..used]
+        .iter()
+        .rposition(|&unit| unit == u16::from(b'.'))
+    else {
+        return false;
+    };
+    let extension = &path[dot + 1..used];
+    [b"exe".as_slice(), b"cmd", b"bat", b"com"]
+        .iter()
+        .any(|known| {
+            extension.len() == known.len()
+                && extension.iter().zip(*known).all(|(&unit, &byte)| {
+                    unit <= u16::from(u8::MAX) && (unit as u8).eq_ignore_ascii_case(&byte)
+                })
+        })
+}
+
+/// UCRT's `convert_to_stat_mode` (`filesystem\stat.cpp`): the type bits, read/write from the attributes, execute from
+/// the extension, then the owner bits propagated to group and other.
+fn stat_mode(attributes: u32, path: &[u16]) -> u16 {
+    let mut mode = if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        _S_IFDIR | _S_IEXEC
+    } else {
+        _S_IFREG
+    };
+    mode |= if attributes & FILE_ATTRIBUTE_READONLY != 0 {
+        _S_IREAD
+    } else {
+        _S_IREAD | _S_IWRITE
+    };
+    if has_executable_extension(path) {
+        mode |= _S_IEXEC;
+    }
+    mode |= (mode & 0o700) >> 3;
+    mode |= (mode & 0o700) >> 6;
+    mode
 }
 
 /// A `FILETIME` as Unix seconds.
@@ -1229,22 +1313,15 @@ pub unsafe extern "C" fn _wstat64(name: *const u16, buffer: *mut Stat64) -> i32 
         set_errno_from_win32(win32_error());
         return -1;
     }
-    let kind = if data.attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
-        _S_IFDIR
-    } else {
-        _S_IFREG
-    };
-    let permissions = if data.attributes & FILE_ATTRIBUTE_READONLY != 0 {
-        _S_IREAD
-    } else {
-        _S_IREAD | _S_IWRITE
-    };
-    let drive = drive_number();
+    let kind = stat_mode(data.attributes, &wide);
+    // UCRT stores the zero-based drive index: `drive_number - 1` with "A"=0, "B"=1 (`filesystem\stat.cpp`). The
+    // helper returns A=1, so subtract one; an unknown drive (0) stays 0.
+    let drive = drive_number().saturating_sub(1);
     let size = (u64::from(data.size_high) << 32) | u64::from(data.size_low);
     let stat = Stat64 {
         st_dev: drive,
         st_ino: 0,
-        st_mode: kind | permissions,
+        st_mode: kind,
         st_nlink: 1,
         st_uid: 0,
         st_gid: 0,
@@ -1259,8 +1336,10 @@ pub unsafe extern "C" fn _wstat64(name: *const u16, buffer: *mut Stat64) -> i32 
     0
 }
 
-/// The narrow `_Fiopen` overload: opens a C++ stream's file through the same hooks as [`fopen`]. `prot` is ignored,
-/// as UCRT's own `_Fiopen` does.
+/// The narrow `_Fiopen` overload: opens a C++ stream's file through the same hooks as [`fopen`].
+///
+/// MSVC passes its `prot` on to `_fsopen`; this HLE opens through the loader's file hooks instead, whose only sharing
+/// modes are the read-only read lease and the exclusive write lease, so `prot` is ignored rather than reinterpreted.
 ///
 /// # Safety
 /// `name` is null or a NUL-terminated ANSI path; the returned `FILE*` is closed exactly once through [`fclose`].
@@ -1414,12 +1493,12 @@ mod tests {
     use windows::Win32::Foundation::{SetLastError, WIN32_ERROR};
 
     use super::{
-        _wstat64, CP_ACP, CP_UTF7, CP_UTF8, E2BIG, EACCES, EAGAIN, EBADF, ECHILD, EEXIST, EILSEQ,
-        EINVAL, EMFILE, ENOENT, ENOEXEC, ENOMEM, ENOSPC, ENOTEMPTY, EPIPE, EXDEV,
-        EXPANDED_ARGUMENTS_MODE, FileAttributeData, FileTime, OpenAccess, OpenDisposition,
-        OpenMode, Stat64, ThrowArguments, build_argv, configure, configure_narrow_argv, errno_for,
-        fclose, fiopen_narrow, fiopen_wide, p_argc, p_argv, parse_mode, remove, throw_arguments,
-        title_args, to_narrow,
+        _S_IEXEC, _S_IFDIR, _S_IFREG, _S_IREAD, _S_IWRITE, _wstat64, CP_ACP, CP_UTF7, CP_UTF8,
+        E2BIG, EACCES, EAGAIN, EBADF, ECHILD, EEXIST, EILSEQ, EINVAL, EMFILE, ENOENT, ENOEXEC,
+        ENOMEM, ENOSPC, ENOTEMPTY, EPIPE, EXDEV, EXPANDED_ARGUMENTS_MODE, FileAttributeData,
+        FileTime, OpenAccess, OpenDisposition, OpenMode, Stat64, ThrowArguments, build_argv,
+        configure, configure_narrow_argv, errno_for, fclose, fiopen_narrow, fiopen_wide, p_argc,
+        p_argv, parse_mode, remove, throw_arguments, title_args, to_narrow,
     };
     use crate::title::{self, FileApi, TitleModule, TitleVa};
 
@@ -1444,6 +1523,12 @@ mod tests {
         windows::core::link!("ucrtbase.dll" "C" fn tmpfile() -> *mut c_void);
         windows::core::link!("ucrtbase.dll" "C" fn fread(
             buffer: *mut c_void,
+            size: usize,
+            count: usize,
+            stream: *mut c_void,
+        ) -> usize);
+        windows::core::link!("ucrtbase.dll" "C" fn fwrite(
+            buffer: *const c_void,
             size: usize,
             count: usize,
             stream: *mut c_void,
@@ -2173,8 +2258,10 @@ mod tests {
         let file = root.path.join("file.bin");
         let directory = root.path.join("directory");
         let readonly = root.path.join("readonly.bin");
+        let program = root.path.join("program.exe");
         std::fs::write(&file, b"1234567").expect("the fixture file is writable");
         std::fs::write(&readonly, b"ro").expect("the read-only fixture is writable");
+        std::fs::write(&program, b"MZ").expect("the executable fixture is writable");
         std::fs::create_dir(&directory).expect("the fixture directory is creatable");
         let mut permissions = std::fs::metadata(&readonly)
             .expect("the read-only fixture has metadata")
@@ -2198,23 +2285,34 @@ mod tests {
             overlay: false,
         }));
 
+        // UCRT's `convert_to_stat_mode` propagates the owner bits into group and other; this is the independent
+        // expectation the assertions below compare against.
+        let propagate = |owner: u16| owner | (owner >> 3) | (owner >> 6);
+        let read_write = _S_IREAD | _S_IWRITE;
+        let executable = _S_IEXEC | read_write;
+
         let metadata = std::fs::metadata(&file).expect("the fixture file has metadata");
         let mut stat = Stat64::default();
         let file_name = wide(&file.to_string_lossy());
         // SAFETY: `file_name` is NUL-terminated and `stat` is a live writable output.
         assert_eq!(unsafe { _wstat64(file_name.as_ptr(), &mut stat) }, 0);
         assert_eq!(stat.st_size, 7);
-        assert_eq!(stat.st_mode & 0xF000, 0x8000, "_S_IFREG");
-        assert_eq!(stat.st_mode & 0x0180, 0x0180, "_S_IREAD | _S_IWRITE");
+        assert_eq!(stat.st_mode & 0xF000, _S_IFREG);
+        assert_eq!(
+            stat.st_mode & 0o777,
+            propagate(read_write),
+            "read | write, owner bits propagated to group and other"
+        );
         assert_eq!(stat.st_nlink, 1);
         assert_eq!(
             stat.st_mtime,
             unix_seconds(metadata.modified().expect("the fixture has a write time"))
         );
+        // UCRT stores the zero-based drive index ("A"=0, "B"=1); `drive_number` here answers A=1.
         let drive = drive_number(&root.path);
         assert_ne!(drive, 0, "the fixture is on a drive letter");
-        assert_eq!(stat.st_dev, drive);
-        assert_eq!(stat.st_rdev, drive);
+        assert_eq!(stat.st_dev, drive - 1, "st_dev is the zero-based drive");
+        assert_eq!(stat.st_rdev, drive - 1, "st_rdev is the zero-based drive");
 
         let mut directory_stat = Stat64::default();
         let directory_name = wide(&directory.to_string_lossy());
@@ -2223,8 +2321,26 @@ mod tests {
             unsafe { _wstat64(directory_name.as_ptr(), &mut directory_stat) },
             0
         );
-        assert_eq!(directory_stat.st_mode & 0xF000, 0x4000, "_S_IFDIR");
+        assert_eq!(directory_stat.st_mode & 0xF000, _S_IFDIR);
+        assert_eq!(
+            directory_stat.st_mode & 0o777,
+            propagate(executable),
+            "a directory carries _S_IEXEC, propagated to group and other"
+        );
         assert_eq!(directory_stat.st_nlink, 1);
+
+        let mut program_stat = Stat64::default();
+        let program_name = wide(&program.to_string_lossy());
+        // SAFETY: `program_name` is NUL-terminated and `program_stat` is a live writable output.
+        assert_eq!(
+            unsafe { _wstat64(program_name.as_ptr(), &mut program_stat) },
+            0
+        );
+        assert_eq!(
+            program_stat.st_mode,
+            _S_IFREG | propagate(executable),
+            "an .exe file carries _S_IEXEC, propagated to group and other"
+        );
 
         let mut readonly_stat = Stat64::default();
         let readonly_name = wide(&readonly.to_string_lossy());
@@ -2234,9 +2350,9 @@ mod tests {
             0
         );
         assert_eq!(
-            readonly_stat.st_mode & 0x0180,
-            0x0100,
-            "FILE_ATTRIBUTE_READONLY clears _S_IWRITE"
+            readonly_stat.st_mode,
+            _S_IFREG | propagate(_S_IREAD),
+            "FILE_ATTRIBUTE_READONLY clears _S_IWRITE and keeps read, propagated to group and other"
         );
         let mut permissions = std::fs::metadata(&readonly)
             .expect("the read-only fixture has metadata")
@@ -2305,6 +2421,109 @@ mod tests {
         assert_eq!(unsafe { remove(name.as_ptr()) }, -1);
         assert_eq!(errno(), super::EACCES, "a failed delete reports EACCES");
         assert_eq!(lock(&NAMES).len(), 2, "every call reaches the hook");
+    }
+
+    #[test]
+    fn fiopen_noreplace_never_truncates() {
+        static CALLS: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
+
+        unsafe extern "system" fn create(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *const c_void,
+            disposition: u32,
+            _flags: u32,
+            _template: *mut c_void,
+        ) -> *mut c_void {
+            lock(&CALLS).push((access, share, disposition));
+            // SAFETY: `name` is the caller's NUL-terminated path; the fake forwards the tuple under test to the
+            // native open, which owns the returned handle.
+            unsafe {
+                native::CreateFileW(
+                    name,
+                    access,
+                    share,
+                    security,
+                    disposition,
+                    0,
+                    std::ptr::null_mut(),
+                )
+            }
+        }
+        unsafe extern "system" fn close_handle(handle: *mut c_void) -> i32 {
+            // SAFETY: the handle is one the fake create opened and has not closed.
+            unsafe { native::CloseHandle(handle) }
+        }
+        unsafe extern "system" fn delete(_name: *const u16) -> i32 {
+            0
+        }
+        unsafe extern "system" fn attributes(
+            _name: *const u16,
+            _level: i32,
+            _info: *mut c_void,
+        ) -> i32 {
+            0
+        }
+
+        let root = TempDir::new("fiopen-noreplace");
+        assert!(title::publish_file_api(FileApi {
+            create_file_w: create,
+            close_handle,
+            delete_file_w: delete,
+            get_file_attributes_ex_w: attributes,
+            overlay: false,
+        }));
+
+        // MSVC's `valid[]` table collapses every `_Noreplace` combination onto `wx`/`w+x`/`wbx`: `trunc` beside
+        // `_Noreplace` still means create-new, and an existing name is refused instead of truncated.
+        const OUT: i32 = 0x02;
+        const TRUNC: i32 = 0x10;
+        const BINARY: i32 = 0x20;
+        const NOREPLACE: i32 = 0x80;
+        let combinations = [NOREPLACE, TRUNC | NOREPLACE, BINARY | NOREPLACE];
+        for (index, mode) in combinations.into_iter().enumerate() {
+            let name = root.path.join(format!("noreplace-{index}.bin"));
+            let wide_name = wide(&name.to_string_lossy());
+            // SAFETY: the path and the mode bits are live values; the entry point owns the returned stream.
+            let stream = unsafe { fiopen_wide(wide_name.as_ptr(), OUT | mode, 0) };
+            assert!(!stream.is_null(), "out|{mode:#x} creates a missing name");
+            let payload = b"kept";
+            // SAFETY: the payload is live for the call and the stream is the tracked FILE*.
+            assert_eq!(
+                unsafe { ucrt::fwrite(payload.as_ptr().cast(), 1, payload.len(), stream) },
+                payload.len(),
+                "the first open writes the bytes the second must not truncate"
+            );
+            // SAFETY: `stream` is the live FILE* the entry point returned.
+            assert_eq!(unsafe { fclose(stream) }, 0);
+
+            // SAFETY: the path and the mode bits are live values; the entry point owns the returned stream.
+            let stream = unsafe { fiopen_wide(wide_name.as_ptr(), OUT | mode, 0) };
+            assert!(
+                stream.is_null(),
+                "out|{mode:#x} refuses a name that now exists"
+            );
+            assert_eq!(errno(), EEXIST, "out|{mode:#x} reports EEXIST");
+            assert_eq!(
+                std::fs::read(&name).expect("the created fixture is readable"),
+                payload,
+                "out|{mode:#x} leaves the existing bytes unchanged"
+            );
+        }
+
+        assert_eq!(
+            lock(&CALLS).as_slice(),
+            [
+                (0xc000_0000, 0, 1),
+                (0xc000_0000, 0, 1),
+                (0xc000_0000, 0, 1),
+                (0xc000_0000, 0, 1),
+                (0xc000_0000, 0, 1),
+                (0xc000_0000, 0, 1),
+            ],
+            "every _Noreplace combination maps to CREATE_NEW"
+        );
     }
 
     #[test]
