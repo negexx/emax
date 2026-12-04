@@ -1540,6 +1540,7 @@ mod tests {
             fs::write(&absolute, b"{}").expect("write artifact");
             git(&dir, &["add", "-f", path]);
         }
+        fs::create_dir_all(dir.join("evidence").join("ignored")).expect("create ignored directory");
         for name in [
             "run-report.json",
             "report-2026-11-28.json",
@@ -1547,7 +1548,8 @@ mod tests {
             "emax-boot-2026.log",
             ".emax-summary-9999.tmp",
         ] {
-            fs::write(dir.join(name), b"{}").expect("write ignored artifact");
+            fs::write(dir.join("evidence").join("ignored").join(name), b"{}")
+                .expect("write ignored artifact");
         }
         fs::create_dir_all(dir.join("target").join("a5")).expect("create target directory");
         fs::write(dir.join("target").join("a5").join("a5-summary.json"), b"{}")
@@ -1566,8 +1568,8 @@ mod tests {
             ".emax-summary-9999.tmp",
         ] {
             assert!(
-                !listed.contains(&PathBuf::from(name)),
-                "the root-anchored ignore rules keep untracked {name} out of the listing"
+                !listed.contains(&PathBuf::from("evidence").join("ignored").join(name)),
+                "the any-depth ignore rules keep untracked {name} out of the listing"
             );
         }
         assert!(

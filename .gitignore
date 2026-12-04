@@ -5,17 +5,21 @@
 # Rust
 target/
 
-# Local A5 evidence — private title details, never commit. The launcher writes its
-# defaults in the repository root (`report.json`, `run-report.json`, `a5-summary.json`,
-# `census-detail.json`); anchoring keeps a future `tests/fixtures/report_schema.json`
-# visible to git.
-/report*.json
-/run-report*
-/census-detail*
-/census*.json
-/a5-summary*
-/emax-boot*
-/.emax-summary-*.tmp
+# Local A5 evidence — private title details, never commit. The paths are user-chosen:
+# `report.json`, `run-report.json` and `a5-summary.json` default to the current working
+# directory; `census-detail.json` is a `--detail` path, `emax-boot.json` goes in the
+# scratch directory, and `.emax-summary-*.tmp` is created beside whatever `--out` names.
+# Match at any depth; the fixture exemptions keep a future
+# `tests/fixtures/report_schema.json` visible to git.
+report*.json
+run-report*
+census-detail*
+census*.json
+a5-summary*
+emax-boot*
+.emax-summary-*.tmp
+!tests/fixtures/**
+!**/tests/fixtures/**
 
 # Python research scripts
 __pycache__/
