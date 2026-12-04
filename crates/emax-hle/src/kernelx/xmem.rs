@@ -17,13 +17,13 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use super::title_memory::ConsoleBits;
 
 use windows::Win32::Foundation::{
-    ERROR_BUSY, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, HANDLE,
-    INVALID_HANDLE_VALUE, SetLastError, WIN32_ERROR,
+    ERROR_BUSY, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED,
+    GetLastError, HANDLE, INVALID_HANDLE_VALUE, SetLastError, WIN32_ERROR,
 };
 use windows::Win32::System::Memory::{
     HEAP_FLAGS, HeapAlloc, HeapCreate, HeapFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
-    PAGE_NOACCESS, PAGE_READWRITE, PAGE_WRITECOMBINE, SEC_COMMIT, SECTION_MAP_READ,
-    SECTION_MAP_WRITE,
+    PAGE_NOACCESS, PAGE_READWRITE, PAGE_WRITECOMBINE, SEC_COMMIT, SECTION_MAP_EXECUTE,
+    SECTION_MAP_READ, SECTION_MAP_WRITE,
 };
 use windows::core::Owned;
 
@@ -68,6 +68,14 @@ const HOST_ALLOCATION_MASK: u32 = MEM_COMMIT.0 | MEM_RESERVE.0;
 /// A 2 MiB console page.
 const PAGE_SIZE_2MB: usize = 0x20_0000;
 
+/// The public `XMemFlags` word of `XMemAllocatePhysicalPages`: `0` and `MEM_64K_PAGES` request
+/// 64 KiB pages (one page number each), while `XMEM_2MB_CLUSTERS` requests 2 MiB clusters (one
+/// page number per 32 × 64 KiB cluster). `XMemMakeTag` tags are OR'd into this same word, but no
+/// public page gives their numeric mask, so a word that is not exactly one of these requests is
+/// refused rather than guessed at.
+const MEM_64K_PAGES_FLAGS: u64 = 0x2040_0000;
+const XMEM_2MB_CLUSTERS: u64 = 0x2000_0000;
+
 /// The page-number layout: a four-bit tag, then sixteen bits of slot generation, twenty bits of
 /// slot id and twenty bits of page index. The low four bits stay zero so the number reads as a
 /// 4 KiB frame number, the form the public `XMemMapPhysicalPages` page calls its page array.
@@ -80,14 +88,14 @@ const PAGE_INDEX_MASK: u64 = (1 << PAGE_INDEX_BITS) - 1;
 const PAGE_ID_BITS: u32 = 20;
 const PAGE_ID_SHIFT: u32 = PAGE_INDEX_SHIFT + PAGE_INDEX_BITS;
 const PAGE_ID_MASK: u64 = (1 << PAGE_ID_BITS) - 1;
+/// Sixteen bits of slot generation. The horizon is 65,536 reuses of one slot: the generation
+/// wraps, and a page number from the matching earlier generation then passes the stale check
+/// again. Documented horizon only; the encoding is not widened in this fix.
 const PAGE_GENERATION_BITS: u32 = 16;
 const PAGE_GENERATION_SHIFT: u32 = PAGE_ID_SHIFT + PAGE_ID_BITS;
 const PAGE_GENERATION_MASK: u64 = (1 << PAGE_GENERATION_BITS) - 1;
 /// One allocation can encode at most this many page indices.
 const MAX_PAGES_PER_ALLOCATION: usize = 1 << PAGE_INDEX_BITS;
-
-/// The smallest physical page a section view can back: the host's 64 KiB allocation granularity.
-const PHYSICAL_PAGE_FLOOR: usize = PAGE_SIZE_64KB;
 
 /// The documented host protection bits: the eight base protections (`0xff`) and the guard,
 /// nocache and write-combine modifiers (`Memory Protection Constants`, winnt.h).
@@ -138,9 +146,12 @@ struct PhysicalAlloc {
     section: OwnedHandle,
     /// The number of pages the allocation contains.
     pages: usize,
-    /// The size of one page, from the documented `XALLOC_ATTRIBUTES` page-size field.
+    /// The size of one page (one 2 MiB cluster when the request names `XMEM_2MB_CLUSTERS`),
+    /// from the public `XMemFlags` word.
     page_size: usize,
-    /// How many pages are currently mapped; `XMemMapPhysicalPages` owns this count.
+    /// How many pages are currently mapped; `XMemMapPhysicalPages` owns this count. Per-page
+    /// mapped state (which page is mapped where) is a Task 4 need; this call only needs to know
+    /// whether any page is mapped so a free refuses.
     mapped: usize,
     /// The slot generation this allocation was issued at; a freed and reused slot increments it.
     generation: u32,
@@ -265,6 +276,20 @@ fn refuse_physical(function: &'static str, reason: &'static str, error: WIN32_ER
     record_refusal(function, reason);
     // SAFETY: `SetLastError` writes this thread's last-error value only.
     unsafe { SetLastError(error) };
+}
+
+/// Refuses one physical-page call whose `XMemFlags` word is not publicly documented, counting it
+/// and carrying the refused word in the event so no tag or flag is guessed at.
+fn refuse_physical_flags(function: &'static str, flags: u64) {
+    tracing::warn!(
+        function,
+        flags,
+        "xmem physical-page call refused an undocumented XMemFlags word"
+    );
+    #[cfg(test)]
+    REFUSED_PHYSICAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: `SetLastError` writes this thread's last-error value only.
+    unsafe { SetLastError(ERROR_INVALID_PARAMETER) };
 }
 
 /// The fields of the 64-bit `XALLOC_ATTRIBUTES` word the default allocator acts on.
@@ -670,18 +695,44 @@ pub unsafe extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: 
     }
 }
 
+/// The public `XMemFlags` word of one `XMemAllocatePhysicalPages` call.
+///
+/// The word is not the `XALLOC_ATTRIBUTES` layout: the public contract names whole-word requests.
+/// `0` and `MEM_64K_PAGES` allocate 64 KiB pages; `XMEM_2MB_CLUSTERS` allocates 2 MiB clusters
+/// of 32 such pages. No public page gives the numeric mask `XMemMakeTag` tags use, so any other
+/// word is refused instead of guessed at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct XMemFlags {
+    page_size: usize,
+}
+
+impl XMemFlags {
+    /// Decodes a physical-page flags word, or returns the undocumented word.
+    fn decode(raw: u64) -> Result<XMemFlags, u64> {
+        match raw {
+            0 | MEM_64K_PAGES_FLAGS => Ok(XMemFlags {
+                page_size: PAGE_SIZE_64KB,
+            }),
+            XMEM_2MB_CLUSTERS => Ok(XMemFlags {
+                page_size: PAGE_SIZE_2MB,
+            }),
+            undocumented => Err(undocumented),
+        }
+    }
+}
+
 /// Creates one page-file-backed section of `bytes`, committed at once, so its pages can be mapped
 /// as section views.
 fn create_section(bytes: u64) -> Option<OwnedHandle> {
     // SAFETY: `INVALID_HANDLE_VALUE` asks for a page-file-backed section; there are no security
-    // attributes, the handle asks for the read and write section access its views need, and
-    // `PAGE_READWRITE` with `SEC_COMMIT` is the documented committed read-write shape. The section
-    // is unnamed and has no extended parameters.
+    // attributes, the handle asks for the read, write and execute section access its views need,
+    // and `PAGE_READWRITE` with `SEC_COMMIT` is the documented committed read-write shape. The
+    // section is unnamed and has no extended parameters.
     let handle = unsafe {
         native::CreateFileMapping2(
             INVALID_HANDLE_VALUE,
             std::ptr::null(),
-            (SECTION_MAP_READ | SECTION_MAP_WRITE).0,
+            (SECTION_MAP_READ | SECTION_MAP_WRITE | SECTION_MAP_EXECUTE).0,
             PAGE_READWRITE.0,
             SEC_COMMIT.0,
             bytes,
@@ -699,16 +750,16 @@ fn create_section(bytes: u64) -> Option<OwnedHandle> {
 }
 
 /// Allocates contiguous physical pages, page `XMemAllocatePhysicalPages`:
-/// `BOOL XMemAllocatePhysicalPages(ULONGLONG Attributes, PULONG_PTR NumberOfPages, PULONG_PTR PageArray)`.
+/// `BOOL XMemAllocatePhysicalPages(ULONGLONG XMemFlags, PULONG_PTR NumberOfPages, PULONG_PTR PageArray)`.
 ///
-/// The public reference gives `Attributes` the documented `XALLOC_ATTRIBUTES` layout (page
-/// `XALLOC_ATTRIBUTES`); its two-bit page-size field selects 4 KiB, 64 KiB or 4 MiB pages. No
-/// public page gives the 4 KiB field value a separate numeric marker, so the request is derived
-/// from that field and refused with `ERROR_NOT_SUPPORTED` rather than copied: the host maps
-/// section views only on its 64 KiB allocation granularity, and the public `XMemMapPhysicalPages`
-/// page describes 64 KiB pages. One page-file-backed section backs the whole call.
-/// `NumberOfPages` is in/out: it is replaced by the number of page numbers written, which can be
-/// smaller than the request when the table cannot encode more, and zero on failure.
+/// The first parameter is the public `XMemFlags` word, not the `XALLOC_ATTRIBUTES` layout: `0`
+/// and `MEM_64K_PAGES` (0x2040_0000) request 64 KiB pages, and `XMEM_2MB_CLUSTERS`
+/// (0x2000_0000) requests 2 MiB clusters, one page number per 32 × 64 KiB cluster. The public
+/// pages give no numeric mask for `XMemMakeTag` tags, which are OR'd into the same word, so an
+/// undocumented word is refused with `ERROR_INVALID_PARAMETER` and a counted event rather than
+/// guessed at. One page-file-backed section backs the whole call, sized `NumberOfPages × page
+/// size`. `NumberOfPages` is in/out: it is replaced by the number of page numbers written, which
+/// can be smaller than the request when the table cannot encode more, and zero on failure.
 ///
 /// Each returned number is opaque, nonzero and unique to this allocation and page index; it
 /// carries the table slot and generation, so a forged, freed or reused number is refused.
@@ -717,7 +768,7 @@ fn create_section(bytes: u64) -> Option<OwnedHandle> {
 /// As the public contract: `count` points to a writable page count and `pages` to room for that
 /// many numbers.
 pub unsafe extern "system" fn XMemAllocatePhysicalPages(
-    attributes: u64,
+    flags: u64,
     count: *mut usize,
     pages: *mut usize,
 ) -> i32 {
@@ -740,29 +791,19 @@ pub unsafe extern "system" fn XMemAllocatePhysicalPages(
     if pages.is_null() {
         return refuse("the page array is null", ERROR_INVALID_PARAMETER);
     }
-    let decoded = match Attributes::decode(attributes) {
-        Ok(decoded) => decoded,
-        Err(raw) => {
-            tracing::warn!(
-                attributes = raw,
-                "XMemAllocatePhysicalPages refused an attributes word with an undocumented field"
-            );
-            return refuse(
-                "the attributes word is not documented",
-                ERROR_INVALID_PARAMETER,
-            );
+    let flags = match XMemFlags::decode(flags) {
+        Ok(flags) => flags,
+        Err(undocumented) => {
+            // SAFETY: `count` is non-null and writable per the public contract.
+            unsafe { count.write(0) };
+            refuse_physical_flags(FUNCTION, undocumented);
+            return 0;
         }
     };
-    if decoded.page_size < PHYSICAL_PAGE_FLOOR {
-        return refuse(
-            "a page below the 64 KiB section-view floor",
-            ERROR_NOT_SUPPORTED,
-        );
-    }
     let requested = requested.min(MAX_PAGES_PER_ALLOCATION);
     let bytes = match u64::try_from(requested)
         .ok()
-        .and_then(|requested| requested.checked_mul(decoded.page_size as u64))
+        .and_then(|requested| requested.checked_mul(flags.page_size as u64))
     {
         Some(bytes) if bytes != 0 => bytes,
         _ => {
@@ -773,10 +814,15 @@ pub unsafe extern "system" fn XMemAllocatePhysicalPages(
         }
     };
     let Some(section) = create_section(bytes) else {
-        // Keep the native `CreateFileMapping2` last error for the caller.
+        // Capture the native error before the refusal logging and the count write can change it.
+        // SAFETY: reading this thread's last-error code.
+        let native = unsafe { GetLastError() };
         record_refusal(FUNCTION, "the native section creation failed");
         // SAFETY: `count` is non-null and writable per the public contract.
         unsafe { count.write(0) };
+        // SAFETY: `SetLastError` writes this thread's last-error value only; the caller sees the
+        // error `CreateFileMapping2` reported, not whatever tracing or the write left behind.
+        unsafe { SetLastError(native) };
         return 0;
     };
     let mut table = lock_physical_pages();
@@ -789,7 +835,7 @@ pub unsafe extern "system" fn XMemAllocatePhysicalPages(
     table.slots[id as usize] = Some(PhysicalAlloc {
         section,
         pages: requested,
-        page_size: decoded.page_size,
+        page_size: flags.page_size,
         mapped: 0,
         generation,
     });
@@ -806,11 +852,12 @@ pub unsafe extern "system" fn XMemAllocatePhysicalPages(
         }
         count.write(requested);
     }
+    drop(table);
     tracing::debug!(
         id,
         generation,
         pages = requested,
-        page_size = decoded.page_size,
+        page_size = flags.page_size,
         "XMemAllocatePhysicalPages"
     );
     1
@@ -1679,24 +1726,18 @@ mod tests {
         );
     }
 
-    /// A documented `XALLOC_ATTRIBUTES` word for a physical-page request: no object type, the
-    /// given page-size field, allocator id 0, default alignment, heap memory type.
-    fn physical(page_size: u64) -> u64 {
-        attributes(0, page_size, 0, 0, 0)
-    }
-
     fn refused_physical() -> usize {
         REFUSED_PHYSICAL.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Allocates `count` pages through the public entry point and returns the page array.
-    fn allocate_physical(attributes: u64, count: usize) -> Option<Vec<usize>> {
+    fn allocate_physical(flags: u64, count: usize) -> Option<Vec<usize>> {
         let mut length = count;
         let mut pages = vec![0usize; count];
         // SAFETY: `length` and `pages` are a valid in/out count and a writable array of that
         // length, which is what the public call requires.
         let allocated =
-            unsafe { XMemAllocatePhysicalPages(attributes, &mut length, pages.as_mut_ptr()) };
+            unsafe { XMemAllocatePhysicalPages(flags, &mut length, pages.as_mut_ptr()) };
         (allocated != 0 && length == count).then_some(pages)
     }
 
@@ -1728,39 +1769,44 @@ mod tests {
     #[test]
     fn allocate_fills_distinct_page_numbers() {
         const COUNT: usize = 8;
-        let mut pages = allocate_physical(physical(1), COUNT).expect("a 64 KiB page allocation");
-        let (id, generation, _) = decode(pages[0] as u64).expect("the first page number decodes");
-        let unique: std::collections::HashSet<_> = pages.iter().copied().collect();
-        assert_eq!(unique.len(), COUNT, "every page number is distinct");
-        for (index, &page) in pages.iter().enumerate() {
-            assert_eq!(decode(page as u64), Some((id, generation, index as u32)));
-        }
-        {
-            let table = lock_physical_pages();
-            let allocation = table.slots[id as usize]
-                .as_ref()
-                .expect("the allocation is tabled");
-            assert_eq!(allocation.pages, COUNT);
-            assert_eq!(allocation.page_size, PAGE_SIZE_64KB);
-            assert_eq!(allocation.mapped, 0);
-            assert_eq!(allocation.generation, generation);
-            assert_eq!(
-                table.live[id as usize].iter().filter(|live| **live).count(),
-                COUNT,
-                "every page starts live"
+        // Both the default word and `MEM_64K_PAGES` request 64 KiB pages.
+        for flags in [0u64, MEM_64K_PAGES_FLAGS] {
+            let mut pages = allocate_physical(flags, COUNT).expect("a 64 KiB page allocation");
+            let (id, generation, _) =
+                decode(pages[0] as u64).expect("the first page number decodes");
+            let unique: std::collections::HashSet<_> = pages.iter().copied().collect();
+            assert_eq!(unique.len(), COUNT, "every page number is distinct");
+            for (index, &page) in pages.iter().enumerate() {
+                assert_eq!(decode(page as u64), Some((id, generation, index as u32)));
+            }
+            {
+                let table = lock_physical_pages();
+                let allocation = table.slots[id as usize]
+                    .as_ref()
+                    .expect("the allocation is tabled");
+                assert_eq!(allocation.pages, COUNT);
+                assert_eq!(allocation.page_size, PAGE_SIZE_64KB);
+                assert_eq!(allocation.mapped, 0);
+                assert_eq!(allocation.generation, generation);
+                assert_eq!(
+                    table.live[id as usize].iter().filter(|live| **live).count(),
+                    COUNT,
+                    "every page starts live"
+                );
+            }
+            assert_ne!(free_physical(&mut pages), 0, "the allocation is released");
+            assert!(
+                lock_physical_pages().slots[id as usize].is_none(),
+                "the table entry is removed after the last page"
             );
         }
-        assert_ne!(free_physical(&mut pages), 0, "the allocation is released");
-        assert!(
-            lock_physical_pages().slots[id as usize].is_none(),
-            "the table entry is removed after the last page"
-        );
     }
 
     #[test]
     fn free_while_mapped_is_refused() {
         const COUNT: usize = 2;
-        let mut pages = allocate_physical(physical(1), COUNT).expect("a 64 KiB page allocation");
+        let mut pages =
+            allocate_physical(MEM_64K_PAGES_FLAGS, COUNT).expect("a 64 KiB page allocation");
         let (id, _, _) = decode(pages[0] as u64).expect("the page number decodes");
         {
             let mut table = lock_physical_pages();
@@ -1802,12 +1848,12 @@ mod tests {
 
     #[test]
     fn stale_page_numbers_are_refused() {
-        let mut first = allocate_physical(physical(1), 1).expect("the first allocation");
+        let mut first = allocate_physical(MEM_64K_PAGES_FLAGS, 1).expect("the first allocation");
         let (first_id, first_generation, _) =
             decode(first[0] as u64).expect("the page number decodes");
         assert_ne!(free_physical(&mut first), 0, "the first allocation frees");
 
-        let mut second = allocate_physical(physical(1), 1).expect("the second allocation");
+        let mut second = allocate_physical(MEM_64K_PAGES_FLAGS, 1).expect("the second allocation");
         let (second_id, second_generation, _) =
             decode(second[0] as u64).expect("the page number decodes");
         assert_eq!(second_id, first_id, "the freed id slot is reused");
@@ -1841,6 +1887,11 @@ mod tests {
 
     #[test]
     fn page_below_floor_is_refused() {
+        // The public `XMemFlags` word has no 4 KiB physical-page request: `0` and
+        // `MEM_64K_PAGES` are 64 KiB pages and `XMEM_2MB_CLUSTERS` is 2 MiB. This test drives
+        // the below-floor path with an undocumented word the decoder must refuse, rather than
+        // mapping it onto a page size the public contract does not define.
+        const UNDOCUMENTED_BELOW_FLOOR: u64 = 0x1;
         let live_before = lock_physical_pages()
             .slots
             .iter()
@@ -1849,13 +1900,14 @@ mod tests {
         let mut count = 1usize;
         let mut pages = [0usize; 1];
         let before = refused_physical();
-        // SAFETY: the count and the array are valid for the call; a 4 KiB page request must be
+        // SAFETY: the count and the array are valid for the call; the undocumented word must be
         // refused before any section is created.
-        let allocated =
-            unsafe { XMemAllocatePhysicalPages(physical(0), &mut count, pages.as_mut_ptr()) };
-        assert_eq!(allocated, 0, "a 4 KiB physical page is refused");
+        let allocated = unsafe {
+            XMemAllocatePhysicalPages(UNDOCUMENTED_BELOW_FLOOR, &mut count, pages.as_mut_ptr())
+        };
+        assert_eq!(allocated, 0, "a page below the floor is refused");
         // SAFETY: reading this thread's last-error code.
-        assert_eq!(unsafe { GetLastError() }, ERROR_NOT_SUPPORTED);
+        assert_eq!(unsafe { GetLastError() }, ERROR_INVALID_PARAMETER);
         assert_eq!(
             refused_physical(),
             before + 1,
@@ -1872,9 +1924,89 @@ mod tests {
     }
 
     #[test]
+    fn forged_page_number_free_is_refused() {
+        const COUNT: usize = 2;
+        let mut pages =
+            allocate_physical(MEM_64K_PAGES_FLAGS, COUNT).expect("a 64 KiB page allocation");
+        let (id, _, _) = decode(pages[0] as u64).expect("the page number decodes");
+        let section = {
+            let table = lock_physical_pages();
+            *table.slots[id as usize]
+                .as_ref()
+                .expect("the allocation is tabled")
+                .section
+        };
+        let mut flags = 0u32;
+        // SAFETY: `section` is the live section handle and `flags` is a valid out word.
+        assert!(
+            unsafe { GetHandleInformation(section, &mut flags) }.is_ok(),
+            "the live section is open"
+        );
+
+        for forged in [0usize, 0xdead_beef] {
+            let mut array = [forged];
+            let before = refused_physical();
+            assert_eq!(
+                free_physical(&mut array),
+                0,
+                "{forged:#x} is not a page number this layer issued"
+            );
+            // SAFETY: reading this thread's last-error code.
+            assert_eq!(unsafe { GetLastError() }, ERROR_INVALID_PARAMETER);
+            assert_eq!(refused_physical(), before + 1, "the refusal is counted");
+            // SAFETY: `section` is the live section handle and `flags` is a valid out word.
+            assert!(
+                unsafe { GetHandleInformation(section, &mut flags) }.is_ok(),
+                "{forged:#x} frees no section"
+            );
+        }
+
+        {
+            let table = lock_physical_pages();
+            let allocation = table.slots[id as usize]
+                .as_ref()
+                .expect("the live allocation is untouched");
+            assert_eq!(allocation.pages, COUNT);
+            assert_eq!(allocation.mapped, 0);
+            assert_eq!(table.remaining[id as usize], COUNT);
+            assert!(
+                table.live[id as usize].iter().all(|live| *live),
+                "no live page changed"
+            );
+        }
+        assert_ne!(free_physical(&mut pages), 0, "the clean-up free succeeds");
+    }
+
+    #[test]
+    fn two_megabyte_clusters_select_two_megabyte_pages() {
+        const CLUSTERS: usize = 2;
+        let mut pages =
+            allocate_physical(XMEM_2MB_CLUSTERS, CLUSTERS).expect("a 2 MiB cluster allocation");
+        let (id, generation, _) = decode(pages[0] as u64).expect("the page number decodes");
+        let unique: std::collections::HashSet<_> = pages.iter().copied().collect();
+        assert_eq!(unique.len(), CLUSTERS, "one page number per cluster");
+        for (index, &page) in pages.iter().enumerate() {
+            assert_eq!(decode(page as u64), Some((id, generation, index as u32)));
+        }
+        {
+            let table = lock_physical_pages();
+            let allocation = table.slots[id as usize]
+                .as_ref()
+                .expect("the allocation is tabled");
+            assert_eq!(allocation.pages, CLUSTERS);
+            assert_eq!(
+                allocation.page_size, PAGE_SIZE_2MB,
+                "XMEM_2MB_CLUSTERS selects 2 MiB pages"
+            );
+        }
+        assert_ne!(free_physical(&mut pages), 0, "the allocation is released");
+    }
+
+    #[test]
     fn free_closes_the_section_after_the_last_page() {
         const COUNT: usize = 3;
-        let mut pages = allocate_physical(physical(1), COUNT).expect("a 64 KiB page allocation");
+        let mut pages =
+            allocate_physical(MEM_64K_PAGES_FLAGS, COUNT).expect("a 64 KiB page allocation");
         let (id, _, _) = decode(pages[0] as u64).expect("the page number decodes");
         let section = {
             let table = lock_physical_pages();
