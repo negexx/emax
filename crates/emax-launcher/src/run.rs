@@ -1020,19 +1020,17 @@ note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace";
         );
     }
 
-    /// The `emax-host` binary beside the profile directory the test executables sit under.
+    /// The `emax-host` binary in the nearest ancestor directory of the test executable.
     fn test_host_binary() -> PathBuf {
         let test_exe = std::env::current_exe().expect("the test executable has a path");
-        let host = test_exe
-            .parent()
-            .and_then(Path::parent)
-            .expect("the test executable sits in target/<profile>/deps")
-            .join("emax-host.exe");
-        assert!(
-            host.is_file(),
-            "the workspace test build puts the host at {host:?}"
-        );
-        host
+        test_exe
+            .ancestors()
+            .skip(1)
+            .map(|directory| directory.join("emax-host.exe"))
+            .find(|host| host.is_file())
+            .unwrap_or_else(|| {
+                panic!("no emax-host.exe beside any ancestor of the test executable {test_exe:?}")
+            })
     }
 
     #[test]
