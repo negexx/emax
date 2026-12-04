@@ -36,6 +36,8 @@ const ARGC_BROKEN: u32 = 0x68;
 const ARGV_ZERO_BROKEN: u32 = 0x69;
 /// `argv[1]` was not the mode token.
 const ARGV_ONE_BROKEN: u32 = 0x6A;
+/// `_configure_narrow_argv` returned a non-zero status.
+const CONFIGURE_FAILED: u32 = 0x6B;
 
 /// Runs the argv mode when the title argument names it.
 pub(crate) fn selected_mode() -> Option<u32> {
@@ -44,8 +46,11 @@ pub(crate) fn selected_mode() -> Option<u32> {
 
 fn argv_run() -> u32 {
     // SAFETY: `_configure_narrow_argv` is the HLE entry point the loader bound through this image's mapped IAT. It
-    // reads the process command line and the published title, and writes only its own process-lifetime state.
-    unsafe { _configure_narrow_argv(1) };
+    // reads the process command line and the published title, writes only its own process-lifetime state, and returns
+    // its status.
+    if unsafe { _configure_narrow_argv(1) } != 0 {
+        return CONFIGURE_FAILED;
+    }
     // SAFETY: `__p___argc` returns the address of the HLE module's process-lifetime `argc` cell, which is never null.
     let argc = unsafe { *__p___argc() };
     if argc != 2 {
