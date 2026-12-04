@@ -1016,6 +1016,34 @@ mod tests {
         unsafe { GetLastError() }.0
     }
 
+    /// The ordinals `module` exports, `Base..Base + NumberOfFunctions`, read from its mapped PE image.
+    fn export_ordinal_range(module: *mut c_void) -> std::ops::Range<u16> {
+        let image = module.cast::<u8>();
+        // SAFETY: `module` is a mapped PE image from `GetModuleHandleW`, so the DOS header's `e_lfanew` field at
+        // offset 0x3c is in bounds. The read needs no alignment.
+        let nt_offset = unsafe { ptr::read_unaligned(image.add(0x3c).cast::<u32>()) } as usize;
+        // SAFETY: `e_lfanew` points at the mapped `IMAGE_NT_HEADERS64`, whose optional-header magic follows the
+        // 24-byte signature and file header.
+        let magic = unsafe { ptr::read_unaligned(image.add(nt_offset + 0x18).cast::<u16>()) };
+        assert_eq!(magic, 0x20b, "the queried module is a PE32+ image");
+        // SAFETY: a PE32+ optional header carries its export data directory at offset 112, in bounds because the
+        // header comes from the image. The read needs no alignment.
+        let export_rva =
+            unsafe { ptr::read_unaligned(image.add(nt_offset + 0x18 + 112).cast::<u32>()) }
+                as usize;
+        assert_ne!(export_rva, 0, "the queried module has an export directory");
+        // SAFETY: the export directory's `Base` field is at offset 16 of the mapped directory named by the header.
+        let base = unsafe { ptr::read_unaligned(image.add(export_rva + 16).cast::<u32>()) };
+        // SAFETY: `NumberOfFunctions` follows `Base` at offset 20 of the same mapped export directory.
+        let count = unsafe { ptr::read_unaligned(image.add(export_rva + 20).cast::<u32>()) };
+        let base = u16::try_from(base).expect("an export base fits a 16-bit ordinal");
+        let count = u16::try_from(count).expect("an export count fits a 16-bit ordinal");
+        let end = base
+            .checked_add(count)
+            .expect("the export ordinals fit 16 bits");
+        base..end
+    }
+
     #[test]
     fn names_title_matches_file_name_with_or_without_exe_in_any_case() {
         let title = title();
@@ -1802,15 +1830,20 @@ mod tests {
         let real = unsafe { kernel32::GetProcAddress(kernel32, owned.as_ptr().cast()) };
         assert!(!real.is_null(), "the named export exists");
 
-        // kernel32 exports `LoadLibraryExW` at ordinal 1021; find that ordinal in the first 2000 rather than
-        // hard-coding it.
-        let ordinal = (1..=2000u16)
+        // kernel32 exports `LoadLibraryExW` at ordinal 1021; search its own export range rather than hard-coding it.
+        let ordinals = export_ordinal_range(kernel32);
+        let ordinal = (ordinals.start..ordinals.end)
             .map(|ordinal| ordinal as usize as *const u8)
             .find(|&ordinal| {
                 // SAFETY: a pointer with a zero high word is `GetProcAddress`'s ordinal form, and `kernel32` is live.
                 (unsafe { kernel32::GetProcAddress(kernel32, ordinal) }) == real
             })
-            .expect("kernel32 exports LoadLibraryExW by ordinal");
+            .unwrap_or_else(|| {
+                panic!(
+                    "kernel32.dll exports LoadLibraryExW between ordinals {}..{}",
+                    ordinals.start, ordinals.end
+                )
+            });
 
         // SAFETY: `ordinal` is the low-word ordinal found above.
         let ours = unsafe { get_proc_address_for(None, kernel32, ordinal) };
@@ -1836,14 +1869,20 @@ mod tests {
             "the premise: LdrLoadDll has no HLE owner"
         );
 
-        // ntdll exports `LdrLoadDll` at ordinal 149; find that ordinal in the first 2000 rather than hard-coding it.
-        let ordinal = (1..=2000u16)
+        // ntdll exports `LdrLoadDll` at ordinal 149; search its own export range rather than hard-coding it.
+        let ordinals = export_ordinal_range(ntdll);
+        let ordinal = (ordinals.start..ordinals.end)
             .map(|ordinal| ordinal as usize as *const u8)
             .find(|&ordinal| {
                 // SAFETY: a pointer with a zero high word is `GetProcAddress`'s ordinal form, and `ntdll` is live.
                 (unsafe { kernel32::GetProcAddress(ntdll, ordinal) }) == real
             })
-            .expect("ntdll exports LdrLoadDll by ordinal");
+            .unwrap_or_else(|| {
+                panic!(
+                    "ntdll.dll exports LdrLoadDll between ordinals {}..{}",
+                    ordinals.start, ordinals.end
+                )
+            });
 
         // SAFETY: `ordinal` is the low-word ordinal found above.
         let ours = unsafe { get_proc_address_for(None, ntdll, ordinal) };
