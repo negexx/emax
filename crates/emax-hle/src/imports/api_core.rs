@@ -686,7 +686,7 @@ pub(super) static ROWS: RuleTable = RuleTable(&[
     },
     // A fallback the loader overrides: under either boot mode the loader's file-hook bridge answers the contract name
     // with the close hook before this table is consulted, and the close hook closes a handle the registry does not own
-    // natively. The row stays a required forward so a process without hooks still answers like Win32.
+    // natively. The row is kept so the table still describes the Win32 export.
     ImportRule {
         dll: "api-ms-win-core-handle-l1-1-0",
         key: Key::Name("CloseHandle"),

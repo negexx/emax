@@ -7,9 +7,12 @@
 #![allow(clippy::expect_used)]
 
 use std::ffi::{CString, c_void};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use emax_hle::kernelx::module;
 use emax_hle::title::{self, FileApi};
+use windows::Win32::Foundation::{GetLastError, SetLastError, WIN32_ERROR};
 
 unsafe extern "system" fn create_file_w(
     _name: *const u16,
@@ -98,4 +101,95 @@ fn get_proc_address_never_hands_out_another_file_hook() {
             "{symbol} must not be answered with the file hook"
         );
     }
+}
+
+mod real {
+    use std::ffi::c_void;
+
+    windows::core::link!("kernel32.dll" "system" fn GetProcAddress(
+        hmodule: *mut c_void,
+        lpprocname: *const u8,
+    ) -> *mut c_void);
+}
+
+/// The value the subscriber writes into the calling thread's error slot, and the starting value each lookup sees.
+const SCRIBBLED: u32 = 0xDEAD;
+const START: u32 = 0x5EED;
+
+/// Writes the calling thread's last error slot from `event`, so the HLE's capture and restore around its event is
+/// observable. It must not panic: a panic here unwinds through the `extern "system"` entry point.
+struct LastErrorScribbler {
+    writes: Arc<AtomicUsize>,
+}
+
+impl tracing::Subscriber for LastErrorScribbler {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, _event: &tracing::Event<'_>) {
+        // SAFETY: `SetLastError` only writes the calling thread's error slot, and the subscriber runs on the thread
+        // that dispatched the event.
+        unsafe { SetLastError(WIN32_ERROR(SCRIBBLED)) };
+        self.writes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+#[test]
+fn get_proc_address_close_handle_keeps_the_forwarded_last_error() {
+    let api = published_overlay_api();
+    let kernel32 = kernel32();
+    let name = CString::new("CloseHandle").expect("the symbol has no NUL");
+
+    // The HLE forwards the lookup before it answers, so the error that call leaves is the oracle: the same call from
+    // the same starting slot is what the caller must observe.
+    // SAFETY: `SetLastError` only writes the calling thread's error slot.
+    unsafe { SetLastError(WIN32_ERROR(START)) };
+    // SAFETY: `kernel32` is a live module handle and `name` is a NUL-terminated ANSI string.
+    let forwarded = unsafe { real::GetProcAddress(kernel32, name.as_ptr().cast()) };
+    assert!(!forwarded.is_null(), "kernel32 exports CloseHandle");
+    // SAFETY: `GetLastError` only reads the calling thread's error slot.
+    let expected = unsafe { GetLastError() }.0;
+
+    let writes = Arc::new(AtomicUsize::new(0));
+    let subscriber = LastErrorScribbler {
+        writes: Arc::clone(&writes),
+    };
+    let answer = tracing::subscriber::with_default(subscriber, || {
+        // SAFETY: `SetLastError` only writes the calling thread's error slot.
+        unsafe { SetLastError(WIN32_ERROR(START)) };
+        // SAFETY: `kernel32` is a live module handle and `name` is a NUL-terminated ANSI string.
+        unsafe { module::GetProcAddress(kernel32, name.as_ptr().cast()) }
+    });
+    // SAFETY: `GetLastError` only reads the calling thread's error slot.
+    let observed = unsafe { GetLastError() }.0;
+
+    assert_eq!(
+        answer, api.close_handle as usize as *mut c_void,
+        "an overlay boot still answers GetProcAddress with the published close hook"
+    );
+    assert!(
+        writes.load(Ordering::SeqCst) > 0,
+        "the installed subscriber wrote the error slot during the call"
+    );
+    assert_ne!(
+        observed, SCRIBBLED,
+        "the subscriber's write must not reach the caller"
+    );
+    assert_eq!(
+        observed, expected,
+        "the caller observes the error the forwarded lookup left"
+    );
 }

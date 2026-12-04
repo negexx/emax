@@ -3245,7 +3245,7 @@ mod tests {
         let image = map(&pe, true).expect("the fixture maps elsewhere");
 
         let bound = bind_imports_with_overlay(&pe, &image, sink, Telemetry::detached())
-            .expect("an unrelated import does not trip the overlay refusal");
+            .expect("an unrelated contract's row binds without the file hooks");
 
         assert_eq!(bound.manifest().entries()[0].rule, BindRule::SystemDll);
     }
