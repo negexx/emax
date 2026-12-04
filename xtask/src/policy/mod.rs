@@ -839,11 +839,12 @@ impl fmt::Display for FindingKind {
 #[cfg(test)]
 mod tests {
     use super::shell::{
-        block_scalar_indent, run_block, shell_commands, strip_shell_comment, workflow_lines,
+        RunBlock, ScalarStyle, block_scalar_indent, run_block, shell_commands, strip_shell_comment,
+        workflow_lines,
     };
     use super::workflow::{
-        ALLOWED_IGNORED_COMMANDS, is_hosted_runner_label, runs_on_key_values,
-        workflow_may_be_self_hosted,
+        ALLOWED_IGNORED_COMMANDS, is_hosted_runner_label, run_ignored_finding_line,
+        runs_on_key_values, workflow_may_be_self_hosted,
     };
     use super::*;
     use crate::testdir::TempDir;
@@ -2999,6 +3000,34 @@ jobs:
             .filter(|finding| finding.kind == FindingKind::UnfilteredRunIgnored)
             .map(|finding| finding.line.expect("workflow findings carry a line"))
             .collect()
+    }
+
+    #[test]
+    fn a_run_ignored_finding_falls_back_to_the_block_header() {
+        let with_header = RunBlock {
+            text: String::new(),
+            lines: Vec::new(),
+            covered: 3..4,
+            scalar: ScalarStyle::ShellText,
+            header: Some(3),
+        };
+        assert_eq!(
+            run_ignored_finding_line(&with_header, 0),
+            4,
+            "a missing span falls back to the header line"
+        );
+        let first_line = RunBlock {
+            text: String::new(),
+            lines: Vec::new(),
+            covered: 5..6,
+            scalar: ScalarStyle::ShellText,
+            header: None,
+        };
+        assert_eq!(
+            run_ignored_finding_line(&first_line, 0),
+            6,
+            "without a header the fallback is the block's first line"
+        );
     }
 
     #[test]

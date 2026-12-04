@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use super::shell::{
-    ScalarStyle, decode_quoted_scalar, ignored_flags, run_block, run_ignored_is_filtered,
+    RunBlock, ScalarStyle, decode_quoted_scalar, ignored_flags, run_block, run_ignored_is_filtered,
     shell_commands, shell_tokens, strip_shell_comments, strip_yaml_comment, unquote_scalar,
     workflow_lines, yaml_indent,
 };
@@ -172,26 +172,29 @@ pub(super) fn check_run_ignored(path: &Path, bytes: &[u8]) -> Vec<Finding> {
                 }
                 for flag in flags {
                     let at = map[inner.start + flag];
-                    if let Some((line_index, _)) =
-                        block.lines.iter().find(|(_, span)| span.contains(&at))
-                    {
-                        if findings
-                            .iter()
-                            .any(|finding| finding.line == Some(line_index + 1))
-                        {
-                            continue;
-                        }
-                        findings.push(finding(
-                            path,
-                            Some(line_index + 1),
-                            FindingKind::UnfilteredRunIgnored,
-                        ));
+                    let line = run_ignored_finding_line(&block, at);
+                    if findings.iter().any(|finding| finding.line == Some(line)) {
+                        continue;
                     }
+                    findings.push(finding(path, Some(line), FindingKind::UnfilteredRunIgnored));
                 }
             }
         }
     }
     findings
+}
+
+/// The 1-based source line for an ignored flag at `at` in `block.text`. A flag offset that falls
+/// outside every recorded span still fails closed at the block's header, or at its first line when
+/// the block has no header.
+pub(super) fn run_ignored_finding_line(block: &RunBlock, at: usize) -> usize {
+    block
+        .lines
+        .iter()
+        .find(|(_, span)| span.contains(&at))
+        .map(|(line, _)| line + 1)
+        .or_else(|| block.header.map(|line| line + 1))
+        .unwrap_or(block.covered.start + 1)
 }
 
 /// True when a workflow line names any ignored-test flag. A quoted mention is re-checked as a
