@@ -65,7 +65,8 @@ pub unsafe extern "system" fn socket(af: i32, ty: i32, proto: i32) -> usize {
     INVALID_SOCKET
 }
 
-/// Refuses every name lookup: returns `WSAHOST_NOT_FOUND` and writes null to `result` when `result` is non-null.
+/// Refuses every name lookup: returns `WSAHOST_NOT_FOUND`, sets the Winsock error to it, and writes null to `result`
+/// when `result` is non-null.
 ///
 /// # Safety
 /// The Winsock `getaddrinfo` ABI: the string pointers are null or NUL-terminated, `hints` is null or a valid hints
@@ -85,6 +86,8 @@ pub unsafe extern "system" fn getaddrinfo(
         // SAFETY: `result` is non-null and, per the `getaddrinfo` contract, points to a writable result slot.
         unsafe { ptr::write(result, ptr::null_mut()) };
     }
+    // SAFETY: `WSASetLastError` only stores its `i32` argument as the calling thread's Winsock error.
+    unsafe { ws2_32::WSASetLastError(WSAHOST_NOT_FOUND) };
     WSAHOST_NOT_FOUND
 }
 
@@ -243,6 +246,7 @@ mod tests {
 
     windows::core::link!("ws2_32.dll" "system" fn WSAStartup(version: u16, data: *mut c_void) -> i32);
     windows::core::link!("ws2_32.dll" "system" fn WSAGetLastError() -> i32);
+    windows::core::link!("ws2_32.dll" "system" fn WSASetLastError(error: i32));
     windows::core::link!("kernel32.dll" "system" fn GetLastError() -> u32);
     windows::core::link!("winhttp.dll" "system" fn WinHttpOpen(
         agent: *const u16,
@@ -324,12 +328,20 @@ mod tests {
 
     #[test]
     fn getaddrinfo_localhost_is_not_found() {
+        // SAFETY: WSASetLastError only stores its `i32` argument as the calling thread's Winsock error.
+        unsafe { WSASetLastError(0) };
         let node = b"localhost\0";
         let mut result = ptr::dangling_mut::<c_void>();
         // SAFETY: `node` is NUL-terminated, `hints` is null, and `result` is a writable result slot.
         let status = unsafe { getaddrinfo(node.as_ptr(), ptr::null(), ptr::null(), &mut result) };
         assert_eq!(status, 11001, "getaddrinfo reports WSAHOST_NOT_FOUND");
         assert!(result.is_null(), "getaddrinfo writes a null result");
+        // SAFETY: WSAGetLastError reads the calling thread's Winsock error and has no preconditions.
+        assert_eq!(
+            unsafe { WSAGetLastError() },
+            11001,
+            "getaddrinfo sets WSAHOST_NOT_FOUND as the Winsock error"
+        );
         // SAFETY: `freeaddrinfo` accepts the null list the refusal produced and reads nothing.
         unsafe { freeaddrinfo(result) };
     }
