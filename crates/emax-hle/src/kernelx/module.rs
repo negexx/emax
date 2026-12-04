@@ -609,11 +609,7 @@ unsafe fn get_module_file_name_a_with_code_page(
         && (module.is_null() || module as usize == title.base().get() as usize)
     {
         let path: Vec<u16> = title.path().as_os_str().encode_wide().collect();
-        let narrow = if code_page == CP_ACP {
-            narrow_path(&path)
-        } else {
-            narrow_path_in(code_page, &path)
-        };
+        let narrow = narrow_path_in(code_page, &path);
         let path = match narrow {
             Ok(path) => path,
             Err(error) => {
