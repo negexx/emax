@@ -816,6 +816,7 @@ unsafe fn get_proc_address_for(
         // the failure with its own last error.
         return unsafe { kernel32::GetProcAddress(module, name) };
     }
+    // The ordinal and alias paths start from an address the module really exports, so they need no export check.
     if is_ordinal(name) {
         // SAFETY: the caller upholds `GetProcAddress`'s contract; a low-word pointer is an ordinal lookup.
         let address = unsafe { kernel32::GetProcAddress(module, name) };
@@ -829,7 +830,11 @@ unsafe fn get_proc_address_for(
     // SAFETY: the caller guarantees a non-ordinal name is a readable NUL-terminated ANSI string.
     let symbol = unsafe { std::ffi::CStr::from_ptr(name.cast()) }.to_bytes();
     let symbol = std::str::from_utf8(symbol).ok();
-    if let Some(address) = symbol.and_then(imports::hle_owner) {
+    if let Some(symbol) = symbol
+        && let Some(address) = imports::hle_owner(symbol)
+        // Win32 returns NULL for a name the module does not export; answering the HLE entry would invent one.
+        && !real_export(module, symbol).is_null()
+    {
         return address as usize as *mut c_void;
     }
     // Fast path: refuse before calling Win32 at all. It is not the only guard — the address check below also refuses
@@ -1390,6 +1395,54 @@ mod tests {
             assert!(!raw.is_null(), "{symbol} is a real kernel32 export");
             assert_ne!(ours, raw, "{symbol} must not leave as the raw export");
         }
+    }
+
+    #[test]
+    fn get_proc_address_answers_an_owned_name_only_from_an_exporting_module() {
+        let proc = CString::new("Sleep").expect("the name has no NUL");
+        assert!(
+            imports::hle_owner("Sleep").is_some(),
+            "the premise: Sleep is HLE-owned"
+        );
+
+        let name = wide("user32.dll");
+        // SAFETY: `name` is NUL-terminated and outlives the call; the System32-only flag keeps the search there.
+        let user32 = unsafe {
+            kernel32::LoadLibraryExW(name.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
+        };
+        assert!(!user32.is_null(), "user32.dll loads from System32");
+
+        // SAFETY: `user32` is the live handle just loaded and `proc` is a NUL-terminated ANSI string.
+        let win32 = unsafe { kernel32::GetProcAddress(user32, proc.as_ptr().cast()) };
+        let win32_error = last_error();
+        assert!(
+            win32.is_null(),
+            "the premise: user32.dll does not export Sleep"
+        );
+
+        // SAFETY: `user32` is live and `proc` is a NUL-terminated ANSI string.
+        let ours = unsafe { get_proc_address_for(None, user32, proc.as_ptr().cast()) };
+        assert!(
+            ours.is_null(),
+            "an owned name is not answered from a module that does not export it"
+        );
+        assert_eq!(last_error(), win32_error, "Win32's error is kept");
+
+        // SAFETY: `user32` is the reference this test took.
+        assert_ne!(unsafe { kernel32::FreeLibrary(user32) }, 0);
+
+        let name = wide("kernel32.dll");
+        // SAFETY: `name` is NUL-terminated and outlives the call; no title is published.
+        let kernel32 = unsafe { get_module_handle_w_for(None, name.as_ptr()) };
+        assert!(!kernel32.is_null(), "kernel32.dll is loaded");
+
+        // SAFETY: `kernel32` is live and `proc` is a NUL-terminated ANSI string.
+        let ours = unsafe { get_proc_address_for(None, kernel32, proc.as_ptr().cast()) };
+        assert_eq!(
+            ours,
+            crate::kernelx::Sleep as *const () as *mut c_void,
+            "an exporting module still answers the HLE entry"
+        );
     }
 
     #[test]
