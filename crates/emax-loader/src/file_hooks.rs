@@ -27,9 +27,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use emax_hle::imports::{ImportKey, Rule, RuleKind, RuleSource};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
-    ERROR_FILENAME_EXCED_RANGE, ERROR_GEN_FAILURE, ERROR_INVALID_HANDLE, ERROR_INVALID_NAME,
-    ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILENAME_EXCED_RANGE, ERROR_GEN_FAILURE,
+    ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND,
     GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
     SetLastError, WIN32_ERROR,
 };
@@ -42,7 +41,7 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::SystemServices::MAXIMUM_ALLOWED;
 
 use crate::overlay::{
-    Overlay, OverlayError, OverlayFile, OverlayPath, PathFault, WriteAccess, WriteDisposition,
+    Overlay, OverlayError, OverlayFile, OverlayPath, WriteAccess, WriteDisposition,
 };
 
 /// The one hook table a dedicated host publishes for the life of the process.
@@ -847,32 +846,7 @@ unsafe fn scan_path<'a>(name: *const u16) -> Result<&'a [u16], u32> {
 
 /// Maps one typed core failure to the subset's Win32 error.
 fn win32_code(error: &OverlayError) -> u32 {
-    match error {
-        OverlayError::InvalidPath {
-            fault: PathFault::TooLong,
-            ..
-        } => ERROR_FILENAME_EXCED_RANGE.0,
-        OverlayError::InvalidPath { .. } | OverlayError::UnsupportedName { .. } => {
-            ERROR_INVALID_NAME.0
-        }
-        OverlayError::NotFound { .. } => ERROR_FILE_NOT_FOUND.0,
-        OverlayError::AlreadyExists { .. } => ERROR_FILE_EXISTS.0,
-        OverlayError::Busy { .. } => ERROR_SHARING_VIOLATION.0,
-        OverlayError::NotADirectory { .. } | OverlayError::NotAFile { .. } => {
-            ERROR_INVALID_PARAMETER.0
-        }
-        OverlayError::Unsupported { .. } => ERROR_NOT_SUPPORTED.0,
-        // Every I/O failure carries a Win32 code, with `ERROR_GEN_FAILURE` as the documented fallback.
-        OverlayError::Io { code, .. } => u32::try_from(*code).unwrap_or(ERROR_GEN_FAILURE.0),
-        OverlayError::ShortNameAlias { .. }
-        | OverlayError::RootOverlap { .. }
-        | OverlayError::UnsupportedBacking { .. }
-        | OverlayError::BaseMismatch { .. }
-        | OverlayError::UnsupportedFormat { .. }
-        | OverlayError::ReparseEntry { .. }
-        | OverlayError::MultiLink { .. }
-        | OverlayError::StagingEntry { .. } => ERROR_ACCESS_DENIED.0,
-    }
+    error.win32()
 }
 
 /// Sets the calling thread's last error; the last Win32 action before a hook returns a failure.
@@ -1077,7 +1051,10 @@ mod tests {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use emax_pe::ImportEntry;
-    use windows::Win32::Foundation::{GetHandleInformation, GetLastError as native_get_last_error};
+    use windows::Win32::Foundation::{
+        ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME, ERROR_SHARING_VIOLATION,
+        GetHandleInformation, GetLastError as native_get_last_error,
+    };
     use windows::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OVERLAPPED, OPEN_ALWAYS,
         TRUNCATE_EXISTING,

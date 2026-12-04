@@ -373,6 +373,9 @@ fn overlay_fault(error: &crate::overlay::OverlayError) -> &'static str {
         OverlayError::Busy { .. } => "another session or lease holds the overlay",
         OverlayError::NotFound { .. } => "a title name is not visible in the overlay",
         OverlayError::AlreadyExists { .. } => "a title name already exists in the overlay",
+        OverlayError::TargetExists { .. } => "a rename destination already exists in the overlay",
+        OverlayError::DirectoryNotEmpty { .. } => "a directory still has visible children",
+        OverlayError::InvalidParameter { .. } => "an overlay operation argument is not accepted",
         OverlayError::NotADirectory { .. } => "a title path component is a regular file",
         OverlayError::NotAFile { .. } => "a title path names a directory, not a file",
         OverlayError::Unsupported { .. } => "the requested overlay operation is not supported",
@@ -875,6 +878,16 @@ mod tests {
             },
             OverlayError::AlreadyExists {
                 path: secret_path(),
+            },
+            OverlayError::TargetExists {
+                path: secret_path(),
+            },
+            OverlayError::DirectoryNotEmpty {
+                path: secret_path(),
+            },
+            OverlayError::InvalidParameter {
+                path: secret_path(),
+                detail: "the argument",
             },
             OverlayError::NotADirectory {
                 path: secret_path(),

@@ -1,24 +1,32 @@
-//! Writable opens: the disposition table, bounded copy-up into staging and same-volume publication.
+//! Writable opens, renames and attribute changes over the overlay namespace.
 //!
 //! A writable open claims the exclusive lease for its logical path before it decides whether a copy is needed, so two
 //! spellings of one name cannot both publish. A base file is streamed once into an independent staging file with a
 //! fixed 64 KiB buffer and published with a rename only after the copy and its flush succeed. The staged handle is
-//! kept across the rename, so the caller receives a usable handle without reopening a published path.
+//! kept across the rename, so the caller receives a usable handle without reopening a published path. Rename and
+//! attribute changes reuse the same copy-up and whiteout primitives, and report attributes through the winning layer's
+//! own handle.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+    FILE_FLAGS_AND_ATTRIBUTES, MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING, MoveFileExW,
+    SetFileAttributesW,
+};
 use windows::core::PCWSTR;
 
 use crate::overlay::EntryKind;
+use crate::overlay::directory::publish_whiteout;
 use crate::overlay::error::OverlayError;
 use crate::overlay::path::OverlayPath;
-use crate::overlay::resolve::{FileAccess, OverlayFile, ResolvedEntry, resolve};
+use crate::overlay::resolve::{FileAccess, OverlayFile, ResolvedEntry, resolve, resolve_base};
 use crate::overlay::store::{Overlay, Session};
 use crate::overlay::winfs::{EntryAccess, open_checked};
 
@@ -30,6 +38,12 @@ const ERROR_FILE_EXISTS: i32 = 80;
 const ERROR_ALREADY_EXISTS: i32 = 183;
 /// `ERROR_GEN_FAILURE`: used only when a standard-library I/O error carries no Win32 code.
 const ERROR_GEN_FAILURE: i32 = 31;
+
+/// The attribute bits [`Overlay::set_attributes`] accepts.
+const SETTABLE_ATTRIBUTES: u32 = FILE_ATTRIBUTE_READONLY.0
+    | FILE_ATTRIBUTE_HIDDEN.0
+    | FILE_ATTRIBUTE_ARCHIVE.0
+    | FILE_ATTRIBUTE_NORMAL.0;
 
 static NEXT_STAGED: AtomicU64 = AtomicU64::new(0);
 
@@ -55,6 +69,21 @@ pub enum WriteAccess {
     ReadWrite,
     /// Read and write, positioned at the end of the file.
     Append,
+}
+
+/// The attributes, size and FILETIME stamps a visible entry reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileInfo {
+    /// The `FILE_ATTRIBUTE_*` bits the winning layer's handle reports.
+    pub attributes: u32,
+    /// The entry size in bytes, as the handle reports it.
+    pub size: u64,
+    /// The creation timestamp as a raw `FILETIME` value.
+    pub creation: u64,
+    /// The last-access timestamp as a raw `FILETIME` value.
+    pub access: u64,
+    /// The last-write timestamp as a raw `FILETIME` value.
+    pub write: u64,
 }
 
 /// What the disposition table decided for one visible state.
@@ -124,6 +153,220 @@ impl Overlay {
             Arc::clone(session),
             file_access,
         ))
+    }
+
+    /// Renames a visible regular file through the merged view.
+    ///
+    /// Both paths take exclusive leases in [`OverlayPath::identity`] order, so two concurrent renames of the same pair
+    /// cannot deadlock; one shared identity takes a single lease, and an unchanged spelling is a successful no-op.
+    /// The operation refuses directories and the title root with [`OverlayError::Unsupported`]. A base-only source is
+    /// copied up first, the base source's exact whiteout is published before the overlay file moves, and a move that
+    /// then fails leaves the overlay source winning over the marker. Without `replace`, a visible destination returns
+    /// [`OverlayError::TargetExists`] before any mutation. With `replace`, an overlay destination is replaced and a
+    /// base-only destination is shadowed by the moved overlay file.
+    pub fn rename(
+        &self,
+        from: &OverlayPath,
+        to: &OverlayPath,
+        replace: bool,
+    ) -> Result<(), OverlayError> {
+        if from.is_root() || to.is_root() {
+            return Err(unsupported(from, "the title root cannot be renamed"));
+        }
+        let session = self.session();
+        if from.identity() == to.identity() {
+            let _lease = session.try_write_lease(from)?;
+            if from.as_relative_path() == to.as_relative_path() {
+                return require_rename_source(session, from);
+            }
+            return rename_locked(session, from, to, replace);
+        }
+        let _leases = if from.identity() < to.identity() {
+            (session.try_write_lease(from)?, session.try_write_lease(to)?)
+        } else {
+            (session.try_write_lease(to)?, session.try_write_lease(from)?)
+        };
+        rename_locked(session, from, to, replace)
+    }
+
+    /// Sets the supported attributes on a visible regular file.
+    ///
+    /// Only `READONLY`, `HIDDEN`, `ARCHIVE` and `NORMAL` are accepted; any other bit is
+    /// [`OverlayError::InvalidParameter`] before a lease, copy or handle is touched. A base-only file is copied up
+    /// first and the copy-up handle is closed before the attribute call, so the base is never changed. A directory is
+    /// [`OverlayError::NotAFile`] and an absent name is [`OverlayError::NotFound`].
+    pub fn set_attributes(&self, path: &OverlayPath, attributes: u32) -> Result<(), OverlayError> {
+        if attributes & !SETTABLE_ATTRIBUTES != 0 {
+            return Err(OverlayError::InvalidParameter {
+                path: logical(path),
+                detail: "an unsupported file attribute bit",
+            });
+        }
+        let session = self.session();
+        let _lease = session.try_write_lease(path)?;
+        let layer = resolve(session, path)?;
+        match layer {
+            ResolvedEntry::Overlay { kind } | ResolvedEntry::Base { kind } => {
+                if kind != EntryKind::File {
+                    return Err(OverlayError::NotAFile {
+                        path: logical(path),
+                    });
+                }
+            }
+            ResolvedEntry::Whiteout | ResolvedEntry::Missing => return Err(not_found(path)),
+        }
+        if matches!(layer, ResolvedEntry::Base { .. }) {
+            drop(copy_up(session, path)?);
+        }
+        let overlay_path = session.data().join(path.as_relative_path());
+        let wide = verbatim_wide_path(&overlay_path);
+        // SAFETY: `wide` is a null-terminated UTF-16 copy of a live path that outlives the call, and `attributes` was
+        // narrowed to the Win32 attribute mask accepted above before any file was created or changed.
+        unsafe { SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(attributes)) }
+            .map_err(|error| OverlayError::Io {
+                operation: "set file attributes",
+                path: overlay_path,
+                code: win32_code(&error),
+            })
+    }
+
+    /// Reads the attributes, size and timestamps of a visible entry through the merged view.
+    ///
+    /// The winning layer is opened through its checked entry handle, never a bare path metadata call, so a reparse
+    /// point or short-name alias stays a typed error. The title root and directories answer with the handle's own
+    /// metadata, including `FILE_ATTRIBUTE_DIRECTORY`; a whiteout or an absent name is
+    /// [`OverlayError::NotFound`].
+    pub fn attributes(&self, path: &OverlayPath) -> Result<FileInfo, OverlayError> {
+        let session = self.session();
+        let _lease = session.try_read_lease(path)?;
+        let (root, entry) = match resolve(session, path)? {
+            ResolvedEntry::Overlay { .. } => (
+                session.data(),
+                open_checked(session.data(), path.as_relative_path(), EntryAccess::Read)?,
+            ),
+            ResolvedEntry::Base { .. } => {
+                (session.roots().base(), session.roots().open_base(path)?)
+            }
+            ResolvedEntry::Whiteout | ResolvedEntry::Missing => return Err(not_found(path)),
+        };
+        let source = root.join(path.as_relative_path());
+        let metadata = entry
+            .file()
+            .metadata()
+            .map_err(|error| io_error("read file attributes", &source, &error))?;
+        Ok(FileInfo {
+            attributes: metadata.file_attributes(),
+            size: metadata.file_size(),
+            creation: metadata.creation_time(),
+            access: metadata.last_access_time(),
+            write: metadata.last_write_time(),
+        })
+    }
+}
+
+/// The rename plan for one pair of distinct path identities, with both leases already held.
+fn rename_locked(
+    session: &Session,
+    from: &OverlayPath,
+    to: &OverlayPath,
+    replace: bool,
+) -> Result<(), OverlayError> {
+    let source = resolve(session, from)?;
+    let source_kind = match source {
+        ResolvedEntry::Overlay { kind } | ResolvedEntry::Base { kind } => kind,
+        ResolvedEntry::Whiteout | ResolvedEntry::Missing => return Err(not_found(from)),
+    };
+    require_rename_file(source_kind, from)?;
+    match resolve(session, to)? {
+        ResolvedEntry::Overlay { kind } | ResolvedEntry::Base { kind } => {
+            require_rename_file(kind, to)?;
+            if !replace {
+                return Err(OverlayError::TargetExists { path: logical(to) });
+            }
+        }
+        ResolvedEntry::Whiteout | ResolvedEntry::Missing => {}
+    }
+    require_rename_parent(session, to)?;
+    if matches!(source, ResolvedEntry::Base { .. }) {
+        drop(copy_up(session, from)?);
+    }
+    if resolve_base(session, from)? == Some(EntryKind::File) {
+        publish_whiteout(session, from)?;
+    }
+    materialize_parents(session.data(), to)?;
+    let data_from = session.data().join(from.as_relative_path());
+    let data_to = session.data().join(to.as_relative_path());
+    move_data_file(&data_from, &data_to, to, replace)
+}
+
+/// The unchanged-spelling rename source check: a visible regular file, or the typed refusal.
+fn require_rename_source(session: &Session, path: &OverlayPath) -> Result<(), OverlayError> {
+    let kind = match resolve(session, path)? {
+        ResolvedEntry::Overlay { kind } | ResolvedEntry::Base { kind } => kind,
+        ResolvedEntry::Whiteout | ResolvedEntry::Missing => return Err(not_found(path)),
+    };
+    require_rename_file(kind, path)
+}
+
+fn require_rename_file(kind: EntryKind, path: &OverlayPath) -> Result<(), OverlayError> {
+    if kind == EntryKind::Directory {
+        return Err(unsupported(path, "directory rename is not supported"));
+    }
+    Ok(())
+}
+
+/// The destination parent must be a visible directory; a rename never materializes a missing namespace.
+fn require_rename_parent(session: &Session, to: &OverlayPath) -> Result<(), OverlayError> {
+    let parent = to.as_relative_path().parent().unwrap_or(Path::new(""));
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let parent_path = OverlayPath::parse(parent)?;
+    match resolve(session, &parent_path)? {
+        ResolvedEntry::Overlay { kind } | ResolvedEntry::Base { kind } => {
+            if kind != EntryKind::Directory {
+                return Err(OverlayError::NotADirectory { path: logical(to) });
+            }
+            Ok(())
+        }
+        ResolvedEntry::Whiteout | ResolvedEntry::Missing => {
+            Err(OverlayError::NotFound { path: logical(to) })
+        }
+    }
+}
+
+/// Moves one overlay data file onto another name, replacing only when the caller allowed it.
+fn move_data_file(
+    from: &Path,
+    to: &Path,
+    target: &OverlayPath,
+    replace: bool,
+) -> Result<(), OverlayError> {
+    let source = verbatim_wide_path(from);
+    let destination = verbatim_wide_path(to);
+    let flags = if replace {
+        MOVEFILE_REPLACE_EXISTING
+    } else {
+        MOVE_FILE_FLAGS(0)
+    };
+    // SAFETY: both buffers are null-terminated UTF-16 copies of live paths that outlive the call; the flags never ask
+    // for delayed-until-reboot movement and only add replacement when the caller allowed it.
+    match unsafe { MoveFileExW(PCWSTR(source.as_ptr()), PCWSTR(destination.as_ptr()), flags) } {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let code = win32_code(&error);
+            if !replace && (code == ERROR_FILE_EXISTS || code == ERROR_ALREADY_EXISTS) {
+                Err(OverlayError::TargetExists {
+                    path: logical(target),
+                })
+            } else {
+                Err(OverlayError::Io {
+                    operation: "rename an overlay file",
+                    path: to.to_path_buf(),
+                    code,
+                })
+            }
+        }
     }
 }
 
@@ -424,6 +667,13 @@ fn not_found(path: &OverlayPath) -> OverlayError {
     }
 }
 
+fn unsupported(path: &OverlayPath, detail: &'static str) -> OverlayError {
+    OverlayError::Unsupported {
+        path: logical(path),
+        detail,
+    }
+}
+
 fn io_error(operation: &'static str, path: &Path, error: &std::io::Error) -> OverlayError {
     OverlayError::Io {
         operation,
@@ -598,11 +848,17 @@ fn stall_after_chunk() {}
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::windows::fs::MetadataExt;
     use std::path::Path;
     use std::sync::{Mutex, MutexGuard};
     use std::thread;
     use std::time::Duration;
+
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
+    };
 
     use crate::overlay::error::OverlayError;
     use crate::overlay::path::OverlayPath;
@@ -611,7 +867,7 @@ mod tests {
     use crate::overlay::test_support::{TempTree, manifest, short_path};
 
     use super::seams::{CopyStall, fail_after, reset, stall_next, stats};
-    use super::{OverlayFile, WriteAccess, WriteDisposition, publish_staged};
+    use super::{FileInfo, OverlayFile, WriteAccess, WriteDisposition, publish_staged};
 
     const STALL_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -625,6 +881,9 @@ mod tests {
     }
 
     fn parse(input: &str) -> OverlayPath {
+        if input.is_empty() {
+            return OverlayPath::root();
+        }
         match OverlayPath::parse(Path::new(input)) {
             Ok(path) => path,
             Err(error) => panic!("{input:?} should be a valid title path: {error}"),
@@ -1579,6 +1838,459 @@ mod tests {
             tree.read("overlay/data/collision.bin"),
             b"winner bytes",
             "a losing publication never replaces the winner"
+        );
+    }
+
+    fn rename(overlay: &Overlay, from: &str, to: &str, replace: bool) -> Result<(), OverlayError> {
+        overlay.rename(&parse(from), &parse(to), replace)
+    }
+
+    fn renamed(overlay: &Overlay, from: &str, to: &str, replace: bool) {
+        if let Err(error) = rename(overlay, from, to, replace) {
+            panic!("renaming {from:?} to {to:?} failed: {error}");
+        }
+    }
+
+    fn set_attributes(overlay: &Overlay, input: &str, attributes: u32) -> Result<(), OverlayError> {
+        overlay.set_attributes(&parse(input), attributes)
+    }
+
+    fn attributes(overlay: &Overlay, input: &str) -> Result<FileInfo, OverlayError> {
+        overlay.attributes(&parse(input))
+    }
+
+    fn read_file(overlay: &Overlay, input: &str) -> Vec<u8> {
+        let mut file = match overlay.open_read(&parse(input)) {
+            Ok(file) => file,
+            Err(error) => panic!("{input:?} should be readable: {error}"),
+        };
+        read_all(&mut file)
+    }
+
+    fn absent(overlay: &Overlay, input: &str) {
+        match overlay.open_read(&parse(input)) {
+            Err(OverlayError::NotFound { .. }) => {}
+            Ok(_) => panic!("{input:?} must be absent from the merged view"),
+            Err(error) => panic!("{input:?} must be absent, got {error}"),
+        }
+    }
+
+    fn names(overlay: &Overlay, input: &str) -> Vec<String> {
+        match overlay.list_dir(&parse(input)) {
+            Ok(entries) => entries.into_iter().map(|entry| entry.name).collect(),
+            Err(error) => panic!("listing {input:?} failed: {error}"),
+        }
+    }
+
+    fn write_new(overlay: &Overlay, input: &str, bytes: &[u8]) {
+        let mut file = match overlay.open_write(
+            &parse(input),
+            WriteDisposition::CreateNew,
+            WriteAccess::ReadWrite,
+        ) {
+            Ok(file) => file,
+            Err(error) => panic!("create-new of {input:?} failed: {error}"),
+        };
+        if let Err(error) = file.write_all(bytes) {
+            panic!("writing {input:?} failed: {error}");
+        }
+        if let Err(error) = file.flush() {
+            panic!("flushing {input:?} failed: {error}");
+        }
+    }
+
+    fn created(overlay: &Overlay, input: &str) {
+        if let Err(error) = overlay.create_dir(&parse(input)) {
+            panic!("creating {input:?} failed: {error}");
+        }
+    }
+
+    #[test]
+    fn rename_copies_up_and_whiteouts_the_base_source() {
+        let tree = TempTree::new("write-rename-copy-up");
+        let base = tree.dir("base");
+        tree.file("base/from.bin", b"base source");
+        tree.file("base/keep.bin", b"base keep");
+        let overlay_dir = tree.dir("overlay");
+        let base_before = tree.manifest("base");
+
+        let overlay = open(&base, &overlay_dir);
+        renamed(&overlay, "from.bin", "to.bin", false);
+        assert_eq!(
+            tree.read("overlay/data/to.bin"),
+            b"base source",
+            "the copy-up contents are moved to the target"
+        );
+        assert!(
+            !tree.join("overlay/data/from.bin").exists(),
+            "the source name leaves the data area"
+        );
+        assert_eq!(
+            tree.read("overlay/whiteouts/from.bin"),
+            Vec::<u8>::new(),
+            "the base source gets its exact whiteout"
+        );
+        assert_eq!(
+            read_file(&overlay, "to.bin"),
+            b"base source",
+            "the target is visible in the merged view"
+        );
+        absent(&overlay, "from.bin");
+        assert_eq!(
+            names(&overlay, ""),
+            vec!["keep.bin".to_owned(), "to.bin".to_owned()],
+            "the parent listing shows the target and not the source"
+        );
+        assert!(
+            tree.join("base/from.bin").is_file(),
+            "the base source file itself is untouched"
+        );
+        drop(overlay);
+
+        let overlay = open(&base, &overlay_dir);
+        absent(&overlay, "from.bin");
+        assert_eq!(read_file(&overlay, "to.bin"), b"base source");
+        drop(overlay);
+
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "a rename never changes the base"
+        );
+    }
+
+    #[test]
+    fn rename_without_replace_refuses_an_existing_target() {
+        let tree = TempTree::new("write-rename-no-replace");
+        let base = tree.dir("base");
+        tree.file("base/from.bin", b"base source");
+        tree.file("base/to.bin", b"base target");
+        let overlay_dir = tree.dir("overlay");
+        let base_before = tree.manifest("base");
+
+        let overlay = open(&base, &overlay_dir);
+        match rename(&overlay, "from.bin", "to.bin", false) {
+            Err(OverlayError::TargetExists { path }) => {
+                assert_eq!(path, Path::new("to.bin"));
+                assert_eq!(
+                    OverlayError::TargetExists {
+                        path: Path::new("to.bin").to_path_buf()
+                    }
+                    .win32(),
+                    183,
+                    "a rename without replace reports ERROR_ALREADY_EXISTS"
+                );
+            }
+            other => panic!("an existing target without replace must be refused, got {other:?}"),
+        }
+        assert_eq!(
+            read_file(&overlay, "from.bin"),
+            b"base source",
+            "the source stays visible after the refusal"
+        );
+        assert_eq!(
+            read_file(&overlay, "to.bin"),
+            b"base target",
+            "the target keeps its contents after the refusal"
+        );
+        assert!(
+            tree.manifest("overlay/data").is_empty(),
+            "the refused rename publishes no overlay file"
+        );
+        assert!(
+            tree.manifest("overlay/whiteouts").is_empty(),
+            "the refused rename publishes no whiteout"
+        );
+        assert!(
+            tree.manifest("overlay/staging").is_empty(),
+            "the refused rename stages nothing"
+        );
+        drop(overlay);
+
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the refused rename changes nothing in the base"
+        );
+    }
+
+    #[test]
+    fn rename_with_replace_overwrites() {
+        let tree = TempTree::new("write-rename-replace");
+        let base = tree.dir("base");
+        tree.file("base/from.bin", b"base source");
+        tree.file("base/to.bin", b"base target");
+        let overlay_dir = tree.dir("overlay");
+        let base_before = tree.manifest("base");
+
+        let overlay = open(&base, &overlay_dir);
+        renamed(&overlay, "from.bin", "to.bin", true);
+        assert_eq!(
+            read_file(&overlay, "to.bin"),
+            b"base source",
+            "a replaced base target is shadowed by the moved overlay file"
+        );
+        assert_eq!(
+            tree.read("overlay/data/to.bin"),
+            b"base source",
+            "the moved file holds the source bytes"
+        );
+        absent(&overlay, "from.bin");
+
+        write_new(&overlay, "only-source.bin", b"overlay source");
+        write_new(&overlay, "only-target.bin", b"overlay target");
+        renamed(&overlay, "only-source.bin", "only-target.bin", true);
+        assert_eq!(
+            read_file(&overlay, "only-target.bin"),
+            b"overlay source",
+            "an existing overlay target is replaced"
+        );
+        assert!(
+            !tree.join("overlay/data/only-source.bin").exists(),
+            "the overlay source leaves the data area"
+        );
+        drop(overlay);
+
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "a replacing rename never changes the base"
+        );
+    }
+
+    #[test]
+    fn rename_refuses_directories() {
+        let tree = TempTree::new("write-rename-directories");
+        let base = tree.dir("base");
+        tree.file("base/dir/child.bin", b"base child");
+        tree.file("base/file.bin", b"base file");
+        let overlay_dir = tree.dir("overlay");
+        let base_before = tree.manifest("base");
+
+        let overlay = open(&base, &overlay_dir);
+        created(&overlay, "overlay-dir");
+        let data_before = tree.manifest("overlay/data");
+        let whiteouts_before = tree.manifest("overlay/whiteouts");
+        for (from, to) in [
+            ("dir", "moved-dir"),
+            ("file.bin", "dir"),
+            ("file.bin", "overlay-dir"),
+            ("overlay-dir", "moved-overlay-dir"),
+        ] {
+            match rename(&overlay, from, to, false) {
+                Err(error) => {
+                    assert!(matches!(error, OverlayError::Unsupported { .. }));
+                    assert_eq!(
+                        error.win32(),
+                        50,
+                        "renaming a directory must report ERROR_NOT_SUPPORTED"
+                    );
+                }
+                Ok(()) => panic!("the directory rename {from:?} -> {to:?} must be refused"),
+            }
+        }
+        assert_eq!(
+            tree.manifest("overlay/data"),
+            data_before,
+            "a refused directory rename publishes no data entry"
+        );
+        assert_eq!(
+            tree.manifest("overlay/whiteouts"),
+            whiteouts_before,
+            "a refused directory rename publishes no whiteout"
+        );
+        drop(overlay);
+
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "a refused directory rename changes no base entry"
+        );
+    }
+
+    #[test]
+    fn set_attributes_copies_up() {
+        let tree = TempTree::new("write-set-attributes");
+        let base = tree.dir("base");
+        tree.file("base/attr.bin", b"base attributes");
+        let overlay_dir = tree.dir("overlay");
+        let base_before = tree.manifest("base");
+
+        let overlay = open(&base, &overlay_dir);
+        if let Err(error) = set_attributes(&overlay, "attr.bin", FILE_ATTRIBUTE_HIDDEN.0) {
+            panic!("setting attributes on a base file failed: {error}");
+        }
+        assert_eq!(
+            tree.read("overlay/data/attr.bin"),
+            b"base attributes",
+            "the copy-up preserves the base bytes"
+        );
+        let copy_attributes = fs::metadata(tree.join("overlay/data/attr.bin"))
+            .expect("the overlay copy has metadata")
+            .file_attributes();
+        assert_ne!(
+            copy_attributes & FILE_ATTRIBUTE_HIDDEN.0,
+            0,
+            "the overlay copy carries the requested attribute"
+        );
+        let base_attributes = fs::metadata(tree.join("base/attr.bin"))
+            .expect("the base file has metadata")
+            .file_attributes();
+        assert_eq!(
+            base_attributes & FILE_ATTRIBUTE_HIDDEN.0,
+            0,
+            "the base file keeps its original attributes"
+        );
+        drop(overlay);
+
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "setting attributes never changes the base"
+        );
+    }
+
+    #[test]
+    fn set_attributes_refuses_unknown_bits() {
+        let tree = TempTree::new("write-set-attributes-refused");
+        let base = tree.dir("base");
+        tree.file("base/attr.bin", b"base attributes");
+        let overlay_dir = tree.dir("overlay");
+        let base_before = tree.manifest("base");
+        let data_before = tree.manifest("overlay/data");
+        let whiteouts_before = tree.manifest("overlay/whiteouts");
+        let staging_before = tree.manifest("overlay/staging");
+
+        let overlay = open(&base, &overlay_dir);
+        match set_attributes(&overlay, "attr.bin", FILE_ATTRIBUTE_SYSTEM.0) {
+            Err(OverlayError::InvalidParameter { path, .. }) => {
+                assert_eq!(path, Path::new("attr.bin"));
+                assert_eq!(
+                    OverlayError::InvalidParameter {
+                        path: Path::new("attr.bin").to_path_buf(),
+                        detail: "an unsupported file attribute bit",
+                    }
+                    .win32(),
+                    87,
+                    "an unsupported attribute bit reports ERROR_INVALID_PARAMETER"
+                );
+            }
+            other => panic!("FILE_ATTRIBUTE_SYSTEM must be refused, got {other:?}"),
+        }
+        assert_eq!(tree.manifest("overlay/data"), data_before);
+        assert_eq!(tree.manifest("overlay/whiteouts"), whiteouts_before);
+        assert_eq!(
+            tree.manifest("overlay/staging"),
+            staging_before,
+            "the refused attribute change stages nothing"
+        );
+        drop(overlay);
+
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "a refused attribute change never changes the base"
+        );
+    }
+
+    #[test]
+    fn attributes_reports_not_found_for_a_whiteout() {
+        let tree = TempTree::new("write-attributes-whiteout");
+        let base = tree.dir("base");
+        tree.file("base/gone.bin", b"base gone");
+        let overlay_dir = tree.dir("overlay");
+        let base_before = tree.manifest("base");
+
+        let overlay = open(&base, &overlay_dir);
+        if let Err(error) = overlay.delete_file(&parse("gone.bin")) {
+            panic!("deleting the base file failed: {error}");
+        }
+        for input in ["gone.bin", "missing.bin"] {
+            match attributes(&overlay, input) {
+                Err(error) => {
+                    assert!(matches!(error, OverlayError::NotFound { .. }));
+                    assert_eq!(
+                        error.win32(),
+                        2,
+                        "an absent name reports ERROR_FILE_NOT_FOUND"
+                    );
+                }
+                Ok(info) => panic!("{input:?} must be absent, got {info:?}"),
+            }
+        }
+        drop(overlay);
+
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "reading attributes never changes the base"
+        );
+    }
+
+    #[test]
+    fn attributes_reports_base_overlay_and_directory_entries() {
+        let tree = TempTree::new("write-attributes-entries");
+        let base = tree.dir("base");
+        tree.file("base/base-file.bin", b"base attributes");
+        tree.file("base/base-dir/child.bin", b"base child");
+        let overlay_dir = tree.dir("overlay");
+        let base_before = tree.manifest("base");
+
+        let overlay = open(&base, &overlay_dir);
+        write_new(&overlay, "overlay-file.bin", b"overlay attributes");
+        created(&overlay, "overlay-dir");
+
+        let base_info = match attributes(&overlay, "base-file.bin") {
+            Ok(info) => info,
+            Err(error) => panic!("the base file has attributes: {error}"),
+        };
+        assert_eq!(base_info.size, b"base attributes".len() as u64);
+        assert_eq!(
+            base_info.attributes & FILE_ATTRIBUTE_DIRECTORY.0,
+            0,
+            "a regular file does not report FILE_ATTRIBUTE_DIRECTORY"
+        );
+        assert_ne!(base_info.creation, 0, "the creation time is a FILETIME");
+        assert_ne!(base_info.access, 0, "the access time is a FILETIME");
+        assert_ne!(base_info.write, 0, "the write time is a FILETIME");
+        let base_metadata =
+            fs::metadata(tree.join("base/base-file.bin")).expect("the base file has metadata");
+        assert_eq!(base_info.creation, base_metadata.creation_time());
+        assert_eq!(base_info.write, base_metadata.last_write_time());
+
+        let overlay_info = match attributes(&overlay, "overlay-file.bin") {
+            Ok(info) => info,
+            Err(error) => panic!("the overlay file has attributes: {error}"),
+        };
+        assert_eq!(overlay_info.size, b"overlay attributes".len() as u64);
+        assert_eq!(overlay_info.attributes & FILE_ATTRIBUTE_DIRECTORY.0, 0);
+        assert_ne!(overlay_info.creation, 0);
+        assert_ne!(overlay_info.write, 0);
+
+        for (path, case) in [
+            (OverlayPath::root(), "the title root"),
+            (parse("base-dir"), "a base directory"),
+            (parse("overlay-dir"), "an overlay directory"),
+        ] {
+            let info = match overlay.attributes(&path) {
+                Ok(info) => info,
+                Err(error) => panic!("{case} has attributes: {error}"),
+            };
+            assert_ne!(
+                info.attributes & FILE_ATTRIBUTE_DIRECTORY.0,
+                0,
+                "{case} reports FILE_ATTRIBUTE_DIRECTORY"
+            );
+            assert_ne!(info.creation, 0, "{case} has a creation time");
+            assert_ne!(info.access, 0, "{case} has an access time");
+            assert_ne!(info.write, 0, "{case} has a write time");
+        }
+        drop(overlay);
+
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "reading attributes of any entry never changes the base"
         );
     }
 }

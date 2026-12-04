@@ -29,6 +29,8 @@ use crate::overlay::winfs::{EntryAccess, open_checked};
 
 const ERROR_GEN_FAILURE: i32 = 31;
 const ERROR_ALREADY_EXISTS: i32 = 183;
+/// `ERROR_DIR_NOT_EMPTY`: the directory still holds a child when the filesystem removal runs.
+const ERROR_DIR_NOT_EMPTY: i32 = 145;
 /// `ERROR_DIRECTORY`: the path names a regular file where a directory enumeration was requested.
 const ERROR_DIRECTORY: i32 = 267;
 /// How many staging names one marker publication tries before it reports the collision.
@@ -154,51 +156,108 @@ impl Overlay {
     pub fn list_dir(&self, path: &OverlayPath) -> Result<Vec<DirectoryEntry>, OverlayError> {
         let session = self.session();
         let _lease = session.try_read_lease(path)?;
-        let kind = match resolve(session, path)? {
-            ResolvedEntry::Overlay { kind } | ResolvedEntry::Base { kind } => kind,
-            ResolvedEntry::Whiteout | ResolvedEntry::Missing => {
-                return Err(OverlayError::NotFound {
-                    path: logical(path),
-                });
+        merged_children(session, path)
+    }
+
+    /// Removes a visible empty directory through the merged view.
+    ///
+    /// The call takes the exclusive lease on the directory, then checks the merged children under that same lease,
+    /// so it never re-enters the lease table through [`Overlay::list_dir`]. A directory whose merged view still holds
+    /// children is [`OverlayError::DirectoryNotEmpty`]; a regular file is [`OverlayError::NotADirectory`], an absent
+    /// name is [`OverlayError::NotFound`] and the title root is [`OverlayError::Unsupported`]. A base directory gets
+    /// its exact whiteout before the overlay directory is removed, so an interrupted removal leaves the base hidden.
+    pub fn remove_dir(&self, path: &OverlayPath) -> Result<(), OverlayError> {
+        if path.is_root() {
+            return Err(unsupported(path, "the title root cannot be removed"));
+        }
+        let session = self.session();
+        let _lease = session.try_write_lease(path)?;
+        let layer = resolve(session, path)?;
+        match layer {
+            ResolvedEntry::Overlay { kind } | ResolvedEntry::Base { kind } => {
+                if kind != EntryKind::Directory {
+                    return Err(OverlayError::NotADirectory {
+                        path: logical(path),
+                    });
+                }
             }
-        };
-        if kind != EntryKind::Directory {
-            return Err(OverlayError::NotADirectory {
+            ResolvedEntry::Whiteout | ResolvedEntry::Missing => return Err(not_found(path)),
+        }
+        if !merged_children(session, path)?.is_empty() {
+            return Err(OverlayError::DirectoryNotEmpty {
                 path: logical(path),
             });
         }
-
-        let relative = path.as_relative_path();
-        let mut merged: BTreeMap<String, DirectoryEntry> = BTreeMap::new();
-        for name in immediate_names(session.data(), relative, ScanArea::Data)? {
-            let child = child_path(path, &name)?;
-            if let Some(kind) = lookup(session.data(), child.as_relative_path(), &child)? {
-                merged
-                    .entry(child.identity().to_owned())
-                    .or_insert(DirectoryEntry {
-                        name: name.to_string_lossy().into_owned(),
-                        kind,
+        if resolve_base(session, path)? == Some(EntryKind::Directory) {
+            publish_whiteout(session, path)?;
+        }
+        if matches!(layer, ResolvedEntry::Overlay { .. }) {
+            let directory = session.data().join(path.as_relative_path());
+            match fs::remove_dir(&directory) {
+                Ok(()) => {}
+                Err(error) if error.raw_os_error() == Some(ERROR_DIR_NOT_EMPTY) => {
+                    return Err(OverlayError::DirectoryNotEmpty {
+                        path: logical(path),
                     });
+                }
+                Err(error) => {
+                    return Err(io_error("remove an overlay directory", &directory, &error));
+                }
             }
         }
-        for name in immediate_names(session.roots().base(), relative, ScanArea::Base)? {
-            let child = child_path(path, &name)?;
-            let identity = child.identity().to_owned();
-            if merged.contains_key(&identity) {
-                continue;
-            }
-            if whiteout_marker(session, &child)? {
-                continue;
-            }
-            if let Some(kind) = lookup(session.roots().base(), child.as_relative_path(), &child)? {
-                merged.entry(identity).or_insert(DirectoryEntry {
+        Ok(())
+    }
+}
+
+/// The immediate merged children of a visible directory, resolved under the caller's lease.
+fn merged_children(
+    session: &Session,
+    path: &OverlayPath,
+) -> Result<Vec<DirectoryEntry>, OverlayError> {
+    let kind = match resolve(session, path)? {
+        ResolvedEntry::Overlay { kind } | ResolvedEntry::Base { kind } => kind,
+        ResolvedEntry::Whiteout | ResolvedEntry::Missing => {
+            return Err(OverlayError::NotFound {
+                path: logical(path),
+            });
+        }
+    };
+    if kind != EntryKind::Directory {
+        return Err(OverlayError::NotADirectory {
+            path: logical(path),
+        });
+    }
+
+    let relative = path.as_relative_path();
+    let mut merged: BTreeMap<String, DirectoryEntry> = BTreeMap::new();
+    for name in immediate_names(session.data(), relative, ScanArea::Data)? {
+        let child = child_path(path, &name)?;
+        if let Some(kind) = lookup(session.data(), child.as_relative_path(), &child)? {
+            merged
+                .entry(child.identity().to_owned())
+                .or_insert(DirectoryEntry {
                     name: name.to_string_lossy().into_owned(),
                     kind,
                 });
-            }
         }
-        Ok(merged.into_values().collect())
     }
+    for name in immediate_names(session.roots().base(), relative, ScanArea::Base)? {
+        let child = child_path(path, &name)?;
+        let identity = child.identity().to_owned();
+        if merged.contains_key(&identity) {
+            continue;
+        }
+        if whiteout_marker(session, &child)? {
+            continue;
+        }
+        if let Some(kind) = lookup(session.roots().base(), child.as_relative_path(), &child)? {
+            merged.entry(identity).or_insert(DirectoryEntry {
+                name: name.to_string_lossy().into_owned(),
+                kind,
+            });
+        }
+    }
+    Ok(merged.into_values().collect())
 }
 
 /// The overlay data file is the entry a deletion removes; validate it on the handle the removal is based on.
@@ -221,7 +280,7 @@ fn remove_overlay_file(session: &Session, path: &OverlayPath) -> Result<(), Over
 /// The marker is created empty in `staging` and renamed onto `whiteouts/<rel>` without replacing an existing entry,
 /// after the marker's parent directories exist. A directory at the exact marker path is a parent container for
 /// nested markers, never a marker, so publishing a marker over it is an unsupported state.
-fn publish_whiteout(session: &Session, path: &OverlayPath) -> Result<(), OverlayError> {
+pub(super) fn publish_whiteout(session: &Session, path: &OverlayPath) -> Result<(), OverlayError> {
     if whiteout_marker(session, path)? {
         return Ok(());
     }
@@ -1263,6 +1322,120 @@ mod tests {
             tree.manifest("base"),
             base_before,
             "no refused operation changes the base"
+        );
+    }
+
+    fn remove_dir(overlay: &Overlay, input: &str) -> Result<(), OverlayError> {
+        overlay.remove_dir(&parse(input))
+    }
+
+    fn removed(overlay: &Overlay, input: &str) {
+        if let Err(error) = remove_dir(overlay, input) {
+            panic!("removing the directory {input:?} failed: {error}");
+        }
+    }
+
+    #[test]
+    fn remove_dir_refuses_non_empty() {
+        let tree = TempTree::new("directory-remove-nonempty");
+        let base = tree.dir("base");
+        tree.file("base/dir/child.bin", b"base child");
+        let overlay_dir = tree.dir("overlay");
+        let base_before = tree.manifest("base");
+
+        let overlay = open(&base, &overlay_dir);
+        match remove_dir(&overlay, "dir") {
+            Err(error) => {
+                assert_eq!(
+                    error.win32(),
+                    145,
+                    "a non-empty merged directory must report ERROR_DIR_NOT_EMPTY"
+                );
+            }
+            Ok(()) => panic!("the non-empty directory must not be removed"),
+        }
+        match remove_dir(&overlay, "") {
+            Err(error) => {
+                assert_eq!(
+                    error.win32(),
+                    50,
+                    "the title root cannot be removed, so it reports ERROR_NOT_SUPPORTED"
+                );
+            }
+            Ok(()) => panic!("the title root must not be removed"),
+        }
+        match remove_dir(&overlay, "dir") {
+            Err(OverlayError::DirectoryNotEmpty { path }) => {
+                assert_eq!(path, Path::new("dir"));
+            }
+            other => panic!("a non-empty base directory must be DirectoryNotEmpty, got {other:?}"),
+        }
+        created(&overlay, "made");
+        write_new(&overlay, r"made\child.bin", b"overlay child");
+        match remove_dir(&overlay, "made") {
+            Err(OverlayError::DirectoryNotEmpty { .. }) => {}
+            other => {
+                panic!("a non-empty overlay directory must be DirectoryNotEmpty, got {other:?}")
+            }
+        }
+        assert!(tree.join("base/dir/child.bin").is_file());
+        assert_eq!(
+            listing(&overlay, "dir"),
+            vec![entry("child.bin", EntryKind::File)],
+            "the refused removal leaves the merged directory visible"
+        );
+        drop(overlay);
+
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "a refused directory removal changes no base entry"
+        );
+    }
+
+    #[test]
+    fn remove_dir_whiteouts_a_base_dir() {
+        let tree = TempTree::new("directory-remove-whiteout");
+        let base = tree.dir("base");
+        tree.dir("base/empty-dir");
+        tree.dir("base/kept-dir");
+        let overlay_dir = tree.dir("overlay");
+        let base_before = tree.manifest("base");
+
+        let overlay = open(&base, &overlay_dir);
+        removed(&overlay, "empty-dir");
+        assert_eq!(
+            tree.read("overlay/whiteouts/empty-dir"),
+            Vec::<u8>::new(),
+            "removing a base directory publishes the exact empty marker"
+        );
+        assert!(
+            tree.join("base/empty-dir").is_dir(),
+            "the base directory itself is never removed"
+        );
+        assert_eq!(
+            names(&listing(&overlay, "")),
+            vec!["kept-dir"],
+            "the parent listing omits the removed base directory"
+        );
+        match remove_dir(&overlay, "empty-dir") {
+            Err(OverlayError::NotFound { path }) => assert_eq!(path, Path::new("empty-dir")),
+            other => panic!("a whiteouted directory is absent, got {other:?}"),
+        }
+        drop(overlay);
+
+        let overlay = open(&base, &overlay_dir);
+        assert_eq!(
+            names(&listing(&overlay, "")),
+            vec!["kept-dir"],
+            "the removed base directory stays hidden after a reopen"
+        );
+        drop(overlay);
+
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "removing a base directory never changes the base"
         );
     }
 

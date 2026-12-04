@@ -24,7 +24,7 @@ pub use error::{BackingFault, BaseIdentity, OverlayError, PathFault};
 pub use path::OverlayPath;
 pub use resolve::OverlayFile;
 pub use store::Overlay;
-pub use write::{WriteAccess, WriteDisposition};
+pub use write::{FileInfo, WriteAccess, WriteDisposition};
 
 /// What a visible entry is: a regular file or a directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
