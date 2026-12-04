@@ -4,4 +4,5 @@
 pub mod crt;
 pub mod imports;
 pub mod kernelx;
+pub mod offline;
 pub mod title;

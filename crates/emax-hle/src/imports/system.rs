@@ -3,6 +3,7 @@
 //! refusing HLE rows. `family_ownership` in `mod.rs` checks that every row names one of the six DLLs.
 
 use super::{ImportRule, Key, Rule, RuleTable};
+use crate::offline;
 
 pub(super) static ROWS: RuleTable = RuleTable(&[
     // WS2_32 imports by ordinal. Every call that takes a socket forwards natively and, because `socket` is an offline
@@ -351,6 +352,71 @@ pub(super) static ROWS: RuleTable = RuleTable(&[
             symbol: "MFGetSystemTime",
         },
     },
+    // Offline HLE: the first network-touching call fails as on a console with no connection, and the registry is always
+    // empty. Each WS2_32 name row repeats its ordinal row's address, so an import spelled either way (Review Focus 1)
+    // reaches the refusal instead of `ws2_32.dll`'s real export.
+    ImportRule {
+        dll: "ws2_32",
+        key: Key::Ordinal(23),
+        rule: Rule::Hle(offline::socket as *const ()),
+    },
+    ImportRule {
+        dll: "ws2_32",
+        key: Key::Name("socket"),
+        rule: Rule::Hle(offline::socket as *const ()),
+    },
+    ImportRule {
+        dll: "ws2_32",
+        key: Key::Ordinal(52),
+        rule: Rule::Hle(offline::gethostbyname as *const ()),
+    },
+    ImportRule {
+        dll: "ws2_32",
+        key: Key::Name("gethostbyname"),
+        rule: Rule::Hle(offline::gethostbyname as *const ()),
+    },
+    ImportRule {
+        dll: "ws2_32",
+        key: Key::Ordinal(57),
+        rule: Rule::Hle(offline::gethostname as *const ()),
+    },
+    ImportRule {
+        dll: "ws2_32",
+        key: Key::Name("gethostname"),
+        rule: Rule::Hle(offline::gethostname as *const ()),
+    },
+    ImportRule {
+        dll: "ws2_32",
+        key: Key::Name("getaddrinfo"),
+        rule: Rule::Hle(offline::getaddrinfo as *const ()),
+    },
+    ImportRule {
+        dll: "ws2_32",
+        key: Key::Name("freeaddrinfo"),
+        rule: Rule::Hle(offline::freeaddrinfo as *const ()),
+    },
+    // WinHTTP's send is the only imported call that would leave the machine; `WinHttpQueryOption` stays unlisted.
+    ImportRule {
+        dll: "winhttp",
+        key: Key::Name("WinHttpSendRequest"),
+        rule: Rule::Hle(offline::WinHttpSendRequest as *const ()),
+    },
+    // The registry answers as an empty machine's does, never the PC's.
+    ImportRule {
+        dll: "advapi32",
+        key: Key::Name("RegOpenKeyW"),
+        rule: Rule::Hle(offline::RegOpenKeyW as *const ()),
+    },
+    ImportRule {
+        dll: "advapi32",
+        key: Key::Name("RegQueryValueExW"),
+        rule: Rule::Hle(offline::RegQueryValueExW as *const ()),
+    },
+    ImportRule {
+        dll: "advapi32",
+        key: Key::Name("RegCloseKey"),
+        rule: Rule::Hle(offline::RegCloseKey as *const ()),
+    },
 ]);
 
 #[cfg(test)]
@@ -362,7 +428,7 @@ mod tests {
     };
 
     /// The reviewed WS2_32 ordinal roster: the 20 forwards this slice binds. Ordinals 23 `socket`, 52
-    /// `gethostbyname` and 57 `gethostname` are the offline HLE rows.
+    /// `gethostbyname` and 57 `gethostname` are the offline HLE rows in [`WS2_32_OFFLINE_HLE`].
     const WS2_32_ORDINALS: [(u16, &str); 20] = [
         (1, "accept"),
         (2, "bind"),
@@ -385,6 +451,10 @@ mod tests {
         (115, "WSAStartup"),
         (151, "__WSAFDIsSet"),
     ];
+
+    /// The ordinal rows the offline slice binds to HLE, with the published export name each ordinal answers.
+    const WS2_32_OFFLINE_HLE: [(u16, &str); 3] =
+        [(23, "socket"), (52, "gethostbyname"), (57, "gethostname")];
 
     /// The reviewed WinHTTP forwards: every imported name except `WinHttpSendRequest`, which the offline slice answers
     /// with HLE.
@@ -483,10 +553,21 @@ mod tests {
             let Key::Ordinal(ordinal) = &row.key else {
                 continue;
             };
-            let Rule::RequiredSystemDll { dll, symbol } = row.rule else {
-                continue;
+            let symbol = match row.rule {
+                Rule::RequiredSystemDll { dll, symbol } => {
+                    assert_eq!(dll, "ws2_32.dll", "ws2_32!#{ordinal}");
+                    symbol
+                }
+                // The offline HLE ordinals answer the same published export names as the forwards, so the local export
+                // table still proves the ordinal-to-name mapping.
+                Rule::Hle(_) => *WS2_32_OFFLINE_HLE
+                    .iter()
+                    .find_map(|(hle_ordinal, symbol)| (hle_ordinal == ordinal).then_some(symbol))
+                    .unwrap_or_else(|| {
+                        panic!("ws2_32!#{ordinal} is an HLE row with a published export name")
+                    }),
+                _ => continue,
             };
-            assert_eq!(dll, "ws2_32.dll", "ws2_32!#{ordinal}");
             let by_ordinal = system_export_by_ordinal("ws2_32.dll", *ordinal)
                 .unwrap_or_else(|| panic!("ws2_32.dll exports ordinal {ordinal}"));
             let by_name = system_export("ws2_32.dll", symbol)
@@ -499,9 +580,75 @@ mod tests {
         }
         assert_eq!(
             checked,
-            WS2_32_ORDINALS.len(),
+            WS2_32_ORDINALS.len() + WS2_32_OFFLINE_HLE.len(),
             "every ordinal row this slice binds is checked against the local DLL"
         );
+    }
+
+    #[test]
+    fn hle_rows_by_ordinal_and_name() {
+        for (ordinal, name, address) in [
+            (23u16, "socket", crate::offline::socket as *const ()),
+            (
+                52,
+                "gethostbyname",
+                crate::offline::gethostbyname as *const (),
+            ),
+            (57, "gethostname", crate::offline::gethostname as *const ()),
+        ] {
+            for dll in ["ws2_32", "WS2_32.dll"] {
+                let by_ordinal = lookup(dll, ImportKey::Ordinal(ordinal))
+                    .unwrap_or_else(|| panic!("{dll}!#{ordinal} resolves"));
+                assert_eq!(by_ordinal.kind, RuleKind::Hle, "{dll}!#{ordinal}");
+                assert_eq!(by_ordinal.rule, Rule::Hle(address), "{dll}!#{ordinal}");
+                let by_name = lookup(dll, ImportKey::Name(name))
+                    .unwrap_or_else(|| panic!("{dll}!{name} resolves"));
+                assert_eq!(by_name.kind, RuleKind::Hle, "{dll}!{name}");
+                assert_eq!(
+                    by_name.rule,
+                    Rule::Hle(address),
+                    "{dll}!{name} must reach the same HLE as its ordinal row"
+                );
+            }
+        }
+
+        for (dll, name, address) in [
+            (
+                "ws2_32",
+                "getaddrinfo",
+                crate::offline::getaddrinfo as *const (),
+            ),
+            (
+                "ws2_32",
+                "freeaddrinfo",
+                crate::offline::freeaddrinfo as *const (),
+            ),
+            (
+                "winhttp",
+                "WinHttpSendRequest",
+                crate::offline::WinHttpSendRequest as *const (),
+            ),
+            (
+                "advapi32",
+                "RegOpenKeyW",
+                crate::offline::RegOpenKeyW as *const (),
+            ),
+            (
+                "advapi32",
+                "RegQueryValueExW",
+                crate::offline::RegQueryValueExW as *const (),
+            ),
+            (
+                "advapi32",
+                "RegCloseKey",
+                crate::offline::RegCloseKey as *const (),
+            ),
+        ] {
+            let source = lookup(dll, ImportKey::Name(name))
+                .unwrap_or_else(|| panic!("{dll}!{name} resolves"));
+            assert_eq!(source.kind, RuleKind::Hle, "{dll}!{name}");
+            assert_eq!(source.rule, Rule::Hle(address), "{dll}!{name}");
+        }
     }
 
     #[test]
@@ -509,6 +656,8 @@ mod tests {
         for (dll, key) in [
             ("ws2_32", ImportKey::Ordinal(5)),
             ("ws2_32", ImportKey::Name("WSACleanup")),
+            ("ws2_32", ImportKey::Name("WSASetLastError")),
+            ("winhttp", ImportKey::Name("WinHttpQueryOption")),
             ("mfplat", ImportKey::Name("MFCreateSourceResolver")),
             (
                 "mfreadwrite",
