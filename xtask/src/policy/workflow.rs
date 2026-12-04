@@ -231,10 +231,10 @@ pub(super) fn is_hosted_runner_label(label: &str) -> bool {
         Some((version, suffix)) => (version, Some(suffix)),
         None => (version, None),
     };
-    if let Some(suffix) = suffix {
-        if !HOSTED_RUNNER_SUFFIXES.contains(&suffix) {
-            return false;
-        }
+    if let Some(suffix) = suffix
+        && !HOSTED_RUNNER_SUFFIXES.contains(&suffix)
+    {
+        return false;
     }
     let mut parts = version.split('.');
     let Some(major) = parts.next() else {
@@ -247,10 +247,10 @@ pub(super) fn is_hosted_runner_label(label: &str) -> bool {
     if major.is_empty() || !major.bytes().all(|byte| byte.is_ascii_digit()) {
         return false;
     }
-    if let Some(minor) = minor {
-        if minor.is_empty() || !minor.bytes().all(|byte| byte.is_ascii_digit()) {
-            return false;
-        }
+    if let Some(minor) = minor
+        && (minor.is_empty() || !minor.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return false;
     }
     true
 }
