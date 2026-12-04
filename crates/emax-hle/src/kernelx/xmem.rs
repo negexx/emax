@@ -1,0 +1,764 @@
+//! The twelve `xmem.dll` imports, bound as HLE.
+//!
+//! The console allocator pair `XMemAllocDefault`/`XMemFreeDefault` is implemented over a private Win32 heap and the
+//! process title-memory registry; `XMemAlloc`/`XMemFree` call the default pair because the title installs no
+//! allocation hooks. The remaining entry points are counted stubs that return their documented failure value: a
+//! title call is visible in the trace and never silently does nothing.
+//!
+//! Entry-point signatures follow Microsoft's public GDK reference for the XMem API (docs.xbox.com, the current home
+//! of the GDK documentation that learn.microsoft.com redirects to). The allocation-attributes layout is the
+//! documented 64-bit `XALLOC_ATTRIBUTES` word; the alignment field is the log2 of the byte alignment, with ordinary
+//! allocations asking for at least 16 bytes.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::{Mutex, MutexGuard, OnceLock};
+
+use windows::Win32::Foundation::{
+    ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, HANDLE, SetLastError,
+};
+use windows::Win32::System::Memory::{
+    HEAP_FLAGS, HeapAlloc, HeapCreate, HeapFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+    PAGE_READWRITE,
+};
+
+/// `XALLOC_ATTRIBUTES` alignment field: the field is the log2 of the requested byte alignment.
+const ALIGNMENT_SHIFT: u32 = 24;
+/// `XALLOC_ATTRIBUTES` alignment field width: five bits.
+const ALIGNMENT_MASK: u64 = 0x1f;
+/// `XALLOC_ATTRIBUTES` page-size field: two bits starting at bit 14.
+const PAGE_SIZE_SHIFT: u32 = 14;
+const PAGE_SIZE_MASK: u64 = 0x3;
+/// `XALLOC_ATTRIBUTES` allocator-id field: eight bits starting at bit 16.
+const ALLOCATOR_ID_SHIFT: u32 = 16;
+const ALLOCATOR_ID_MASK: u64 = 0xff;
+/// `XALLOC_ATTRIBUTES` memory-type field: four bits starting at bit 29.
+const MEMORY_TYPE_SHIFT: u32 = 29;
+const MEMORY_TYPE_MASK: u64 = 0xf;
+/// Everything from bit 33 up is reserved in the documented word and must be zero.
+const RESERVED_SHIFT: u32 = 33;
+
+/// The smallest alignment the default allocator promises, whatever the field says.
+const MIN_ALIGNMENT: usize = 16;
+/// The default heap path is used only below this size; 64 KiB and above are a page allocation.
+const PAGE_ALLOCATION_FLOOR: usize = 0x1_0000;
+/// `XALLOC_PAGESIZE_4KB`, the ordinary host page.
+const PAGE_SIZE_4KB: usize = 0x1000;
+/// `XALLOC_PAGESIZE_64KB`, the console's physical-page size.
+const PAGE_SIZE_64KB: usize = 0x1_0000;
+/// `XALLOC_PAGESIZE_4MB`.
+const PAGE_SIZE_4MB: usize = 0x40_0000;
+/// The highest documented `XALLOC_MEMTYPE`: `XALLOC_MEMTYPE_PHYSICAL_3`.
+const MAX_DOCUMENTED_MEMORY_TYPE: u64 = 9;
+
+/// The allocation table, keyed by the address the title received.
+static ALLOCATIONS: OnceLock<Mutex<HashMap<usize, AllocRecord>>> = OnceLock::new();
+
+/// The private heap the small allocations come from, created on first use.
+static HEAP: OnceLock<Option<usize>> = OnceLock::new();
+
+/// A test-only count of frees this allocator refused, so a test can prove the refusal path ran.
+#[cfg(test)]
+static REFUSED_FREES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The fields of the 64-bit `XALLOC_ATTRIBUTES` word the default allocator acts on.
+///
+/// The word is documented as `ObjectType:14, PageSize:2, AllocatorId:8, Alignment:5, MemoryType:4, reserved:31`
+/// in the GDK XMem reference (`XALLOC_ATTRIBUTES`). Only the alignment and page size change how memory is
+/// allocated; the object type, allocator id and memory type are carried through and recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Attributes {
+    alignment: usize,
+    page_size: usize,
+    raw: u64,
+}
+
+impl Attributes {
+    /// Decodes the documented attributes word, or returns the word when a field is not documented.
+    fn decode(raw: u64) -> Result<Attributes, u64> {
+        // The reserved bits are documented as such; a set bit there is not a value this layer may act on.
+        if raw >> RESERVED_SHIFT != 0 {
+            return Err(raw);
+        }
+        let page_size = match (raw >> PAGE_SIZE_SHIFT) & PAGE_SIZE_MASK {
+            0 => PAGE_SIZE_4KB,
+            1 => PAGE_SIZE_64KB,
+            2 => PAGE_SIZE_4MB,
+            _ => return Err(raw),
+        };
+        if (raw >> MEMORY_TYPE_SHIFT) & MEMORY_TYPE_MASK > MAX_DOCUMENTED_MEMORY_TYPE {
+            return Err(raw);
+        }
+        // The field is the log2 of the byte alignment; field 0 is the documented default.
+        let alignment_field = ((raw >> ALIGNMENT_SHIFT) & ALIGNMENT_MASK) as u32;
+        let alignment = if alignment_field == 0 {
+            MIN_ALIGNMENT
+        } else {
+            1usize.checked_shl(alignment_field).ok_or(raw)?
+        };
+        Ok(Attributes {
+            alignment,
+            page_size,
+            raw,
+        })
+    }
+
+    /// The alignment the allocation must actually be placed at: a 64 KiB or 4 MiB page size implies its own
+    /// boundary, and the explicit alignment field can ask for more.
+    fn required_alignment(&self) -> usize {
+        match self.page_size {
+            PAGE_SIZE_64KB | PAGE_SIZE_4MB => self.alignment.max(self.page_size),
+            _ => self.alignment,
+        }
+    }
+}
+
+/// Where one allocation actually came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Native {
+    /// A block from the private heap: the padding between the block base and the returned address, so the block
+    /// base is recovered as `base - padding`.
+    Heap { padding: usize },
+    /// A whole read-write private allocation made through the registry's `virtual_alloc`.
+    Virtual { base: usize },
+}
+
+/// One live allocation, keyed in [`ALLOCATIONS`] by the address handed to the title.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AllocRecord {
+    /// The address the title received.
+    base: usize,
+    /// The requested size, before any alignment or page rounding.
+    requested: usize,
+    /// The alignment the allocation was placed at.
+    alignment: usize,
+    /// The attributes word the allocation was made with; a free must repeat it.
+    attributes: u64,
+    /// The native source, needed to release the allocation correctly.
+    native: Native,
+}
+
+fn allocations() -> &'static Mutex<HashMap<usize, AllocRecord>> {
+    ALLOCATIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lock_allocations() -> MutexGuard<'static, HashMap<usize, AllocRecord>> {
+    allocations()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The private heap handle, created once for the process, as an integer so the process-wide cell stays `Sync`.
+fn private_heap() -> Option<usize> {
+    *HEAP.get_or_init(|| {
+        // SAFETY: no heap options, a zero initial size and a zero maximum size are the documented "growable
+        // private heap" request; the handle belongs to this process for its lifetime.
+        let heap = unsafe { HeapCreate(HEAP_FLAGS(0), 0, 0) };
+        heap.ok().map(|handle| handle.0 as usize)
+    })
+}
+
+fn handle(value: usize) -> HANDLE {
+    HANDLE(value as *mut c_void)
+}
+
+/// `align_up` for the power-of-two alignments the attributes word can request.
+fn align_up(value: usize, alignment: usize) -> Option<usize> {
+    if !alignment.is_power_of_two() {
+        return None;
+    }
+    value
+        .checked_add(alignment.checked_sub(1)?)
+        .map(|last| last & !(alignment - 1))
+}
+
+/// Allocates one block through the private heap and records the padding needed to recover the block base.
+fn heap_allocation(requested: usize, alignment: usize) -> Option<(usize, Native)> {
+    let heap = private_heap()?;
+    // SAFETY: `heap` is this process's live private heap and a zero flags word with `requested` bytes is the
+    // documented `HeapAlloc` request.
+    let block = unsafe { HeapAlloc(handle(heap), HEAP_FLAGS(0), requested) };
+    if block.is_null() {
+        return None;
+    }
+    let block_base = block as usize;
+    let Some(base) = align_up(block_base, alignment) else {
+        // SAFETY: `block` is the heap block just allocated and this is its only release.
+        unsafe {
+            let _ = HeapFree(handle(heap), HEAP_FLAGS(0), Some(block.cast_const()));
+        }
+        return None;
+    };
+    Some((
+        base,
+        Native::Heap {
+            padding: base - block_base,
+        },
+    ))
+}
+
+/// Allocates one whole read-write region through the registry's `virtual_alloc` and places the returned address on
+/// the requested boundary.
+fn page_allocation(requested: usize, alignment: usize) -> Option<(usize, Native)> {
+    // VirtualAlloc already returns 64 KiB-aligned addresses; a larger alignment needs room to reach the next
+    // boundary inside the same allocation.
+    let extra = if alignment > PAGE_SIZE_64KB {
+        alignment - 1
+    } else {
+        0
+    };
+    let len = requested.checked_add(extra)?;
+    // SAFETY: a null address asks Windows to choose a fresh region; the flags are the documented reserve-and-commit
+    // pair and the registry forwards them to VirtualAlloc and records the whole allocation on success.
+    let native_base = unsafe {
+        super::title_memory::registry().virtual_alloc(
+            std::ptr::null_mut(),
+            len,
+            MEM_RESERVE.0 | MEM_COMMIT.0,
+            PAGE_READWRITE.0,
+        )
+    };
+    if native_base.is_null() {
+        return None;
+    }
+    let Some(base) = align_up(native_base as usize, alignment) else {
+        // SAFETY: `native_base` is the whole allocation just created; no pin can hold a range that was never
+        // returned, so this release cannot be refused by the registry.
+        unsafe { super::title_memory::registry().virtual_free(native_base, 0, MEM_RELEASE.0) };
+        return None;
+    };
+    Some((
+        base,
+        Native::Virtual {
+            base: native_base as usize,
+        },
+    ))
+}
+
+/// Places one allocation from the native source the attributes and size select.
+fn allocate(requested: usize, attributes: u64, decoded: &Attributes) -> Option<AllocRecord> {
+    // The default allocator promises the platform minimum whatever the field asks for.
+    let alignment = decoded.required_alignment().max(MIN_ALIGNMENT);
+    let (base, native) = if alignment > MIN_ALIGNMENT || requested >= PAGE_ALLOCATION_FLOOR {
+        page_allocation(requested, alignment)?
+    } else {
+        heap_allocation(requested, alignment)?
+    };
+    Some(AllocRecord {
+        base,
+        requested,
+        alignment,
+        attributes,
+        native,
+    })
+}
+
+/// Records one refused call with fixed text and numbers only: no title strings, paths or handles.
+fn refuse(function: &'static str, reason: &'static str) {
+    tracing::warn!(function, reason, "xmem call refused");
+}
+
+/// Refuses a free, counts it for the tests, and reports the documented invalid-parameter error.
+fn refuse_free(reason: &'static str) {
+    refuse("XMemFreeDefault", reason);
+    #[cfg(test)]
+    REFUSED_FREES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: `SetLastError` writes this thread's last-error value only.
+    unsafe { SetLastError(ERROR_INVALID_PARAMETER) };
+}
+
+/// Records one entry point that is still a counted stub.
+fn stub(function: &'static str) {
+    tracing::warn!(function, "xmem entry point is a counted stub");
+    // SAFETY: `SetLastError` writes this thread's last-error value only.
+    unsafe { SetLastError(ERROR_NOT_SUPPORTED) };
+}
+
+/// The GDK XMem allocation callback, page `XMemAlloc`: `PVOID XMemAlloc(SIZE_T Size, ULONGLONG Attributes)`.
+///
+/// The title imports no `XMemSetAllocationHooks`, so the callback is the default allocator.
+///
+/// # Safety
+/// As `XMEMALLOC_ROUTINE`: `size` is a request size and `attributes` an `XALLOC_ATTRIBUTES` word.
+pub unsafe extern "system" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
+    // SAFETY: the same contract the default allocator documents.
+    unsafe { XMemAllocDefault(size, attributes) }
+}
+
+/// The default allocation routine, page `XMemAllocDefault`: `PVOID XMemAllocDefault(SIZE_T, ULONGLONG)`.
+///
+/// # Safety
+/// As `XMEMALLOC_ROUTINE`: `size` is a request size and `attributes` an `XALLOC_ATTRIBUTES` word.
+pub unsafe extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
+    let decoded = match Attributes::decode(attributes) {
+        Ok(decoded) => decoded,
+        Err(raw) => {
+            tracing::warn!(
+                attributes = raw,
+                "XMemAllocDefault refused an attributes word with an undocumented field"
+            );
+            // SAFETY: `SetLastError` writes this thread's last-error value only.
+            unsafe { SetLastError(ERROR_INVALID_PARAMETER) };
+            return std::ptr::null_mut();
+        }
+    };
+
+    let requested = size.max(1);
+    tracing::debug!(
+        size = requested,
+        attributes = decoded.raw,
+        memory_type = (attributes >> MEMORY_TYPE_SHIFT) & MEMORY_TYPE_MASK,
+        allocator_id = (attributes >> ALLOCATOR_ID_SHIFT) & ALLOCATOR_ID_MASK,
+        alignment = decoded.alignment,
+        page_size = decoded.page_size,
+        "XMemAllocDefault"
+    );
+
+    let Some(record) = allocate(requested, attributes, &decoded) else {
+        refuse("XMemAllocDefault", "the native allocation failed");
+        // SAFETY: `SetLastError` writes this thread's last-error value only.
+        unsafe { SetLastError(ERROR_NOT_ENOUGH_MEMORY) };
+        return std::ptr::null_mut();
+    };
+    let base = record.base;
+    lock_allocations().insert(base, record);
+    base as *mut c_void
+}
+
+/// The GDK XMem deallocation callback, page `XMemFree`: `VOID XMemFree(PVOID Address, ULONGLONG Attributes)`.
+///
+/// # Safety
+/// As `XMEMFREE_ROUTINE`: `address` is either null or a block this allocator returned with `attributes`.
+pub unsafe extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
+    // SAFETY: the same contract the default deallocator documents.
+    unsafe { XMemFreeDefault(address, attributes) }
+}
+
+/// The default deallocation routine, page `XMemFreeDefault`: `VOID XMemFreeDefault(PVOID, ULONGLONG)`.
+///
+/// The public page says the address must have been returned by `XMemAllocDefault`; it does not define a free whose
+/// attributes differ from the allocation's, so such a free is refused rather than guessed at.
+///
+/// # Safety
+/// As `XMEMFREE_ROUTINE`: `address` is either null or a block this allocator returned with `attributes`.
+pub unsafe extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
+    if address.is_null() {
+        // A null free is the C no-op; the allocator never returned it.
+        return;
+    }
+    let key = address as usize;
+    let mut table = lock_allocations();
+    let stored = table.get(&key).map(|record| record.attributes);
+    match stored {
+        None => {
+            drop(table);
+            refuse_free("the address was not returned by this allocator");
+            return;
+        }
+        Some(stored) if stored != attributes => {
+            drop(table);
+            refuse_free("the attributes do not match the allocation");
+            return;
+        }
+        Some(_) => {}
+    }
+    let Some(record) = table.remove(&key) else {
+        drop(table);
+        refuse_free("the address was not returned by this allocator");
+        return;
+    };
+    drop(table);
+
+    let released = match record.native {
+        Native::Heap { padding } => match (private_heap(), record.base.checked_sub(padding)) {
+            (Some(heap), Some(block)) => {
+                // SAFETY: the recovered block base is the live block this record was made from, in this process's
+                // private heap.
+                unsafe {
+                    HeapFree(handle(heap), HEAP_FLAGS(0), Some(block as *const c_void)).is_ok()
+                }
+            }
+            _ => false,
+        },
+        Native::Virtual { base } => {
+            // SAFETY: `base` is the whole allocation the registry made for this record; MEM_RELEASE with a zero
+            // size releases it, and the registry refuses while a pin holds it.
+            unsafe {
+                super::title_memory::registry().virtual_free(base as *mut c_void, 0, MEM_RELEASE.0)
+                    != 0
+            }
+        }
+    };
+
+    if released {
+        tracing::debug!(
+            requested = record.requested,
+            alignment = record.alignment,
+            native = match record.native {
+                Native::Heap { .. } => "heap",
+                Native::Virtual { .. } => "virtual",
+            },
+            "XMemFreeDefault released"
+        );
+    } else {
+        // The native free did not happen, so the allocation is still live: keep it tracked for a later attempt.
+        lock_allocations().insert(key, record);
+        refuse("XMemFreeDefault", "the native free failed");
+    }
+}
+
+/// Allocates contiguous physical pages, page `XMemAllocatePhysicalPages`:
+/// `BOOL XMemAllocatePhysicalPages(ULONGLONG Attributes, PULONG_PTR NumberOfPages, PULONG_PTR PageArray)`.
+///
+/// # Safety
+/// As the public contract: `count` points to a writable page count and `pages` to room for that many numbers.
+pub unsafe extern "system" fn XMemAllocatePhysicalPages(
+    _attributes: u64,
+    _count: *mut usize,
+    _pages: *mut usize,
+) -> i32 {
+    stub("XMemAllocatePhysicalPages");
+    0
+}
+
+/// Releases physical pages, page `XMemFreePhysicalPages`:
+/// `BOOL XMemFreePhysicalPages(ULONG_PTR NumberOfPages, PULONG_PTR PageArray)`.
+///
+/// # Safety
+/// As the public contract: `pages` points to `count` page numbers previously returned by
+/// [`XMemAllocatePhysicalPages`].
+pub unsafe extern "system" fn XMemFreePhysicalPages(_count: usize, _pages: *mut usize) -> i32 {
+    stub("XMemFreePhysicalPages");
+    0
+}
+
+/// Reports working-set statistics, page `XMemGetWorkingSetStatistics`:
+/// `BOOL XMemGetWorkingSetStatistics(DWORD WorkingSetFlags, PXMEM_WORKING_SET_STATISTICS Statistics)`.
+///
+/// # Safety
+/// As the public contract: `statistics` is null or points to writable storage for the structure.
+pub unsafe extern "system" fn XMemGetWorkingSetStatistics(
+    _flags: u32,
+    _statistics: *mut c_void,
+) -> i32 {
+    stub("XMemGetWorkingSetStatistics");
+    0
+}
+
+/// Reports whether tools memory is available, page `XMemIsToolsMemAvailable`: `BOOL XMemIsToolsMemAvailable(void)`.
+///
+/// # Safety
+/// The function takes no arguments and touches no caller memory.
+pub unsafe extern "system" fn XMemIsToolsMemAvailable() -> i32 {
+    stub("XMemIsToolsMemAvailable");
+    0
+}
+
+/// Maps physical pages into a reservation, page `XMemMapPhysicalPages`:
+/// `PVOID XMemMapPhysicalPages(PVOID VirtualAddress, ULONG_PTR NumberOfPages, PULONG_PTR PageArray)`.
+///
+/// # Safety
+/// As the public contract: `address` is null or a range reserved through `XMemVirtualAlloc`, and `pages` points
+/// to `count` page numbers or is null to unmap.
+pub unsafe extern "system" fn XMemMapPhysicalPages(
+    _address: *mut c_void,
+    _count: usize,
+    _pages: *mut usize,
+) -> *mut c_void {
+    stub("XMemMapPhysicalPages");
+    std::ptr::null_mut()
+}
+
+/// Maps one physical page per address, page `XMemMapPhysicalPagesScatter`:
+/// `BOOL XMemMapPhysicalPagesScatter(PVOID *VirtualAddressArray, ULONG_PTR NumberOfPages, PULONG_PTR PageArray)`.
+///
+/// # Safety
+/// As the public contract: `addresses` points to `count` reserved addresses and `pages` to `count` page numbers
+/// or is null to unmap them all.
+pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(
+    _addresses: *const *mut c_void,
+    _count: usize,
+    _pages: *mut usize,
+) -> i32 {
+    stub("XMemMapPhysicalPagesScatter");
+    0
+}
+
+/// Moves memory between title and system, page `XMemTransferMemory`. The public page is authorization-restricted,
+/// so neither its parameter layout nor its success conditions are publicly specified; the function refuses rather
+/// than guessing. `direction` follows the public `XMEM_TRANSFER_TYPE` enumeration and `size` is in bytes.
+///
+/// # Safety
+/// The function takes only scalar arguments and touches no caller memory.
+pub unsafe extern "system" fn XMemTransferMemory(_direction: u32, _size: usize) -> i32 {
+    stub("XMemTransferMemory");
+    0
+}
+
+/// The GDK virtual-allocation entry, page `XMemVirtualAlloc`:
+/// `PVOID XMemVirtualAlloc(PVOID Address, SIZE_T Size, DWORD AllocationType, ULONGLONG XMemFlags, DWORD Protect)`.
+///
+/// The five-argument shape is the one the public `XMemMapPhysicalPages` page uses in its example.
+///
+/// # Safety
+/// As `XMemVirtualAlloc`: `address` is null or a free/committed range, `size` a region size, and the type, flags
+/// and protection are documented console values.
+pub unsafe extern "system" fn XMemVirtualAlloc(
+    _address: *mut c_void,
+    _size: usize,
+    _allocation_type: u32,
+    _attributes: u64,
+    _protect: u32,
+) -> *mut c_void {
+    stub("XMemVirtualAlloc");
+    std::ptr::null_mut()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Ordinary `XMemAllocDefault` attributes: no object type, default alignment, heap memory, allocator id 0.
+    fn plain() -> u64 {
+        attributes(0, 0, 0, 0, 0)
+    }
+
+    /// Builds a documented `XALLOC_ATTRIBUTES` word from its field values.
+    fn attributes(
+        object_type: u64,
+        page_size: u64,
+        allocator_id: u64,
+        alignment: u64,
+        memory_type: u64,
+    ) -> u64 {
+        (object_type & 0x3fff)
+            | (page_size & PAGE_SIZE_MASK) << PAGE_SIZE_SHIFT
+            | (allocator_id & ALLOCATOR_ID_MASK) << ALLOCATOR_ID_SHIFT
+            | (alignment & ALIGNMENT_MASK) << ALIGNMENT_SHIFT
+            | (memory_type & MEMORY_TYPE_MASK) << MEMORY_TYPE_SHIFT
+    }
+
+    fn tracked(address: *mut c_void) -> bool {
+        lock_allocations().contains_key(&(address as usize))
+    }
+
+    fn live_allocations() -> usize {
+        lock_allocations().len()
+    }
+
+    fn refused_frees() -> usize {
+        REFUSED_FREES.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[test]
+    fn attributes_decode_documented_fields() {
+        // The documented alignment values: the default field and the named powers of two from 4 B to 64 KiB.
+        for (field, expected) in [
+            (0u64, 16usize),
+            (2, 4),
+            (3, 8),
+            (4, 16),
+            (5, 32),
+            (6, 64),
+            (7, 128),
+            (8, 256),
+            (9, 512),
+            (10, 1024),
+            (11, 2048),
+            (12, 4096),
+            (13, 8192),
+            (14, 16_384),
+            (15, 32_768),
+            (16, 65_536),
+        ] {
+            let raw = attributes(0, 0, 0, field, 0);
+            let decoded = Attributes::decode(raw).expect("a documented alignment decodes");
+            assert_eq!(decoded.alignment, expected, "alignment field {field}");
+            assert_eq!(decoded.page_size, PAGE_SIZE_4KB, "alignment field {field}");
+            assert_eq!(decoded.raw, raw, "the word is preserved");
+        }
+
+        for (field, expected) in [
+            (0u64, PAGE_SIZE_4KB),
+            (1, PAGE_SIZE_64KB),
+            (2, PAGE_SIZE_4MB),
+        ] {
+            let raw = attributes(0, field, 0xa5, 4, 0);
+            let decoded = Attributes::decode(raw).expect("a documented page size decodes");
+            assert_eq!(decoded.page_size, expected, "page-size field {field}");
+            assert_eq!(
+                decoded.alignment, 16,
+                "alignment is independent of page size"
+            );
+        }
+
+        // Documented memory types and every allocator id are carried through, not acted on.
+        for memory_type in 0..=9 {
+            let raw = attributes(0x1234, 1, 0xee, 6, memory_type);
+            let decoded = Attributes::decode(raw).expect("a documented memory type decodes");
+            assert_eq!(decoded.raw, raw, "memory type {memory_type}");
+        }
+
+        // A page-size field of 3, a memory type past the documented set, or a reserved bit is refused with the
+        // whole word so the event carries it.
+        for raw in [
+            attributes(0, 3, 0, 4, 0),
+            attributes(0, 0, 0, 4, 10),
+            attributes(0, 0, 0, 4, 15),
+            1u64 << RESERVED_SHIFT,
+            u64::MAX,
+        ] {
+            assert_eq!(Attributes::decode(raw), Err(raw), "{raw:#x} is refused");
+        }
+    }
+
+    #[test]
+    fn alloc_default_honours_alignment() {
+        for (field, alignment) in [
+            (2u64, 4usize),
+            (3, 8),
+            (4, 16),
+            (5, 32),
+            (6, 64),
+            (7, 128),
+            (8, 256),
+            (9, 512),
+            (10, 1024),
+            (11, 2048),
+            (12, 4096),
+            (13, 8192),
+            (14, 16_384),
+            (15, 32_768),
+            (16, 65_536),
+        ] {
+            let raw = attributes(0, 0, 0, field, 0);
+            // SAFETY: a plain allocation request with a documented attributes word.
+            let address = unsafe { XMemAllocDefault(64, raw) };
+            assert!(
+                !address.is_null(),
+                "a 64-byte allocation with alignment {alignment} succeeds"
+            );
+            assert_eq!(
+                address as usize % alignment,
+                0,
+                "the address honours alignment {alignment}"
+            );
+            // SAFETY: the allocation is 64 bytes and writable.
+            unsafe {
+                address.cast::<u8>().write(0x5a);
+                address.cast::<u8>().add(63).write(0xa5);
+                assert_eq!(address.cast::<u8>().read(), 0x5a);
+                assert_eq!(address.cast::<u8>().add(63).read(), 0xa5);
+            }
+            assert!(tracked(address), "the allocation is recorded");
+            // SAFETY: the same block and the same attributes.
+            unsafe { XMemFreeDefault(address, raw) };
+            assert!(!tracked(address), "the allocation is freed");
+        }
+
+        // The page-size field is honoured too: a 64 KiB page allocation lands on a 64 KiB boundary even when the
+        // alignment field only asks for 16 bytes.
+        let raw = attributes(0, 1, 0, 4, 0);
+        // SAFETY: a plain allocation request with a documented attributes word.
+        let address = unsafe { XMemAllocDefault(64, raw) };
+        assert!(!address.is_null(), "a 64 KiB page allocation succeeds");
+        assert_eq!(address as usize % PAGE_SIZE_64KB, 0);
+        // SAFETY: the same block and the same attributes.
+        unsafe { XMemFreeDefault(address, raw) };
+    }
+
+    #[test]
+    fn free_default_refuses_unknown_pointers() {
+        let local = 0u64;
+        let before = refused_frees();
+        // SAFETY: `local` is a live stack address; the call must refuse without touching it.
+        unsafe { XMemFreeDefault((&local as *const u64).cast_mut().cast(), plain()) };
+        assert_eq!(
+            refused_frees(),
+            before + 1,
+            "a stack address is refused with a counted event"
+        );
+        assert_eq!(local, 0, "the stack word is untouched");
+
+        // SAFETY: a plain allocation request with a documented attributes word.
+        let address = unsafe { XMemAllocDefault(64, plain()) };
+        assert!(!address.is_null(), "the control allocation succeeds");
+        assert!(tracked(address));
+
+        // A pointer 16 bytes past the returned address is a different address the allocator never returned.
+        // SAFETY: the offset stays inside the 64-byte allocation; the free must refuse and keep the block.
+        let offset = unsafe { address.cast::<u8>().add(16).cast::<c_void>() };
+        let before = refused_frees();
+        // SAFETY: `offset` names no returned block, so the call only records a refusal.
+        unsafe { XMemFreeDefault(offset, plain()) };
+        assert_eq!(refused_frees(), before + 1, "the offset pointer is refused");
+        assert!(tracked(address), "the real allocation is still live");
+
+        // The block is still freeable with its own address and attributes.
+        // SAFETY: the block and attributes are the ones the allocation was made with.
+        unsafe { XMemFreeDefault(address, plain()) };
+        assert!(!tracked(address), "the real allocation frees");
+
+        let before = refused_frees();
+        // SAFETY: the block was already freed, so this is an unknown pointer and is refused.
+        unsafe { XMemFreeDefault(address, plain()) };
+        assert_eq!(refused_frees(), before + 1, "a second free is refused");
+    }
+
+    #[test]
+    fn alloc_and_free_roundtrip() {
+        // A small allocation records its native source and attributes and frees through the default pair.
+        let small_attributes = attributes(0, 0, 0x42, 4, 0);
+        // SAFETY: a plain allocation request with a documented attributes word.
+        let small = unsafe { XMemAllocDefault(100, small_attributes) };
+        assert!(!small.is_null());
+        assert!(tracked(small));
+        // SAFETY: the allocation is writable for 100 bytes.
+        unsafe {
+            small.cast::<u8>().write(0x11);
+            small.cast::<u8>().add(99).write(0x22);
+        }
+        // A free whose attributes differ from the allocation's is refused and leaves the allocation live.
+        let mismatched = attributes(0, 0, 0x42, 4, 1);
+        let before = refused_frees();
+        // SAFETY: the pointer is live; the attributes deliberately differ.
+        unsafe { XMemFreeDefault(small, mismatched) };
+        assert_eq!(refused_frees(), before + 1, "a mismatched free is refused");
+        assert!(tracked(small), "the mismatched free does not release");
+        // SAFETY: the matching attributes and the live block.
+        unsafe { XMemFreeDefault(small, small_attributes) };
+        assert!(!tracked(small));
+
+        // An allocation of 64 KiB or more is a page allocation and frees through the GDK pair.
+        // SAFETY: a plain allocation request with a documented attributes word.
+        let large = unsafe { XMemAlloc(PAGE_ALLOCATION_FLOOR, plain()) };
+        assert!(!large.is_null(), "a 64 KiB allocation succeeds");
+        assert!(tracked(large));
+        // SAFETY: the allocation is writable for 64 KiB.
+        unsafe {
+            large.cast::<u8>().write(0x33);
+            large
+                .cast::<u8>()
+                .add(PAGE_ALLOCATION_FLOOR - 1)
+                .write(0x44);
+        }
+        // SAFETY: the same block and attributes, through the GDK free.
+        unsafe { XMemFree(large, plain()) };
+        assert!(!tracked(large), "the page allocation frees");
+
+        // Alignment above 16 bytes uses the registry's page allocation, and zero-sized requests are supported.
+        let aligned_attributes = attributes(0, 0, 0, 8, 0);
+        // SAFETY: a documented attributes word; the size is zero, which the allocator rounds up.
+        let aligned = unsafe { XMemAllocDefault(0, aligned_attributes) };
+        assert!(!aligned.is_null(), "a zero-sized request succeeds");
+        assert_eq!(aligned as usize % 256, 0);
+        // SAFETY: the same block and attributes.
+        unsafe { XMemFreeDefault(aligned, aligned_attributes) };
+        assert!(!tracked(aligned));
+        assert_eq!(
+            live_allocations(),
+            0,
+            "the test leaked no allocation record"
+        );
+    }
+}

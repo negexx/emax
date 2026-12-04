@@ -10,6 +10,7 @@
 mod appnotify;
 pub mod module;
 mod title_memory;
+pub(crate) mod xmem;
 
 pub use appnotify::{
     RegisterAppConstrainedChangeNotification, RegisterAppStateChangeNotification,
