@@ -41,15 +41,21 @@ mod kernel32 {
     windows::core::link!("kernel32.dll" "system" fn SetLastError(error: u32));
 }
 
-/// True when `key` is null or one of the predefined `HKEY_*` handles.
+/// True when `key` is null or one of the predefined `HKEY_*` handles the HLE accepts: the `0x80000000..=0x80000007`
+/// block (`HKEY_CLASSES_ROOT` through `HKEY_CURRENT_USER_LOCAL_SETTINGS`), `0x80000050` (`HKEY_PERFORMANCE_TEXT`) and
+/// `0x80000060` (`HKEY_PERFORMANCE_NLSTEXT`).
 ///
 /// The SDK defines them as `(HKEY)(ULONG_PTR)((LONG)0x8000000n)`, so on 64-bit Windows the value a title passes is
 /// sign-extended; both the sign-extended form and the unsigned 32-bit form name the same predefined key.
 fn is_predefined_key(key: isize) -> bool {
     let key = key as u64;
     key == 0
-        || (0x8000_0000..=0x8000_0006).contains(&key)
-        || (0xFFFF_FFFF_8000_0000..=0xFFFF_FFFF_8000_0006).contains(&key)
+        || (0x8000_0000..=0x8000_0007).contains(&key)
+        || (0xFFFF_FFFF_8000_0000..=0xFFFF_FFFF_8000_0007).contains(&key)
+        || key == 0x8000_0050
+        || key == 0xFFFF_FFFF_8000_0050
+        || key == 0x8000_0060
+        || key == 0xFFFF_FFFF_8000_0060
 }
 
 /// Refuses to create a socket: returns `INVALID_SOCKET` and sets `WSAENETDOWN`.
@@ -218,7 +224,9 @@ pub unsafe extern "system" fn RegQueryValueExW(
     ERROR_FILE_NOT_FOUND
 }
 
-/// Reports null and predefined `HKEY_*` handles as closed, and any other handle as invalid.
+/// Reports null and predefined `HKEY_*` handles as closed, and any other handle as invalid. The HLE deliberately
+/// reports null as closed, because its `RegOpenKeyW` hands out null and a title closing that result must not see an
+/// error.
 ///
 /// # Safety
 /// The `RegCloseKey` ABI: `key` is an open or predefined key, or null; the function closes nothing and reads nothing.
@@ -573,7 +581,8 @@ mod tests {
             0,
             "the unsigned 32-bit predefined value also closes"
         );
-        // SAFETY: a null handle is documented to close successfully.
+        // SAFETY: the HLE deliberately reports null as closed, because its RegOpenKeyW hands out null and a title
+        // closing that result must not see an error.
         assert_eq!(unsafe { RegCloseKey(0) }, 0, "closing null succeeds");
         // SAFETY: `0x1234` is not a predefined key, so the HLE reports it invalid.
         assert_eq!(
@@ -581,6 +590,33 @@ mod tests {
             6,
             "closing an unknown handle reports ERROR_INVALID_HANDLE"
         );
+    }
+
+    #[test]
+    fn predefined_keys_in_both_spellings() {
+        const UNSIGNED: [u64; 10] = [
+            0x8000_0000,
+            0x8000_0001,
+            0x8000_0002,
+            0x8000_0003,
+            0x8000_0004,
+            0x8000_0005,
+            0x8000_0006,
+            0x8000_0007,
+            0x8000_0050,
+            0x8000_0060,
+        ];
+        for key in UNSIGNED {
+            assert!(super::is_predefined_key(key as isize), "unsigned {key:#x}");
+            let signed = (0xFFFF_FFFF_0000_0000u64 | key) as isize;
+            assert!(super::is_predefined_key(signed), "sign-extended {key:#x}");
+        }
+        assert!(super::is_predefined_key(0));
+        for key in [0x8000_0008u64, 0x8000_0051, 0x1234] {
+            assert!(!super::is_predefined_key(key as isize), "unsigned {key:#x}");
+            let signed = (0xFFFF_FFFF_0000_0000u64 | key) as isize;
+            assert!(!super::is_predefined_key(signed), "sign-extended {key:#x}");
+        }
     }
 
     #[test]
