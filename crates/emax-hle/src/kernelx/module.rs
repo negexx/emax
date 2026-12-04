@@ -29,6 +29,8 @@ const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
 /// `CP_ACP` (`winnls.h`): the system's ANSI code page.
 const CP_ACP: u32 = 0;
+/// `CP_UTF8` (`winnls.h`): the UTF-8 code page.
+const CP_UTF8: u32 = 65001;
 /// `LOAD_LIBRARY_SEARCH_SYSTEM32` (`libloaderapi.h`): resolve the name only in System32.
 const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 /// Every `LoadLibraryEx` search flag, including `LOAD_WITH_ALTERED_SEARCH_PATH`, that title input may set and the HLE
@@ -367,49 +369,82 @@ unsafe fn ansi_name(name: *const u8) -> Option<Vec<u16>> {
     Some(wide)
 }
 
-/// `path` converted to the ANSI code page, without its terminator.
+/// `path` converted to the ANSI code page, without its terminator. Test support for the CP_ACP form; production keeps
+/// the conversion result so it can report a failure.
+#[cfg(test)]
 fn narrow_path(path: &[u16]) -> Vec<u8> {
+    narrow_path_in(CP_ACP, path).unwrap_or_default()
+}
+
+/// `path` converted to `code_page`, without its terminator. `Err` is the failed conversion's Win32 error, or
+/// `ERROR_INVALID_PARAMETER` for a failure that left the error at zero or a violated UTF-8 default-character contract.
+fn narrow_path_in(code_page: u32, path: &[u16]) -> Result<Vec<u8>, u32> {
     let mut wide = Vec::with_capacity(path.len() + 1);
     wide.extend_from_slice(path);
     wide.push(0);
+    // SAFETY: `GetACP` takes no arguments and touches no memory.
+    let ansi_code_page = unsafe { kernel32::GetACP() };
+    let utf8 = code_page == CP_UTF8 || (code_page == CP_ACP && ansi_code_page == CP_UTF8);
+    let default_char = if utf8 {
+        ptr::null()
+    } else {
+        DEFAULT_ANSI_CHAR.as_ptr()
+    };
+    // The documented contract for CP_UTF8 requires both default-character pointers to be NULL. Check it here rather
+    // than trust the call: this Windows build accepts a non-null `lpDefaultChar` instead of failing, so a conversion
+    // that relied on that leniency would break on a build that enforces the documented rule.
+    if utf8 && !default_char.is_null() {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
     // SAFETY: `wide` is NUL-terminated and outlives the call; a null output with length 0 is a size query.
     let required = unsafe {
         kernel32::WideCharToMultiByte(
-            CP_ACP,
+            code_page,
             0,
             wide.as_ptr(),
             -1,
             ptr::null_mut(),
             0,
-            DEFAULT_ANSI_CHAR.as_ptr(),
+            default_char,
             ptr::null_mut(),
         )
     };
     if required <= 0 {
-        return Vec::new();
+        return Err(conversion_error());
     }
     let mut narrow = vec![0u8; required as usize];
     // SAFETY: `narrow` is writable for its whole length, which the call is told.
     let written = unsafe {
         kernel32::WideCharToMultiByte(
-            CP_ACP,
+            code_page,
             0,
             wide.as_ptr(),
             -1,
             narrow.as_mut_ptr(),
             narrow.len() as i32,
-            DEFAULT_ANSI_CHAR.as_ptr(),
+            default_char,
             ptr::null_mut(),
         )
     };
     if written <= 0 {
-        return Vec::new();
+        return Err(conversion_error());
     }
     narrow.truncate(written as usize);
     if narrow.last() == Some(&0) {
         narrow.pop();
     }
-    narrow
+    Ok(narrow)
+}
+
+/// The last Win32 error of a failed conversion, with `ERROR_INVALID_PARAMETER` for one that left it at zero.
+fn conversion_error() -> u32 {
+    // SAFETY: `GetLastError` only reads the calling thread's error slot.
+    let code = unsafe { kernel32::GetLastError() };
+    if code == 0 {
+        ERROR_INVALID_PARAMETER
+    } else {
+        code
+    }
 }
 
 /// `GetModuleHandleW`'s decision for a known or absent title.
@@ -499,11 +534,34 @@ unsafe fn get_module_file_name_a_for(
     buffer: *mut u8,
     size: u32,
 ) -> u32 {
+    // SAFETY: the caller upholds `GetModuleFileNameA`'s contract; production converts through the ANSI code page.
+    unsafe { get_module_file_name_a_with_code_page(title, module, buffer, size, CP_ACP) }
+}
+
+/// [`get_module_file_name_a_for`] with the conversion code page named, so a test can exercise the failure branch.
+///
+/// # Safety
+/// As `GetModuleFileNameA`: `buffer` is null or writable for `size` bytes, and `size` is its length.
+unsafe fn get_module_file_name_a_with_code_page(
+    title: Option<&TitleModule>,
+    module: *mut c_void,
+    buffer: *mut u8,
+    size: u32,
+    code_page: u32,
+) -> u32 {
     if let Some(title) = title
         && (module.is_null() || module as usize == title.base().get() as usize)
     {
         let path: Vec<u16> = title.path().as_os_str().encode_wide().collect();
-        let path = narrow_path(&path);
+        let path = match narrow_path_in(code_page, &path) {
+            Ok(path) => path,
+            Err(error) => {
+                // SAFETY: `SetLastError` only writes the calling thread's error slot. Win32 leaves the buffer contents
+                // undefined on failure, so it is untouched here.
+                unsafe { kernel32::SetLastError(error) };
+                return 0;
+            }
+        };
         let buffer = if buffer.is_null() || size == 0 {
             &mut []
         } else {
@@ -900,6 +958,58 @@ mod tests {
 
         let (written, error) = copy_path_w(&path, &mut []);
         assert_eq!((written, error), (0, Some(ERROR_INSUFFICIENT_BUFFER)));
+    }
+
+    #[test]
+    fn narrow_path_in_converts_utf8_with_a_non_ascii_path() {
+        let path = utf16(r"C:\t\gäme.exe");
+
+        let narrow = narrow_path_in(CP_UTF8, &path).expect("UTF-8 represents the whole path");
+
+        assert_eq!(narrow, r"C:\t\gäme.exe".as_bytes());
+        assert_eq!(
+            String::from_utf8(narrow).expect("the output is UTF-8"),
+            r"C:\t\gäme.exe"
+        );
+    }
+
+    #[test]
+    fn narrow_path_in_rejects_an_uninstalled_code_page() {
+        // 12345 names no installed or available code page, so WideCharToMultiByte fails with ERROR_INVALID_PARAMETER.
+        let error = narrow_path_in(12345, &utf16("game.exe"))
+            .expect_err("a code page that is not installed cannot convert");
+
+        assert_eq!(error, ERROR_INVALID_PARAMETER);
+    }
+
+    #[test]
+    fn get_module_file_name_a_fails_with_a_real_error_when_conversion_fails() {
+        let title = title();
+        let base = base(&title);
+        let mut buffer = [0xffu8; 32];
+
+        // SAFETY: `buffer` is writable for its whole length, which is what the call is told; the uninstalled code page
+        // fails the conversion before any byte is copied.
+        let written = unsafe {
+            get_module_file_name_a_with_code_page(
+                Some(&title),
+                base,
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                12345,
+            )
+        };
+
+        assert_eq!(
+            written, 0,
+            "a failed conversion is not a successful empty path"
+        );
+        assert_ne!(last_error(), 0, "the failure keeps a real last error");
+        assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(
+            buffer, [0xff; 32],
+            "Win32 leaves the buffer untouched on failure"
+        );
     }
 
     #[test]
