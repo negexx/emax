@@ -126,3 +126,100 @@ fn reject_raw_overlap(sections: &[Section]) -> Result<(), PeError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::PeImage;
+    use crate::test_builder::{PeBuilder, SECTION_TABLE_OFFSET, patch};
+
+    const RAW_OFFSET_FROM_SECTION: usize = 20;
+    const RAW_SIZE_FROM_SECTION: usize = 16;
+
+    fn section_header(index: usize) -> usize {
+        SECTION_TABLE_OFFSET + 40 * index
+    }
+
+    /// Two raw spans that meet exactly are not an overlap, in either table order.
+    #[test]
+    fn sections_touching_at_their_raw_end_are_not_an_overlap() {
+        // First span ends where the second begins.
+        let mut bytes = PeBuilder::new()
+            .section(".a", 0x1000, &[0x11; 0x30], 0x30)
+            .section(".b", 0x2000, &[0x22; 0x40], 0x40)
+            .build();
+        let a_raw = {
+            let image = PeImage::parse(&bytes).expect("fixture parses");
+            image.sections()[0].raw_offset as usize
+        };
+        patch(
+            &mut bytes,
+            section_header(1) + RAW_OFFSET_FROM_SECTION,
+            &(a_raw as u32 + 0x30).to_le_bytes(),
+        );
+        PeImage::parse(&bytes).expect("spans that touch are accepted");
+
+        // First span begins where the second ends.
+        let mut bytes = PeBuilder::new()
+            .section(".a", 0x1000, &[0x11; 0x30], 0x30)
+            .section(".b", 0x2000, &[0x22; 0x40], 0x40)
+            .section(".c", 0x3000, &[0x33; 0x10], 0x10)
+            .build();
+        let b_raw = {
+            let image = PeImage::parse(&bytes).expect("fixture parses");
+            image.sections()[1].raw_offset as usize
+        };
+        patch(
+            &mut bytes,
+            section_header(0) + RAW_OFFSET_FROM_SECTION,
+            &((b_raw + 0x40) as u32).to_le_bytes(),
+        );
+        PeImage::parse(&bytes).expect("a later span is not an overlap");
+    }
+
+    /// A zero-size section names no bytes, even when its pointer is past the file.
+    #[test]
+    fn a_zero_raw_size_section_may_point_past_eof() {
+        let mut bytes = PeBuilder::new()
+            .section(".a", 0x1000, &[0x11; 0x30], 0x30)
+            .section(".b", 0x2000, &[0x22; 0x40], 0x40)
+            .build();
+        let file_len = bytes.len() as u32;
+        patch(
+            &mut bytes,
+            section_header(0) + RAW_SIZE_FROM_SECTION,
+            &0u32.to_le_bytes(),
+        );
+        patch(
+            &mut bytes,
+            section_header(0) + RAW_OFFSET_FROM_SECTION,
+            &(file_len + 0x100).to_le_bytes(),
+        );
+
+        PeImage::parse(&bytes).expect("a zero-size section has no bytes to bound");
+    }
+
+    /// A zero-size section names no bytes, so its pointer cannot overlap another section.
+    #[test]
+    fn a_zero_raw_size_section_never_overlaps() {
+        let mut bytes = PeBuilder::new()
+            .section(".a", 0x1000, &[0x11; 0x30], 0x30)
+            .section(".b", 0x2000, &[0x22; 0x40], 0x40)
+            .build();
+        let b_raw = {
+            let image = PeImage::parse(&bytes).expect("fixture parses");
+            image.sections()[1].raw_offset as usize
+        };
+        patch(
+            &mut bytes,
+            section_header(0) + RAW_SIZE_FROM_SECTION,
+            &0u32.to_le_bytes(),
+        );
+        patch(
+            &mut bytes,
+            section_header(0) + RAW_OFFSET_FROM_SECTION,
+            &((b_raw + 0x10) as u32).to_le_bytes(),
+        );
+
+        PeImage::parse(&bytes).expect("a zero-size section is skipped");
+    }
+}

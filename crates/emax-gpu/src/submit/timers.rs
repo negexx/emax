@@ -339,6 +339,9 @@ impl Drop for QueueTimers {
 // buffer outlives every clone because `QueueTimers` owns it and unmaps it only when the last
 // clone drops, after which no thread can read.
 unsafe impl Send for QueueTimers {}
+// SAFETY: the same ownership and fence argument as the `Send` impl above: the submit thread
+// never dereferences `mapped`, and the completion thread reads it only after the queue's fence
+// has passed the submission that resolved the slot.
 unsafe impl Sync for QueueTimers {}
 
 /// The lock-free ring of free timer slots. One thread takes a slot per batch and the completion

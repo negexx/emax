@@ -1,0 +1,13 @@
+# cargo-mutants settings for the pure crates (emax-core, emax-pe, emax-formats).
+# Run: cargo mutants -p emax-core -p emax-pe -p emax-formats -j 3
+test_tool = "nextest"
+profile = "mutants"
+# Only the mutated package's tests run against each mutant.
+test_workspace = false
+# Generous timeouts: the runs share the machine with other builds, and a timeout
+# counted as "caught" on a busy machine would overstate the suite.
+timeout_multiplier = 8.0
+minimum_test_timeout = 120
+build_timeout_multiplier = 8.0
+# The throughput test only prints MB/s and asserts nothing, so it cannot catch a mutant.
+additional_cargo_test_args = ["-E", "not test(=throughput_is_reported)"]

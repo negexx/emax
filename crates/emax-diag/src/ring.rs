@@ -1,26 +1,19 @@
 use std::collections::VecDeque;
-use std::fmt::{self, Debug, Write as _};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::registry::LookupSpan;
 
-/// Upper bound on the combined message bytes kept per event. A truncation marker follows
-/// when the cap is hit.
-pub const MAX_EVENT_BYTES: usize = 2048;
-const MAX_TARGET_BYTES: usize = 256;
-const MAX_SPAN_BYTES: usize = 256;
-const TRUNCATED_MARKER: &str = "…[truncated]";
+use crate::bounded::{MAX_SPAN_BYTES, MAX_TARGET_BYTES, bounded, render_event};
 
 /// One event kept by the ring.
 ///
 /// `spans` holds the enclosing span names, root first. `message` is the `message` field
 /// followed by the other fields as space-separated `k=v` pairs. Control characters are escaped, and
-/// the combined text is capped at [`MAX_EVENT_BYTES`] with a truncation marker when cut.
+/// the combined text is capped at [`crate::MAX_EVENT_BYTES`] with a truncation marker when cut.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedEvent {
     pub timestamp: SystemTime,
@@ -118,8 +111,6 @@ where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
-        let mut visitor = FieldVisitor::new();
-        event.record(&mut visitor);
         let spans: Vec<String> = ctx
             .event_scope(event)
             .map(|scope| {
@@ -135,129 +126,15 @@ where
             level: *metadata.level(),
             target: bounded(metadata.target(), MAX_TARGET_BYTES),
             spans,
-            message: visitor.into_message(),
+            message: render_event(event),
         });
-    }
-}
-
-/// Text sink with a byte cap. It escapes control characters so an event stays on one line,
-/// and refuses bytes past the cap by returning `Err`, which stops std formatters early.
-struct BoundedText {
-    text: String,
-    limit: usize,
-    truncated: bool,
-}
-
-impl BoundedText {
-    fn new(limit: usize) -> Self {
-        Self {
-            text: String::new(),
-            limit,
-            truncated: false,
-        }
-    }
-
-    fn into_string(mut self) -> String {
-        if self.truncated {
-            self.text.push_str(TRUNCATED_MARKER);
-        }
-        self.text
-    }
-}
-
-impl fmt::Write for BoundedText {
-    // The early `Err` is deliberate: it stops std formatters from producing more output past
-    // the cap. A Debug impl that unwraps write results instead of propagating them will panic
-    // here.
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        if self.truncated {
-            return Err(fmt::Error);
-        }
-        let mut encoded = [0; 4];
-        for ch in s.chars() {
-            let escaped;
-            let piece: &str = match ch {
-                '\n' => "\\n",
-                '\r' => "\\r",
-                '\t' => "\\t",
-                _ if ch.is_control() => {
-                    escaped = ch.escape_unicode().to_string();
-                    &escaped
-                }
-                _ => ch.encode_utf8(&mut encoded),
-            };
-            if self.text.len() + piece.len() > self.limit {
-                self.truncated = true;
-                return Err(fmt::Error);
-            }
-            self.text.push_str(piece);
-        }
-        Ok(())
-    }
-}
-
-fn bounded(text: &str, limit: usize) -> String {
-    let mut out = BoundedText::new(limit);
-    let _ = out.write_str(text);
-    out.into_string()
-}
-
-struct FieldVisitor {
-    message: BoundedText,
-    fields: BoundedText,
-}
-
-impl FieldVisitor {
-    fn new() -> Self {
-        Self {
-            message: BoundedText::new(MAX_EVENT_BYTES),
-            fields: BoundedText::new(MAX_EVENT_BYTES),
-        }
-    }
-
-    fn push_field(&mut self, name: &str, value: &dyn Debug) {
-        if !self.fields.text.is_empty() {
-            let _ = self.fields.write_str(" ");
-        }
-        let _ = write!(self.fields, "{name}={value:?}");
-    }
-
-    fn into_message(self) -> String {
-        let mut out = BoundedText::new(MAX_EVENT_BYTES);
-        let _ = out.write_str(&self.message.text);
-        out.truncated |= self.message.truncated;
-        if !self.fields.text.is_empty() {
-            if !out.text.is_empty() {
-                let _ = out.write_str(" ");
-            }
-            let _ = out.write_str(&self.fields.text);
-            out.truncated |= self.fields.truncated;
-        }
-        out.into_string()
-    }
-}
-
-impl Visit for FieldVisitor {
-    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
-        if field.name() == "message" {
-            let _ = write!(self.message, "{value:?}");
-        } else {
-            self.push_field(field.name(), value);
-        }
-    }
-
-    fn record_str(&mut self, field: &Field, value: &str) {
-        if field.name() == "message" {
-            let _ = self.message.write_str(value);
-        } else {
-            self.push_field(field.name(), &value);
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bounded::{MAX_EVENT_BYTES, TRUNCATED_MARKER};
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tracing::info;

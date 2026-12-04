@@ -1055,10 +1055,12 @@ fn execute(
                 if let Some(timed) = &timed {
                     execute.push(Some(timed.end.clone()));
                 }
-                // SAFETY: every list is closed by its record worker, the bracket lists are
-                // closed by their queue's timers, and every allocator that owns a list is
-                // already retired against `value` (the timers' own allocators outlive the
-                // queues); the call only enqueues the lists and never waits on the GPU.
+                // SAFETY: every list was admitted for this device and this queue kind by
+                // `Spine::submit`'s recorder and queue checks and was closed by its record worker;
+                // the bracket lists are closed by their queue's timers. Every allocator that owns
+                // a list, with the window hold it carries, was retired against `value` in step 2
+                // (the timers' own allocators outlive the queues), and this queue signals `value`
+                // only after the lists. The call enqueues the lists and never waits on the GPU.
                 unsafe { queues.queue(queue).ExecuteCommandLists(&execute) };
                 batches += 1;
                 if let Some(timed) = timed {

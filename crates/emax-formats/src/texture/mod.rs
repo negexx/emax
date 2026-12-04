@@ -19,3 +19,6 @@ mod copy_tests;
 
 #[cfg(test)]
 mod patterns_tests;
+
+#[cfg(test)]
+mod strategies;

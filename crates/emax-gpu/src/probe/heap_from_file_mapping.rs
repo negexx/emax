@@ -9,7 +9,7 @@ use windows::core::Interface;
 
 use super::context::{Halt, ProbeContext, alive};
 use super::heap_common::{HeapSource, MIB, run_heap_probe, try_open_once};
-use super::memory::PagefileMapping;
+use super::memory::{MappedView, PagefileMapping};
 use super::outcome::{MeasuredValue, Measurements, ProbeName, ProbeOutcome, Record, conclude};
 use crate::device::GpuDevice;
 use crate::error::GpuError;
@@ -58,8 +58,8 @@ impl HeapSource for CommittedMappingSource {
         open_mapping(device, backing)
     }
 
-    fn view(backing: &PagefileMapping) -> &[u8] {
-        backing.as_slice().unwrap_or_default()
+    fn view(backing: &PagefileMapping) -> MappedView<'_> {
+        backing.mapped_view()
     }
 }
 
@@ -82,8 +82,8 @@ impl HeapSource for UnmappedMappingSource {
         open_mapping(device, backing)
     }
 
-    fn view(_backing: &PagefileMapping) -> &[u8] {
-        &[]
+    fn view(_backing: &PagefileMapping) -> MappedView<'_> {
+        MappedView::empty()
     }
 }
 
@@ -104,8 +104,8 @@ impl HeapSource for ReservedMappingSource {
         open_mapping(device, backing)
     }
 
-    fn view(backing: &PagefileMapping) -> &[u8] {
-        backing.as_slice().unwrap_or_default()
+    fn view(backing: &PagefileMapping) -> MappedView<'_> {
+        backing.mapped_view()
     }
 }
 

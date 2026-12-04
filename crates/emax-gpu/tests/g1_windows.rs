@@ -17,7 +17,7 @@ use emax_gpu::memory::{
 use emax_gpu::ownership::QueueKind;
 use emax_gpu::submit::{Item, Spine, SpineConfig, TitleFence};
 use emax_gpu::{GpuDevice, GpuError, create_device};
-use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, S_OK, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE,
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_READBACK,
@@ -401,10 +401,33 @@ fn transition(
     }
 }
 
+/// What the `gpu_copy` recording did, returned without asserting: the queue's signal result, the
+/// wait result, and the readback bytes only when both succeeded.
+struct GpuCopyResult {
+    signal: Result<(), windows::core::Error>,
+    wait: windows::Win32::Foundation::WAIT_EVENT,
+    readback: Option<Vec<u8>>,
+}
+
 /// Copies the pattern into `dest` at `dest_offset` and back out through a readback buffer,
 /// waiting for a fence, and returns what the readback buffer holds. `dest` must be in the
 /// `COMMON` state, as a window's buffer is created.
 fn gpu_copy(dev: &GpuDevice, dest: &ID3D12Resource, dest_offset: u64) -> Vec<u8> {
+    let result = gpu_copy_result(dev, dest, dest_offset);
+    assert!(
+        result.signal.is_ok(),
+        "the copy must signal: {:?}",
+        result.signal
+    );
+    assert_eq!(result.wait, WAIT_OBJECT_0, "the copy must finish");
+    result
+        .readback
+        .expect("a successful copy must produce a readback")
+}
+
+/// The body of [`gpu_copy`], without its assertions: a test reporting a removed device or a
+/// failed copy can read every outcome instead of panicking inside the helper.
+fn gpu_copy_result(dev: &GpuDevice, dest: &ID3D12Resource, dest_offset: u64) -> GpuCopyResult {
     let bytes = COPY_BYTES as u64;
     let expected = pattern();
 
@@ -487,26 +510,37 @@ fn gpu_copy(dev: &GpuDevice, dest: &ID3D12Resource, dest_offset: u64) -> Vec<u8>
     // SAFETY: `fence` and `event` are live.
     unsafe { fence.SetEventOnCompletion(1, event) }.expect("the fence must be armed");
     let command_list: ID3D12CommandList = list.cast().expect("a graphics list is a command list");
-    // SAFETY: the list is closed and its resources and allocator are live; the GPU finishes (the
-    // wait below) before this function returns.
+    // SAFETY: the list is closed and its resources and allocator are live; on the success path the
+    // wait below covers the GPU's use of them before this function returns. A failed signal or wait
+    // is a failing test: this helper returns the recorded outcome instead of asserting, and every
+    // object still drops when it returns, as it did in the old asserting `gpu_copy` (the copy may
+    // still be in flight).
     unsafe { queue.ExecuteCommandLists(&[Some(command_list)]) };
     // SAFETY: `queue` and `fence` are live.
-    unsafe { queue.Signal(&fence, 1) }.expect("the queue must signal");
+    let signal = unsafe { queue.Signal(&fence, 1) };
     // SAFETY: `event` is a valid event handle owned here.
     let wait = unsafe { WaitForSingleObject(event, FENCE_WAIT_MS) };
     // SAFETY: `event` is the handle created above and is closed only here.
     let _ = unsafe { CloseHandle(event) };
-    assert_eq!(wait, WAIT_OBJECT_0, "the copy must finish");
 
-    let mut mapped = std::ptr::null_mut();
-    // SAFETY: `mapped` is a valid out slot; subresource 0 of a buffer is its only one.
-    unsafe { readback.Map(0, None, Some(&mut mapped)) }.expect("a readback buffer must map");
-    // SAFETY: Map succeeded, so `mapped` points at `bytes` readable bytes that stay mapped until
-    // the Unmap below.
-    let out = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), COPY_BYTES) }.to_vec();
-    // SAFETY: the buffer is mapped (above) and the slice is not used past this point.
-    unsafe { readback.Unmap(0, None) };
-    out
+    let readback = if signal.is_ok() && wait == WAIT_OBJECT_0 {
+        let mut mapped = std::ptr::null_mut();
+        // SAFETY: `mapped` is a valid out slot; subresource 0 of a buffer is its only one.
+        unsafe { readback.Map(0, None, Some(&mut mapped)) }.expect("a readback buffer must map");
+        // SAFETY: Map succeeded, so `mapped` points at `bytes` readable bytes that stay mapped
+        // until the Unmap below.
+        let out = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), COPY_BYTES) }.to_vec();
+        // SAFETY: the buffer is mapped (above) and the slice is not used past this point.
+        unsafe { readback.Unmap(0, None) };
+        Some(out)
+    } else {
+        None
+    };
+    GpuCopyResult {
+        signal,
+        wait,
+        readback,
+    }
 }
 
 #[test]
@@ -552,16 +586,37 @@ fn translate_stays_inside_one_window() {
         .alloc_whole(TEST_WINDOW_BYTES)
         .expect("a whole allocation");
     let table = WindowTable::new(&dev, memory.clone(), WindowPolicy::SHIPPING);
+    let spine = Spine::new(&dev, SpineConfig::default()).expect("the spine must start");
     let id = table
         .open(va, TEST_WINDOW_BYTES)
         .expect("a whole window must open");
-    let buffer = table.buffer(id).expect("the window must have a buffer");
-    let gpu_va = buffer.gpu_va();
 
-    assert_eq!(table.translate(va, 4096), Some(gpu_va));
+    // The managed job is the only shipping path to the window's GPU base.
+    let (captured, captured_rx) = mpsc::channel();
+    let recording = table
+        .record_window(
+            &spine,
+            id,
+            QueueKind::Direct,
+            Box::new(move |_list, _buffer, gpu_va| {
+                let _ = captured.send(gpu_va);
+                Ok(())
+            }),
+        )
+        .expect("the open window must admit a recording");
+    let ticket = spine
+        .submit(QueueKind::Direct, vec![Item::Lists(vec![recording])])
+        .expect("the recording must be accepted");
+    let captured_job_base = captured_rx
+        .recv_timeout(WAIT)
+        .expect("the recording job must run");
+    ticket.wait(WAIT).expect("the recording must complete");
+    assert_ne!(captured_job_base, 0, "the job must receive the GPU base");
+
+    assert_eq!(table.translate(va, 4096), Some(captured_job_base));
     assert_eq!(
         table.translate(TitleVa::new(va.get() + TEST_WINDOW_BYTES - 4096), 4096),
-        Some(gpu_va + TEST_WINDOW_BYTES - 4096)
+        Some(captured_job_base + TEST_WINDOW_BYTES - 4096)
     );
     assert_eq!(
         table.translate(TitleVa::new(va.get() + TEST_WINDOW_BYTES - 4096), 8192),
@@ -574,8 +629,8 @@ fn translate_stays_inside_one_window() {
         "a range before the window is outside it"
     );
 
-    drop(buffer);
-    table.close_without_spine_for_test(id);
+    table.close(id, &spine);
+    drop(spine);
     drop(table);
     let errors = dev
         .validation_errors()
@@ -697,6 +752,80 @@ fn part_and_section_windows_round_trip_or_report_device13() {
     assert!(errors.is_empty(), "validation errors: {errors:#?}");
 }
 
+/// Observed-behaviour guard for B-M2: a lease may outlive its window while the range stays pinned,
+/// and a copy recorded through the lease after the synchronous close must still round-trip to the
+/// title's view. B-M2 was not reproduced: the close unmaps G1's own section view before that copy
+/// is recorded, and the copy still lands in the title's view because it writes through the placed
+/// buffer's own GPU mapping, which the lease's COM reference keeps alive. This pins what WARP and
+/// the hardware adapter do; it is not a guarantee that the unmap-before-lease-drop order is sound.
+/// If releasing the view ever invalidated the placed buffer, this test would fail.
+#[test]
+fn a_lease_copy_after_close_observes_the_title_view() {
+    let dev = device();
+    dev.clear_validation_messages()
+        .expect("the info queue must be available");
+    let memory = Arc::new(TestTitleMemory::new());
+    let table = WindowTable::new(&dev, memory.clone(), WindowPolicy::measuring());
+
+    let section = memory.alloc_section(2 * MIB, true).expect("a section view");
+    let id = match table.open(section, 2 * MIB) {
+        Ok(id) => id,
+        Err(GpuError::Unsupported("ID3D12Device13")) => {
+            eprintln!("section window: Unsupported(ID3D12Device13); B-M2 cannot be confirmed here");
+            return;
+        }
+        Err(err) => panic!("section window: unexpected error {err:?}"),
+    };
+    let lease = table
+        .buffer(id)
+        .expect("the open window must have a buffer");
+
+    // No queue work names the window yet: the only recording is the one below, made through the
+    // lease after the synchronous close. The lease does not violate the close helper's
+    // precondition.
+    table.close_without_spine_for_test(id);
+
+    let result = with_buffer(&lease, |resource| {
+        gpu_copy_result(&dev, resource, COPY_OFFSET)
+    });
+    let removed = dev.removed_reason();
+    let errors = dev
+        .validation_errors()
+        .expect("the info queue must be available");
+    eprintln!(
+        "removed_reason = {removed:?}; signal = {:?}; wait = {:#x}; readback_bytes = {}; \
+         validation = {errors:#?}",
+        result.signal,
+        result.wait.0,
+        result.readback.as_ref().map_or(0, Vec::len),
+    );
+
+    assert_eq!(
+        removed, S_OK,
+        "a lease must not leave the device reading a released section heap (signal {:?}, wait \
+         {:#x}, validation {errors:#?})",
+        result.signal, result.wait.0,
+    );
+    assert_eq!(
+        result.readback,
+        Some(pattern()),
+        "the copy through the lease must round-trip (signal {:?}, wait {:#x}, validation \
+         {errors:#?})",
+        result.signal,
+        result.wait.0,
+    );
+    assert_eq!(
+        title_bytes(TitleVa::new(section.get() + COPY_OFFSET), COPY_BYTES),
+        pattern(),
+        "the title's own view must hold the pattern (removed {removed:?}, validation \
+         {errors:#?})"
+    );
+    assert!(errors.is_empty(), "validation errors: {errors:#?}");
+
+    drop(lease);
+    drop(table);
+}
+
 #[test]
 fn bad_ranges_are_refused_with_their_reason() {
     let dev = device();
@@ -793,7 +922,10 @@ fn failed_open_unpins() {
             );
         }
         Ok(_) => {
-            memory.lie_next(Backing::WholeAllocation);
+            // SAFETY: the lied backing drives `OpenExistingHeapFromAddress` over the part's
+            // address, which the device refuses before any GPU object is used; the assertion
+            // below proves the open failed.
+            unsafe { memory.lie_next(Backing::WholeAllocation) };
             let err = table
                 .open(part, MIB)
                 .expect_err("FromAddress over a non-base part must fail");
@@ -890,11 +1022,16 @@ fn every_successful_acquire_is_released_once() {
     measuring.observe_releases_for_test(Arc::clone(&observer));
     let claimed = memory.alloc_whole(MIB).expect("a whole allocation");
     let before = memory.events().len();
-    memory.lie_next_range(TitleRange {
-        va: claimed,
-        len: 2 * MIB,
-        backing: Backing::WholeAllocation,
-    });
+    // SAFETY: the over-claimed range starts inside a live allocation the double owns; the open
+    // that consumes it fails in `CreatePlacedResource` before any GPU use, and its heap is
+    // released before the pin, as the assertions below check.
+    unsafe {
+        memory.lie_next_range(TitleRange {
+            va: claimed,
+            len: 2 * MIB,
+            backing: Backing::WholeAllocation,
+        })
+    };
     let err = measuring
         .open(claimed, 2 * MIB)
         .expect_err("a buffer larger than its heap must fail");
@@ -1253,9 +1390,8 @@ fn a_held_lease_keeps_the_range_pinned_past_close() {
     let buffer = table
         .buffer(id)
         .expect("the open window must have a buffer");
-    assert_ne!(
-        buffer.gpu_va(),
-        0,
+    assert!(
+        table.translate(va, MIB).is_some_and(|base| base != 0),
         "the placed buffer must have a GPU address"
     );
     assert_eq!(
@@ -1359,7 +1495,7 @@ fn managed_window_record_outlives_close() {
             &spine,
             id,
             QueueKind::Direct,
-            Box::new(move |list, buffer| {
+            Box::new(move |list, buffer, _gpu_va| {
                 let _ = started.send(());
                 let _ = gate_rx.recv_timeout(WAIT);
                 // SAFETY: the list is recording, `buffer` is the window's live placed buffer,
@@ -1390,7 +1526,7 @@ fn managed_window_record_outlives_close() {
         None,
         "a closed window translates no range"
     );
-    match table.record_window(&spine, id, QueueKind::Direct, Box::new(|_, _| Ok(()))) {
+    match table.record_window(&spine, id, QueueKind::Direct, Box::new(|_, _, _| Ok(()))) {
         Err(GpuError::UnknownWindow { id: unknown }) => assert_eq!(unknown, id),
         Err(other) => panic!("a closed window must report UnknownWindow, got {other:?}"),
         Ok(_) => panic!("a closed window must not admit a recording"),
@@ -1468,7 +1604,7 @@ fn managed_window_releases_after_abandoned_recording() {
             &spine,
             id,
             QueueKind::Copy,
-            Box::new(move |_list, _buffer| {
+            Box::new(move |_list, _buffer, _gpu_va| {
                 let _ = started.send(());
                 let _ = gate_rx.recv_timeout(WAIT);
                 Ok(())
@@ -1503,7 +1639,7 @@ fn managed_window_releases_after_abandoned_recording() {
             &spine,
             id2,
             QueueKind::Direct,
-            Box::new(|_list, _buffer| {
+            Box::new(|_list, _buffer, _gpu_va| {
                 Err(GpuError::Record("intentional managed failure".to_owned()))
             }),
         )
@@ -1538,7 +1674,7 @@ fn managed_window_releases_after_abandoned_recording() {
             &spine,
             id3,
             QueueKind::Direct,
-            Box::new(|_list, _buffer| Ok(())),
+            Box::new(|_list, _buffer, _gpu_va| Ok(())),
         )
         .expect("the open window must admit a recording");
     match spine.submit(QueueKind::Compute, vec![Item::Lists(vec![wrong])]) {
@@ -1658,7 +1794,7 @@ fn managed_window_job_keeps_the_window_through_request_cleanup() {
                     spine,
                     id,
                     QueueKind::Direct,
-                    Box::new(move |_list, _buffer| {
+                    Box::new(move |_list, _buffer, _gpu_va| {
                         // The recorder is disconnected, so this job never runs; moving the probe
                         // into it leaves the request's drop as the probe's only cleanup.
                         drop(probe);
@@ -1753,7 +1889,7 @@ fn managed_window_rejects_foreign_spine() {
             &first,
             id,
             QueueKind::Direct,
-            Box::new(|_list, _buffer| Ok(())),
+            Box::new(|_list, _buffer, _gpu_va| Ok(())),
         )
         .expect("the open window must admit a recording");
     match second.submit(QueueKind::Direct, vec![Item::Lists(vec![foreign])]) {
@@ -1784,7 +1920,7 @@ fn managed_window_rejects_foreign_spine() {
             &first,
             id,
             QueueKind::Compute,
-            Box::new(|_list, _buffer| Ok(())),
+            Box::new(|_list, _buffer, _gpu_va| Ok(())),
         )
         .expect("the open window must admit a recording");
     match second.submit(QueueKind::Direct, vec![Item::Lists(vec![both])]) {
@@ -1820,7 +1956,7 @@ fn managed_window_rejects_foreign_spine() {
             &other_spine,
             id,
             QueueKind::Direct,
-            Box::new(move |_list, _buffer| {
+            Box::new(move |_list, _buffer, _gpu_va| {
                 counted.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }),
@@ -1867,7 +2003,7 @@ fn managed_window_retains_pin_on_fatal() {
             &spine,
             id,
             QueueKind::Direct,
-            Box::new(|_list, _buffer| Ok(())),
+            Box::new(|_list, _buffer, _gpu_va| Ok(())),
         )
         .expect("the open window must admit a recording");
     spine
@@ -1940,7 +2076,7 @@ fn managed_window_retains_pin_on_mixed_failure() {
             &spine,
             id,
             QueueKind::Direct,
-            Box::new(|_list, _buffer| {
+            Box::new(|_list, _buffer, _gpu_va| {
                 Err(GpuError::Record("intentional mixed failure".to_owned()))
             }),
         )
@@ -1951,7 +2087,7 @@ fn managed_window_retains_pin_on_mixed_failure() {
             &spine,
             id,
             QueueKind::Direct,
-            Box::new(move |list, buffer| {
+            Box::new(move |list, buffer, _gpu_va| {
                 // SAFETY: the list is recording, `buffer` is the window's live placed buffer,
                 // and `job_upload` is a live upload buffer the test keeps until the fence below.
                 unsafe { list.CopyBufferRegion(buffer, 0, &job_upload, 0, COPY_BYTES as u64) };
@@ -2026,7 +2162,7 @@ fn managed_window_retains_pin_on_mixed_failure() {
             &spine,
             id2,
             QueueKind::Direct,
-            Box::new(move |_list, _buffer| {
+            Box::new(move |_list, _buffer, _gpu_va| {
                 let _ = started.send(());
                 let _ = gate_rx.recv_timeout(WAIT);
                 Ok(())
@@ -2106,7 +2242,7 @@ fn managed_window_counts_closing_entries_until_release() {
             &spine,
             ids[0],
             QueueKind::Copy,
-            Box::new(move |_list, _buffer| {
+            Box::new(move |_list, _buffer, _gpu_va| {
                 let _ = started.send(());
                 let _ = gate_rx.recv_timeout(WAIT);
                 Ok(())

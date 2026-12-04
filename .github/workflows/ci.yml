@@ -46,6 +46,12 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      # The cheapest gate runs first and must stay below the cache restore, which supplies the
+      # dependency build. It needs no other step: no D3D12 tools, no nextest, no fetched SDKs.
+      - name: Policy
+        shell: pwsh
+        run: cargo xtask policy
+
       - name: Check
         shell: pwsh
         run: cargo check --workspace --all-targets
@@ -57,6 +63,12 @@ jobs:
       - name: Build probe examples (tests inspect them)
         shell: pwsh
         run: cargo build -p emax-gpu --examples
+
+      # The launcher's spawned-host tests locate target/<profile>/emax-host.exe. Nextest builds
+      # test binaries only, so build the host beside them before the test run.
+      - name: Build host binary (launcher tests spawn it)
+        shell: pwsh
+        run: cargo build -p emax-launcher --bin emax-host
 
       # The LLVM MC test needs the pinned AMD ISA XML and MC files, which are fetched later in
       # this job. On a cold cache it would take its pin-absent skip here, and this step runs with
@@ -85,10 +97,6 @@ jobs:
       - name: Format check
         shell: pwsh
         run: cargo fmt --all -- --check
-
-      - name: Policy
-        shell: pwsh
-        run: cargo xtask policy
 
       - name: Test-title format check
         shell: pwsh

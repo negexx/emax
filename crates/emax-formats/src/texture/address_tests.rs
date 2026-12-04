@@ -115,6 +115,7 @@ fn spread(bits: &[u32]) -> Vec<u32> {
 /// at mip 0, the fresh address core must equal VIctory's hand-written
 /// per-axis pattern, summed per axis.
 #[test]
+#[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
 fn addresses_match_victorys_micro_patterns() {
     for &(swizzle, dimension) in &[
         (Swizzle::SW_256B_S, Dimension::Tex2d),
@@ -435,6 +436,7 @@ fn addrlib_layout(case: &AddrlibCase) -> Layout {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
 fn layouts_match_addrlib() {
     for case in &ADDRLIB_CASES {
         let (swizzle, dimension, element_bytes, block, extent, mips, expected) = *case;
@@ -501,6 +503,7 @@ fn deep_volumes_keep_their_chain_in_each_slabs_tail() {
 /// a 2x2 (x2 for 3D) grid of whole blocks fills exactly those blocks'
 /// bytes, one element per slot.
 #[test]
+#[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
 fn every_block_mapping_is_a_permutation() {
     for mode in [1u32, 2, 5, 6, 9, 10, 17, 18, 21, 22, 24, 25, 26, 27] {
         let swizzle = Swizzle(mode);
@@ -728,6 +731,7 @@ fn array_slices_and_volume_depth_reach_the_above_z_term() {
 /// `offset`, at both ends: a 2D XOR array, a thin 3D XOR volume and a thick
 /// XOR volume with more than one depth slab.
 #[test]
+#[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
 fn xor_slice_ranges_are_tight() {
     let array = Layout::new(&Desc {
         dimension: Dimension::Tex2d,
@@ -781,6 +785,7 @@ fn xor_slice_ranges_are_tight() {
 /// The pipe-bank XOR stays inside its block: for `SW_64KB_R_X` under Series
 /// X, no valid value moves an address across a 64 KiB block boundary.
 #[test]
+#[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
 fn pipe_bank_xor_stays_inside_the_block() {
     let mut plain = desc(300, 200, 4, 4, Swizzle::SW_64KB_R_X);
     plain.pipe = PipeConfig::SERIES_X;
@@ -987,6 +992,7 @@ fn thick_xor_volumes_match_addrlib_algorithm() {
 /// and ends at element addresses: for Belobug's addrlib cases and an XOR
 /// mode across mips.
 #[test]
+#[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
 fn subresource_range_bounds_every_element() {
     for case in &ADDRLIB_CASES {
         assert_ranges_are_tight(&addrlib_layout(case));
@@ -1117,6 +1123,7 @@ fn msaa_layouts_size_but_do_not_address() {
 /// Every shared table is bounded by one block: at most 256 entries, as are
 /// the blocks themselves (claim 2).
 #[test]
+#[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
 fn address_tables_are_bounded() {
     for mode in [1u32, 2, 5, 6, 9, 10, 17, 18, 21, 22, 24, 25, 26, 27] {
         for thick in [false, true] {
@@ -1160,6 +1167,64 @@ fn address_tables_are_bounded() {
                         Err(error) => panic!(
                             "mode {mode} thick {thick} element {element_log2} config ({pipes_log2}, {packers_log2}): {error}"
                         ),
+                    }
+                }
+            }
+        }
+    }
+}
+
+mod properties {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::texture::strategies::small_desc;
+
+    fn config() -> ProptestConfig {
+        ProptestConfig {
+            cases: 96,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        }
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        #[cfg_attr(miri, ignore = "proptest case loops are too slow under Miri")]
+        fn subresource_ranges_are_exactly_the_element_span(desc in small_desc()) {
+            let layout = Layout::new(&desc);
+            prop_assume!(layout.is_ok());
+            if let Ok(layout) = layout {
+                assert_ranges_are_tight(&layout);
+            }
+        }
+
+        #[test]
+        #[cfg_attr(miri, ignore = "proptest case loops are too slow under Miri")]
+        fn every_element_has_its_own_bytes_inside_the_layout(desc in small_desc()) {
+            let layout = Layout::new(&desc);
+            prop_assume!(layout.is_ok());
+            let Ok(layout) = layout else { return Ok(()) };
+            let element = u64::from(layout.desc.element_bytes);
+            let three_d = layout.desc.dimension == Dimension::Tex3d;
+            let mut owner = vec![None; (layout.size / element) as usize];
+            for (mip, m) in layout.mips.iter().enumerate() {
+                let mip = mip as u32;
+                let depth = if three_d { m.depth } else { layout.desc.depth };
+                for z in 0..depth {
+                    for y in 0..m.height {
+                        for x in 0..m.width {
+                            let at = layout.offset(mip, x, y, z);
+                            prop_assert!(at.is_ok(), "({x}, {y}, {z}) of mip {mip}: {at:?}");
+                            let at = at.unwrap_or_default();
+                            prop_assert_eq!(at % element, 0);
+                            prop_assert!(at + element <= layout.size, "{at:#x} past {:#x}", layout.size);
+                            let slot = &mut owner[(at / element) as usize];
+                            prop_assert_eq!(*slot, None, "({}, {}, {}) of mip {} at {:#x}", x, y, z, mip, at);
+                            *slot = Some((mip, x, y, z));
+                        }
                     }
                 }
             }

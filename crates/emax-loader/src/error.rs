@@ -6,7 +6,6 @@ use emax_pe::PeError;
 
 /// Why loading an image failed. Each variant names the step and the resource it failed on; `code` fields are Win32
 /// error codes, taken from the failing call.
-#[derive(Debug)]
 pub enum LoaderError {
     /// The image file could not be read (`path` is the path as given to `boot`; `source` is the I/O error).
     Read {
@@ -53,6 +52,66 @@ pub enum LoaderError {
     UnwindRegister { code: i32 },
 }
 
+impl fmt::Debug for LoaderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read { path, source } => f
+                .debug_struct("Read")
+                .field(
+                    "path",
+                    &Path::new(path.file_name().unwrap_or(path.as_os_str())),
+                )
+                .field("source", source)
+                .finish(),
+            Self::Parse(error) => f.debug_tuple("Parse").field(error).finish(),
+            Self::AlreadyBooted => f.write_str("AlreadyBooted"),
+            Self::FileTooLarge { size, limit } => f
+                .debug_struct("FileTooLarge")
+                .field("size", size)
+                .field("limit", limit)
+                .finish(),
+            Self::Allocate { size } => f.debug_struct("Allocate").field("size", size).finish(),
+            Self::ImageChanged => f.write_str("ImageChanged"),
+            Self::Reserve { base, size, code } => f
+                .debug_struct("Reserve")
+                .field("base", base)
+                .field("size", size)
+                .field("code", code)
+                .finish(),
+            Self::PreferredBaseUnavailable { base } => f
+                .debug_struct("PreferredBaseUnavailable")
+                .field("base", base)
+                .finish(),
+            Self::UnsupportedRelocation { rva, kind } => f
+                .debug_struct("UnsupportedRelocation")
+                .field("rva", rva)
+                .field("kind", kind)
+                .finish(),
+            Self::Protect { rva, code } => f
+                .debug_struct("Protect")
+                .field("rva", rva)
+                .field("code", code)
+                .finish(),
+            Self::MetadataProtect { rva, code } => f
+                .debug_struct("MetadataProtect")
+                .field("rva", rva)
+                .field("code", code)
+                .finish(),
+            Self::Carrier(error) => f.debug_tuple("Carrier").field(error).finish(),
+            Self::Bind(error) => f.debug_tuple("Bind").field(error).finish(),
+            Self::Overlay(error) => f.debug_tuple("Overlay").field(error).finish(),
+            Self::LoadConfig(error) => f.debug_tuple("LoadConfig").field(error).finish(),
+            Self::UnwindChanged { rva } => {
+                f.debug_struct("UnwindChanged").field("rva", rva).finish()
+            }
+            Self::UnwindRegister { code } => f
+                .debug_struct("UnwindRegister")
+                .field("code", code)
+                .finish(),
+        }
+    }
+}
+
 /// Why installing the TLS carrier failed. The carrier is written into the scratch directory and loaded with
 /// `LoadLibraryExW`; nothing else about it can fail, because the title's own TLS directory is `emax-pe`'s to validate.
 #[derive(Debug)]
@@ -69,13 +128,13 @@ pub enum CarrierError {
 }
 
 /// Why binding failed. A missing passthrough DLL is not one of these: it binds a reported stub instead.
-#[derive(Debug)]
 pub enum BindError {
     /// The import or delay-import table does not parse.
     ImportTable(PeError),
     /// Naming the PC's System32 directory failed while resolving a system DLL, so `dll` could not even be looked for
     /// there (`code` is that call's Win32 error). A missing DLL or symbol is not this: it binds a reported stub, so
-    /// this is the one passthrough failure no stub can paper over.
+    /// this is the one passthrough failure no stub can paper over. The module name stays in `dll`; it is title text,
+    /// so neither `Display` nor `Debug` repeats it.
     SystemDll { dll: String, code: i32 },
     /// An overlay boot's image imports `symbol` from `dll`, which the overlay cannot bind until slice F routes the
     /// handle contract through the file hooks. Nothing was bound.
@@ -98,6 +157,37 @@ pub enum BindError {
     /// measurement from the allocator; the metadata budget was already checked, so this is the allocator refusing, not
     /// a size limit.
     Allocate { size: usize },
+}
+
+impl fmt::Debug for BindError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ImportTable(error) => f.debug_tuple("ImportTable").field(error).finish(),
+            Self::SystemDll { code, .. } => {
+                f.debug_struct("SystemDll").field("code", code).finish()
+            }
+            Self::OverlayUnsupportedImport { .. } => f.write_str("OverlayUnsupportedImport"),
+            Self::ThunkPage(code) => f.debug_tuple("ThunkPage").field(code).finish(),
+            Self::ThunkSetTooLarge { thunks } => f
+                .debug_struct("ThunkSetTooLarge")
+                .field("thunks", thunks)
+                .finish(),
+            Self::IatOutOfRange { rva } => {
+                f.debug_struct("IatOutOfRange").field("rva", rva).finish()
+            }
+            Self::TooManyImports { count, limit } => f
+                .debug_struct("TooManyImports")
+                .field("count", count)
+                .field("limit", limit)
+                .finish(),
+            Self::ManifestOverBudget { retained, limit } => f
+                .debug_struct("ManifestOverBudget")
+                .field("retained", retained)
+                .field("limit", limit)
+                .finish(),
+            Self::Allocate { size } => f.debug_struct("Allocate").field("size", size).finish(),
+        }
+    }
 }
 
 impl fmt::Display for LoaderError {
@@ -175,9 +265,9 @@ impl fmt::Display for BindError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ImportTable(error) => write!(f, "cannot list the import table: {error}"),
-            Self::SystemDll { dll, code } => write!(
+            Self::SystemDll { code, .. } => write!(
                 f,
-                "cannot name the System32 directory to look for {dll} (Win32 error {code})"
+                "cannot name the System32 directory to look for a system DLL (Win32 error {code})"
             ),
             Self::OverlayUnsupportedImport { dll, symbol } => write!(
                 f,
@@ -323,7 +413,42 @@ impl Error for CarrierError {
 
 #[cfg(test)]
 mod tests {
+    use crate::events::WireError;
+    use crate::overlay::{BackingFault, BaseIdentity, OverlayError, PathFault};
+    use crate::run::ManifestSinkError;
+
     use super::*;
+
+    /// The directory marker every path-carrying test value is built with; no formatted output may show it.
+    const SECRET_DIR: &str = "zzsecret-root-4f1a";
+    /// The module marker every name-carrying test value is built with; no formatted output may show it.
+    const SECRET_MODULE: &str = "zzsecret-module-4f1a.dll";
+
+    fn secret_path() -> std::path::PathBuf {
+        std::path::PathBuf::from(format!(r"{SECRET_DIR}\title\entry"))
+    }
+
+    /// Walks `error`'s `Display`, its `Debug` and every `source()` node's `Display` and `Debug`, asserting that none of
+    /// `markers` appears in any of them.
+    #[track_caller]
+    fn assert_chain_hides(error: &(dyn Error + 'static), markers: &[&str]) {
+        let mut node = Some(error);
+        while let Some(current) = node {
+            let displayed = current.to_string();
+            let debugged = format!("{current:?}");
+            for marker in markers {
+                assert!(
+                    !displayed.contains(marker),
+                    "Display leaked {marker}: {displayed}"
+                );
+                assert!(
+                    !debugged.contains(marker),
+                    "Debug leaked {marker}: {debugged}"
+                );
+            }
+            node = current.source();
+        }
+    }
 
     fn truncated() -> PeError {
         PeError::Truncated {
@@ -603,7 +728,10 @@ mod tests {
             dll: "xaudio2_9.dll".to_owned(),
             code: 126,
         };
-        assert!(dll.to_string().contains("xaudio2_9.dll"), "{dll}");
+        assert!(
+            !dll.to_string().contains("xaudio2_9.dll"),
+            "the module name is title text and stays in the field: {dll}"
+        );
         assert!(dll.to_string().contains("126"), "{dll}");
         assert!(
             dll.to_string().contains("System32"),
@@ -668,5 +796,227 @@ mod tests {
             limit: 0x10_0000,
         };
         assert!(too_large.to_string().contains("0x100010"), "{too_large}");
+    }
+
+    #[test]
+    fn a_read_error_formats_name_only_the_images_file_name() {
+        let error = LoaderError::Read {
+            path: secret_path(),
+            source: std::io::Error::other("no such file"),
+        };
+
+        assert_chain_hides(&error, &[SECRET_DIR]);
+        assert!(
+            error.to_string().contains("entry"),
+            "the file name stays in the message: {error}"
+        );
+        assert!(
+            format!("{error:?}").contains("entry"),
+            "the file name stays in the debug: {error:?}"
+        );
+        assert!(
+            matches!(&error, LoaderError::Read { path, .. } if *path == secret_path()),
+            "the value keeps the full path for callers"
+        );
+    }
+
+    #[test]
+    fn a_system_dll_failure_formats_without_the_module_name() {
+        let error = BindError::SystemDll {
+            dll: SECRET_MODULE.to_owned(),
+            code: 5,
+        };
+
+        assert_chain_hides(&error, &[SECRET_MODULE]);
+        assert!(
+            matches!(&error, BindError::SystemDll { dll, .. } if dll == SECRET_MODULE),
+            "the value keeps the module name for the binder's diagnosis"
+        );
+        assert!(error.to_string().contains("System32"), "{error}");
+        assert!(error.to_string().contains('5'), "{error}");
+    }
+
+    #[test]
+    fn every_overlay_error_formats_without_its_paths() {
+        let expected = BaseIdentity {
+            volume_serial: 0x4f1a,
+            file_id: 0x4f1a,
+        };
+        let actual = BaseIdentity {
+            volume_serial: 0x4f1b,
+            file_id: 0x4f1b,
+        };
+        for error in [
+            OverlayError::InvalidPath {
+                path: secret_path(),
+                fault: PathFault::Rooted,
+            },
+            OverlayError::UnsupportedName {
+                path: secret_path(),
+            },
+            OverlayError::ShortNameAlias {
+                path: secret_path(),
+                resolved: secret_path(),
+            },
+            OverlayError::RootOverlap {
+                base: secret_path(),
+                overlay: secret_path(),
+            },
+            OverlayError::UnsupportedBacking {
+                path: secret_path(),
+                fault: BackingFault::ReparsePoint,
+            },
+            OverlayError::Busy {
+                path: secret_path(),
+            },
+            OverlayError::NotFound {
+                path: secret_path(),
+            },
+            OverlayError::AlreadyExists {
+                path: secret_path(),
+            },
+            OverlayError::NotADirectory {
+                path: secret_path(),
+            },
+            OverlayError::NotAFile {
+                path: secret_path(),
+            },
+            OverlayError::Unsupported {
+                path: secret_path(),
+                detail: "the requested operation",
+            },
+            OverlayError::BaseMismatch { expected, actual },
+            OverlayError::UnsupportedFormat {
+                path: secret_path(),
+                detail: "the root record",
+            },
+            OverlayError::ReparseEntry {
+                path: secret_path(),
+            },
+            OverlayError::MultiLink {
+                path: secret_path(),
+                links: 2,
+            },
+            OverlayError::StagingEntry {
+                path: secret_path(),
+                detail: "the staged entry",
+            },
+            OverlayError::Io {
+                operation: "open",
+                path: secret_path(),
+                code: 2,
+            },
+        ] {
+            assert_chain_hides(&error, &[SECRET_DIR]);
+        }
+    }
+
+    #[test]
+    fn a_loader_error_chain_hides_its_inner_paths_and_names() {
+        let overlay = LoaderError::Overlay(OverlayError::RootOverlap {
+            base: secret_path(),
+            overlay: secret_path(),
+        });
+        assert_chain_hides(&overlay, &[SECRET_DIR]);
+
+        let bind = LoaderError::Bind(BindError::SystemDll {
+            dll: SECRET_MODULE.to_owned(),
+            code: 5,
+        });
+        assert_chain_hides(&bind, &[SECRET_MODULE]);
+
+        let carrier = LoaderError::Carrier(CarrierError::Write(std::io::Error::other("disk full")));
+        assert_chain_hides(&carrier, &[SECRET_DIR, SECRET_MODULE]);
+    }
+
+    #[test]
+    fn every_public_loader_error_enum_formats_without_a_marker() {
+        let markers = [SECRET_DIR, SECRET_MODULE];
+        for error in [
+            LoaderError::Parse(truncated()),
+            LoaderError::AlreadyBooted,
+            LoaderError::FileTooLarge {
+                size: 0x8000_0001,
+                limit: 0x8000_0000,
+            },
+            LoaderError::Allocate { size: 0x1000 },
+            LoaderError::ImageChanged,
+            LoaderError::Reserve {
+                base: 0x1_4000_0000,
+                size: 0x1000,
+                code: 5,
+            },
+            LoaderError::PreferredBaseUnavailable {
+                base: 0x1_4000_0000,
+            },
+            LoaderError::UnsupportedRelocation {
+                rva: 0x1010,
+                kind: 3,
+            },
+            LoaderError::Protect {
+                rva: 0x1000,
+                code: 5,
+            },
+            LoaderError::MetadataProtect {
+                rva: 0x2000,
+                code: 5,
+            },
+            LoaderError::LoadConfig(emax_pe::UnsupportedLoadConfig::DynamicRelocations),
+            LoaderError::UnwindChanged { rva: 0x2000 },
+            LoaderError::UnwindRegister { code: 5 },
+        ] {
+            assert_chain_hides(&error, &markers);
+        }
+        for error in [
+            CarrierError::Write(std::io::Error::other("disk full")),
+            CarrierError::Load(126),
+            CarrierError::NoIndex,
+            CarrierError::TlsBlockTooLarge {
+                size: 0x10_0010,
+                limit: 0x10_0000,
+            },
+        ] {
+            assert_chain_hides(&error, &markers);
+        }
+        for error in [
+            BindError::ImportTable(truncated()),
+            BindError::ThunkPage(8),
+            BindError::ThunkSetTooLarge { thunks: 1 << 60 },
+            BindError::IatOutOfRange { rva: 0 },
+            BindError::TooManyImports {
+                count: 262_145,
+                limit: 262_144,
+            },
+            BindError::ManifestOverBudget {
+                retained: 0x800_0000,
+                limit: 0x400_0000,
+            },
+            BindError::Allocate { size: 0x1000 },
+        ] {
+            assert_chain_hides(&error, &markers);
+        }
+        for error in [
+            WireError::UnsupportedVersion { version: 3 },
+            WireError::StringTooLong {
+                field: "a string",
+                len: 1 << 20,
+            },
+            WireError::FrameTooLarge { len: 1 << 20 },
+            WireError::ImportCountOutOfRange { count: u32::MAX },
+            WireError::InconsistentMapping,
+        ] {
+            assert_chain_hides(&error, &markers);
+        }
+        for error in [
+            ManifestSinkError::Encode(WireError::InconsistentMapping),
+            ManifestSinkError::WireOverflow {
+                sent: 1,
+                limit: 2,
+                frame: 3,
+            },
+            ManifestSinkError::Closed,
+        ] {
+            assert_chain_hides(&error, &markers);
+        }
     }
 }

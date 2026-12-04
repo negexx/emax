@@ -49,6 +49,7 @@ fn xor_desc(w: u32, h: u32, mips: u32, bpe: u32, swizzle: Swizzle) -> Desc {
 /// texture, and retiling then detiling gives the rows back. VIctory's cases,
 /// plus one of each XOR family with a nonzero pipe-bank XOR.
 #[test]
+#[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
 fn addresses_are_a_bijection_and_copies_round_trip() {
     let cases = [
         desc(64, 64, 7, 16, Swizzle::SW_64KB_D),
@@ -158,6 +159,7 @@ fn addresses_are_a_bijection_and_copies_round_trip() {
 /// both console pipe configurations: every copied byte matches the address
 /// the layout gives its element.
 #[test]
+#[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
 fn tiled_chunks_match_element_offsets_with_odd_row_pitches() {
     let mut cases = Vec::new();
     for mode in [1u32, 2, 5, 6, 9, 10] {
@@ -217,6 +219,7 @@ fn tiled_chunks_match_element_offsets_with_odd_row_pitches() {
 /// Review Focus 2: every XOR mode round-trips under both console
 /// configurations, with and without a pipe-bank XOR.
 #[test]
+#[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
 fn xor_modes_round_trip_with_both_configs() {
     for mode in [17u32, 18, 21, 22, 24, 25, 26, 27] {
         for pipe in [PipeConfig::SERIES_X, PipeConfig::SERIES_S] {
@@ -254,6 +257,7 @@ fn xor_modes_round_trip_with_both_configs() {
 /// Claim 4: retile writes only the subresource's element bytes. Every other
 /// byte of the tiled buffer is still its fill.
 #[test]
+#[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
 fn retile_writes_only_element_bytes() {
     let cases = [
         desc(64, 64, 7, 16, Swizzle::SW_64KB_D),
@@ -339,6 +343,7 @@ fn retile_writes_only_element_bytes() {
 /// Claim 3 / Review Focus 1: a tiled buffer that ends at the subresource's own
 /// range is enough, even for a small mip in a 64 KiB block-Compressed tail.
 #[test]
+#[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
 fn a_buffer_ending_at_the_subresource_is_enough() {
     let l = Layout::new(&Desc {
         block: 4,
@@ -669,6 +674,7 @@ fn missing_subresources_are_refused_everywhere() {
 /// Claim 5: a copy's only run table is at most one entry per column of the
 /// mip, for every mode, element size, configuration and dimension.
 #[test]
+#[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
 fn run_tables_are_bounded() {
     let mut checked = 0usize;
     for mode in [1u32, 2, 5, 6, 9, 10, 17, 18, 21, 22, 24, 25, 26, 27] {
@@ -730,4 +736,125 @@ fn run_tables_are_bounded() {
             reason: Unsupported::Msaa
         })
     );
+}
+
+mod properties {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::texture::strategies::small_desc;
+
+    fn config() -> ProptestConfig {
+        ProptestConfig {
+            cases: 96,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        }
+    }
+
+    /// A byte that differs between nearby offsets, so a copy from the wrong place shows.
+    fn marker(at: usize) -> u8 {
+        (at.wrapping_mul(0x9E37_79B1) >> 7) as u8 ^ (at as u8)
+    }
+
+    /// Every subresource of `layout`, as `(mip, slice)`.
+    fn subresources(layout: &Layout) -> Vec<(u32, u32)> {
+        let slices = if layout.desc.dimension == Dimension::Tex3d {
+            1
+        } else {
+            layout.slices
+        };
+        (0..layout.mips.len() as u32)
+            .flat_map(|mip| (0..slices).map(move |slice| (mip, slice)))
+            .collect()
+    }
+
+    /// Linear rows for one mip with `pad` spare bytes after each row.
+    fn rows_for(layout: &Layout, mip: u32, pad: usize) -> (LinearRows, usize) {
+        let m = layout.mips[mip as usize];
+        let row_pitch = m.width as usize * layout.desc.element_bytes as usize + pad;
+        let depth_pitch = row_pitch * m.height as usize;
+        let rows = LinearRows {
+            row_pitch,
+            depth_pitch,
+        };
+        (rows, depth_pitch * m.depth as usize)
+    }
+
+    /// The z coordinates of `slice`'s elements as `Layout::offset` takes them.
+    fn depths(layout: &Layout, mip: u32, slice: u32) -> Vec<(u32, usize)> {
+        if layout.desc.dimension == Dimension::Tex3d {
+            (0..layout.mips[mip as usize].depth)
+                .map(|z| (z, z as usize))
+                .collect()
+        } else {
+            vec![(slice, 0)]
+        }
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        #[cfg_attr(miri, ignore = "proptest case loops are too slow under Miri")]
+        fn detile_reads_every_element_from_its_offset(desc in small_desc(), pad in 0usize..40) {
+            let layout = Layout::new(&desc);
+            prop_assume!(layout.is_ok());
+            let Ok(layout) = layout else { return Ok(()) };
+            let element = layout.desc.element_bytes as usize;
+            let tiled: Vec<u8> = (0..layout.size as usize).map(marker).collect();
+            for (mip, slice) in subresources(&layout) {
+                let (rows, linear_len) = rows_for(&layout, mip, pad);
+                let mut linear = vec![0u8; linear_len];
+                prop_assert_eq!(layout.detile(&tiled, mip, slice, &mut linear, rows), Ok(()));
+                let m = layout.mips[mip as usize];
+                for (z, depth) in depths(&layout, mip, slice) {
+                    for y in 0..m.height {
+                        for x in 0..m.width {
+                            let at = layout.offset(mip, x, y, z).unwrap_or(u64::MAX) as usize;
+                            let to = depth * rows.depth_pitch
+                                + y as usize * rows.row_pitch
+                                + x as usize * element;
+                            prop_assert_eq!(
+                                &linear[to..to + element],
+                                &tiled[at..at + element],
+                                "mip {} slice {} element ({}, {}, {})", mip, slice, x, y, z
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        #[cfg_attr(miri, ignore = "proptest case loops are too slow under Miri")]
+        fn retile_writes_every_element_to_its_offset(desc in small_desc(), pad in 0usize..40) {
+            let layout = Layout::new(&desc);
+            prop_assume!(layout.is_ok());
+            let Ok(layout) = layout else { return Ok(()) };
+            let element = layout.desc.element_bytes as usize;
+            for (mip, slice) in subresources(&layout) {
+                let (rows, linear_len) = rows_for(&layout, mip, pad);
+                let linear: Vec<u8> = (0..linear_len).map(marker).collect();
+                let mut tiled = vec![0u8; layout.size as usize];
+                prop_assert_eq!(layout.retile(&mut tiled, mip, slice, &linear, rows), Ok(()));
+                let m = layout.mips[mip as usize];
+                for (z, depth) in depths(&layout, mip, slice) {
+                    for y in 0..m.height {
+                        for x in 0..m.width {
+                            let at = layout.offset(mip, x, y, z).unwrap_or(u64::MAX) as usize;
+                            let from = depth * rows.depth_pitch
+                                + y as usize * rows.row_pitch
+                                + x as usize * element;
+                            prop_assert_eq!(
+                                &tiled[at..at + element],
+                                &linear[from..from + element],
+                                "mip {} slice {} element ({}, {}, {})", mip, slice, x, y, z
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

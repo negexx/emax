@@ -11,9 +11,9 @@ Implement Phase 1 Track B synthetic title-side graphics entry for emax. This han
 
 The only allowed model and effort is `opencode-go/deepseek-v4.1-flash#max`. Use it for the coordinator, every implementation or remediation worker, every task reviewer and re-reviewer, and every final whole-branch reviewer and re-reviewer. Before a role acts, verify its effective provider, model, and max variant through OpenCode session metadata. Record the effective routing and session ID in the handoff. If a role cannot be verified at that exact selector, stop that role and report the blocker. No substitutions or lower-effort fallback. Leave project and global agent configuration unchanged.
 
-Planning checkout `C:\Users\dagda\Downloads\nex\emax`
+Planning checkout `<checkout>`
 Branch `codex/phase1-track-b-title-entry`
-Suggested worktree `C:\Users\dagda\Downloads\nex\emax-track-b-title-entry`
+Suggested worktree `../emax-track-b-title-entry`
 Design baseline `84f13e15c18e` (full SHA in the execution ledger)
 
 Read `.opencode/workflow.md`, `.claude/CLAUDE.md`, applicable loader/HLE, Rust and test rules, and these files from the planning checkout.

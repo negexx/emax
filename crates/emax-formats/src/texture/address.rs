@@ -454,3 +454,61 @@ impl Layout {
         extreme
     }
 }
+
+#[cfg(test)]
+mod slot_tests {
+    use super::*;
+
+    #[test]
+    fn every_pattern_key_has_its_own_table_slot() {
+        let mut taken = vec![false; TABLES.len()];
+        for mode in MODES {
+            for thick in [false, true] {
+                for element_log2 in 0..ELEMENT_SLOTS as u8 {
+                    for &(pipes_log2, packers_log2) in CONFIGS {
+                        let key = PatternKey {
+                            mode,
+                            thick,
+                            element_log2,
+                            pipes_log2,
+                            packers_log2,
+                        };
+                        let Some(slot) = slot_index(key) else {
+                            panic!("{key:?} has no slot");
+                        };
+                        assert!(!taken[slot], "{key:?} shares slot {slot}");
+                        taken[slot] = true;
+                    }
+                }
+            }
+        }
+        assert!(taken.iter().all(|&used| used), "a slot belongs to no key");
+    }
+
+    #[test]
+    fn keys_outside_the_tables_have_no_slot() {
+        let key = PatternKey {
+            mode: 1,
+            thick: false,
+            element_log2: 0,
+            pipes_log2: 0,
+            packers_log2: 0,
+        };
+        assert_eq!(slot_index(PatternKey { mode: 0, ..key }), None);
+        assert_eq!(
+            slot_index(PatternKey {
+                element_log2: ELEMENT_SLOTS as u8,
+                ..key
+            }),
+            None
+        );
+        assert_eq!(
+            slot_index(PatternKey {
+                pipes_log2: 0,
+                packers_log2: 1,
+                ..key
+            }),
+            None
+        );
+    }
+}

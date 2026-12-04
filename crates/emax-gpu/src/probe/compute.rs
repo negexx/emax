@@ -11,6 +11,7 @@
 use std::mem::ManuallyDrop;
 
 use windows::Win32::Foundation::{E_POINTER, WAIT_OBJECT_0};
+use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::{
     D3D_ROOT_SIGNATURE_VERSION_1_0, D3D12_BUFFER_UAV, D3D12_BUFFER_UAV_FLAG_RAW,
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_COMPUTE_PIPELINE_STATE_DESC,
@@ -36,6 +37,7 @@ use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::Interface;
 
 use super::context::{Halt, alive, step};
+use super::dxc;
 use super::heap_common::buffer_desc;
 use crate::device::{GpuDevice, OwnedEvent};
 
@@ -76,7 +78,8 @@ pub(crate) enum RunError {
     Halt(Halt),
     /// The run stopped after submission with the GPU possibly still executing the dispatch.
     /// `run_once` has leaked its own resources; a caller must leak whatever the shader reads
-    /// or writes (buffers it created and addressed by GPU virtual address, for instance).
+    /// or writes (buffers it created and addressed by GPU virtual address, for instance) and
+    /// the device those leaked objects reference (the AGS probe's device, for instance).
     Busy(Halt),
 }
 
@@ -193,14 +196,20 @@ fn root_signature(dev: &GpuDevice, job: &Job<'_>) -> Result<ID3D12RootSignature,
         stage: "serialize_root_signature",
         hresult: E_POINTER.0,
     })?;
-    // SAFETY: the blob is live and its pointer is valid for `GetBufferSize` bytes while it is.
-    let bytes = unsafe {
-        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
-    };
+    let bytes = serialized_bytes(&blob);
     // SAFETY: `bytes` is a serialized root signature produced above; the device is live.
     step(dev, "create_root_signature", unsafe {
         dev.device.CreateRootSignature(0, bytes)
     })
+}
+
+/// The serialized root signature; empty when the runtime returned no buffer.
+/// `D3D12SerializeRootSignature` hands back an `ID3DBlob`, a different interface from DXC's
+/// `IDxcBlob`.
+fn serialized_bytes(blob: &ID3DBlob) -> &[u8] {
+    // SAFETY: `blob` is live for the borrow, and its pointer is valid for `GetBufferSize` bytes
+    // for at least that long, which bounds the returned slice.
+    unsafe { dxc::blob_slice(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) }
 }
 
 fn pipeline(
@@ -209,10 +218,8 @@ fn pipeline(
     dxil: &[u8],
 ) -> Result<ID3D12PipelineState, RunError> {
     alive(dev)?;
-    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-        // SAFETY: a bitwise copy of the interface pointer into a `ManuallyDrop` field that is
-        // never dropped, so no reference is released; `root` outlives the call.
-        pRootSignature: unsafe { std::mem::transmute_copy(root) },
+    let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: ManuallyDrop::new(Some(root.clone())),
         CS: D3D12_SHADER_BYTECODE {
             pShaderBytecode: dxil.as_ptr().cast(),
             BytecodeLength: dxil.len(),
@@ -220,10 +227,15 @@ fn pipeline(
         ..Default::default()
     };
     // SAFETY: `desc` and the DXIL bytes it points at outlive the call; the device is live.
-    match unsafe {
+    let result = unsafe {
         dev.device
             .CreateComputePipelineState::<ID3D12PipelineState>(&desc)
-    } {
+    };
+    // SAFETY: the call has returned, so nothing reads the descriptor; its nested `ManuallyDrop`
+    // root signature is the descriptor's only owner, and dropping it here keeps the cloned COM
+    // reference balanced.
+    unsafe { ManuallyDrop::drop(&mut desc.pRootSignature) };
+    match result {
         Ok(state) => Ok(state),
         Err(e) => {
             alive(dev)?;
@@ -382,26 +394,34 @@ fn build(dev: &GpuDevice, job: &Job<'_>) -> Result<Work, RunError> {
     })
 }
 
-fn transition(
+fn resource_barrier(
+    list: &ID3D12GraphicsCommandList,
     resource: &ID3D12Resource,
     before: D3D12_RESOURCE_STATES,
     after: D3D12_RESOURCE_STATES,
-) -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
+) {
+    let mut barrier = D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
             Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                // SAFETY: a bitwise copy of the interface pointer into a `ManuallyDrop` field
-                // that is never dropped, so no reference is released; the caller keeps
-                // `resource` alive for as long as the barrier is used.
-                pResource: unsafe { std::mem::transmute_copy(resource) },
+                pResource: ManuallyDrop::new(Some(resource.clone())),
                 Subresource:
                     windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                 StateBefore: before,
                 StateAfter: after,
             }),
         },
+    };
+    // SAFETY: the list is recording and the barrier names a live resource moving from `before`
+    // to the state the recorded work next needs.
+    unsafe { list.ResourceBarrier(std::slice::from_ref(&barrier)) };
+    // SAFETY: the call has returned, so nothing reads the barrier; its nested `ManuallyDrop`
+    // resource field is the barrier's only owner, and releasing it here keeps the cloned COM
+    // reference balanced.
+    unsafe {
+        let transition = &mut *barrier.Anonymous.Transition;
+        ManuallyDrop::drop(&mut transition.pResource);
     }
 }
 
@@ -426,27 +446,31 @@ fn execute(dev: &GpuDevice, work: &Work, job: &Job<'_>) -> Result<(), (RunError,
         }
         work.list.Dispatch(1, 1, 1);
     }
-    let barrier = transition(
+    resource_barrier(
+        &work.list,
         &work.output,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         D3D12_RESOURCE_STATE_COPY_SOURCE,
     );
-    // SAFETY: the list is recording; the barrier names `work.output`, which is live, and was
-    // created in UNORDERED_ACCESS, the state the barrier transitions from. `readback` was
-    // created in COPY_DEST. Both are buffers of at least `output_bytes` bytes.
+    // SAFETY: the list is recording; `work.output` is live and was transitioned to COPY_SOURCE
+    // above; `readback` was created in COPY_DEST. Both are buffers of at least `output_bytes`
+    // bytes.
     unsafe {
-        work.list.ResourceBarrier(&[barrier]);
         work.list
             .CopyBufferRegion(&work.readback, 0, &work.output, 0, job.output_bytes);
     }
     // SAFETY: the list is in the recording state.
     step(dev, "close_list", unsafe { work.list.Close() }).map_err(idle)?;
-    // SAFETY: `fence` and `event.0` are live.
+    let list = step(dev, "cast_list", work.list.cast::<ID3D12CommandList>()).map_err(idle)?;
+    // SAFETY: `fence` and `event.0` are live. This is the last fallible step before submission,
+    // so if it fails nothing was submitted and the whole `Work` (including the event guard) may
+    // be dropped; every failure after submission reports `gpu_busy` and leaks it instead. No
+    // fault seam makes `Signal`, `SetEventOnCompletion` or `WaitForSingleObject` fail, so this
+    // ordering is the only testable guarantee.
     step(dev, "set_event", unsafe {
         work.fence.SetEventOnCompletion(1, work.event.0)
     })
     .map_err(idle)?;
-    let list = step(dev, "cast_list", work.list.cast::<ID3D12CommandList>()).map_err(idle)?;
 
     // SAFETY: the list is closed and everything it references is live. After this point a
     // failure reports `gpu_busy`, and the caller leaks the whole `Work`.

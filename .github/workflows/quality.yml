@@ -1,0 +1,119 @@
+# Supply-chain and test-quality checks that do not need Windows or a GPU.
+# Uploads: none. No artifacts, no corpus, no coverage reports leave the runner.
+name: quality
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quality-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Advisories (RustSec, which covers cargo-audit), duplicate-version warnings, crates.io-only
+  # sources and the GPL-3.0-or-later licence allow list. Configuration: deny.toml.
+  deny:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-deny
+
+      - name: cargo deny check
+        run: cargo deny check
+
+  # emax-pe and emax-formats make no OS calls, so they fuzz on Linux. Each target runs for about
+  # 60 s from a seed corpus generated from constants (fuzz/src/bin/seeds.rs). The grown corpus and
+  # any crash input stay on the runner: nothing is uploaded.
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # rust-toolchain.toml pins stable; cargo-fuzz needs nightly for its sanitizer flags.
+      RUSTUP_TOOLCHAIN: nightly
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # pinned action commit
+        with:
+          toolchain: nightly
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Generate the synthetic seed corpus
+        run: cargo run --manifest-path fuzz/Cargo.toml --bin seeds -- fuzz/corpus
+
+      - name: Fuzz pe_parse (60 s)
+        run: cargo fuzz run pe_parse fuzz/corpus/pe_parse -- -max_total_time=60
+
+      - name: Fuzz zlib_inflate (60 s)
+        run: cargo fuzz run zlib_inflate fuzz/corpus/zlib_inflate -- -max_total_time=60
+
+  # The unit tests of the pure crates under Miri. Windows, because emax-formats' dev-dependencies
+  # include the `windows` crate, which does not build for a Linux target. Tests too slow to
+  # interpret are `#[cfg_attr(miri, ignore = "...")]` with the reason; integration tests are
+  # left out (the D3D12 test is FFI, the texture fuzz and throughput tests are too large).
+  miri:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: nightly
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # pinned action commit
+        with:
+          toolchain: nightly
+          components: miri, rust-src
+
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-nextest
+
+      - name: Miri (emax-core, emax-pe, emax-formats unit tests)
+        shell: pwsh
+        run: cargo miri nextest run -p emax-core -p emax-pe -p emax-formats --lib
+
+  # Line and branch coverage of the pure crates, printed to the job log. No report is uploaded.
+  # Windows, because emax-formats' D3D12 swizzle test runs on WARP.
+  coverage:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      # Branch coverage (`--branch`) is nightly-only.
+      RUSTUP_TOOLCHAIN: nightly
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # pinned action commit
+        with:
+          toolchain: nightly
+          components: llvm-tools-preview
+
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-nextest,cargo-llvm-cov
+
+      - name: Coverage summary (emax-core, emax-pe, emax-formats)
+        shell: pwsh
+        run: cargo llvm-cov nextest --branch -p emax-core -p emax-pe -p emax-formats --summary-only

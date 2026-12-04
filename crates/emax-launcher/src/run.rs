@@ -269,15 +269,17 @@ pub enum RunError {
 impl fmt::Display for RunError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io { path, source } => write!(f, "cannot use {}: {source}", path.display()),
-            Self::Image { dir, message } => write!(f, "{}: {message}", dir.display()),
+            Self::Io { path, source } => {
+                write!(f, "cannot use {}: {source}", file_name_only(path))
+            }
+            Self::Image { dir, message } => write!(f, "{}: {message}", file_name_only(dir)),
             Self::Environment { name } => write!(f, "the environment has no {name}"),
             Self::Boot(error) => write!(f, "{error}"),
             Self::Spawn(error) => write!(f, "{error}"),
-            Self::ScratchInsideTitle { path } => write!(
+            Self::ScratchInsideTitle { .. } => write!(
                 f,
-                "refusing to use {} as the run's scratch directory: it is inside the title folder",
-                path.display()
+                "refusing to use a scratch directory under TEMP as the run's scratch directory: \
+                 it is inside the title folder"
             ),
         }
     }
@@ -413,10 +415,22 @@ pub(crate) fn resolve_image(title_dir: &Path, exe: Option<&str>) -> Result<PathB
             .extension()
             .and_then(|extension| extension.to_str())
             .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"));
-        if !is_bare_file_name(exe) || !is_exe || !path.is_file() {
+        if !is_bare_file_name(exe) {
             return Err(RunError::Image {
                 dir: title_dir.to_path_buf(),
-                message: format!("{exe} is not an .exe file in it"),
+                message: format!(
+                    "an --exe must be a bare file name, not a path: {}",
+                    file_name_only(Path::new(exe))
+                ),
+            });
+        }
+        if !is_exe || !path.is_file() {
+            return Err(RunError::Image {
+                dir: title_dir.to_path_buf(),
+                message: format!(
+                    "{} is not an .exe file in it",
+                    file_name_only(Path::new(exe))
+                ),
             });
         }
         return Ok(path);
@@ -448,22 +462,10 @@ pub(crate) fn resolve_image(title_dir: &Path, exe: Option<&str>) -> Result<PathB
             dir: title_dir.to_path_buf(),
             message: "it holds no .exe to run".to_owned(),
         }),
-        _ => {
-            let names: Vec<String> = images
-                .iter()
-                .filter_map(|path| {
-                    path.file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                })
-                .collect();
-            Err(RunError::Image {
-                dir: title_dir.to_path_buf(),
-                message: format!(
-                    "it holds more than one .exe ({}); name one with --exe",
-                    names.join(", ")
-                ),
-            })
-        }
+        _ => Err(RunError::Image {
+            dir: title_dir.to_path_buf(),
+            message: format!("it holds {} .exe files; name one with --exe", images.len()),
+        }),
     }
 }
 
@@ -530,6 +532,13 @@ pub(crate) fn canonicalize_allow_missing(path: &Path) -> Result<PathBuf, RunErro
     })
 }
 
+/// The last component of an operator path, for a message that must not carry its directory — the same policy as
+/// `LoaderError::Read`. A path with no file name (a drive root, `..`) is shown as given, so there is no directory
+/// component to hide.
+pub(crate) fn file_name_only(path: &Path) -> std::path::Display<'_> {
+    Path::new(path.file_name().unwrap_or(path.as_os_str())).display()
+}
+
 /// A file name with no directory part, so the path it forms can only name a file inside the folder it is joined to.
 fn is_bare_file_name(name: &str) -> bool {
     !name.is_empty() && !name.contains(['\\', '/', ':']) && name != ".." && name != "."
@@ -546,7 +555,7 @@ fn host_diagnostic(stderr: &[u8]) -> Option<String> {
 /// on a character boundary, with an ellipsis when it was cut. An empty, whitespace-only or invalid-UTF-8 stderr yields
 /// what it can and never panics; only the first 4 KiB is decoded, so a runaway child cannot make the launcher allocate
 /// a diagnostic it will not use.
-fn host_message(stderr: &[u8]) -> String {
+pub(crate) fn host_message(stderr: &[u8]) -> String {
     const SCAN: usize = 4096;
     const LIMIT: usize = 512;
 
@@ -557,11 +566,63 @@ fn host_message(stderr: &[u8]) -> String {
         .map(str::trim)
         .find(|line| !line.is_empty())
         .unwrap_or_default();
-    let mut message: String = line.chars().take(LIMIT).collect();
-    if line.chars().nth(LIMIT).is_some() {
+    let escaped = escape_control(&scrub_paths(line));
+    let mut message: String = escaped.chars().take(LIMIT).collect();
+    if escaped.chars().nth(LIMIT).is_some() {
         message.push('…');
     }
     message
+}
+
+/// `text` with every control character escaped the way the `emax_diag::ring` bounded sink escapes one: newline,
+/// carriage return and tab become `\n`, `\r` and `\t`; every other control character becomes its Unicode escape.
+///
+/// The shipping launcher does not depend on `emax-diag`; this is a local copy of its escaping,
+/// and its agreement with the original is pinned by the dev-only
+/// `escape_control_agrees_with_emax_diag_on_the_control_table` test.
+fn escape_control(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            _ if ch.is_control() => escaped.push_str(&ch.escape_unicode().to_string()),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+/// `text` with its first drive or UNC path replaced by `<path>`.
+///
+/// The replacement runs to the end of `text`: a Windows path may contain spaces, and stopping at the first space could
+/// leave a later component — including a user-name one — behind. The host's own one-liners carry no absolute path once
+/// [`crate::boot::BootError`] shows only a file name; this is the fallback for arbitrary title output and for a panic
+/// hook's `panicked at <location>` line, whose registry path is absolute.
+fn scrub_paths(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let drive = |index: usize| {
+        bytes[index].is_ascii_alphabetic()
+            && bytes.get(index + 1) == Some(&b':')
+            && matches!(bytes.get(index + 2), Some(&b'\\' | &b'/'))
+    };
+    let unc = |index: usize| {
+        matches!(
+            (bytes[index], bytes.get(index + 1)),
+            (b'\\', Some(&b'\\')) | (b'/', Some(&b'/'))
+        )
+    };
+    for index in 0..bytes.len() {
+        if drive(index) || unc(index) {
+            // The detected byte is ASCII, so it is a character boundary.
+            let mut scrubbed = String::with_capacity(index + "<path>".len());
+            scrubbed.push_str(&text[..index]);
+            scrubbed.push_str("<path>");
+            return scrubbed;
+        }
+    }
+    text.to_owned()
 }
 
 #[cfg(test)]
@@ -851,6 +912,128 @@ mod tests {
     }
 
     #[test]
+    fn control_characters_in_the_host_stderr_come_out_escaped() {
+        // The title owns this line; an ESC sequence must not reach the terminal that repeats the diagnostic.
+        let message = host_diagnostic(b"title says \x1b[31mred\x1b[0m and \x00 nul\tend")
+            .expect("the title wrote a line");
+        assert!(!message.chars().any(char::is_control), "{message:?}");
+        assert_eq!(
+            message,
+            "title says \\u{1b}[31mred\\u{1b}[0m and \\u{0} nul\\tend"
+        );
+    }
+
+    #[test]
+    fn a_bare_carriage_return_in_the_host_stderr_is_escaped() {
+        let message = host_diagnostic(b"overwrite\rprogress").expect("the title wrote a line");
+        assert!(!message.contains('\r'), "{message:?}");
+        assert_eq!(message, "overwrite\\rprogress");
+    }
+
+    #[test]
+    fn escape_control_agrees_with_emax_diag_on_the_control_table() {
+        let mut text = String::new();
+        for code in 0x00..=0x1f {
+            text.push(char::from(code));
+        }
+        text.push('\u{7f}');
+        for code in 0x80..=0x9f {
+            text.push(char::from(code));
+        }
+        text.push('\u{2028}');
+        text.push('\u{202e}');
+        text.push_str("plain ASCII and UTF-8: café 中文");
+
+        let ours = escape_control(&text);
+        assert_eq!(ours, emax_diag::escape_control(&text));
+        assert!(!ours.chars().any(char::is_control), "{ours:?}");
+        assert_eq!(escape_control("\n\t\r"), "\\n\\t\\r");
+    }
+
+    #[test]
+    fn a_host_diagnostic_carries_no_drive_or_unc_path() {
+        let drive = host_diagnostic(
+            br"emax-host: cannot use C:\Users\someone\AppData\Local\Temp\zzsecret-run\emax-boot.json: not found",
+        )
+        .expect("the host wrote a line");
+        assert!(!drive.contains("zzsecret"), "{drive}");
+        assert!(!drive.contains("Users"), "{drive}");
+        assert!(drive.contains("<path>"), "{drive}");
+
+        let unc = host_diagnostic(
+            br"emax-host: cannot read \\server\share\zzsecret\title.exe: access denied",
+        )
+        .expect("the host wrote a line");
+        assert!(!unc.contains("zzsecret"), "{unc}");
+        assert!(unc.contains("<path>"), "{unc}");
+    }
+
+    #[test]
+    fn a_panic_hook_location_is_scrubbed_from_the_diagnostic() {
+        // A panic inside a registry crate prints its absolute source location, which carries the account name. The
+        // default hook writes that line to the host's stderr before the attached host terminates, so it reaches the
+        // launcher's first-line diagnostic.
+        let stderr = br"thread 'main' (4242) panicked at C:\Users\someone\.cargo\registry\src\zzsecret-index\windows-0.62.0\src\core\mod.rs:12:5:
+a registry crate panicked
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace";
+        let message = host_diagnostic(stderr).expect("the hook wrote a line");
+        assert!(!message.contains("zzsecret"), "{message}");
+        assert!(!message.contains("registry"), "{message}");
+        assert_eq!(message, "thread 'main' (4242) panicked at <path>");
+    }
+
+    #[test]
+    fn a_host_with_a_bad_bootstrap_variable_names_no_directory() {
+        let host = test_host_binary();
+        let secret = ScratchDir::new("zzsecret-a2-host");
+        let missing = secret.path().join("emax-boot.json");
+        let output = std::process::Command::new(&host)
+            .env("EMAX_BOOT", &missing)
+            .output()
+            .expect("the host binary starts");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code().map(|code| code as u32),
+            Some(ExitCode::BadArguments as u32),
+            "stderr:\n{stderr}"
+        );
+        assert!(stderr.contains("emax-boot.json"), "{stderr}");
+        assert!(
+            !stderr.contains("zzsecret"),
+            "the host's stderr carries the operator directory:\n{stderr}"
+        );
+
+        let diagnostic = host_diagnostic(&output.stderr).expect("the host wrote a diagnostic");
+        assert!(!diagnostic.contains("zzsecret"), "{diagnostic}");
+        let report = RunReport::from_fold(
+            fold(
+                protocol::RunOutcome::UnknownExit,
+                Some(ExitCode::BadArguments as u32),
+            ),
+            "basic.exe".to_owned(),
+            Some(diagnostic),
+        );
+        let json = serde_json::to_string(&report).expect("the report serialises");
+        assert!(
+            !json.contains("zzsecret"),
+            "run-report.json carries the operator directory: {json}"
+        );
+    }
+
+    /// The `emax-host` binary in the nearest ancestor directory of the test executable.
+    fn test_host_binary() -> PathBuf {
+        let test_exe = std::env::current_exe().expect("the test executable has a path");
+        test_exe
+            .ancestors()
+            .skip(1)
+            .map(|directory| directory.join("emax-host.exe"))
+            .find(|host| host.is_file())
+            .unwrap_or_else(|| {
+                panic!("no emax-host.exe beside any ancestor of the test executable {test_exe:?}")
+            })
+    }
+
+    #[test]
     fn only_one_exe_runs_and_none_or_several_are_refused() {
         let dir = ScratchDir::new("run-image");
         dir.write("title/game.exe", b"x");
@@ -876,11 +1059,12 @@ mod tests {
             resolve_image(&dir.path().join("title"), None).expect_err("two exes need a name");
         match error {
             RunError::Image { message, .. } => {
-                assert!(
-                    message.contains("a.exe") && message.contains("b.exe"),
-                    "{message}"
-                );
+                assert!(message.contains('2'), "{message}");
                 assert!(message.contains("--exe"), "{message}");
+                assert!(
+                    !message.contains("a.exe") && !message.contains("b.exe"),
+                    "the refusal lists the title's image names: {message}"
+                );
             }
             other => panic!("expected an image error, got {other:?}"),
         }
@@ -947,6 +1131,43 @@ mod tests {
                 "{escape}: {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_exe_with_a_directory_part_reports_the_bare_file_rule() {
+        // `--exe bin\game.exe` with game.exe present in the root is refused because an --exe is a bare file name,
+        // not because game.exe is not an .exe: the message must state the rule that was broken.
+        let dir = ScratchDir::new("run-bare-exe");
+        dir.write("title/game.exe", b"x");
+
+        let error = resolve_image(&dir.path().join("title"), Some(r"bin\game.exe"))
+            .expect_err("an --exe with a directory part is refused");
+        let shown = error.to_string();
+        assert!(shown.contains("bare file name"), "{shown}");
+        assert!(
+            !shown.contains("game.exe is not an .exe"),
+            "the refusal claims game.exe is missing from the root: {shown}"
+        );
+    }
+
+    #[test]
+    fn a_scratch_inside_the_title_names_temp_without_the_run_nonce() {
+        let nonce = "4242-1700000000000000000-0";
+        let error = RunError::ScratchInsideTitle {
+            path: PathBuf::from("C:\\Temp").join("emax-run").join(nonce),
+        };
+
+        let shown = error.to_string();
+
+        assert!(shown.contains("TEMP"), "{shown}");
+        assert!(
+            !shown.contains(nonce),
+            "the message shows the run nonce: {shown}"
+        );
+        assert!(
+            !shown.contains("emax-run"),
+            "the message shows the scratch path: {shown}"
+        );
     }
 
     #[test]

@@ -562,6 +562,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
     fn aliased_thunk_tables_hit_the_total_entry_cap_quickly() {
         let data = aliased_tables(4096, 65_536);
         let bytes = image_with_data(&data, &[(DirectoryIndex::Import, 0, 40)]);
@@ -581,6 +582,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
     fn total_entries_exactly_at_the_cap_are_accepted() {
         let data = aliased_tables(4, 65_536);
         let bytes = image_with_data(&data, &[(DirectoryIndex::Import, 0, 40)]);
@@ -594,6 +596,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
     fn aliased_delay_thunk_tables_hit_the_total_entry_cap() {
         let modules = 5;
         let mut data = vec![0u8; 32 * (modules + 1) + 0x20 + 8 * 65_537];
@@ -621,6 +624,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
     fn imports_aliasing_one_long_name_hit_the_name_byte_budget() {
         let mut data = Vec::new();
         one_module(&mut data);
@@ -645,6 +649,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
     fn module_count_over_cap_is_err() {
         let modules = 4097;
         let mut data = vec![0u8; 20 * (modules + 1) + 0x20];
@@ -668,6 +673,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
     fn entry_count_over_cap_is_err() {
         let mut data = Vec::new();
         one_module(&mut data);
@@ -688,6 +694,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
     fn entry_count_at_cap_is_ok() {
         let mut data = Vec::new();
         one_module(&mut data);
@@ -752,5 +759,155 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    fn data_section_offset(bytes: &[u8]) -> usize {
+        PeImage::parse(bytes).expect("fixture parses").sections()[1].raw_offset as usize
+    }
+
+    /// The flag's value is bit 63, so an ordinal whose low bit is clear is only an ordinal if the whole flag is used.
+    #[test]
+    fn even_ordinals_decode_as_ordinals() {
+        for ordinal in [2u64, 0x8000] {
+            let mut data = Vec::new();
+            one_module(&mut data);
+            put_u64(&mut data, 0x40, ORDINAL_FLAG | ordinal);
+            put_u64(&mut data, 0x48, 0);
+            let bytes = image_with_data(&data, &[(DirectoryIndex::Import, 0, 40)]);
+            let image = PeImage::parse(&bytes).expect("fixture parses");
+
+            assert_eq!(
+                image.imports().expect("imports parse")[0].entries,
+                [ImportEntry::ByOrdinal(ordinal as u16)]
+            );
+        }
+    }
+
+    /// Error offsets are the table start plus the index, not a wrapped or multiplied index.
+    #[test]
+    fn import_errors_name_the_exact_entry() {
+        // A malformed second thunk: its offset is the thunk table plus eight bytes.
+        let mut data = Vec::new();
+        one_module(&mut data);
+        put_u64(&mut data, 0x40, ORDINAL_FLAG | 1);
+        put_u64(&mut data, 0x48, 0x8000_0000);
+        put_u64(&mut data, 0x50, 0);
+        let bytes = image_with_data(&data, &[(DirectoryIndex::Import, 0, 40)]);
+        let raw = data_section_offset(&bytes);
+        let image = PeImage::parse(&bytes).expect("fixture parses");
+        assert_eq!(
+            image.imports().err(),
+            Some(PeError::Malformed {
+                what: "import name RVA",
+                offset: raw + 0x48,
+            })
+        );
+
+        // A thunk list with no terminator names the table's end.
+        let mut data = Vec::new();
+        one_module(&mut data);
+        for index in 0..4 {
+            put_u64(&mut data, 0x40 + 8 * index, ORDINAL_FLAG | 1);
+        }
+        let bytes = image_with_data(&data, &[(DirectoryIndex::Import, 0, 40)]);
+        let raw = data_section_offset(&bytes);
+        let image = PeImage::parse(&bytes).expect("fixture parses");
+        assert_eq!(
+            image.imports().err(),
+            Some(PeError::Truncated {
+                what: "import thunks",
+                offset: raw + data.len(),
+            })
+        );
+    }
+
+    #[test]
+    fn import_descriptor_truncation_names_the_table_end() {
+        let mut data = vec![0u8; 0x38];
+        put_cstr(&mut data, 0, "a.dll");
+        put_u64(&mut data, 8, 0);
+        for slot in [0x10usize, 0x24] {
+            put_u32(&mut data, slot, data_rva(8));
+            put_u32(&mut data, slot + 12, data_rva(0));
+            put_u32(&mut data, slot + 16, data_rva(8));
+        }
+        let bytes = image_with_data(&data, &[(DirectoryIndex::Import, 0x10, 40)]);
+        let raw = data_section_offset(&bytes);
+        let image = PeImage::parse(&bytes).expect("fixture parses");
+
+        assert_eq!(
+            image.imports().err(),
+            Some(PeError::Truncated {
+                what: "import descriptors",
+                offset: raw + data.len(),
+            })
+        );
+    }
+
+    #[test]
+    fn delay_import_errors_name_the_exact_descriptor() {
+        // A malformed second descriptor: its offset is the first descriptor plus 32.
+        let mut data = vec![0u8; 0x80];
+        put_cstr(&mut data, 0, "a.dll");
+        put_u64(&mut data, 0x10, 0);
+        for slot in [0x40usize, 0x60] {
+            put_u32(&mut data, slot, 1);
+            put_u32(&mut data, slot + 4, data_rva(0));
+            put_u32(&mut data, slot + 16, data_rva(0x10));
+        }
+        put_u32(&mut data, 0x60, 0);
+        let bytes = image_with_data(&data, &[(DirectoryIndex::DelayImport, 0x40, 64)]);
+        let raw = data_section_offset(&bytes);
+        let image = PeImage::parse(&bytes).expect("fixture parses");
+        assert_eq!(
+            image.delay_imports().err(),
+            Some(PeError::Malformed {
+                what: "delay import attributes",
+                offset: raw + 0x60,
+            })
+        );
+
+        // A descriptor list with no terminator names the table's end.
+        let mut data = Vec::new();
+        put_cstr(&mut data, 0, "a.dll");
+        put_u64(&mut data, 0x10, 0);
+        put_u32(&mut data, 0x40, 1);
+        put_u32(&mut data, 0x44, data_rva(0));
+        put_u32(&mut data, 0x50, data_rva(0x10));
+        put_bytes(&mut data, 0x5C, &[0; 4]);
+        let bytes = image_with_data(&data, &[(DirectoryIndex::DelayImport, 0x40, 32)]);
+        let raw = data_section_offset(&bytes);
+        let image = PeImage::parse(&bytes).expect("fixture parses");
+        assert_eq!(
+            image.delay_imports().err(),
+            Some(PeError::Truncated {
+                what: "delay import descriptors",
+                offset: raw + data.len(),
+            })
+        );
+    }
+
+    #[test]
+    fn delay_descriptor_needs_both_a_name_and_a_name_table() {
+        for (name, names_table) in [(0u32, data_rva(0x10)), (data_rva(0), 0u32)] {
+            let mut data = vec![0u8; 0x60];
+            put_cstr(&mut data, 0, "a.dll");
+            put_u64(&mut data, 0x10, 0);
+            put_u32(&mut data, 0x40, 1);
+            put_u32(&mut data, 0x44, name);
+            put_u32(&mut data, 0x50, names_table);
+            let bytes = image_with_data(&data, &[(DirectoryIndex::DelayImport, 0x40, 32)]);
+            let raw = data_section_offset(&bytes);
+            let image = PeImage::parse(&bytes).expect("fixture parses");
+
+            assert_eq!(
+                image.delay_imports().err(),
+                Some(PeError::Malformed {
+                    what: "delay import descriptor",
+                    offset: raw + 0x40,
+                }),
+                "name {name:#x}, names table {names_table:#x}"
+            );
+        }
     }
 }

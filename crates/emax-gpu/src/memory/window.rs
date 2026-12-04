@@ -18,7 +18,7 @@ use windows::Win32::Foundation::{E_POINTER, HANDLE};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
     D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device, ID3D12Device3,
-    ID3D12Device13, ID3D12GraphicsCommandList, ID3D12Heap, ID3D12Resource,
+    ID3D12Device13, ID3D12Heap, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use windows::Win32::System::Memory::{
@@ -33,7 +33,7 @@ use super::{Backing, TitleMemory, TitleRange, WindowKind};
 use crate::device::GpuDevice;
 use crate::error::GpuError;
 use crate::ownership::QueueKind;
-use crate::submit::{Recorded, Spine};
+use crate::submit::{CommandRecorder, Recorded, Spine};
 
 /// At most this many windows may be held at once — each reserved open, open window and closing
 /// window counts once — which is XCL's widest aperture.
@@ -62,6 +62,9 @@ impl WindowPolicy {
     /// What a shipping build opens: whole allocations only.
     pub const SHIPPING: WindowPolicy = WindowPolicy {
         parts: false,
+        // Section views stay off in shipping until the unmap moves to the last pin owner: a live
+        // `BufferLease` can keep the heap alive past `release_view`'s unmap, which is undefined
+        // behaviour under the `OpenExistingHeapFromAddress1` contract.
         section_views: false,
     };
 
@@ -80,13 +83,15 @@ impl WindowPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WindowId(pub u32);
 
-/// A recording admitted through [`WindowTable::record_window`]: it records with the command list
-/// and the window's placed buffer.
+/// A recording admitted through [`WindowTable::record_window`]: it records with the worker's
+/// [`CommandRecorder`], the window's placed buffer, and the window's GPU base address.
 ///
 /// The buffer is valid while the job runs and, once the recording is submitted, until its queue
-/// has passed the submission's private fence. The shipping path obtains it only here.
+/// has passed the submission's private fence. The GPU base is valid for the same window lifetime:
+/// a job adds the window offset a title address maps to. The shipping path obtains either only
+/// here.
 pub type WindowRecordJob =
-    Box<dyn FnOnce(&ID3D12GraphicsCommandList, &ID3D12Resource) -> Result<(), GpuError> + Send>;
+    Box<dyn FnOnce(&CommandRecorder<'_>, &ID3D12Resource, u64) -> Result<(), GpuError> + Send>;
 
 /// An admitted recording together with the window reference its buffer is borrowed from.
 ///
@@ -100,9 +105,9 @@ struct BoundJob {
 }
 
 impl BoundJob {
-    fn run(self, list: &ID3D12GraphicsCommandList) -> Result<(), GpuError> {
+    fn run(self, recorder: &CommandRecorder<'_>) -> Result<(), GpuError> {
         let Self { job, window } = self;
-        job(list, window.buffer())
+        job(recorder, window.buffer(), window.gpu_va)
     }
 }
 
@@ -194,13 +199,28 @@ impl InPlaceHeap {
         }
     }
 
-    /// Unmaps G1's own view, after the heap over it is released.
+    /// Unmaps G1's own view.
+    ///
+    /// G1 releases its own heap reference before this call, but a live [`BufferLease`] owns its
+    /// own clone of the placed buffer and can keep the heap alive past the unmap. That is only
+    /// reachable through [`WindowPolicy::measuring`] (the `test-memory` feature); shipping keeps
+    /// section views off. `a_lease_copy_after_close_observes_the_title_view` pins the observed
+    /// WARP/hardware behaviour, not a contract.
     fn release_view(&mut self) {
         let Some(view) = self.view.take() else {
             return;
         };
-        // SAFETY: `view` was mapped by `WindowTable::open` and is unmapped only here, after
-        // the heap over it is released.
+        // SAFETY: `view` is the address `MapViewOfFile3` returned in `Shared::open_window` for this
+        // heap's section, and this `Option` took exclusive ownership of it only when the heap
+        // opened; `Window::drop` and `InPlaceHeap::drop` call this after releasing G1's own heap
+        // reference. A live `BufferLease` can keep the heap alive past this unmap, which is
+        // undefined behaviour under the `OpenExistingHeapFromAddress1` contract; it is only
+        // reachable through `WindowPolicy::measuring()` because `SHIPPING` has
+        // `section_views: false`. `a_lease_copy_after_close_observes_the_title_view` pins the
+        // observed WARP/hardware behaviour, not the contract. The `OpenExistingHeapFromAddress1`
+        // failure never stores its mapping here and unmaps its own address directly; a later
+        // failure (`CreatePlacedResource`) drops an `InPlaceHeap` that holds the stored view and
+        // unmaps it here. Each mapping still has exactly one unmap.
         let _ = unsafe {
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
                 Value: view as *mut c_void,
@@ -228,7 +248,7 @@ pub(crate) struct Window {
     buffer: ManuallyDrop<ID3D12Resource>,
     /// A COM clone of the device, so teardown can check why it went away, as the probes do.
     device: ID3D12Device,
-    /// The window's GPU base, exposed by its buffer leases and the test translation helper.
+    /// The window's GPU base: the managed recording job and the test translation helper expose it.
     gpu_va: u64,
     /// The pin share drops after the window releases the buffer, heap and view.
     pin: Arc<RangePin>,
@@ -314,7 +334,6 @@ impl Window {
     fn lease(&self) -> BufferLease {
         BufferLease {
             resource: self.buffer().clone(),
-            gpu_va: self.gpu_va,
             pin: Arc::clone(&self.pin),
         }
     }
@@ -368,26 +387,34 @@ impl Drop for Window {
 ///
 /// It owns one COM reference to the resource and one share of the window's range pin, and it is
 /// not `Clone`: a caller can take another lease through [`WindowTable::buffer`], never duplicate
-/// the one it holds. A shipping build exposes only [`BufferLease::gpu_va`]. A `test-memory` build
-/// also lends the resource through `BufferLease::with_resource`, so tests and the G1
-/// measurements can record a copy; any recording that names it must be submitted before
-/// [`WindowTable::close`], under the window's retirement rule.
+/// the one it holds. A `test-memory` build lends the resource through
+/// `BufferLease::with_resource`, so tests and the G1 measurements can record a copy; any
+/// recording that names it must be submitted before [`WindowTable::close`], under the window's
+/// retirement rule.
 ///
 /// The fields drop in declaration order, so the resource reference is released before the pin
 /// share: the backing cannot be unpinned while a resource reference the lease owns is alive.
 ///
 /// A lease held past [`WindowTable::close`] still keeps the title range pinned, but the window's
 /// heap is released once its retirement passes: the range stays valid, the placed buffer does not.
+///
+/// A lease exposes no GPU address. The only way to obtain one is the third argument of a
+/// [`WindowRecordJob`], whose recording keeps the window alive until its queue passes the private
+/// fence.
+///
+/// ```compile_fail,E0599
+/// use emax_gpu::memory::BufferLease;
+///
+/// fn leak(lease: &BufferLease) -> u64 {
+///     lease.gpu_va()
+/// }
+/// ```
 pub struct BufferLease {
     #[cfg_attr(
         not(feature = "test-memory"),
-        expect(
-            dead_code,
-            reason = "held for its Drop: a shipping build exposes only the GPU address"
-        )
+        expect(dead_code, reason = "held for its Drop: the pin keeps the range alive")
     )]
     resource: ID3D12Resource,
-    gpu_va: u64,
     #[expect(
         dead_code,
         reason = "held for its Drop: the last share releases the range"
@@ -406,11 +433,6 @@ impl BufferLease {
     #[doc(hidden)]
     pub fn with_resource(&self, f: impl FnOnce(&ID3D12Resource)) {
         f(&self.resource);
-    }
-
-    /// The GPU virtual address the placed buffer starts at.
-    pub fn gpu_va(&self) -> u64 {
-        self.gpu_va
     }
 }
 
@@ -596,9 +618,12 @@ impl Shared {
                     .device
                     .cast()
                     .map_err(|_| GpuError::Unsupported("ID3D12Device3"))?;
-                // SAFETY: `range.va` is the base of one whole committed allocation that the
-                // title keeps untouched while the range is held; the call takes no size and
-                // covers all of it.
+                // SAFETY: `range` came from a successful `try_pin` reporting
+                // `Backing::WholeAllocation`, so `va` is the base of the whole allocation and the
+                // `TitleMemory` contract keeps it committed, uniformly protected and unfreed
+                // until `unpin`; the call takes no size and covers all of it. `RangePin::drop`
+                // runs only after `Window::drop` released this heap and G1's view, and its one
+                // action is `unpin`.
                 let heap: ID3D12Heap = unsafe {
                     device3.OpenExistingHeapFromAddress(range.va.get() as usize as *const c_void)
                 }
@@ -607,8 +632,10 @@ impl Shared {
             }
             Backing::PrivatePart => {
                 let device13 = self.device13()?;
-                // SAFETY: `range.va` is the start of one committed private range the title keeps
-                // untouched while the range is held, and `range.len` was validated.
+                // SAFETY: `range` came from a successful `try_pin` reporting
+                // `Backing::PrivatePart`, so `va` starts one committed private range inside an
+                // allocation the contract keeps mapped, uniformly protected and unfreed until
+                // `unpin`, and `len` was validated; the call covers exactly `len` bytes.
                 let heap: ID3D12Heap = unsafe {
                     device13.OpenExistingHeapFromAddress1(
                         range.va.get() as usize as *const c_void,
@@ -620,9 +647,10 @@ impl Shared {
             }
             Backing::SectionView { section, offset } => {
                 let device13 = self.device13()?;
-                // SAFETY: `section` is the title's live section handle, kept open by the
-                // provider while the range is held; `offset` and `range.len` describe a
-                // validated view of it.
+                // SAFETY: `range` came from a successful `try_pin` reporting
+                // `Backing::SectionView`, so the provider keeps this section handle open and the
+                // checked `offset` and `len` valid until `unpin`; the call maps exactly that span
+                // of the live section read-write.
                 let view = unsafe {
                     MapViewOfFile3(
                         HANDLE(section.0 as *mut c_void),
@@ -808,7 +836,7 @@ impl WindowTable {
             job,
             window: Arc::clone(&window),
         };
-        let job = Box::new(move |list: &ID3D12GraphicsCommandList| bound.run(list));
+        let job = Box::new(move |recorder: &CommandRecorder<'_>| bound.run(recorder));
         Ok(spine
             .recorder()
             .record_holding(queue, Box::new(window), job))
@@ -839,9 +867,9 @@ impl WindowTable {
 
     /// A lease on the buffer placed over the window's whole heap, if the window is still open.
     ///
-    /// The lease owns a COM reference and a share of the range's pin. A shipping build exposes
-    /// the GPU address through the lease. Test and measurement code can also borrow the
-    /// resource and must submit recordings made through the lease before closing the window.
+    /// The lease owns a COM reference and a share of the range's pin. Test and measurement code
+    /// can also borrow the resource; only a managed recording job receives the GPU address. Any
+    /// recording made through the lease must be submitted before closing the window.
     pub fn buffer(&self, id: WindowId) -> Option<BufferLease> {
         self.shared
             .lock()

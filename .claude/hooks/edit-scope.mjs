@@ -21,7 +21,7 @@ const projectDir = path.resolve(process.env.CLAUDE_PROJECT_DIR || process.cwd())
 const stateFile = path.join(projectDir, '.claude', 'state', 'edit-scope');
 const win = process.platform === 'win32';
 
-// Git Bash hands out /c/Users/... paths; turn them into C:\Users\... on Windows.
+// Git Bash hands out /c/Users/<user>/... paths; turn them into C:\Users\<user>\... on Windows.
 function fromMsys(p) {
   const m = win && /^\/([a-zA-Z])(\/|$)(.*)$/.exec(p);
   return m ? `${m[1].toUpperCase()}:\\${m[3]}` : p;

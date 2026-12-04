@@ -20,6 +20,7 @@ emax-loader = { path = "crates/emax-loader" }
 emax-pe = { path = "crates/emax-pe" }
 emax-shader = { path = "crates/emax-shader" }
 insta = { version = "1", features = ["json"] }
+proptest = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tracing = "0.1"
@@ -36,3 +37,10 @@ unwrap_used = "warn"
 expect_used = "warn"
 print_stdout = "warn"
 print_stderr = "warn"
+
+# Used by .cargo/mutants.toml: optimised enough that the texture and relocation tests run quickly
+# against each mutant, with overflow checks and debug assertions kept from the test profile.
+[profile.mutants]
+inherits = "test"
+debug = "none"
+opt-level = 1

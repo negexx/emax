@@ -62,8 +62,8 @@ impl From<RootIdentity> for BaseIdentity {
     }
 }
 
-/// A failure while validating a path, verifying a root or opening a checked entry.
-#[derive(Debug)]
+/// A failure while validating a path, verifying a root or opening a checked entry. `path` fields keep the title path
+/// for local diagnosis; `Display` and `Debug` never repeat it, because both can end up in a host diagnostic.
 pub enum OverlayError {
     /// The path is not a supported title-relative path; `fault` names the rejected form and `path` is the input.
     InvalidPath { path: PathBuf, fault: PathFault },
@@ -150,87 +150,107 @@ impl fmt::Display for BackingFault {
 impl fmt::Display for OverlayError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidPath { path, fault } => {
-                write!(f, "invalid title path {}: {fault}", path.display())
+            Self::InvalidPath { fault, .. } => write!(f, "invalid title path: {fault}"),
+            Self::UnsupportedName { .. } => {
+                f.write_str("a title path has a name the overlay cannot represent")
             }
-            Self::UnsupportedName { path } => write!(
-                f,
-                "title path {} has a name the overlay cannot represent",
-                path.display()
-            ),
-            Self::ShortNameAlias { path, resolved } => write!(
-                f,
-                "{} resolves to the different long name {}",
-                path.display(),
-                resolved.display()
-            ),
-            Self::RootOverlap { base, overlay } => write!(
-                f,
-                "base {} and overlay {} are the same directory or one contains the other",
-                base.display(),
-                overlay.display()
-            ),
-            Self::UnsupportedBacking { path, fault } => {
-                write!(f, "unsupported backing {}: {fault}", path.display())
+            Self::ShortNameAlias { .. } => {
+                f.write_str("a title path resolves to a different long name")
             }
-            Self::Busy { path } => {
+            Self::RootOverlap { .. } => f.write_str(
+                "the base and overlay roots are the same directory or one contains the other",
+            ),
+            Self::UnsupportedBacking { fault, .. } => {
+                write!(f, "unsupported backing: {fault}")
+            }
+            Self::Busy { .. } => {
+                f.write_str("a title path is busy: another session or path lease holds it")
+            }
+            Self::NotFound { .. } => f.write_str("a title name is not visible in the overlay"),
+            Self::AlreadyExists { .. } => f.write_str("a title name already exists in the overlay"),
+            Self::NotADirectory { .. } => {
+                f.write_str("a title path traverses a component that is a regular file")
+            }
+            Self::NotAFile { .. } => f.write_str("a title path names a directory, not a file"),
+            Self::Unsupported { detail, .. } => {
                 write!(
                     f,
-                    "{} is busy: another session or path lease holds it",
-                    path.display()
+                    "the requested overlay operation is not supported: {detail}"
                 )
-            }
-            Self::NotFound { path } => {
-                write!(f, "{} is not visible in the overlay", path.display())
-            }
-            Self::AlreadyExists { path } => {
-                write!(f, "{} already exists in the overlay", path.display())
-            }
-            Self::NotADirectory { path } => write!(
-                f,
-                "{} names a path through a component that is a regular file",
-                path.display()
-            ),
-            Self::NotAFile { path } => write!(f, "{} is a directory, not a file", path.display()),
-            Self::Unsupported { path, detail } => {
-                write!(f, "{} is not supported: {detail}", path.display())
             }
             Self::BaseMismatch { expected, actual } => write!(
                 f,
                 "the overlay was created for base volume {:08X} file {:016X}, but the base is volume {:08X} file {:016X}",
                 expected.volume_serial, expected.file_id, actual.volume_serial, actual.file_id
             ),
-            Self::UnsupportedFormat { path, detail } => {
+            Self::UnsupportedFormat { detail, .. } => {
+                write!(f, "unsupported overlay state: {detail}")
+            }
+            Self::ReparseEntry { .. } => f.write_str("a title path traverses a reparse point"),
+            Self::MultiLink { links, .. } => {
                 write!(
                     f,
-                    "unsupported overlay state at {}: {detail}",
-                    path.display()
+                    "a title path has {links} hard links and cannot be mutated"
                 )
             }
-            Self::ReparseEntry { path } => {
-                write!(f, "{} is a reparse point", path.display())
-            }
-            Self::MultiLink { path, links } => write!(
-                f,
-                "{} has {links} hard links and cannot be mutated",
-                path.display()
-            ),
-            Self::StagingEntry { path, detail } => {
-                write!(
-                    f,
-                    "cannot discard staging entry {}: {detail}",
-                    path.display()
-                )
+            Self::StagingEntry { detail, .. } => {
+                write!(f, "cannot discard a staging entry: {detail}")
             }
             Self::Io {
-                operation,
-                path,
-                code,
-            } => write!(
-                f,
-                "cannot {operation} {} (Win32 error {code})",
-                path.display()
-            ),
+                operation, code, ..
+            } => {
+                write!(f, "cannot {operation} (Win32 error {code})")
+            }
+        }
+    }
+}
+
+impl fmt::Debug for OverlayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPath { fault, .. } => {
+                f.debug_struct("InvalidPath").field("fault", fault).finish()
+            }
+            Self::UnsupportedName { .. } => f.debug_struct("UnsupportedName").finish(),
+            Self::ShortNameAlias { .. } => f.debug_struct("ShortNameAlias").finish(),
+            Self::RootOverlap { .. } => f.debug_struct("RootOverlap").finish(),
+            Self::UnsupportedBacking { fault, .. } => f
+                .debug_struct("UnsupportedBacking")
+                .field("fault", fault)
+                .finish(),
+            Self::Busy { .. } => f.debug_struct("Busy").finish(),
+            Self::NotFound { .. } => f.debug_struct("NotFound").finish(),
+            Self::AlreadyExists { .. } => f.debug_struct("AlreadyExists").finish(),
+            Self::NotADirectory { .. } => f.debug_struct("NotADirectory").finish(),
+            Self::NotAFile { .. } => f.debug_struct("NotAFile").finish(),
+            Self::Unsupported { detail, .. } => f
+                .debug_struct("Unsupported")
+                .field("detail", detail)
+                .finish(),
+            Self::BaseMismatch { expected, actual } => f
+                .debug_struct("BaseMismatch")
+                .field("expected", expected)
+                .field("actual", actual)
+                .finish(),
+            Self::UnsupportedFormat { detail, .. } => f
+                .debug_struct("UnsupportedFormat")
+                .field("detail", detail)
+                .finish(),
+            Self::ReparseEntry { .. } => f.debug_struct("ReparseEntry").finish(),
+            Self::MultiLink { links, .. } => {
+                f.debug_struct("MultiLink").field("links", links).finish()
+            }
+            Self::StagingEntry { detail, .. } => f
+                .debug_struct("StagingEntry")
+                .field("detail", detail)
+                .finish(),
+            Self::Io {
+                operation, code, ..
+            } => f
+                .debug_struct("Io")
+                .field("operation", operation)
+                .field("code", code)
+                .finish(),
         }
     }
 }

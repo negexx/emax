@@ -6,13 +6,19 @@
 # Rust
 target/
 
-# Local A5 evidence — private title details, never commit
-report.json
-run-report.json
-a5-summary.json
-emax-boot.json
-census.json
-census-detail.json
+# Local A5 evidence — private title details, never commit. The paths are user-chosen:
+# `report.json`, `run-report.json` and `a5-summary.json` default to the current working
+# directory; `census-detail.json` is a `--detail` path, `emax-boot.json` goes in the
+# scratch directory, and `.emax-summary-*.tmp` is created beside whatever `--out` names.
+# Match these names at any depth: they stay private wherever they are written, and the
+# policy rejects them there too, so fixtures must use different names.
+report*.json
+run-report*
+census-detail*
+census*.json
+a5-summary*
+emax-boot*
+.emax-summary-*.tmp
 
 # Python research scripts
 __pycache__/
@@ -41,3 +47,7 @@ bcpack*.tbl
 
 # Env
 .env*
+
+# cargo-mutants output
+mutants.out/
+mutants.out.old/

@@ -32,6 +32,11 @@ emax is a from-scratch Xbox Series → Windows PC compatibility layer, written i
 | Lint | `cargo clippy --workspace --all-targets -- -D warnings` |
 | Format check | `cargo fmt --all -- --check` |
 | No-game-data policy | `cargo xtask policy` |
+| Install the policy pre-push hook | `cp tools/hooks/pre-push "$(git rev-parse --git-common-dir)/hooks/pre-push"` (once per clone; covers all worktrees, PowerShell form in `.claude/docs/conventions.md`) |
+| Supply chain (advisories, licences, sources) | `cargo deny check` |
+| Coverage, pure crates (nightly for branches) | `cargo +nightly llvm-cov nextest --branch -p emax-core -p emax-pe -p emax-formats --summary-only` |
+| Mutation testing, pure crates (slow) | `cargo mutants -p emax-core -p emax-pe -p emax-formats -j 3` |
+| Fuzz (nightly) | `cargo run --manifest-path fuzz/Cargo.toml --bin seeds -- fuzz/corpus`, then `cargo +nightly fuzz run pe_parse fuzz/corpus/pe_parse -- -max_total_time=60` |
 | Build | `cargo build --workspace --release` |
 | Run a title | `cargo run -p emax-launcher --release -- <title-dir>` (TBD — launcher CLI shape decided in phase 1) |
 | Inspect a title | `cargo run -p emax-launcher -- inspect <title-dir>` → `report.json` |

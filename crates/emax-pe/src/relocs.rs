@@ -369,6 +369,92 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_relocation_block_is_valid() {
+        let mut data = Vec::new();
+        put_u32(&mut data, 0, 0x1000);
+        put_u32(&mut data, 4, 8);
+        let bytes = image(&data);
+        let image = PeImage::parse(&bytes).expect("fixture parses");
+
+        assert_eq!(
+            image.relocations().expect("an empty block is valid"),
+            RelocSummary {
+                blocks: 1,
+                entries: 0,
+                dir64: 0,
+            }
+        );
+        assert!(
+            image
+                .relocation_entries()
+                .expect("listing is empty")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn relocation_block_size_errors_name_the_later_block() {
+        let mut data = Vec::new();
+        put_u32(&mut data, 0, 0x1000);
+        put_u32(&mut data, 4, 8);
+        put_u32(&mut data, 8, 0x2000);
+        put_u32(&mut data, 12, 4);
+        let bytes = image(&data);
+        let raw = PeImage::parse(&bytes).expect("fixture parses").sections()[1].raw_offset as usize;
+        let image = PeImage::parse(&bytes).expect("fixture parses");
+
+        assert_eq!(
+            image.relocations().err(),
+            Some(PeError::Malformed {
+                what: "relocation block size",
+                offset: raw + 8,
+            })
+        );
+    }
+
+    #[test]
+    fn relocation_entry_errors_name_the_second_block() {
+        let mut data = Vec::new();
+        put_u32(&mut data, 0, 0x1000);
+        put_u32(&mut data, 4, 8);
+        put_u32(&mut data, 8, 0xFFFF_FFF0);
+        put_u32(&mut data, 12, 8 + 2 * 2);
+        put_u16(&mut data, 16, 0);
+        put_u16(&mut data, 18, 0x20);
+        let bytes = image(&data);
+        let raw = PeImage::parse(&bytes).expect("fixture parses").sections()[1].raw_offset as usize;
+        let image = PeImage::parse(&bytes).expect("fixture parses");
+
+        assert_eq!(
+            image.relocations().err(),
+            Some(PeError::Malformed {
+                what: "relocation entry RVA",
+                offset: raw + 8 + 8 + 2,
+            })
+        );
+    }
+
+    #[test]
+    fn relocation_entry_errors_name_the_exact_entry() {
+        let mut data = Vec::new();
+        put_u32(&mut data, 0, 0xFFFF_FFF0);
+        put_u32(&mut data, 4, 8 + 2 * 2);
+        put_u16(&mut data, 8, 0);
+        put_u16(&mut data, 10, 0x20);
+        let bytes = image(&data);
+        let raw = PeImage::parse(&bytes).expect("fixture parses").sections()[1].raw_offset as usize;
+        let image = PeImage::parse(&bytes).expect("fixture parses");
+
+        assert_eq!(
+            image.relocations().err(),
+            Some(PeError::Malformed {
+                what: "relocation entry RVA",
+                offset: raw + 10,
+            })
+        );
+    }
+
+    #[test]
     fn reloc_entry_rva_at_the_top_of_the_space_is_accepted() {
         let mut data = Vec::new();
         put_u32(&mut data, 0, 0xFFFF_F000);
@@ -474,6 +560,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
     fn reloc_block_count_over_cap_is_err() {
         let blocks = (1usize << 20) + 1;
         let mut data = vec![0u8; 8 * blocks];
@@ -514,6 +601,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "over 100 s under Miri: exhaustive or large-input loop")]
     fn relocation_limit_counts_padding_in_both_views() {
         let at_limit = padding_relocation_image(MAX_RELOCATION_ENTRIES);
         let image = PeImage::parse(&at_limit).expect("the at-limit fixture parses");
