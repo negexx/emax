@@ -10,8 +10,9 @@
 # changes), so gitignored paths — game/, dumps/, .env*, local reports — are not there to read.
 # Its sandbox does not stop reads elsewhere on disk; EMAX_GAME_DIR is removed from its
 # environment and the prompt keeps it inside the worktree.
-# Before anything is sent, `cargo xtask policy` must pass (no game data, keys, BCPack tables
-# or binaries among tracked and untracked-but-not-ignored files: the same set as the diff).
+# Before anything is sent, `cargo xtask policy` must pass on both sides of the diff: the
+# working tree (tracked and untracked-but-not-ignored files, the added lines) and the
+# merge-base versions of modified/deleted files (the removed lines).
 #
 # stdout: exactly one line, the review file's path (target/codex-review/<branch>-<ts>.md),
 # and only when a review was written. Everything else goes to stderr.
@@ -70,10 +71,45 @@ if [ "$diff_bytes" -gt "$MAX_DIFF_BYTES" ]; then
   exit 5
 fi
 
+wt=""
+old_side=""
+cleanup() {
+  if [ -n "$wt" ]; then
+    git -C "$root" worktree remove --force "$wt" >/dev/null 2>&1 || rm -rf "$wt"
+    git -C "$root" worktree prune >/dev/null 2>&1 || true
+  fi
+  if [ -n "$old_side" ]; then rm -rf "$old_side"; fi
+}
+trap cleanup EXIT
+
 if [ -d xtask ]; then
+  # The new side: everything the diff adds lives in the working tree.
   if ! cargo xtask policy >&2; then
     echo "codex-review: 'cargo xtask policy' failed; nothing was sent." >&2
     exit 4
+  fi
+  # The old side: the diff's removed lines come from the merge-base versions of modified,
+  # deleted and type-changed files. Scan those too, so redacting a key in this branch
+  # doesn't send the key to Codex in a "-" line.
+  old_paths=()
+  while IFS= read -r -d '' f; do old_paths+=("$f"); done \
+    < <(git diff --name-only --no-renames --diff-filter=DMT -z "$merge_base" --)
+  if [ "${#old_paths[@]}" -gt 0 ]; then
+    old_side="$(mktemp -d "${TMPDIR:-/tmp}/emax-codex-old-XXXXXX")"
+    # A repo of its own, so the scan lists exactly these files whatever surrounds the temp dir.
+    git -C "$old_side" init -q
+    for f in "${old_paths[@]}"; do
+      mkdir -p "$old_side/$(dirname "$f")"
+      git cat-file blob "$merge_base:$f" > "$old_side/$f"
+    done
+    if [ -f xtask/policy-allow.txt ] && [ ! -e "$old_side/xtask/policy-allow.txt" ]; then
+      mkdir -p "$old_side/xtask"
+      cp xtask/policy-allow.txt "$old_side/xtask/policy-allow.txt"
+    fi
+    if ! cargo xtask policy --root "$old_side" >&2; then
+      echo "codex-review: the merge-base side of the diff fails 'cargo xtask policy' (removed lines would be sent); nothing was sent." >&2
+      exit 4
+    fi
   fi
 fi
 
@@ -87,11 +123,6 @@ tag="EMAX-DIFF-$(date +%s)-$RANDOM$RANDOM"
 # Codex runs in a throwaway worktree at HEAD plus the reviewed changes, so ignored paths
 # (game/, dumps/, .env*, local reports) do not exist where it can read.
 wt="$(mktemp -d "${TMPDIR:-/tmp}/emax-codex-review-XXXXXX")"
-cleanup() {
-  git -C "$root" worktree remove --force "$wt" >/dev/null 2>&1 || rm -rf "$wt"
-  git -C "$root" worktree prune >/dev/null 2>&1 || true
-}
-trap cleanup EXIT
 git worktree add --detach --quiet "$wt" HEAD
 if ! git diff --quiet HEAD --; then
   git diff --binary --no-ext-diff HEAD -- | git -C "$wt" apply --whitespace=nowarn

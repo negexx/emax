@@ -25,7 +25,15 @@ fn main() -> ExitCode {
 
 fn run(args: &[String], root: &Path) -> u8 {
     match args.first().map(String::as_str) {
-        Some("policy") => run_policy(root),
+        Some("policy") => match &args[1..] {
+            [] => run_policy(root),
+            // Scan another tree, e.g. the merge-base side of a diff about to leave the machine.
+            [flag, dir] if flag == "--root" => run_policy(Path::new(dir)),
+            _ => {
+                eprintln!("usage: cargo xtask policy [--root <dir>]");
+                2
+            }
+        },
         Some("gen-isa") => run_gen_isa(root, &args[1..]),
         Some("gen-test-title") => run_gen_test_title(root),
         Some("fetch-sdks") => run_fetch_sdks(root),
@@ -155,6 +163,29 @@ mod tests {
         fs::create_dir_all(dir.join("src")).expect("create src");
         fs::write(dir.join("src").join("lib.rs"), "fn main() {}\n").expect("write lib.rs");
         assert_eq!(run(&args(&["policy"]), &dir), 0);
+    }
+
+    #[test]
+    fn policy_root_scans_the_given_tree_not_the_repo() {
+        let repo = TempDir::new("main-root-repo");
+        let other = TempDir::new("main-root-other");
+        fs::create_dir_all(other.join("src")).expect("create src");
+        let key = "deadbeef".repeat(4);
+        fs::write(
+            other.join("src").join("keys.rs"),
+            format!("const K: &str = \"{key}\";\n"),
+        )
+        .expect("write keys.rs");
+        let other_path = other.to_str().expect("utf-8 temp path");
+        assert_eq!(run(&args(&["policy", "--root", other_path]), &repo), 1);
+        assert_eq!(run(&args(&["policy"]), &repo), 0);
+    }
+
+    #[test]
+    fn policy_rejects_unknown_arguments_with_exit_2() {
+        let dir = TempDir::new("main-policy-args");
+        assert_eq!(run(&args(&["policy", "--bogus"]), &dir), 2);
+        assert_eq!(run(&args(&["policy", "--root"]), &dir), 2);
     }
 
     #[test]

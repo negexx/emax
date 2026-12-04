@@ -8,7 +8,7 @@ argument-hint: "[<base-ref>]   (default origin/main)"
 
 Gets an independent review from GPT-6.2 Sol at high reasoning effort, run through the user's Codex CLI and login. The review covers the diff from the merge base to the working tree: committed, uncommitted and untracked-but-not-ignored files. A different model family misses different bugs, so this complements `branch-reviewer`; it never replaces it.
 
-**What leaves the machine:** the review prompt and that diff go to OpenAI. Codex can also read repo files for context. It runs in a temporary git worktree containing HEAD plus the reviewed changes, so gitignored paths (`game/`, `dumps/`, `.env*`, local reports) don't exist there. Its read-only sandbox blocks writes, not reads, so the rest of the disk stays out of reach only because the script removes `EMAX_GAME_DIR` from its environment and the prompt tells it to stay in the worktree. The script refuses to send anything unless `cargo xtask policy` passes.
+**What leaves the machine:** the review prompt and that diff go to OpenAI. Codex can also read repo files for context. It runs in a temporary git worktree containing HEAD plus the reviewed changes, so gitignored paths (`game/`, `dumps/`, `.env*`, local reports) don't exist there. Its read-only sandbox blocks writes, not reads, so the rest of the disk stays out of reach only because the script removes `EMAX_GAME_DIR` from its environment and the prompt tells it to stay in the worktree. The script refuses to send anything unless `cargo xtask policy` passes on both sides of the diff: the working tree (the added lines), and the merge-base versions of modified and deleted files via `cargo xtask policy --root` (the removed lines).
 
 ## Steps
 
