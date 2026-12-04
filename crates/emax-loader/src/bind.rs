@@ -3127,17 +3127,44 @@ mod tests {
             );
         }
 
+        // A boot without an overlay binds the handle contract to the close hook: the shipped row stays a forward,
+        // but the loader bridge answers first.
+        let (rule, slot) = contract_binding(false, HANDLE, "CloseHandle");
+        assert_eq!(
+            rule,
+            BindRule::Hle,
+            "a default boot routes the handle contract to the close hook"
+        );
+        assert_eq!(
+            slot,
+            hook_address("CloseHandle"),
+            "the handle contract slot holds the close hook itself"
+        );
+
         for overlay in [false, true] {
             let source = lookup(HANDLE, ImportKey::Name("CloseHandle"))
-                .expect("the rule table owns CloseHandle under the handle contract");
+                .expect("the shipped rule table owns CloseHandle under the handle contract");
             assert_eq!(
                 source.rule,
                 Rule::RequiredSystemDll {
                     dll: "kernel32.dll",
                     symbol: "CloseHandle",
                 },
-                "the rule table forwards CloseHandle to Kernel32 (overlay: {overlay}); the overlay binder refuses this import before binding, so an overlay boot never reaches the forward"
+                "the shipped row keeps the Kernel32 forward (overlay: {overlay}); the loader bridge answers first"
             );
+            match crate::file_hooks::lookup(HANDLE, ImportKey::Name("CloseHandle")) {
+                Some(RuleSource {
+                    kind: RuleKind::Hle,
+                    rule: Rule::Hle(address),
+                }) => assert_eq!(
+                    address as usize as u64,
+                    hook_address("CloseHandle"),
+                    "the loader bridge answers the handle contract in every boot mode (overlay: {overlay})"
+                ),
+                other => panic!(
+                    "the loader bridge must answer the handle contract (overlay: {overlay}), got {other:?}"
+                ),
+            }
         }
     }
 
@@ -3220,15 +3247,25 @@ mod tests {
         let image = map(&pe, true).expect("the fixture maps elsewhere");
 
         let bound = bind_imports_with_telemetry(&pe, &image, sink, Telemetry::detached())
-            .expect("a boot without the overlay binds the forward");
+            .expect("a boot without the overlay binds the close hook");
 
-        assert_eq!(bound.manifest().entries()[0].rule, BindRule::SystemDll);
+        assert_eq!(
+            bound.manifest().entries()[0].rule,
+            BindRule::Hle,
+            "the loader overrides the shipped forward with the close hook"
+        );
+        // SAFETY: `0x2050` is the fixture's checked address-table slot, and binding has just written it.
+        assert_eq!(
+            unsafe { read_slot(&image, 0x2050) },
+            hook_address("CloseHandle"),
+            "the IAT slot holds the close hook itself"
+        );
         assert!(sink.events().iter().any(|event| matches!(
             event,
             Event::Bound {
                 dll,
                 import,
-                rule: "system_dll",
+                rule: "hle",
             } if dll == "api-ms-win-core-handle-l1-1-0.dll" && import == "CloseHandle"
         )));
     }

@@ -1,13 +1,16 @@
 //! Synchronous KERNELBASE file hooks over the copy-on-write overlay or a read-only title tree.
 //!
 //! The six `kernelbase` imports (`CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, `DeleteFileW` and
-//! `GetLastError`) and four `api-ms-win-core-file-l1-1-0` file-contract names (`CreateFileW`, `ReadFile`, `WriteFile`
-//! and `DeleteFileW`) are bound to the wrappers here in every boot. Under an overlay, a successful open keeps the
+//! `GetLastError`), four `api-ms-win-core-file-l1-1-0` file-contract names (`CreateFileW`, `ReadFile`, `WriteFile`
+//! and `DeleteFileW`) and the `api-ms-win-core-handle-l1-1-0` handle contract's `CloseHandle` are bound to the
+//! wrappers here in every boot. Under an overlay, a successful open keeps the
 //! core's [`OverlayFile`] in a process-local registry keyed by the real synchronous Win32 handle value, so the title's
 //! own handle is both the registry key and the handle the native I/O calls use. Without an overlay, reads are opened
 //! natively under the title directory and every create, write and delete is refused with `ERROR_ACCESS_DENIED` before
 //! the filesystem sees it. Reads and writes go through the native synchronous ABI on that handle; a close waits for
-//! admitted I/O, then releases the native handle before the lease and session reference the core holds.
+//! admitted I/O, then releases the native handle before the lease and session reference the core holds. A handle the
+//! registry does not own is a caller-owned native handle and closes through the native `CloseHandle`, so routing the
+//! handle contract here never closes a hook-issued handle behind the registry's back.
 //!
 //! The registry lock covers membership only. Each entry owns a lock that serializes I/O and close for that handle, so
 //! an operation captures the entry under the registry lock and then checks its liveness under the entry lock. A closed
@@ -24,10 +27,11 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use emax_hle::imports::{ImportKey, Rule, RuleKind, RuleSource};
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE,
-    ERROR_GEN_FAILURE, ERROR_INVALID_HANDLE, ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER,
-    ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, GENERIC_ALL, GENERIC_READ,
-    GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, SetLastError, WIN32_ERROR,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
+    ERROR_FILENAME_EXCED_RANGE, ERROR_GEN_FAILURE, ERROR_INVALID_HANDLE, ERROR_INVALID_NAME,
+    ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION,
+    GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    SetLastError, WIN32_ERROR,
 };
 use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows::Win32::Storage::FileSystem::{
@@ -429,15 +433,25 @@ impl FileHooks {
         1
     }
 
-    /// The shared body of `CloseHandle`: registry handles only, waiting for admitted I/O.
+    /// The shared body of `CloseHandle`: registry handles through the entry lock, every other handle natively.
     ///
-    /// The entry leaves the registry before the wait, so a repeated close or a new operation on the same value is
-    /// rejected rather than racing the release. Dropping the core owner closes the native handle before it releases
-    /// the path lease and its session reference; dropping a native read-only owner is the native close itself.
+    /// The entry leaves the registry before the wait, so a new operation on the same value is rejected rather than
+    /// racing the release. Dropping the core owner closes the native handle before it releases the path lease and its
+    /// session reference; dropping a native read-only owner is the native close itself. A handle the registry never
+    /// issued is a caller-owned native handle (an event, a thread, a file the hooks did not open), so the native close
+    /// runs and its result and last error are returned unchanged.
     pub(crate) fn close_handle(&self, handle: HANDLE) -> i32 {
         let entry = lock(&self.registry).remove(&HandleKey::of(handle));
         let Some(entry) = entry else {
-            return fail_bool(ERROR_INVALID_HANDLE.0);
+            // SAFETY: a handle the registry never issued is the caller's own kernel handle, and the native close
+            // either closes it or reports why it cannot.
+            return match unsafe { CloseHandle(handle) } {
+                Ok(()) => 1,
+                Err(_) => {
+                    // SAFETY: GetLastError reads only the calling thread's error code.
+                    fail_bool(unsafe { GetLastError() }.0)
+                }
+            };
         };
         let mut guard = lock(&entry.state);
         let Some(file) = guard.take() else {
@@ -514,24 +528,30 @@ pub(crate) fn install(hooks: FileHooks) -> bool {
     INSTALLED.set(hooks).is_ok()
 }
 
-/// Resolves the six `kernelbase` imports and four file-contract names to their hook addresses in every boot mode.
+/// Resolves the six `kernelbase` imports, four file-contract names and the handle contract's `CloseHandle` to their
+/// hook addresses in every boot mode.
 ///
-/// DLL names follow the binder's ASCII case-insensitive, optional-`.dll` convention; the file contract is
-/// `api-ms-win-core-file-l1-1-0`, whose four names are `CreateFileW`, `ReadFile`, `WriteFile` and `DeleteFileW`.
-/// `CloseHandle` and `GetLastError` stay `kernelbase`-only. Names are compared exactly and ordinals never match.
-/// Every other DLL, spelling or symbol is `None`, so the caller keeps its existing lookup and unresolved-import
-/// behaviour.
+/// DLL names follow the binder's ASCII case-insensitive, optional-`.dll` convention. The file contract is
+/// `api-ms-win-core-file-l1-1-0`, whose four names are `CreateFileW`, `ReadFile`, `WriteFile` and `DeleteFileW`; the
+/// handle contract is `api-ms-win-core-handle-l1-1-0`, whose only answered name is `CloseHandle`. `GetLastError` stays
+/// `kernelbase`-only, and no other name under the handle contract resolves. Names are compared exactly and ordinals
+/// never match. Every other DLL, spelling or symbol is `None`, so the caller keeps its existing lookup and
+/// unresolved-import behaviour.
 pub(crate) fn lookup(dll: &str, key: ImportKey<'_>) -> Option<RuleSource> {
     let kernelbase = is_kernelbase(dll);
-    if !kernelbase && !names_dll(dll, "api-ms-win-core-file-l1-1-0") {
+    let file_contract = names_dll(dll, "api-ms-win-core-file-l1-1-0");
+    let handle_contract = names_dll(dll, "api-ms-win-core-handle-l1-1-0");
+    if !kernelbase && !file_contract && !handle_contract {
         return None;
     }
     let address = match key {
-        ImportKey::Name("CreateFileW") => create_file_w as *const (),
-        ImportKey::Name("ReadFile") => read_file_w as *const (),
-        ImportKey::Name("WriteFile") => write_file_w as *const (),
-        ImportKey::Name("CloseHandle") if kernelbase => close_handle_w as *const (),
-        ImportKey::Name("DeleteFileW") => delete_file_w as *const (),
+        ImportKey::Name("CreateFileW") if kernelbase || file_contract => create_file_w as *const (),
+        ImportKey::Name("ReadFile") if kernelbase || file_contract => read_file_w as *const (),
+        ImportKey::Name("WriteFile") if kernelbase || file_contract => write_file_w as *const (),
+        ImportKey::Name("CloseHandle") if kernelbase || handle_contract => {
+            close_handle_w as *const ()
+        }
+        ImportKey::Name("DeleteFileW") if kernelbase || file_contract => delete_file_w as *const (),
         ImportKey::Name("GetLastError") if kernelbase => get_last_error_w as *const (),
         ImportKey::Name(_) | ImportKey::Ordinal(_) => return None,
     };
@@ -1046,7 +1066,7 @@ mod tests {
     use std::fs::{self, OpenOptions};
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::os::windows::fs::MetadataExt;
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::{AsRawHandle, IntoRawHandle};
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, ExitStatus, Stdio};
     use std::ptr;
@@ -1057,7 +1077,7 @@ mod tests {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use emax_pe::ImportEntry;
-    use windows::Win32::Foundation::GetLastError as native_get_last_error;
+    use windows::Win32::Foundation::{GetHandleInformation, GetLastError as native_get_last_error};
     use windows::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OVERLAPPED, OPEN_ALWAYS,
         TRUNCATE_EXISTING,
@@ -1323,6 +1343,48 @@ mod tests {
             base_before,
             "no refused write reaches the base tree"
         );
+    }
+
+    #[test]
+    fn read_only_close_releases_the_registry_entry_for_the_next_open() {
+        let tree = TempTree::new("file-hooks-read-only-close");
+        tree.file("base/first.bin", b"first");
+        tree.file("base/second.bin", b"second");
+        let base = tree.dir("base");
+        let hooks = read_only_hooks(&base);
+
+        let first = opened(
+            &hooks,
+            r"G:\first.bin",
+            GENERIC_READ.0,
+            FILE_SHARE_READ.0,
+            OPEN_EXISTING.0,
+        );
+        assert_eq!(
+            hooks.close_handle(first),
+            1,
+            "a hook-issued read-only handle closes through the registry"
+        );
+        assert!(
+            lock(&hooks.registry).is_empty(),
+            "the close removed the registry entry"
+        );
+
+        let second = opened(
+            &hooks,
+            r"G:\second.bin",
+            GENERIC_READ.0,
+            FILE_SHARE_READ.0,
+            OPEN_EXISTING.0,
+        );
+        let mut buffer = [0u8; 8];
+        assert_eq!(
+            read(&hooks, second, &mut buffer),
+            (1, 6),
+            "the next open reads the base bytes"
+        );
+        assert_eq!(&buffer[..6], b"second");
+        assert_eq!(hooks.close_handle(second), 1);
     }
 
     #[test]
@@ -2175,16 +2237,34 @@ mod tests {
         );
         assert_eq!(&buffer, b"bbbb");
         assert_eq!(hooks.close_handle(reused), 1);
-        assert_eq!(
-            hooks.close_handle(reused),
-            0,
-            "a repeated close is rejected"
-        );
-        assert_eq!(last_error(), ERROR_INVALID_HANDLE.0);
     }
 
     #[test]
-    fn file_hooks_never_consumes_foreign_handles() {
+    fn close_handle_closes_a_foreign_native_handle() {
+        let tree = TempTree::new("file-hooks-foreign-close");
+        let foreign_path = tree.file("base/foreign.bin", b"foreign");
+        let hooks = read_only_hooks(&tree.dir("base"));
+        let foreign = match std::fs::File::open(&foreign_path) {
+            Ok(file) => file,
+            Err(error) => panic!("opening the foreign fixture failed: {error}"),
+        };
+        let raw = HANDLE(foreign.into_raw_handle());
+
+        assert_eq!(
+            hooks.close_handle(raw),
+            1,
+            "a handle the registry never issued closes natively"
+        );
+        let mut flags = 0u32;
+        // SAFETY: GetHandleInformation inspects the caller's handle value and writes one DWORD to `flags`.
+        assert!(
+            unsafe { GetHandleInformation(raw, &mut flags) }.is_err(),
+            "the native close actually closed the handle"
+        );
+    }
+
+    #[test]
+    fn file_hooks_never_drives_foreign_reads_or_writes() {
         let tree = TempTree::new("file-hooks-foreign");
         tree.file("base/visible.bin", b"visible");
         let hooks = hooks_for(&tree);
@@ -2209,8 +2289,6 @@ mod tests {
             (0, 0),
             "a foreign read is refused with a zero count"
         );
-        assert_eq!(last_error(), ERROR_INVALID_HANDLE.0);
-        assert_eq!(hooks.close_handle(raw), 0, "a foreign close is refused");
         assert_eq!(last_error(), ERROR_INVALID_HANDLE.0);
         let mut count = 9u32;
         // SAFETY: the byte literal and count are live for the refused call.
@@ -2458,8 +2536,6 @@ mod tests {
         assert_eq!((ok, count), (0, 0));
         assert_eq!(unsafe { get_last_error() }, ERROR_NOT_SUPPORTED.0);
         assert_eq!(unsafe { close(handle) }, 1);
-        assert_eq!(unsafe { close(handle) }, 0);
-        assert_eq!(unsafe { get_last_error() }, ERROR_INVALID_HANDLE.0);
 
         let retire = wide("retire.dat");
         // SAFETY: the name is NUL-terminated.
@@ -2535,17 +2611,57 @@ mod tests {
                 ImportKey::Name("CreateFile2"),
             ),
             (CONTRACT, ImportKey::Ordinal(1)),
-            (
-                "api-ms-win-core-handle-l1-1-0",
-                ImportKey::Name("CloseHandle"),
-            ),
+            ("kernel32", ImportKey::Name("CloseHandle")),
         ] {
             assert_eq!(
                 lookup(dll, key),
                 None,
-                "{dll}!{key:?} is outside the file contract"
+                "{dll}!{key:?} is outside the file and handle contracts"
             );
         }
+
+        const HANDLE_CONTRACT: &str = "api-ms-win-core-handle-l1-1-0";
+        let close_hook = close_handle_w as *const ();
+        let handle_close = lookup(HANDLE_CONTRACT, ImportKey::Name("CloseHandle"));
+        assert!(
+            matches!(
+                handle_close,
+                Some(RuleSource {
+                    kind: RuleKind::Hle,
+                    rule: Rule::Hle(address),
+                }) if address == close_hook
+            ),
+            "the handle contract's CloseHandle is the file close hook, got {handle_close:?}"
+        );
+        for spelling in [
+            "API-MS-WIN-CORE-HANDLE-L1-1-0",
+            "api-ms-win-core-handle-l1-1-0.dll",
+            "API-MS-WIN-CORE-HANDLE-L1-1-0.DLL",
+        ] {
+            assert_eq!(
+                lookup(spelling, ImportKey::Name("CloseHandle")),
+                handle_close,
+                "{spelling}!CloseHandle must resolve to the close hook"
+            );
+        }
+        for name in [
+            "CreateFileW",
+            "ReadFile",
+            "WriteFile",
+            "DeleteFileW",
+            "GetLastError",
+        ] {
+            assert_eq!(
+                lookup(HANDLE_CONTRACT, ImportKey::Name(name)),
+                None,
+                "the handle contract answers CloseHandle only, not {name}"
+            );
+        }
+        assert_eq!(
+            lookup(HANDLE_CONTRACT, ImportKey::Ordinal(3)),
+            None,
+            "an ordinal from the handle contract stays unbound"
+        );
     }
 
     fn exported_address(dll: &str, name: &str) -> *const () {
