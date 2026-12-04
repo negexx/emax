@@ -799,6 +799,8 @@ unsafe fn get_proc_address_for(
     if let Some(address) = symbol.and_then(imports::hle_owner) {
         return address as usize as *mut c_void;
     }
+    // Fast path: refuse before calling Win32 at all. It is not the only guard — the address check below also refuses
+    // a deny-set name, because a forwarded deny-set name resolves to its own real export.
     if let Some(symbol) = symbol
         && SENSITIVE_EXPORTS.contains(&symbol)
     {
