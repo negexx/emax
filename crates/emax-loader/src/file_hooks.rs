@@ -2,7 +2,7 @@
 //!
 //! The six `kernelbase` imports (`CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, `DeleteFileW` and
 //! `GetLastError`), the `api-ms-win-core-file-l1-1-0` file-contract names (`CreateFileW`, `ReadFile`, `WriteFile`,
-//! `DeleteFileW`, the directory and attribute calls and `GetDiskFreeSpaceExW`), the file-l2 `MoveFileExW` and the
+//! `DeleteFileW`, the directory, attribute, find and free-space calls), the file-l2 `MoveFileExW` and the
 //! `api-ms-win-core-handle-l1-1-0` handle contract's `CloseHandle` are bound to the wrappers here in every boot.
 //! Under an overlay, a successful open keeps the
 //! core's [`OverlayFile`] in a process-local registry keyed by the real synchronous Win32 handle value, so the title's
@@ -13,13 +13,20 @@
 //! registry does not own is a caller-owned native handle and closes through the native `CloseHandle`, so routing the
 //! handle contract here never closes a hook-issued handle behind the registry's back.
 //!
+//! Find calls keep their snapshot in a second registry whose tagged keys are disjoint from every file-handle key, so a
+//! find handle is never read as a file and a file handle is never advanced or closed by the find contract.
+//!
 //! The registry lock covers membership only. Each entry owns a lock that serializes I/O and close for that handle, so
 //! an operation captures the entry under the registry lock and then checks its liveness under the entry lock. A closed
 //! entry stays closed even if Windows later reuses its numeric handle value for a new entry.
 
+use std::cmp::Ordering as CmpOrdering;
 use std::collections::HashMap;
 use std::ffi::{OsString, c_void};
+use std::fs;
+use std::io::ErrorKind;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -28,24 +35,28 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use emax_hle::imports::{ImportKey, Rule, RuleKind, RuleSource};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_DIRECTORY,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_DIRECTORY, ERROR_FILE_NOT_FOUND,
     ERROR_FILENAME_EXCED_RANGE, ERROR_GEN_FAILURE, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
-    ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, FILETIME, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE,
-    GetLastError, HANDLE, INVALID_HANDLE_VALUE, SetLastError, WIN32_ERROR,
+    ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, FILETIME, GENERIC_ALL,
+    GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, SetLastError,
+    WIN32_ERROR,
 };
-use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+use windows::Win32::Globalization::{
+    CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN, CompareStringOrdinal,
+};
 use windows::Win32::Storage::FileSystem::{
     CREATE_NEW, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED,
     FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, GetDiskFreeSpaceExW,
     GetFileAttributesExW, GetFileAttributesW, GetFileExInfoStandard, INVALID_FILE_ATTRIBUTES,
     MOVEFILE_COPY_ALLOWED, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING,
-    WIN32_FILE_ATTRIBUTE_DATA, WRITE_DAC, WRITE_OWNER,
+    WIN32_FILE_ATTRIBUTE_DATA, WIN32_FIND_DATAW, WRITE_DAC, WRITE_OWNER,
 };
 use windows::Win32::System::SystemServices::MAXIMUM_ALLOWED;
 use windows::core::PCWSTR;
 
 use crate::overlay::{
-    Overlay, OverlayError, OverlayFile, OverlayPath, WriteAccess, WriteDisposition,
+    EntryKind, FileInfo, Overlay, OverlayError, OverlayFile, OverlayPath, WriteAccess,
+    WriteDisposition,
 };
 
 /// The one hook table a dedicated host publishes for the life of the process.
@@ -73,6 +84,10 @@ impl Mode {
 pub(crate) struct FileHooks {
     mode: Mode,
     registry: Mutex<HashMap<HandleKey, Arc<Entry>>>,
+    /// The find-handle registry: a key space disjoint from `registry`'s file-handle keys.
+    finds: Mutex<HashMap<usize, Arc<FindEntry>>>,
+    /// The source of find-handle values; see [`find_handle`] for the tag that keeps them out of the file keys.
+    next_find: AtomicU64,
     #[cfg(test)]
     stall: Mutex<Option<Arc<test_seam::IoStall>>>,
 }
@@ -132,6 +147,32 @@ enum OpenPlan {
     ReadWriteCreateNew,
 }
 
+/// One find handle's snapshot: the records captured at `FindFirstFileW` and the cursor `FindNextFileW` advances.
+struct FindEntry {
+    records: Vec<FindRecord>,
+    next: Mutex<usize>,
+}
+
+/// One captured `WIN32_FIND_DATAW` record, kept as raw UTF-16 so the title's spelling is never lossy.
+struct FindRecord {
+    name: Vec<u16>,
+    attributes: u32,
+    size: u64,
+    creation: u64,
+    access: u64,
+    write: u64,
+}
+
+/// The low two bits every find handle sets.
+///
+/// Windows kernel handles are 4-byte aligned, so both low bits are zero on every handle `CreateFileW` returns, and
+/// [`INVALID_HANDLE_VALUE`] is all ones. A value with `0b11` in its low bits therefore names no file or kernel handle
+/// and no registry can mistake one contract's handle for the other's.
+const FIND_HANDLE_TAG: usize = 0b11;
+
+/// The longest file name a `WIN32_FIND_DATAW::cFileName` can carry before its terminator.
+const MAX_FIND_NAME: usize = 259;
+
 /// `CP_ACP` (`winnls.h`): the system's ANSI code page, which `GetFileAttributesA` converts through.
 const CP_ACP: u32 = 0;
 
@@ -159,6 +200,8 @@ impl FileHooks {
         FileHooks {
             mode,
             registry: Mutex::new(HashMap::new()),
+            finds: Mutex::new(HashMap::new()),
+            next_find: AtomicU64::new(0),
             #[cfg(test)]
             stall: Mutex::new(None),
         }
@@ -862,6 +905,112 @@ impl FileHooks {
         }
     }
 
+    /// The shared body of `FindFirstFileW`: split the name into a directory and a pattern, take the directory's
+    /// snapshot through the boot mode, filter it with [`wildcard_match`], and publish one find handle.
+    ///
+    /// The directory prefix goes through [`translate`], so the title directory, the console drive and relative paths
+    /// map exactly as every other path call. The final component is a wildcard pattern and is never parsed as a path.
+    /// A missing or whiteouted directory is `ERROR_FILE_NOT_FOUND`; a visible file where the directory must be is
+    /// `ERROR_DIRECTORY` (267). A pattern that matches nothing is `ERROR_FILE_NOT_FOUND` and publishes no registry
+    /// entry, so the title cannot close a handle it never received.
+    ///
+    /// # Safety
+    /// `name` is null or points to a NUL-terminated UTF-16 string; `data` is null or points to a live writable
+    /// `WIN32_FIND_DATAW`.
+    pub(crate) unsafe fn find_first_file(
+        &self,
+        name: *const u16,
+        data: *mut WIN32_FIND_DATAW,
+    ) -> HANDLE {
+        if name.is_null() || data.is_null() {
+            return fail_handle(ERROR_INVALID_PARAMETER.0);
+        }
+        // SAFETY: the caller supplies a NUL-terminated UTF-16 title path.
+        let raw = match unsafe { scan_path(name) } {
+            Ok(raw) => raw,
+            Err(code) => return fail_handle(code),
+        };
+        let (directory, pattern) = match find_split(raw, self.title_dir()) {
+            Ok(parts) => parts,
+            Err(code) => return fail_handle(code),
+        };
+        let records = match &self.mode {
+            Mode::Overlay(overlay) => overlay_find_records(overlay, &directory, pattern),
+            Mode::ReadOnly { root } => read_only_find_records(root, &directory, pattern),
+        };
+        let records = match records {
+            Ok(records) => records,
+            Err(code) => return fail_handle(code),
+        };
+        let Some(first) = records.first() else {
+            return fail_handle(ERROR_FILE_NOT_FOUND.0);
+        };
+        let first = find_data(first);
+        let handle = find_handle(self.next_find.fetch_add(1, Ordering::Relaxed));
+        let entry = Arc::new(FindEntry {
+            records,
+            next: Mutex::new(1),
+        });
+        let key = find_key(handle);
+        let mut registry = lock(&self.finds);
+        if let Some(displaced) = registry.insert(key, Arc::clone(&entry)) {
+            // The tagged counter cannot repeat a live key, so this is an internal failure: restore the original
+            // entry rather than closing it through the collision. The rejected entry drops when this returns.
+            registry.insert(key, displaced);
+            drop(registry);
+            return fail_handle(ERROR_GEN_FAILURE.0);
+        }
+        drop(registry);
+        // SAFETY: `data` is non-null and the caller contract makes it a live writable `WIN32_FIND_DATAW`; the
+        // snapshot entry stays live in the find registry.
+        unsafe { data.write(first) };
+        handle
+    }
+
+    /// The shared body of `FindNextFileW`: copy the next record from the snapshot, or report the exhausted end.
+    ///
+    /// The cursor stays at the end once the records are exhausted, so a repeated call keeps answering
+    /// `ERROR_NO_MORE_FILES`. A handle the find registry never issued is `ERROR_INVALID_HANDLE`; the file registry is
+    /// never consulted, so a file handle is refused rather than advanced.
+    ///
+    /// # Safety
+    /// `handle` is the caller's find handle; `data` is null or points to a live writable `WIN32_FIND_DATAW`.
+    pub(crate) unsafe fn find_next_file(&self, handle: HANDLE, data: *mut WIN32_FIND_DATAW) -> i32 {
+        if data.is_null() {
+            return fail_bool(ERROR_INVALID_PARAMETER.0);
+        }
+        let Some(entry) = self.find_entry(handle) else {
+            return fail_bool(ERROR_INVALID_HANDLE.0);
+        };
+        let mut next = lock(&entry.next);
+        let Some(record) = entry.records.get(*next) else {
+            return fail_bool(ERROR_NO_MORE_FILES.0);
+        };
+        let record = find_data(record);
+        *next += 1;
+        drop(next);
+        // SAFETY: `data` is non-null and the caller contract makes it a live writable `WIN32_FIND_DATAW`.
+        unsafe { data.write(record) };
+        1
+    }
+
+    /// The shared body of `FindClose`: release one find handle.
+    ///
+    /// Only the find registry is consulted, so a file handle is `ERROR_INVALID_HANDLE` rather than a native close;
+    /// a second close of the same value fails the same way because the first removed its only entry.
+    pub(crate) fn find_close(&self, handle: HANDLE) -> i32 {
+        if lock(&self.finds).remove(&find_key(handle)).is_some() {
+            1
+        } else {
+            fail_bool(ERROR_INVALID_HANDLE.0)
+        }
+    }
+
+    /// Captures one find entry under the find registry lock.
+    fn find_entry(&self, handle: HANDLE) -> Option<Arc<FindEntry>> {
+        lock(&self.finds).get(&find_key(handle)).cloned()
+    }
+
     /// Captures one owned registry entry under the membership lock; liveness is checked by the caller under the
     /// entry lock.
     fn entry(&self, handle: HANDLE) -> Option<Arc<Entry>> {
@@ -892,8 +1041,8 @@ pub(crate) fn install(hooks: FileHooks) -> bool {
     INSTALLED.set(hooks).is_ok()
 }
 
-/// Resolves the six `kernelbase` imports, the file contracts' path calls and the handle contract's `CloseHandle` to
-/// their hook addresses in every boot mode.
+/// Resolves the six `kernelbase` imports, the file contracts' path and find calls and the handle contract's
+/// `CloseHandle` to their hook addresses in every boot mode.
 ///
 /// DLL names follow the binder's ASCII case-insensitive, optional-`.dll` convention. The file contract is
 /// `api-ms-win-core-file-l1-1-0`; `api-ms-win-core-file-l2-1-0` answers only `MoveFileExW`; the handle contract is
@@ -936,6 +1085,9 @@ pub(crate) fn lookup(dll: &str, key: ImportKey<'_>) -> Option<RuleSource> {
         ImportKey::Name("GetDiskFreeSpaceExW") if file_contract => {
             get_disk_free_space_ex_w as *const ()
         }
+        ImportKey::Name("FindFirstFileW") if file_contract => find_first_file_w as *const (),
+        ImportKey::Name("FindNextFileW") if file_contract => find_next_file_w as *const (),
+        ImportKey::Name("FindClose") if file_contract => find_close_w as *const (),
         ImportKey::Name(_) | ImportKey::Ordinal(_) => return None,
     };
     Some(RuleSource {
@@ -1293,6 +1445,262 @@ fn filetime(value: u64) -> FILETIME {
     }
 }
 
+/// The find handle one serial names.
+///
+/// The shift moves the counter out of the low bits and [`FIND_HANDLE_TAG`] fills them, so the value is never 4-byte
+/// aligned and never [`INVALID_HANDLE_VALUE`]. The counter's low 62 bits are the key; a wrap needs 2^62 calls.
+fn find_handle(serial: u64) -> HANDLE {
+    let value = ((serial as usize) << 2) | FIND_HANDLE_TAG;
+    HANDLE(value as *mut c_void)
+}
+
+/// The registry key one find handle names.
+fn find_key(handle: HANDLE) -> usize {
+    handle.0 as usize
+}
+
+/// Splits a `FindFirstFileW` name at its last separator into the directory to enumerate and the pattern to apply.
+///
+/// An empty prefix is the title root and a bare drive prefix is that drive's root, so the translator sees an
+/// absolute path. The pattern is returned untouched: it is a wildcard expression, never a title path, so a wildcard
+/// in it is expected and a wildcard in the prefix is left for [`translate`] to refuse.
+fn find_split<'a>(raw: &'a [u16], title_dir: &Path) -> Result<(OverlayPath, &'a [u16]), u32> {
+    let (prefix, pattern) = match raw.iter().rposition(|unit| is_separator(*unit)) {
+        Some(index) => (&raw[..index], &raw[index + 1..]),
+        None => (&raw[..0], raw),
+    };
+    if pattern.is_empty() {
+        return Err(ERROR_INVALID_PARAMETER.0);
+    }
+    if prefix.is_empty() {
+        return Ok((OverlayPath::root(), pattern));
+    }
+    let directory = if prefix.len() == 2 && drive_letter(prefix).is_some() {
+        let mut absolute = Vec::with_capacity(3);
+        absolute.extend_from_slice(prefix);
+        absolute.push(b'\\' as u16);
+        translate(&absolute, title_dir).map_err(|refusal| refusal.win32())?
+    } else {
+        translate(prefix, title_dir).map_err(|refusal| refusal.win32())?
+    };
+    Ok((directory, pattern))
+}
+
+/// One captured record as the caller's `WIN32_FIND_DATAW`.
+///
+/// The name is copied without its terminator, because the record default zeroes every remaining unit including
+/// `cAlternateFileName`, `dwReserved0` and `dwReserved1`.
+fn find_data(record: &FindRecord) -> WIN32_FIND_DATAW {
+    let mut data = WIN32_FIND_DATAW {
+        dwFileAttributes: record.attributes,
+        ftCreationTime: filetime(record.creation),
+        ftLastAccessTime: filetime(record.access),
+        ftLastWriteTime: filetime(record.write),
+        nFileSizeHigh: (record.size >> 32) as u32,
+        nFileSizeLow: record.size as u32,
+        ..Default::default()
+    };
+    data.cFileName[..record.name.len()].copy_from_slice(&record.name);
+    data
+}
+
+/// Captures one record, refusing a name that cannot fit the Win32 record rather than truncating it.
+fn find_record(name: &[u16], info: &FileInfo) -> Result<FindRecord, u32> {
+    if name.len() > MAX_FIND_NAME {
+        return Err(ERROR_FILENAME_EXCED_RANGE.0);
+    }
+    Ok(FindRecord {
+        name: name.to_vec(),
+        attributes: info.attributes,
+        size: info.size,
+        creation: info.creation,
+        access: info.access,
+        write: info.write,
+    })
+}
+
+/// The merged listing of one overlay directory, filtered by pattern and captured as records.
+///
+/// A visible file where the directory must be is `ERROR_DIRECTORY` (267), the documented `FindFirstFileW` answer;
+/// every other core failure keeps its mapped code. Directory children report size zero, as the Win32 record does.
+fn overlay_find_records(
+    overlay: &Overlay,
+    directory: &OverlayPath,
+    pattern: &[u16],
+) -> Result<Vec<FindRecord>, u32> {
+    let children = match overlay.list_dir(directory) {
+        Ok(children) => children,
+        Err(error) => {
+            let code = match &error {
+                OverlayError::NotADirectory { .. } => ERROR_DIRECTORY.0,
+                _ => win32_code(&error),
+            };
+            drop(error);
+            return Err(code);
+        }
+    };
+    let mut records = Vec::new();
+    for child in children {
+        let name: Vec<u16> = child.name.encode_utf16().collect();
+        if !wildcard_match(pattern, &name) {
+            continue;
+        }
+        let relative = directory.as_relative_path().join(&child.name);
+        let path = match OverlayPath::parse(&relative) {
+            Ok(path) => path,
+            Err(error) => return Err(win32_code(&error)),
+        };
+        let info = match overlay.attributes(&path) {
+            Ok(info) => info,
+            Err(error) => return Err(win32_code(&error)),
+        };
+        let info = FileInfo {
+            size: if child.kind == EntryKind::Directory {
+                0
+            } else {
+                info.size
+            },
+            ..info
+        };
+        records.push(find_record(&name, &info)?);
+    }
+    Ok(records)
+}
+
+/// The native listing of one directory under a read-only title root, filtered by pattern and captured as records.
+///
+/// The directory's own kind is checked before enumeration so a visible file answers `ERROR_DIRECTORY` (267) rather
+/// than an incidental native code, and a missing directory keeps `ERROR_FILE_NOT_FOUND`. Names are sorted with the
+/// same case-insensitive ordinal order the overlay's listing uses.
+fn read_only_find_records(
+    root: &Path,
+    directory: &OverlayPath,
+    pattern: &[u16],
+) -> Result<Vec<FindRecord>, u32> {
+    let native = root.join(directory.as_relative_path());
+    match fs::metadata(&native) {
+        Ok(metadata) if !metadata.is_dir() => return Err(ERROR_DIRECTORY.0),
+        Ok(_) => {}
+        Err(error) => return Err(read_only_error(&error)),
+    }
+    let entries = match fs::read_dir(&native) {
+        Ok(entries) => entries,
+        Err(error) => return Err(read_only_error(&error)),
+    };
+    let mut records = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => return Err(read_only_error(&error)),
+        };
+        let name: Vec<u16> = entry.file_name().encode_wide().collect();
+        if !wildcard_match(pattern, &name) {
+            continue;
+        }
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) => return Err(read_only_error(&error)),
+        };
+        let info = FileInfo {
+            attributes: metadata.file_attributes(),
+            size: if metadata.is_dir() {
+                0
+            } else {
+                metadata.file_size()
+            },
+            creation: metadata.creation_time(),
+            access: metadata.last_access_time(),
+            write: metadata.last_write_time(),
+        };
+        records.push(find_record(&name, &info)?);
+    }
+    records.sort_by(|left, right| compare_names(&left.name, &right.name));
+    Ok(records)
+}
+
+/// Maps one native directory-enumeration failure to the `FindFirstFileW` contract.
+fn read_only_error(error: &std::io::Error) -> u32 {
+    if error.kind() == ErrorKind::NotFound {
+        return ERROR_FILE_NOT_FOUND.0;
+    }
+    match error.raw_os_error() {
+        Some(code) => match u32::try_from(code) {
+            Ok(code) => code,
+            Err(_) => ERROR_GEN_FAILURE.0,
+        },
+        None => ERROR_GEN_FAILURE.0,
+    }
+}
+
+/// Orders two names the way Windows' case-insensitive ordinal comparison does, with raw units breaking aliases.
+fn compare_names(left: &[u16], right: &[u16]) -> CmpOrdering {
+    // SAFETY: both slices are live UTF-16 spans and the call reads only their stated lengths.
+    match unsafe { CompareStringOrdinal(left, right, true) } {
+        CSTR_LESS_THAN => CmpOrdering::Less,
+        CSTR_GREATER_THAN => CmpOrdering::Greater,
+        // A case alias or a failed comparison falls back to the raw units, which keeps the order total.
+        _ => left.cmp(right),
+    }
+}
+
+/// Whether `name` matches one Win32 wildcard component.
+///
+/// Matching is case-insensitive and supports `*` and `?`. `*.*` and `*` both match every name, including names
+/// without a dot, which keeps the Win32 legacy rule. `*` matches any run of units, `?` exactly one, and every other
+/// unit matches itself; a dot is an ordinary literal.
+pub(crate) fn wildcard_match(pattern: &[u16], name: &[u16]) -> bool {
+    if pattern == [b'*' as u16] || pattern == [b'*' as u16, b'.' as u16, b'*' as u16] {
+        return true;
+    }
+    let mut pattern_at = 0usize;
+    let mut name_at = 0usize;
+    let mut star = None;
+    let mut star_name = 0usize;
+    while name_at < name.len() {
+        if pattern_at < pattern.len() && pattern[pattern_at] == b'*' as u16 {
+            star = Some(pattern_at);
+            pattern_at += 1;
+            star_name = name_at;
+        } else if pattern_at < pattern.len()
+            && (pattern[pattern_at] == b'?' as u16
+                || unit_matches(pattern[pattern_at], name[name_at]))
+        {
+            pattern_at += 1;
+            name_at += 1;
+        } else if let Some(star_at) = star {
+            pattern_at = star_at + 1;
+            star_name += 1;
+            name_at = star_name;
+        } else {
+            return false;
+        }
+    }
+    while pattern_at < pattern.len() && pattern[pattern_at] == b'*' as u16 {
+        pattern_at += 1;
+    }
+    pattern_at == pattern.len()
+}
+
+/// Whether two units are the same character under Windows' case-insensitive ordinal comparison.
+fn unit_matches(pattern: u16, name: u16) -> bool {
+    if pattern == name {
+        return true;
+    }
+    if pattern < 0x80 && name < 0x80 {
+        return ascii_upper(pattern) == ascii_upper(name);
+    }
+    if is_surrogate(pattern) || is_surrogate(name) {
+        // Windows' ordinal upcase table folds only BMP code units, so a surrogate is compared exactly.
+        return false;
+    }
+    // SAFETY: both one-unit slices are live and the call reads only that one unit.
+    unsafe { CompareStringOrdinal(&[pattern], &[name], true) == CSTR_EQUAL }
+}
+
+fn is_surrogate(unit: u16) -> bool {
+    (0xD800..=0xDFFF).contains(&unit)
+}
+
 /// Maps one typed core failure to the subset's Win32 error.
 fn win32_code(error: &OverlayError) -> u32 {
     error.win32()
@@ -1479,6 +1887,34 @@ unsafe extern "system" fn get_disk_free_space_ex_w(
     }
 }
 
+unsafe extern "system" fn find_first_file_w(
+    name: *const u16,
+    data: *mut WIN32_FIND_DATAW,
+) -> HANDLE {
+    match INSTALLED.get() {
+        // SAFETY: the title calls this through its import table with the FindFirstFileW x64 ABI; the hook validates
+        // the name and record pointer before touching core state.
+        Some(hooks) => unsafe { hooks.find_first_file(name, data) },
+        None => fail_handle(ERROR_NOT_SUPPORTED.0),
+    }
+}
+
+unsafe extern "system" fn find_next_file_w(handle: HANDLE, data: *mut WIN32_FIND_DATAW) -> i32 {
+    match INSTALLED.get() {
+        // SAFETY: the title calls this through its import table with the FindNextFileW x64 ABI; the hook validates
+        // the record pointer before touching core state.
+        Some(hooks) => unsafe { hooks.find_next_file(handle, data) },
+        None => fail_bool(ERROR_NOT_SUPPORTED.0),
+    }
+}
+
+extern "system" fn find_close_w(handle: HANDLE) -> i32 {
+    match INSTALLED.get() {
+        Some(hooks) => hooks.find_close(handle),
+        None => fail_bool(ERROR_NOT_SUPPORTED.0),
+    }
+}
+
 extern "system" fn get_last_error_w() -> u32 {
     // SAFETY: GetLastError takes no pointer arguments and reads only the calling thread's error code.
     unsafe { GetLastError() }.0
@@ -1594,15 +2030,16 @@ mod tests {
     use emax_pe::ImportEntry;
     use windows::Win32::Foundation::{
         ERROR_ALREADY_EXISTS, ERROR_DIR_NOT_EMPTY, ERROR_DIRECTORY, ERROR_FILE_EXISTS,
-        ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME, ERROR_SHARING_VIOLATION, GetHandleInformation,
-        GetLastError as native_get_last_error,
+        ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME, ERROR_NO_MORE_FILES, ERROR_SHARING_VIOLATION,
+        GetHandleInformation, GetLastError as native_get_last_error,
     };
     use windows::Win32::Globalization::GetACP;
     use windows::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_BEGIN, FILE_FLAG_OVERLAPPED,
-        GetFileSizeEx, INVALID_FILE_ATTRIBUTES, MOVEFILE_COPY_ALLOWED, MOVEFILE_DELAY_UNTIL_REBOOT,
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_ALWAYS, SetFilePointerEx,
-        TRUNCATE_EXISTING, WIN32_FILE_ATTRIBUTE_DATA,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_BEGIN,
+        FILE_FLAG_OVERLAPPED, GetFileSizeEx, INVALID_FILE_ATTRIBUTES, MOVEFILE_COPY_ALLOWED,
+        MOVEFILE_DELAY_UNTIL_REBOOT, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        OPEN_ALWAYS, SetFilePointerEx, TRUNCATE_EXISTING, WIN32_FILE_ATTRIBUTE_DATA,
+        WIN32_FIND_DATAW,
     };
 
     use crate::bind::classify_default_import;
@@ -1818,6 +2255,58 @@ mod tests {
         let ok =
             unsafe { hooks.disk_free_space(name.as_ptr(), &mut free, &mut total, &mut total_free) };
         (ok, free, total, total_free)
+    }
+
+    fn find_first(hooks: &FileHooks, name: &str) -> (HANDLE, WIN32_FIND_DATAW) {
+        let name = wide(name);
+        let mut data = WIN32_FIND_DATAW::default();
+        // SAFETY: `name` is a live NUL-terminated UTF-16 string and `data` is a live writable record.
+        let handle = unsafe { hooks.find_first_file(name.as_ptr(), &mut data) };
+        (handle, data)
+    }
+
+    fn find_next(hooks: &FileHooks, handle: HANDLE) -> (i32, WIN32_FIND_DATAW) {
+        let mut data = WIN32_FIND_DATAW::default();
+        // SAFETY: `handle` is the caller's find handle and `data` is a live writable record.
+        let ok = unsafe { hooks.find_next_file(handle, &mut data) };
+        (ok, data)
+    }
+
+    fn find_name(data: &WIN32_FIND_DATAW) -> String {
+        let length = data
+            .cFileName
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(data.cFileName.len());
+        String::from_utf16_lossy(&data.cFileName[..length])
+    }
+
+    fn find_size(data: &WIN32_FIND_DATAW) -> u64 {
+        (u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow)
+    }
+
+    fn find_all(hooks: &FileHooks, name: &str) -> Vec<WIN32_FIND_DATAW> {
+        let (handle, first) = find_first(hooks, name);
+        assert!(
+            !handle.is_invalid(),
+            "{name:?} must find at least one entry (error {})",
+            last_error()
+        );
+        let mut found = vec![first];
+        loop {
+            let (ok, data) = find_next(hooks, handle);
+            if ok == 0 {
+                assert_eq!(
+                    last_error(),
+                    ERROR_NO_MORE_FILES.0,
+                    "an exhausted enumeration reports ERROR_NO_MORE_FILES"
+                );
+                break;
+            }
+            found.push(data);
+        }
+        assert_eq!(hooks.find_close(handle), 1, "the find handle closes");
+        found
     }
 
     /// The ASCII plus code-page-1252 bytes of a title path, with a terminator; only `é` is non-ASCII.
@@ -2551,7 +3040,15 @@ mod tests {
             hint: 0,
             name: name.to_owned(),
         };
-        for name in ["CreateFileW", "ReadFile", "WriteFile", "DeleteFileW"] {
+        for name in [
+            "CreateFileW",
+            "ReadFile",
+            "WriteFile",
+            "DeleteFileW",
+            "FindFirstFileW",
+            "FindNextFileW",
+            "FindClose",
+        ] {
             assert_eq!(
                 classify_default_import("api-ms-win-core-file-l1-1-0", &by_name(name))
                     .expect("the census classifies the file contract"),
@@ -2570,6 +3067,341 @@ mod tests {
                 .expect("the census classifies an unlisted row"),
             BindRule::Trap,
             "a non-file import with no rule still traps"
+        );
+    }
+
+    #[test]
+    fn wildcard_match_rules() {
+        let cases: &[(&str, &str, bool)] = &[
+            ("*.bin", "a.bin", true),
+            ("*.bin", "A.BIN", true),
+            ("*.BIN", "data.bin", true),
+            ("*.bin", "a.bmp", false),
+            ("*.bin", "bin", false),
+            ("*.bin", "a.bin.txt", false),
+            ("a?c", "abc", true),
+            ("a?c", "aXc", true),
+            ("a?c", "ac", false),
+            ("a?c", "abbc", false),
+            ("*.*", "a.bin", true),
+            ("*.*", "README", true),
+            ("*", "README", true),
+            ("*", "a.bin", true),
+            ("a.bin", "a.bin", true),
+            ("a.bin", "A.BIN", true),
+            ("a.bin", "a.binx", false),
+            ("a.bin", "b.bin", false),
+            ("data*", "database.bin", true),
+            ("*bin", "a.bin", true),
+            ("?", "a", true),
+            ("?", "", false),
+            ("", "", true),
+        ];
+        for (pattern, name, expected) in cases {
+            let pattern: Vec<u16> = pattern.encode_utf16().collect();
+            let name: Vec<u16> = name.encode_utf16().collect();
+            assert_eq!(
+                wildcard_match(&pattern, &name),
+                *expected,
+                "{pattern:?} against {name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn find_merges_base_and_overlay() {
+        let tree = TempTree::new("file-hooks-find-merged");
+        tree.file("base/dir/whiteouted.bin", b"gone");
+        tree.file("base/dir/shadowed.bin", b"base bytes");
+        tree.file("base/dir/base-only.bin", b"base only");
+        let hooks = hooks_for(&tree);
+        let base_before = tree.manifest("base");
+
+        let whiteout = wide(r"G:\dir\whiteouted.bin");
+        // SAFETY: `whiteout` is a live NUL-terminated UTF-16 name.
+        assert_eq!(unsafe { hooks.delete_file(whiteout.as_ptr()) }, 1);
+
+        let shadow = opened(
+            &hooks,
+            r"G:\dir\shadowed.bin",
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            0,
+            OPEN_EXISTING.0,
+        );
+        assert_eq!(write(&hooks, shadow, b"overlay wins"), (1, 12));
+        assert_eq!(hooks.close_handle(shadow), 1);
+
+        let found = find_all(&hooks, r"dir\*.bin");
+        let sizes: Vec<(String, u64)> = found
+            .iter()
+            .map(|record| (find_name(record), find_size(record)))
+            .collect();
+        assert_eq!(
+            sizes,
+            [
+                ("base-only.bin".to_owned(), 9),
+                ("shadowed.bin".to_owned(), 12),
+            ],
+            "each visible name appears once, with the overlay's size"
+        );
+        assert_eq!(
+            tree.read("overlay/data/dir/shadowed.bin"),
+            b"overlay wins",
+            "the overlay copy is the visible winner"
+        );
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the merged listing never changes the base"
+        );
+    }
+
+    #[test]
+    fn find_next_ends_with_no_more_files() {
+        let tree = TempTree::new("file-hooks-find-exhausted");
+        tree.file("base/only.bin", b"only");
+        let hooks = hooks_for(&tree);
+        let base_before = tree.manifest("base");
+
+        let (handle, first) = find_first(&hooks, r"*.bin");
+        assert!(!handle.is_invalid(), "error {}", last_error());
+        assert_eq!(find_name(&first), "only.bin");
+
+        for attempt in 1..=2 {
+            let (ok, _) = find_next(&hooks, handle);
+            assert_eq!(ok, 0, "attempt {attempt} reports exhaustion");
+            assert_eq!(last_error(), ERROR_NO_MORE_FILES.0, "attempt {attempt}");
+        }
+        assert_eq!(hooks.find_close(handle), 1);
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the enumeration changes nothing"
+        );
+    }
+
+    #[test]
+    fn find_handle_is_not_a_file_handle() {
+        let tree = TempTree::new("file-hooks-find-distinct");
+        tree.file("base/a.bin", b"a");
+        let hooks = hooks_for(&tree);
+        let base_before = tree.manifest("base");
+
+        let (find, _) = find_first(&hooks, r"*.bin");
+        assert!(!find.is_invalid(), "error {}", last_error());
+        let file = opened(
+            &hooks,
+            "a.bin",
+            GENERIC_READ.0,
+            FILE_SHARE_READ.0,
+            OPEN_EXISTING.0,
+        );
+
+        let mut buffer = [0u8; 1];
+        assert_eq!(
+            read(&hooks, find, &mut buffer),
+            (0, 0),
+            "ReadFile does not accept a find handle"
+        );
+        assert_eq!(last_error(), ERROR_INVALID_HANDLE.0);
+        assert_eq!(
+            hooks.find_close(file),
+            0,
+            "FindClose does not accept a file handle"
+        );
+        assert_eq!(last_error(), ERROR_INVALID_HANDLE.0);
+        assert_eq!(hooks.find_close(find), 1, "the find handle still closes");
+        assert_eq!(hooks.close_handle(file), 1, "the file handle still closes");
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the contract checks change nothing"
+        );
+    }
+
+    #[test]
+    fn find_in_read_only_mode_lists_natively() {
+        let tree = TempTree::new("file-hooks-find-read-only");
+        tree.file("base/data/a.bin", b"aaaa");
+        tree.file("base/data/b.bin", b"bbbbbb");
+        tree.file("base/data/notes.txt", b"n");
+        tree.dir("base/data/nested");
+        let hooks = read_only_hooks(&tree.dir("base"));
+        let base_before = tree.manifest("base");
+
+        let found = find_all(&hooks, r"G:\data\*.bin");
+        let names: Vec<String> = found.iter().map(find_name).collect();
+        assert_eq!(names, ["a.bin", "b.bin"], "the native listing is sorted");
+        let sizes: Vec<u64> = found.iter().map(find_size).collect();
+        assert_eq!(sizes, [4, 6], "the native sizes are the base sizes");
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the read-only listing changes nothing"
+        );
+    }
+
+    #[test]
+    fn find_first_file_no_match() {
+        let tree = TempTree::new("file-hooks-find-none");
+        tree.file("base/a.bin", b"a");
+        let hooks = hooks_for(&tree);
+        let base_before = tree.manifest("base");
+
+        let (handle, data) = find_first(&hooks, r"*.none");
+        assert!(handle.is_invalid(), "a pattern with no match fails");
+        assert_eq!(last_error(), ERROR_FILE_NOT_FOUND.0);
+        assert!(
+            lock(&hooks.finds).is_empty(),
+            "a failed FindFirstFileW keeps no find entry"
+        );
+        assert_eq!(find_name(&data), "", "the record stays untouched");
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "a failed find changes nothing"
+        );
+    }
+
+    #[test]
+    fn find_first_file_refuses_invalid_parameters() {
+        let tree = TempTree::new("file-hooks-find-invalid");
+        tree.file("base/a.bin", b"a");
+        let hooks = hooks_for(&tree);
+        let base_before = tree.manifest("base");
+
+        let mut data = WIN32_FIND_DATAW::default();
+        // SAFETY: the null name is the invalid shape under test; `data` is a live writable record.
+        let null_name = unsafe { hooks.find_first_file(ptr::null(), &mut data) };
+        assert!(null_name.is_invalid());
+        assert_eq!(last_error(), ERROR_INVALID_PARAMETER.0);
+
+        let name = wide(r"*.bin");
+        // SAFETY: `name` is a live NUL-terminated string; the null record is the invalid shape under test.
+        let null_data = unsafe { hooks.find_first_file(name.as_ptr(), ptr::null_mut()) };
+        assert!(null_data.is_invalid());
+        assert_eq!(last_error(), ERROR_INVALID_PARAMETER.0);
+
+        for empty in ["", r"G:\"] {
+            let (handle, _) = find_first(&hooks, empty);
+            assert!(handle.is_invalid(), "{empty:?} has no pattern");
+            assert_eq!(last_error(), ERROR_INVALID_PARAMETER.0, "{empty:?}");
+        }
+        assert!(
+            lock(&hooks.finds).is_empty(),
+            "no refused call publishes a find entry"
+        );
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "refused parameters change nothing"
+        );
+    }
+
+    #[test]
+    fn find_first_file_refuses_a_file_as_the_directory() {
+        let tree = TempTree::new("file-hooks-find-file-dir");
+        tree.file("base/a.bin", b"a");
+        let hooks = hooks_for(&tree);
+        let base_before = tree.manifest("base");
+
+        let (handle, _) = find_first(&hooks, r"a.bin\*");
+        assert!(handle.is_invalid(), "a visible file is not a directory");
+        assert_eq!(last_error(), ERROR_DIRECTORY.0);
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the refused listing changes nothing"
+        );
+    }
+
+    #[test]
+    fn find_close_releases_handle() {
+        let tree = TempTree::new("file-hooks-find-close");
+        tree.file("base/a.bin", b"a");
+        let hooks = hooks_for(&tree);
+        let base_before = tree.manifest("base");
+
+        let (handle, _) = find_first(&hooks, r"*.bin");
+        assert!(!handle.is_invalid(), "error {}", last_error());
+        assert_eq!(hooks.find_close(handle), 1, "the first close releases it");
+        assert_eq!(hooks.find_close(handle), 0, "the second close fails");
+        assert_eq!(last_error(), ERROR_INVALID_HANDLE.0);
+        assert!(lock(&hooks.finds).is_empty());
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "closing a find changes nothing"
+        );
+    }
+
+    #[test]
+    fn find_lists_directories() {
+        let tree = TempTree::new("file-hooks-find-directories");
+        tree.dir("base/folder");
+        tree.file("base/folder/inside.bin", b"inside");
+        tree.file("base/plain.bin", b"plain");
+        let hooks = hooks_for(&tree);
+        let base_before = tree.manifest("base");
+
+        let found = find_all(&hooks, "*");
+        let names: Vec<String> = found.iter().map(find_name).collect();
+        assert_eq!(names, ["folder", "plain.bin"]);
+
+        let folder = found
+            .iter()
+            .find(|record| find_name(record) == "folder")
+            .expect("the directory child is listed");
+        assert_ne!(
+            folder.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0,
+            0,
+            "the directory child carries FILE_ATTRIBUTE_DIRECTORY"
+        );
+        assert_eq!(find_size(folder), 0, "a directory reports size zero");
+        assert!(
+            folder.cAlternateFileName.iter().all(|unit| *unit == 0),
+            "cAlternateFileName stays empty"
+        );
+        assert_eq!(
+            (folder.dwReserved0, folder.dwReserved1),
+            (0, 0),
+            "the reserved fields stay zero"
+        );
+        let plain = found
+            .iter()
+            .find(|record| find_name(record) == "plain.bin")
+            .expect("the file child is listed");
+        assert_eq!(
+            plain.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0,
+            0,
+            "a file child does not carry the directory bit"
+        );
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the directory listing changes nothing"
+        );
+    }
+
+    #[test]
+    fn find_console_drive_root() {
+        let tree = TempTree::new("file-hooks-find-root");
+        tree.file("base/root.bin", b"root");
+        tree.file("base/dir/nested.bin", b"nested");
+        let hooks = hooks_for(&tree);
+        let base_before = tree.manifest("base");
+
+        let found = find_all(&hooks, r"G:\*.bin");
+        let names: Vec<String> = found.iter().map(find_name).collect();
+        assert_eq!(
+            names,
+            ["root.bin"],
+            "a bare drive prefix names the title root and lists only its children"
+        );
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the root listing changes nothing"
         );
     }
 
@@ -3750,12 +4582,43 @@ mod tests {
             "GetDiskFreeSpaceExW",
             "MoveFileExW",
             "FindFirstFileW",
+            "FindNextFileW",
+            "FindClose",
         ] {
             assert_eq!(
                 lookup("kernelbase", ImportKey::Name(name)),
                 None,
                 "kernelbase!{name} must not resolve; its contract owns the row"
             );
+        }
+
+        for (name, address) in [
+            ("FindFirstFileW", find_first_file_w as *const ()),
+            ("FindNextFileW", find_next_file_w as *const ()),
+            ("FindClose", find_close_w as *const ()),
+        ] {
+            let resolved = lookup(CONTRACT, ImportKey::Name(name));
+            assert!(
+                matches!(
+                    resolved,
+                    Some(RuleSource {
+                        kind: RuleKind::Hle,
+                        rule: Rule::Hle(actual),
+                    }) if actual == address
+                ),
+                "{CONTRACT}!{name} must resolve to its find hook, got {resolved:?}"
+            );
+            for spelling in [
+                "API-MS-WIN-CORE-FILE-L1-1-0",
+                "api-ms-win-core-file-l1-1-0.dll",
+                "API-MS-WIN-CORE-FILE-L1-1-0.DLL",
+            ] {
+                assert_eq!(
+                    lookup(spelling, ImportKey::Name(name)),
+                    resolved,
+                    "{spelling}!{name} must resolve to the find hook"
+                );
+            }
         }
         assert_eq!(
             lookup(CONTRACT, ImportKey::Name("MoveFileExW")),
@@ -3797,7 +4660,6 @@ mod tests {
             (CONTRACT, ImportKey::Name("GetLastError")),
             (CONTRACT, ImportKey::Name("CreateFileA")),
             (CONTRACT, ImportKey::Name("GetFileType")),
-            (CONTRACT, ImportKey::Name("FindFirstFileW")),
             (
                 "api-ms-win-core-file-l1-2-0",
                 ImportKey::Name("CreateFile2"),
