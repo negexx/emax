@@ -101,6 +101,7 @@ unsafe impl Sync for RuleTable {}
 
 mod api_core;
 mod api_crt;
+mod console_audio;
 mod ext_ms;
 mod msvc_runtime;
 mod platform;
@@ -110,13 +111,14 @@ mod system;
 /// file; `lookup` searches them all, and `no_two_rows_share_a_dll_and_key_pair` keeps that search order-free. The
 /// census bucket `api_set_other` (an `api-ms-*` contract that is neither core nor crt) has no file yet: the first
 /// slice that binds one adds it here, because no existing family's ownership rule accepts it.
-static FAMILIES: [&RuleTable; 6] = [
+static FAMILIES: [&RuleTable; 7] = [
     &platform::ROWS,
     &system::ROWS,
     &api_core::ROWS,
     &api_crt::ROWS,
     &msvc_runtime::ROWS,
     &ext_ms::ROWS,
+    &console_audio::ROWS,
 ];
 
 /// Every row of every family.
@@ -415,6 +417,15 @@ mod tests {
         SYSTEM_DLLS.iter().any(|stem| dll_matches(stem, dll))
     }
 
+    /// The console audio hardware DLLs the `console_audio` family owns, as the import table spells their stems.
+    const CONSOLE_AUDIO_DLLS: [&str; 3] = ["acphal", "xapu", "chad"];
+
+    /// True when `dll` names one of the console audio hardware DLLs the `console_audio` family owns, ignoring ASCII case
+    /// and an optional `.dll` suffix.
+    fn is_console_audio_dll(dll: &str) -> bool {
+        CONSOLE_AUDIO_DLLS.iter().any(|stem| dll_matches(stem, dll))
+    }
+
     fn is_api_set(dll: &str) -> bool {
         let dll = dll.to_ascii_lowercase();
         dll.starts_with("api-ms-") || dll.starts_with("ext-ms-")
@@ -428,10 +439,13 @@ mod tests {
     }
 
     /// Each family file with the DLLs it owns: exactly the DLLs of its census bucket.
-    fn families() -> [Family; 6] {
+    fn families() -> [Family; 7] {
         [
             ("platform", &platform::ROWS, |dll| {
-                !is_api_set(dll) && !is_msvc_runtime(dll) && !is_system_dll(dll)
+                !is_api_set(dll)
+                    && !is_msvc_runtime(dll)
+                    && !is_system_dll(dll)
+                    && !is_console_audio_dll(dll)
             }),
             ("system", &system::ROWS, is_system_dll),
             ("api_core", &api_core::ROWS, |dll| {
@@ -444,6 +458,7 @@ mod tests {
             ("ext_ms", &ext_ms::ROWS, |dll| {
                 dll.to_ascii_lowercase().starts_with("ext-ms-")
             }),
+            ("console_audio", &console_audio::ROWS, is_console_audio_dll),
         ]
     }
 
@@ -485,6 +500,10 @@ mod tests {
             ("ws2_32", Some("system")),
             ("advapi32", Some("system")),
             ("mfreadwrite.dll", Some("system")),
+            ("acphal", Some("console_audio")),
+            ("AcpHal.dll", Some("console_audio")),
+            ("xapu", Some("console_audio")),
+            ("CHAD.DLL", Some("console_audio")),
         ] {
             let owners: Vec<&str> = families()
                 .into_iter()
@@ -515,6 +534,30 @@ mod tests {
                 .map(|(name, _, _)| name)
                 .collect();
             assert_eq!(owners, ["system"], "{dll}");
+        }
+    }
+
+    #[test]
+    fn console_audio_family_owns_its_dlls() {
+        // Each of the three console audio DLLs, under the spellings the import table and the tests use, belongs to the
+        // `console_audio` family alone: `platform` must no longer claim it.
+        for dll in ["acphal", "AcpHal.dll", "xapu", "CHAD.DLL"] {
+            assert!(
+                is_console_audio_dll(dll),
+                "{dll} belongs to the console_audio family"
+            );
+            let owners: Vec<&str> = families()
+                .into_iter()
+                .filter(|(_, _, owns)| owns(dll))
+                .map(|(name, _, _)| name)
+                .collect();
+            assert_eq!(owners, ["console_audio"], "{dll}");
+            assert!(
+                !families()
+                    .into_iter()
+                    .any(|(name, _, owns)| name == "platform" && owns(dll)),
+                "{dll} must no longer belong to platform"
+            );
         }
     }
 
