@@ -206,17 +206,36 @@ pub unsafe extern "system" fn HCHttpCallCloseHandle(call: *mut c_void) -> i32 {
     finish(released)
 }
 
-/// Starts a call's perform operation; the `XAsyncBlock` is never read or written.
+/// Starts a call's perform operation and fails at once with `E_HC_NO_NETWORK`; the `XAsyncBlock` is never read or
+/// written.
+///
+/// A synchronous failure is the path the title's perform site handles: it marks the call failed and invokes its own
+/// completion callback with the HRESULT, so no perform ever waits on an async completion the HLE cannot deliver.
 ///
 /// # Safety
 /// The `HCHttpCallPerformAsync` ABI: `call` is a handle the library wrote, or null, and `async_block` is null or the
 /// title's `XAsyncBlock`, which this function never touches.
 pub unsafe extern "system" fn HCHttpCallPerformAsync(
-    _call: *mut c_void,
-    _async_block: *mut c_void,
+    call: *mut c_void,
+    async_block: *mut c_void,
 ) -> i32 {
     super::first_call("HCHttpCallPerformAsync");
-    HcError::Fail.hresult()
+    with_library(|library| {
+        if async_block.is_null() {
+            return HcError::InvalidArg.hresult();
+        }
+        let Some(record) = library.calls.get_mut(&(call as usize)) else {
+            return HcError::InvalidArg.hresult();
+        };
+        if !library.initialised {
+            return HcError::NotInitialised.hresult();
+        }
+        if record.performed {
+            return HcError::PerformAlreadyCalled.hresult();
+        }
+        record.performed = true;
+        HcError::NoNetwork.hresult()
+    })
 }
 
 /// Writes the call's stored request URL, or an empty string when none is set.
@@ -738,7 +757,10 @@ mod tests {
     use std::ffi::{CStr, c_char, c_void};
     use std::ptr;
 
-    use crate::http_client::{E_HC_NOT_INITIALISED, E_INVALIDARG, HCInitialize, S_OK};
+    use crate::http_client::{
+        E_FAIL, E_HC_NO_NETWORK, E_HC_NOT_INITIALISED, E_HC_PERFORM_ALREADY_CALLED, E_INVALIDARG,
+        HCCleanupAsync, HCInitialize, S_OK,
+    };
 
     use super::*;
 
@@ -1308,6 +1330,192 @@ mod tests {
                 E_INVALIDARG
             );
         }
+        assert_eq!(close(handle), S_OK);
+    }
+
+    #[test]
+    fn perform_returns_no_network_without_touching_its_block() {
+        let handle = create();
+        let mut block = [0xA5u8; 0x38];
+        // SAFETY: `block` is a writable 0x38-byte block the function never touches.
+        let result = unsafe { HCHttpCallPerformAsync(handle, block.as_mut_ptr().cast()) };
+        assert_eq!(result, E_HC_NO_NETWORK);
+        assert_eq!(block, [0xA5u8; 0x38], "perform never writes its block");
+        assert_eq!(close(handle), S_OK);
+    }
+
+    #[test]
+    fn perform_twice_is_already_called() {
+        let handle = create();
+        let mut block = [0xA5u8; 0x38];
+        // SAFETY: `block` is a writable 0x38-byte block the function never touches.
+        unsafe {
+            assert_eq!(
+                HCHttpCallPerformAsync(handle, block.as_mut_ptr().cast()),
+                E_HC_NO_NETWORK
+            );
+            assert_eq!(
+                HCHttpCallPerformAsync(handle, block.as_mut_ptr().cast()),
+                E_HC_PERFORM_ALREADY_CALLED
+            );
+        }
+        assert_eq!(block, [0xA5u8; 0x38], "perform never writes its block");
+        assert_eq!(close(handle), S_OK);
+    }
+
+    #[test]
+    fn setters_after_perform_are_rejected_and_change_nothing() {
+        let handle = create();
+        let body = [1u8, 0, 2];
+        assert_eq!(
+            set_url(handle, b"POST\0", b"https://example.invalid/a\0"),
+            S_OK
+        );
+        assert_eq!(set_header(handle, b"A\0", b"1\0"), S_OK);
+        assert_eq!(
+            set_body_bytes(handle, body.as_ptr(), body.len() as u32),
+            S_OK
+        );
+        // SAFETY: every value is a plain number or flag byte; `handle` is a live call.
+        unsafe {
+            assert_eq!(HCHttpCallRequestSetRetryAllowed(handle, 0), S_OK);
+            assert_eq!(HCHttpCallRequestSetRetryCacheId(handle, 5), S_OK);
+            assert_eq!(HCHttpCallRequestSetRetryDelay(handle, 6), S_OK);
+            assert_eq!(HCHttpCallRequestSetTimeout(handle, 7), S_OK);
+            assert_eq!(HCHttpCallRequestSetTimeoutWindow(handle, 8), S_OK);
+        }
+
+        let mut block = [0xA5u8; 0x38];
+        // SAFETY: `block` is a writable 0x38-byte block the function never touches.
+        assert_eq!(
+            unsafe { HCHttpCallPerformAsync(handle, block.as_mut_ptr().cast()) },
+            E_HC_NO_NETWORK
+        );
+
+        let other = b"https://example.invalid/b\0";
+        let name = b"A\0";
+        let value = b"2\0";
+        // SAFETY: every string is NUL-terminated and readable; every handle is a live call.
+        unsafe {
+            assert_eq!(
+                HCHttpCallRequestSetUrl(handle, c"PUT".as_ptr(), other.as_ptr().cast()),
+                E_HC_PERFORM_ALREADY_CALLED
+            );
+            assert_eq!(
+                HCHttpCallRequestSetHeader(handle, name.as_ptr().cast(), value.as_ptr().cast(), 1),
+                E_HC_PERFORM_ALREADY_CALLED
+            );
+            assert_eq!(
+                HCHttpCallRequestSetRequestBodyBytes(handle, other.as_ptr(), 3),
+                E_HC_PERFORM_ALREADY_CALLED
+            );
+            assert_eq!(
+                HCHttpCallRequestSetRequestBodyString(handle, c"{}".as_ptr()),
+                E_HC_PERFORM_ALREADY_CALLED
+            );
+            assert_eq!(
+                HCHttpCallRequestSetRetryAllowed(handle, 1),
+                E_HC_PERFORM_ALREADY_CALLED
+            );
+            assert_eq!(
+                HCHttpCallRequestSetRetryCacheId(handle, 9),
+                E_HC_PERFORM_ALREADY_CALLED
+            );
+            assert_eq!(
+                HCHttpCallRequestSetRetryDelay(handle, 9),
+                E_HC_PERFORM_ALREADY_CALLED
+            );
+            assert_eq!(
+                HCHttpCallRequestSetTimeout(handle, 9),
+                E_HC_PERFORM_ALREADY_CALLED
+            );
+            assert_eq!(
+                HCHttpCallRequestSetTimeoutWindow(handle, 9),
+                E_HC_PERFORM_ALREADY_CALLED
+            );
+        }
+
+        let (result, method, url) = get_url(handle);
+        assert_eq!(result, S_OK);
+        assert_eq!(method, b"POST".to_vec(), "a rejected set changes nothing");
+        assert_eq!(url, b"https://example.invalid/a".to_vec());
+
+        let (result, pointer, size) = get_body(handle);
+        assert_eq!(result, S_OK);
+        assert_eq!(size, 3);
+        assert_eq!(read_body(pointer, size), body.to_vec());
+
+        let mut count = 9u32;
+        // SAFETY: `count` is a writable u32; `handle` is a live call.
+        assert_eq!(
+            unsafe { HCHttpCallRequestGetNumHeaders(handle, &mut count) },
+            S_OK
+        );
+        assert_eq!(count, 1);
+        let (result, header_name, header_value) = header_at(handle, 0);
+        assert_eq!(result, S_OK);
+        assert_eq!(read_c(header_name), b"A".to_vec());
+        assert_eq!(read_c(header_value), b"1".to_vec());
+
+        let mut allowed = 9u8;
+        let mut id = 9u32;
+        let mut delay = 9u32;
+        let mut timeout = 9u32;
+        let mut window = 9u32;
+        // SAFETY: every out-pointer is a writable slot; `handle` is a live call.
+        unsafe {
+            assert_eq!(HCHttpCallRequestGetRetryAllowed(handle, &mut allowed), S_OK);
+            assert_eq!(HCHttpCallRequestGetRetryCacheId(handle, &mut id), S_OK);
+            assert_eq!(HCHttpCallRequestGetRetryDelay(handle, &mut delay), S_OK);
+            assert_eq!(HCHttpCallRequestGetTimeout(handle, &mut timeout), S_OK);
+            assert_eq!(HCHttpCallRequestGetTimeoutWindow(handle, &mut window), S_OK);
+        }
+        assert_eq!((allowed, id, delay, timeout, window), (0, 5, 6, 7, 8));
+        assert_eq!(close(handle), S_OK);
+    }
+
+    #[test]
+    fn perform_rejects_a_null_block_and_an_unknown_call() {
+        let handle = create();
+        // SAFETY: a null block is the invalid case under test.
+        assert_eq!(
+            unsafe { HCHttpCallPerformAsync(handle, ptr::null_mut()) },
+            E_INVALIDARG
+        );
+        let block = [0xA5u8; 0x38];
+        // SAFETY: the handle is fabricated and only ever used as a registry key, never dereferenced; every
+        // out-pointer is a valid writable slot.
+        unsafe {
+            assert_eq!(
+                HCHttpCallPerformAsync(
+                    ptr::without_provenance_mut::<c_void>(0x1000),
+                    block.as_ptr().cast_mut().cast()
+                ),
+                E_INVALIDARG
+            );
+        }
+        // A rejected perform leaves the call performable: the block is non-null, so the null check comes first.
+        let mut block = [0xA5u8; 0x38];
+        // SAFETY: `block` is a writable 0x38-byte block the function never touches.
+        assert_eq!(
+            unsafe { HCHttpCallPerformAsync(handle, block.as_mut_ptr().cast()) },
+            E_HC_NO_NETWORK
+        );
+        assert_eq!(close(handle), S_OK);
+    }
+
+    #[test]
+    fn perform_after_cleanup_is_not_initialised() {
+        let handle = create();
+        let mut block = [0xA5u8; 0x38];
+        // SAFETY: `block` is a writable 0x38-byte block the function never touches.
+        assert_eq!(unsafe { HCCleanupAsync(block.as_mut_ptr().cast()) }, E_FAIL);
+        // SAFETY: `block` is a writable 0x38-byte block the function never touches.
+        assert_eq!(
+            unsafe { HCHttpCallPerformAsync(handle, block.as_mut_ptr().cast()) },
+            E_HC_NOT_INITIALISED
+        );
+        assert_eq!(block, [0xA5u8; 0x38], "perform never writes its block");
         assert_eq!(close(handle), S_OK);
     }
 }

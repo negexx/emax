@@ -57,7 +57,6 @@ pub(crate) enum HcError {
     InvalidArg,
     NotInitialised,
     PerformAlreadyCalled,
-    #[allow(dead_code)] // Constructed by the perform entry point in Task 4.
     NoNetwork,
     OutOfMemory,
     Fail,
