@@ -109,6 +109,25 @@ test('game folder is always denied, with or without a scope', () => {
   assert.equal(edit(d, path.join(d, 'game', 'x.bin')).denied, true);
 });
 
+test('EMAX_GAME_DIR with ".." still protects the folder it names', () => {
+  const d = project();
+  const title = path.join(path.dirname(d), `private-title-${path.basename(d)}`);
+  fs.mkdirSync(title);
+  fs.writeFileSync(path.join(title, 'existing.bin'), 'x');
+  const env = { EMAX_GAME_DIR: ['..', path.basename(title)].join('/') };
+  assert.equal(edit(d, path.join(title, 'existing.bin'), env).denied, true);
+  assert.equal(edit(d, path.join(title, 'new.bin'), env).denied, true);
+  // Local edits stay allowed with that setting.
+  assert.equal(edit(d, path.join(d, 'crates', 'emax-gpu', 'lib.rs'), env).denied, false);
+});
+
+test('a scope given with ".." is resolved, not dropped', () => {
+  const d = project();
+  run(d, { args: ['set', 'crates/emax-gpu/../emax-shader'] });
+  assert.equal(edit(d, path.join(d, 'crates', 'emax-shader', 'a.rs')).denied, false);
+  assert.equal(edit(d, path.join(d, 'crates', 'emax-gpu', 'lib.rs')).denied, true);
+});
+
 test('notebook_path is checked like file_path', () => {
   const d = project();
   run(d, { args: ['set', 'crates/emax-shader'] });
@@ -211,6 +230,13 @@ if (process.platform === 'win32') {
   test('windows: a UNC EMAX_GAME_DIR does not block local edits', () => {
     const d = project();
     assert.equal(edit(d, path.join(d, 'crates', 'emax-gpu', 'lib.rs'), { EMAX_GAME_DIR: '\\\\nas\\games\\title' }).code, 0);
+  });
+
+  test('windows: EMAX_GAME_DIR with a trailing dot or the \\\\?\\ prefix still protects', () => {
+    const d = project();
+    const game = fs.mkdtempSync(path.join(os.tmpdir(), 'edit-scope-game-'));
+    assert.equal(edit(d, path.join(game, 'x.bin'), { EMAX_GAME_DIR: game + '.' }).denied, true);
+    assert.equal(edit(d, path.join(game, 'x.bin'), { EMAX_GAME_DIR: '\\\\?\\' + game }).denied, true);
   });
 
   test('windows: case-insensitive and Git Bash /c/ paths', () => {

@@ -79,6 +79,24 @@ function norm(p, base = projectDir) {
   return win ? abs.toLowerCase() : abs;
 }
 
+// Configured directories (the game dirs, EMAX_GAME_DIR, the scope) are the user's own
+// settings, not tool input, so they are resolved rather than refused: ".." is allowed and
+// links are followed. Returns null only for a UNC/device dir, which no accepted target can be
+// inside, since norm() refuses UNC/device targets.
+function normDir(p) {
+  let s = fromMsys(p);
+  if (win) {
+    const bs = String.fromCharCode(92); // a backslash
+    s = s.split(bs).join('/');
+    if (s.startsWith('//?/') && /^[a-zA-Z]:/.test(s.slice(4))) s = s.slice(4); // //?/C:/... -> C:/...
+    if (s.startsWith('//')) return null; // UNC or device path
+    // Win32 strips trailing dots and spaces from each name; match what the OS will open.
+    s = s.split('/').map((seg) => (seg === '.' || seg === '..' ? seg : seg.replace(/[. ]+$/, ''))).join('/');
+  }
+  const abs = realish(path.resolve(projectDir, s));
+  return win ? abs.toLowerCase() : abs;
+}
+
 function isInside(target, dir) {
   const rel = path.relative(dir, target);
   if (rel === '') return true;
@@ -159,21 +177,15 @@ function check(raw) {
   const base = typeof input.cwd === 'string' && input.cwd ? path.resolve(fromMsys(input.cwd)) : projectDir;
   const target = norm(file, base);
 
-  const gameDirs = [norm('game'), norm('dumps')];
-  if (process.env.EMAX_GAME_DIR) {
-    try {
-      gameDirs.push(norm(process.env.EMAX_GAME_DIR));
-    } catch (e) {
-      // A UNC game dir (e.g. a NAS share) cannot contain a target: UNC targets are refused above.
-      if (!(e instanceof Unsafe)) throw e;
-    }
-  }
-  if (gameDirs.some((d) => isInside(target, d))) {
+  const gameDirs = [normDir('game'), normDir('dumps')];
+  if (process.env.EMAX_GAME_DIR) gameDirs.push(normDir(process.env.EMAX_GAME_DIR));
+  if (gameDirs.some((d) => d !== null && isInside(target, d))) {
     deny(`edit-scope: ${file} is inside the game folder, which is read-only. Writes go through the copy-on-write overlay, never the edit tools.`);
   }
 
   const scope = readScope();
-  if (scope.length && !scope.some((d) => isInside(target, norm(d)))) {
+  // An unusable scope entry (null) matches nothing, so a bad scope blocks rather than opens.
+  if (scope.length && !scope.some((d) => { const n = normDir(d); return n !== null && isInside(target, n); })) {
     deny(`edit-scope: ${file} is outside the edit scope (${scope.join(', ')}). Stay inside the scope, or ask the user to run /unfreeze or widen it with /freeze.`);
   }
   process.exit(0);
