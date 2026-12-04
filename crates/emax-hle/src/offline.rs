@@ -282,9 +282,10 @@ mod tests {
     const NO_PROXY: u32 = 1;
     /// `WINHTTP_FLAG_ASYNC` (`winhttp.h`): complete requests through the status callback.
     const WINHTTP_FLAG_ASYNC: u32 = 0x1000_0000;
-    /// `WINHTTP_CALLBACK_FLAG_SEND_REQUEST` (`winhttp.h`): count the send-request notifications only, so the
-    /// handle-created notifications the forwarded open, connect and open-request calls produce don't count.
-    const SEND_REQUEST_NOTIFICATIONS: u32 = 0x0000_0010 | 0x0000_0020;
+    /// `WINHTTP_CALLBACK_FLAG_SEND_REQUEST | WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS` (`winhttp.h`): count the
+    /// send-progress statuses and every request completion, including `SENDREQUEST_COMPLETE` and `REQUEST_ERROR`; the
+    /// handle-created notifications the forwarded open, connect and open-request calls produce are excluded.
+    const SEND_AND_COMPLETION_NOTIFICATIONS: u32 = 0x0000_0010 | 0x0000_0020 | 0x007E_0000;
     /// `INTERNET_DEFAULT_HTTP_PORT` (`wininet.h`): the port a plain `http` request uses.
     const DEFAULT_HTTP_PORT: u16 = 80;
     /// `HKEY_LOCAL_MACHINE` (`winreg.h`) as the 64-bit sign-extended `HKEY` value a title passes.
@@ -486,7 +487,7 @@ mod tests {
             WinHttpSetStatusCallback(
                 session,
                 count_callback as *mut c_void,
-                SEND_REQUEST_NOTIFICATIONS,
+                SEND_AND_COMPLETION_NOTIFICATIONS,
                 0,
             )
         };
@@ -521,6 +522,9 @@ mod tests {
             12007,
             "the send reports ERROR_WINHTTP_NAME_NOT_RESOLVED"
         );
+        // The HLE never calls into WinHTTP, so this checks that the refusal leaves the async session untouched;
+        // WinHTTP delivers async callbacks on its own worker thread, so a zero read right after the call is a
+        // regression guard, not a proof.
         assert_eq!(
             CALLBACK_COUNT.load(Ordering::SeqCst),
             0,
