@@ -36,11 +36,11 @@ pub(super) struct Proof {
     pub(super) ends: Vec<usize>,
 }
 
-/// Proves P1–P12 of the design, in order, before anything is emitted.
-pub(super) fn prove(
-    function: &ir::Function,
-    iface: &ComputeInterface,
-) -> Result<Proof, ShaderError> {
+/// P1–P7 of the design, the structural checks both C4 proofs run in this order: every exit
+/// target is inside the function, no indirect or two-way exit, no exit to the entry,
+/// predecessors that match the exits, every block reachable, a reducible CFG and phis with one
+/// argument per predecessor.
+pub(super) fn prove_structure(function: &ir::Function) -> Result<(), ShaderError> {
     let n = function.blocks.len();
 
     // P1: every exit target is inside the function.
@@ -147,6 +147,48 @@ pub(super) fn prove(
             }
         }
     }
+    Ok(())
+}
+
+/// P12 of the design: every block reaches an end. A block that does not sits on a cycle with no
+/// way out; the emitter would leave the module without a `br` to that loop's exit, which the
+/// pinned validator rejects ("Loop must have break"). Returns the end blocks.
+pub(super) fn prove_ends(function: &ir::Function) -> Result<Vec<usize>, ShaderError> {
+    let n = function.blocks.len();
+    let ends: Vec<usize> = function
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, block)| matches!(block.exit, Exit::End))
+        .map(|(b, _)| b)
+        .collect();
+
+    let mut reaches_end = vec![false; n];
+    for &b in &ends {
+        reaches_end[b] = true;
+    }
+    let mut stack = ends.clone();
+    while let Some(b) = stack.pop() {
+        for &pred in &function.blocks[b].preds {
+            if !reaches_end[pred] {
+                reaches_end[pred] = true;
+                stack.push(pred);
+            }
+        }
+    }
+    let order = ir::block_order(function);
+    if let Some(b) = order.iter().copied().find(|&b| !reaches_end[b]) {
+        return Err(unsupported_at(&function.blocks[b]));
+    }
+    Ok(ends)
+}
+
+/// Proves P1–P12 of the design, in order, before anything is emitted.
+pub(super) fn prove(
+    function: &ir::Function,
+    iface: &ComputeInterface,
+) -> Result<Proof, ShaderError> {
+    prove_structure(function)?;
 
     // P8: no instruction reads or writes VCC, a trap temporary, M0 or EXEC. The implicit EXEC
     // mask is P9's, and a preserved lane value is bookkeeping the emitter never carries.
@@ -222,34 +264,8 @@ pub(super) fn prove(
         }
     }
 
-    let ends: Vec<usize> = function
-        .blocks
-        .iter()
-        .enumerate()
-        .filter(|(_, block)| matches!(block.exit, Exit::End))
-        .map(|(b, _)| b)
-        .collect();
-
-    // P12: every block reaches an end. A block that does not sits on a cycle with no way out;
-    // the emitter would leave the module without a `br` to that loop's exit, which the pinned
-    // validator rejects ("Loop must have break").
-    let mut reaches_end = vec![false; n];
-    for &b in &ends {
-        reaches_end[b] = true;
-    }
-    let mut stack = ends.clone();
-    while let Some(b) = stack.pop() {
-        for &pred in &function.blocks[b].preds {
-            if !reaches_end[pred] {
-                reaches_end[pred] = true;
-                stack.push(pred);
-            }
-        }
-    }
     let order = ir::block_order(function);
-    if let Some(b) = order.iter().copied().find(|&b| !reaches_end[b]) {
-        return Err(unsupported_at(&function.blocks[b]));
-    }
+    let ends = prove_ends(function)?;
 
     Ok(Proof {
         order,
@@ -282,16 +298,7 @@ pub(super) fn build(
         return Ok(lowerer);
     }
 
-    // One DXIL block per IR block; the entry reuses the block the inputs were materialized in.
-    let mut blocks: HashMap<usize, usize> = HashMap::with_capacity(proof.order.len());
-    for (position, &ir_block) in proof.order.iter().enumerate() {
-        let dx = if position == 0 {
-            lowerer.block
-        } else {
-            lowerer.m.new_block()
-        };
-        blocks.insert(ir_block, dx);
-    }
+    let blocks = layout_blocks(&mut lowerer, &proof.order);
 
     // Every live phi exists before its block is lowered; its incoming values arrive on the edges.
     let mut incoming: HashMap<ir::Value, Vec<(V, usize)>> = HashMap::new();
@@ -338,20 +345,11 @@ pub(super) fn build(
         // successor's predecessor list, converted to `i32` inside this block.
         for successor in block.exit.successors() {
             let target = &function.blocks[successor];
-            let position = target
-                .preds
-                .iter()
-                .position(|&pred| pred == ir_block)
-                .ok_or_else(|| {
-                    ShaderError::internal("a successor that does not name this block")
-                })?;
             for phi in &target.phis {
                 let Some(edge) = incoming.get_mut(&phi.value) else {
                     continue;
                 };
-                let arg = *phi.args.get(position).ok_or_else(|| {
-                    ShaderError::internal("a phi shorter than its block's predecessors")
-                })?;
+                let arg = phi_argument(function, ir_block, successor, phi)?;
                 // The context only names the missing-value refusal, so a value already
                 // materialized lowers even when both blocks hold only dropped hints.
                 let typed = match lowerer.values.get(&arg).copied() {
@@ -400,18 +398,12 @@ pub(super) fn build(
         }
     }
 
-    match proof.ends[..] {
-        // P12 proves every block reaches an end, so a proved program has at least one.
-        [] => return Err(ShaderError::internal("a proved program without an end")),
-        [end] => lowerer.block = dx_of(&blocks, end)?,
-        _ => {
-            let ret = lowerer.m.new_block();
-            for &end in &proof.ends {
-                lowerer.m.terminate(dx_of(&blocks, end)?, Term::Br(ret))?;
-            }
-            lowerer.block = ret;
-        }
-    }
+    let dx_ends: Vec<usize> = proof
+        .ends
+        .iter()
+        .map(|&end| dx_of(&blocks, end))
+        .collect::<Result<_, _>>()?;
+    finish_return(&mut lowerer, &dx_ends)?;
 
     for &ir_block in &proof.order {
         for phi in &function.blocks[ir_block].phis {
@@ -429,17 +421,73 @@ pub(super) fn build(
     Ok(lowerer)
 }
 
+/// The layout's DXIL blocks: reverse postorder, one block per IR block, the entry reusing the
+/// block the inputs were materialized in.
+pub(super) fn layout_blocks(lowerer: &mut Lowerer, order: &[usize]) -> HashMap<usize, usize> {
+    let mut blocks = HashMap::with_capacity(order.len());
+    for (position, &ir_block) in order.iter().enumerate() {
+        let dx = if position == 0 {
+            lowerer.block
+        } else {
+            lowerer.m.new_block()
+        };
+        blocks.insert(ir_block, dx);
+    }
+    blocks
+}
+
+/// The shared return: a sole end block is the return block; several ends branch to a fresh one.
+/// Leaves `lowerer.block` on the block that must hold the final [`Lowerer::finish`] `ret`.
+pub(super) fn finish_return(lowerer: &mut Lowerer, ends: &[usize]) -> Result<(), ShaderError> {
+    match ends {
+        [] => Err(ShaderError::internal("a proved program without an end")),
+        [end] => {
+            lowerer.block = *end;
+            Ok(())
+        }
+        _ => {
+            let ret = lowerer.m.new_block();
+            for &end in ends {
+                lowerer.m.terminate(end, Term::Br(ret))?;
+            }
+            lowerer.block = ret;
+            Ok(())
+        }
+    }
+}
+
 /// The DXIL block the layout gave an IR block.
-fn dx_of(blocks: &HashMap<usize, usize>, ir_block: usize) -> Result<usize, ShaderError> {
+pub(super) fn dx_of(blocks: &HashMap<usize, usize>, ir_block: usize) -> Result<usize, ShaderError> {
     blocks
         .get(&ir_block)
         .copied()
         .ok_or_else(|| ShaderError::internal("an exit to a block the layout does not contain"))
 }
 
+/// The value a phi takes on the edge `from -> to`.
+pub(super) fn phi_argument(
+    function: &ir::Function,
+    from: usize,
+    to: usize,
+    phi: &ir::Phi,
+) -> Result<ir::Value, ShaderError> {
+    let position = function.blocks[to]
+        .preds
+        .iter()
+        .position(|&pred| pred == from)
+        .ok_or_else(|| ShaderError::internal("a successor that does not name this block"))?;
+    phi.args
+        .get(position)
+        .copied()
+        .ok_or_else(|| ShaderError::internal("a phi shorter than its block's predecessors"))
+}
+
 /// The instruction to report a phi argument's refusal at: the predecessor's last instruction, or
 /// the successor's first when the predecessor has none.
-fn edge_context<'a>(from: &'a ir::Block, to: &'a ir::Block) -> Result<&'a ir::Inst, ShaderError> {
+pub(super) fn edge_context<'a>(
+    from: &'a ir::Block,
+    to: &'a ir::Block,
+) -> Result<&'a ir::Inst, ShaderError> {
     from.insts
         .last()
         .or_else(|| to.insts.first())

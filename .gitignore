@@ -1,6 +1,7 @@
 # Claude Code — personal
 .claude/settings.local.json
 .claude/memory/
+.claude/state/
 
 # Rust
 target/

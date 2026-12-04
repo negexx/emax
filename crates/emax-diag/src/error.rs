@@ -9,6 +9,9 @@ pub enum DiagError {
     InvalidFilter { filter: String, reason: String },
     /// A global subscriber is already installed in this process.
     AlreadyInitialised,
+    /// The frame log file could not be created or its writer thread could not start.
+    /// `reason` names the path and the operating system error.
+    FrameLogIo { reason: String },
 }
 
 impl fmt::Display for DiagError {
@@ -20,6 +23,7 @@ impl fmt::Display for DiagError {
             Self::AlreadyInitialised => {
                 f.write_str("a global tracing subscriber is already installed")
             }
+            Self::FrameLogIo { reason } => write!(f, "frame log I/O error: {reason}"),
         }
     }
 }

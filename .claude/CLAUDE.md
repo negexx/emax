@@ -40,6 +40,8 @@ emax is a from-scratch Xbox Series → Windows PC compatibility layer, written i
 | Build | `cargo build --workspace --release` |
 | Run a title | `cargo run -p emax-launcher --release -- <title-dir>` (TBD — launcher CLI shape decided in phase 1) |
 | Inspect a title | `cargo run -p emax-launcher -- inspect <title-dir>` → `report.json` |
+| Limit edits to a crate | `/freeze crates/<name>` … `/unfreeze` (hook: `.claude/hooks/edit-scope.mjs`; tests: `node --test .claude/hooks/edit-scope.test.mjs`) |
+| Second-model review | `/codex-review [base]` — GPT-6.2 Sol, high effort, your Codex login; sends the diff to OpenAI (needs `npm i -g @openai/codex`) |
 
 GPU tests run on WARP by default; set `EMAX_TEST_ADAPTER=hw` to run them on the real card. Tests that need game files are skipped unless `EMAX_GAME_DIR` is set, and never run on hosted CI.
 
@@ -136,7 +138,8 @@ Invoke the skill BEFORE acting. A ≥1% chance it applies means you MUST invoke 
 - **`planner`** (Opus 5.5, medium): implementation plans with strategy, trade-offs, risks
 - **`implementer`** (Haiku 5.5, xhigh; override to Sonnet 5.5 high for complex steps): executes a written plan
 - **`reviewer`** (Sonnet 5.5, high): per-task review for correctness, `unsafe` soundness, conventions
-- **`branch-reviewer`** (Opus 5.5, medium): final whole-branch review before the PR
+- **`branch-reviewer`** (Opus 5.5, medium): final whole-branch review before the PR; `/ship` runs `/codex-review` (GPT-6.2 Sol, high) beside it as an independent second-model pass, never instead of it
+- **`edit-scope` hook** (PreToolUse on Edit/Write/NotebookEdit): always blocks the game folder; with `/freeze` set, blocks edits outside the scoped dirs. Never clear the scope yourself to get past a denial
 
 ## What "done" means
 

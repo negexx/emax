@@ -405,7 +405,17 @@ pub(crate) fn submit_clear(
         QueueKind::Direct,
         Box::new(move |list| record_clear(list, &recording, color, resting)),
     );
-    let ticket = spine.submit(QueueKind::Direct, vec![Item::Lists(vec![recorded])])?;
+    // A build without readback mapping cannot construct a `Readback`, so no clear carries a
+    // staging copy and nothing is declared.
+    #[cfg(any(test, feature = "synthetic-replay"))]
+    let readback_bytes = readback.map_or(0, |readback| readback.total_bytes);
+    #[cfg(not(any(test, feature = "synthetic-replay")))]
+    let readback_bytes = 0;
+    let mut items = vec![Item::Lists(vec![recorded])];
+    if readback.is_some() {
+        items.push(Item::CopyBytes(readback_bytes));
+    }
+    let ticket = spine.submit(QueueKind::Direct, items)?;
     let id = ticket.id();
     let mut last_use = [0; QUEUES];
     last_use[id.queue as usize] = id.value;

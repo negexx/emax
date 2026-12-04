@@ -39,6 +39,8 @@ synthetic-replay = []
 
 [dependencies]
 emax-core = { workspace = true }
+# The spine fills the shared frame-log record type and hands records to its bounded writer.
+emax-diag = { workspace = true }
 # The measurement routines report their results as JSON; already a dev-dependency, enabled only
 # by `test-memory`.
 serde_json = { workspace = true, optional = true }

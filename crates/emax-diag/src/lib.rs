@@ -3,6 +3,7 @@
 
 mod bounded;
 mod error;
+pub mod frame_log;
 mod init;
 mod ring;
 
