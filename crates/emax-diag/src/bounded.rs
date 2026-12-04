@@ -439,4 +439,72 @@ mod tests {
             "a full field must not leave a trailing separator: {stored:?}"
         );
     }
+
+    /// Records `first` and then `second` on one span and returns the stored formatted fields.
+    fn record_two_fields(first: &str, second: &str) -> String {
+        #[derive(Clone)]
+        struct RecordedText(Arc<Mutex<String>>);
+
+        impl<S> Layer<S> for RecordedText
+        where
+            S: Subscriber + for<'a> LookupSpan<'a>,
+        {
+            fn on_record(
+                &self,
+                id: &tracing::span::Id,
+                _values: &tracing::span::Record<'_>,
+                ctx: Context<'_, S>,
+            ) {
+                let span = ctx.span(id).expect("the span exists");
+                let extensions = span.extensions();
+                if let Some(fields) = extensions.get::<FormattedFields<BoundedFields>>() {
+                    *self.0.lock().expect("text lock") = fields.fields.clone();
+                }
+            }
+        }
+
+        let text = Arc::new(Mutex::new(String::new()));
+        let subscriber = Registry::default()
+            .with(tracing_subscriber::fmt::layer().fmt_fields(BoundedFields::default()))
+            .with(RecordedText(Arc::clone(&text)));
+
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!("span", field = tracing::field::Empty);
+            span.record("field", first);
+            span.record("field", second);
+        });
+
+        let stored = text.lock().expect("text lock").clone();
+        stored
+    }
+
+    #[test]
+    fn add_fields_stops_before_a_trailing_space() {
+        // A string field is stored as `field="…"`; the first value leaves exactly
+        // MAX_SPAN_BYTES - 1 stored bytes.
+        let first = "x".repeat(MAX_SPAN_BYTES - 1 - "field=\"\"".len());
+        let stored = record_two_fields(&first, &"y".repeat(MAX_SPAN_BYTES));
+
+        assert_eq!(stored, format!("field=\"{first}\""));
+        assert_eq!(stored.len(), MAX_SPAN_BYTES - 1);
+        assert!(!stored.ends_with(' '));
+    }
+
+    #[test]
+    fn add_fields_uses_the_last_byte_after_the_separator() {
+        // The first value leaves exactly one byte for the separator plus one field byte.
+        let first = "x".repeat(MAX_SPAN_BYTES - 2 - "field=\"\"".len());
+        let stored = record_two_fields(&first, &"y".repeat(32));
+
+        assert!(
+            stored.starts_with(&format!("field=\"{first}\" ")),
+            "the first value and the separator must survive: {stored:?}"
+        );
+        assert!(
+            stored.ends_with(TRUNCATED_MARKER),
+            "the truncated second field must end in the marker: {stored:?}"
+        );
+        assert_eq!(stored.len(), MAX_SPAN_BYTES + TRUNCATED_MARKER.len());
+        assert!(!stored.ends_with(' '));
+    }
 }
