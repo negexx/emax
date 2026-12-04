@@ -1358,7 +1358,8 @@ mod tests {
         ),
     ];
 
-    /// The traps this slice deliberately keeps: the two console stop calls, plus the file calls slice F still owns.
+    /// Names with no `api_core` rule row; the loader's file hooks bind most of them before this table is
+    /// consulted. The two console stop calls stay traps.
     const KEPT_AND_FILE_TRAPS: [(&str, &str); 18] = [
         ("api-ms-win-core-processthreads-l1-1-0", "TerminateProcess"),
         (

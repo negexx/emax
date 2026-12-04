@@ -1601,8 +1601,8 @@ mod tests {
     use windows::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_BEGIN, FILE_FLAG_OVERLAPPED,
         GetFileSizeEx, INVALID_FILE_ATTRIBUTES, MOVEFILE_COPY_ALLOWED, MOVEFILE_DELAY_UNTIL_REBOOT,
-        MOVEFILE_WRITE_THROUGH, OPEN_ALWAYS, SetFilePointerEx, TRUNCATE_EXISTING,
-        WIN32_FILE_ATTRIBUTE_DATA,
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_ALWAYS, SetFilePointerEx,
+        TRUNCATE_EXISTING, WIN32_FILE_ATTRIBUTE_DATA,
     };
 
     use crate::bind::classify_default_import;
@@ -2046,6 +2046,14 @@ mod tests {
             info.ftLastWriteTime.dwLowDateTime != 0 || info.ftLastWriteTime.dwHighDateTime != 0,
             "the extended information carries a last-write FILETIME"
         );
+        assert!(
+            info.ftCreationTime.dwLowDateTime != 0 || info.ftCreationTime.dwHighDateTime != 0,
+            "the extended information carries a creation FILETIME"
+        );
+        assert!(
+            info.ftLastAccessTime.dwLowDateTime != 0 || info.ftLastAccessTime.dwHighDateTime != 0,
+            "the extended information carries a last-access FILETIME"
+        );
 
         assert_eq!(
             tree.manifest("base"),
@@ -2176,6 +2184,57 @@ mod tests {
     }
 
     #[test]
+    fn move_file_ex_replace_flag_controls_an_existing_target() {
+        let tree = TempTree::new("file-hooks-move-existing-target");
+        tree.file("base/data/source.bin", b"source bytes");
+        tree.file("base/data/target.bin", b"target bytes");
+        let hooks = hooks_for(&tree);
+        let base_before = tree.manifest("base");
+
+        assert_eq!(
+            move_file(&hooks, r"G:\data\source.bin", r"G:\data\target.bin", 0),
+            0,
+            "an existing target is refused without MOVEFILE_REPLACE_EXISTING"
+        );
+        assert_eq!(last_error(), ERROR_ALREADY_EXISTS.0);
+        assert_eq!(
+            tree.read("base/data/source.bin"),
+            b"source bytes",
+            "the refused move leaves the source untouched"
+        );
+        assert_eq!(
+            tree.read("base/data/target.bin"),
+            b"target bytes",
+            "the refused move leaves the target untouched"
+        );
+        assert!(
+            !tree.join("overlay/data/data/target.bin").exists(),
+            "the refused move publishes nothing"
+        );
+
+        assert_eq!(
+            move_file(
+                &hooks,
+                r"G:\data\source.bin",
+                r"G:\data\target.bin",
+                MOVEFILE_REPLACE_EXISTING.0
+            ),
+            1,
+            "MOVEFILE_REPLACE_EXISTING overwrites the visible target"
+        );
+        assert_eq!(
+            tree.read("overlay/data/data/target.bin"),
+            b"source bytes",
+            "the replaced target carries the source bytes"
+        );
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "neither move changes the base"
+        );
+    }
+
+    #[test]
     fn get_file_attributes_ex_accepts_only_the_standard_level() {
         let tree = TempTree::new("file-hooks-attributes-ex-level");
         tree.file("base/a.bin", b"a");
@@ -2195,6 +2254,42 @@ mod tests {
             tree.manifest("base"),
             base_before,
             "a refused GetFileAttributesExW changes nothing"
+        );
+    }
+
+    #[test]
+    fn get_file_attributes_ex_reports_not_found_for_whiteout_and_missing() {
+        let tree = TempTree::new("file-hooks-attributes-ex-not-found");
+        tree.file("base/data/a.bin", b"a");
+        let hooks = hooks_for(&tree);
+        let base_before = tree.manifest("base");
+
+        let name = wide(r"G:\data\a.bin");
+        // SAFETY: `name` is a live NUL-terminated UTF-16 title path.
+        assert_eq!(
+            unsafe { hooks.delete_file(name.as_ptr()) },
+            1,
+            "DeleteFileW whiteouts the base file"
+        );
+
+        for path in [r"G:\data\a.bin", r"G:\data\never-existed.bin"] {
+            let (ok, info) = attributes_ex(&hooks, path, 0);
+            assert_eq!(ok, 0, "{path:?} must not answer");
+            assert_eq!(
+                last_error(),
+                ERROR_FILE_NOT_FOUND.0,
+                "{path:?} maps the overlay's not-found arm"
+            );
+            assert_eq!(
+                info.dwFileAttributes, 0,
+                "the failed query leaves the record untouched"
+            );
+        }
+
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the whiteout and the failed queries change nothing in the base"
         );
     }
 
@@ -2221,6 +2316,15 @@ mod tests {
         assert_eq!(
             missing_total, total,
             "a missing name reports the same volume as an existing one"
+        );
+
+        let (ok, free, total, total_free) = disk_free(&hooks, r"D:\x");
+        assert_eq!(ok, 0, "an unmapped drive is refused");
+        assert_eq!(last_error(), ERROR_PATH_NOT_FOUND.0);
+        assert_eq!(
+            (free, total, total_free),
+            (0, 0, 0),
+            "a refused query writes no output a caller could mistake for success"
         );
 
         let name = wide(r"G:\");
@@ -2268,6 +2372,44 @@ mod tests {
             tree.manifest("base"),
             base_before,
             "an attribute query changes nothing"
+        );
+    }
+
+    #[test]
+    fn get_file_attributes_a_reports_unmapped_and_over_long_names() {
+        let tree = TempTree::new("file-hooks-attributes-a-failures");
+        tree.file("base/a.bin", b"a");
+        let hooks = hooks_for(&tree);
+        let base_before = tree.manifest("base");
+
+        assert_eq!(
+            attributes_a(&hooks, b"D:\\x\0"),
+            INVALID_FILE_ATTRIBUTES,
+            "an unmapped drive has no attributes"
+        );
+        assert_eq!(last_error(), ERROR_PATH_NOT_FOUND.0);
+
+        let too_long = "a".repeat(OverlayPath::MAX_PATH_UNITS + 1);
+        assert_eq!(
+            attributes_a(&hooks, &ansi_path(&too_long)),
+            INVALID_FILE_ATTRIBUTES,
+            "an over-long ANSI name is refused"
+        );
+        assert_eq!(last_error(), ERROR_FILENAME_EXCED_RANGE.0);
+
+        // The bounded scan must stop at the core limit plus its terminator, so a buffer of exactly that many
+        // bytes with no terminator inside is refused without reading past it.
+        let unterminated = vec![b'a'; OverlayPath::MAX_PATH_UNITS + 1];
+        assert_eq!(
+            attributes_a(&hooks, &unterminated),
+            INVALID_FILE_ATTRIBUTES,
+            "an unterminated ANSI name is refused"
+        );
+        assert_eq!(last_error(), ERROR_FILENAME_EXCED_RANGE.0);
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "a refused attribute query changes nothing"
         );
     }
 
@@ -3548,8 +3690,10 @@ mod tests {
         assert_eq!(unsafe { get_last_error() }, ERROR_INVALID_HANDLE.0);
     }
 
+    /// Pins the file-contract roster in both directions: the kernelbase names keep their hooks, every path hook
+    /// resolves under its own contract spelling, and kernelbase or the other file level never answers one.
     #[test]
-    fn core_contract_file_names_resolve_to_the_same_hooks() {
+    fn path_hook_rows_resolve_only_under_their_own_contracts() {
         const CONTRACT: &str = "api-ms-win-core-file-l1-1-0";
 
         for name in ["CreateFileW", "ReadFile", "WriteFile", "DeleteFileW"] {
@@ -3597,12 +3741,28 @@ mod tests {
                 ),
                 "{CONTRACT}!{name} must resolve to its path hook"
             );
+        }
+
+        for name in [
+            "CreateDirectoryW",
+            "GetFileAttributesW",
+            "SetFileAttributesW",
+            "GetDiskFreeSpaceExW",
+            "MoveFileExW",
+            "FindFirstFileW",
+        ] {
             assert_eq!(
-                lookup("kernel32", ImportKey::Name(name)),
+                lookup("kernelbase", ImportKey::Name(name)),
                 None,
-                "{name} is answered under the file contract only"
+                "kernelbase!{name} must not resolve; its contract owns the row"
             );
         }
+        assert_eq!(
+            lookup(CONTRACT, ImportKey::Name("MoveFileExW")),
+            None,
+            "{CONTRACT}!MoveFileExW belongs to the file-l2 contract"
+        );
+
         const FILE_L2_CONTRACT: &str = "api-ms-win-core-file-l2-1-0";
         let move_file_hook = lookup(FILE_L2_CONTRACT, ImportKey::Name("MoveFileExW"));
         assert!(
@@ -3626,6 +3786,11 @@ mod tests {
                 "{spelling}!MoveFileExW must resolve to the move hook"
             );
         }
+        assert_eq!(
+            lookup(FILE_L2_CONTRACT, ImportKey::Name("CreateDirectoryW")),
+            None,
+            "the file-l2 contract answers MoveFileExW only"
+        );
 
         for (dll, key) in [
             (CONTRACT, ImportKey::Name("CloseHandle")),
