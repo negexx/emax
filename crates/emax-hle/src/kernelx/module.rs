@@ -369,33 +369,32 @@ unsafe fn ansi_name(name: *const u8) -> Option<Vec<u16>> {
     Some(wide)
 }
 
-/// `path` converted to the ANSI code page, without its terminator. Test support for the CP_ACP form; production keeps
-/// the conversion result so it can report a failure.
-#[cfg(test)]
-fn narrow_path(path: &[u16]) -> Vec<u8> {
-    narrow_path_in(CP_ACP, path).unwrap_or_default()
+/// Whether a conversion on `code_page` produces UTF-8: `CP_UTF8` itself, or `CP_ACP` when the ANSI code page is 65001.
+fn utf8_code_page(code_page: u32, ansi_code_page: u32) -> bool {
+    code_page == CP_UTF8 || (code_page == CP_ACP && ansi_code_page == CP_UTF8)
+}
+
+/// The default-character replacement for a conversion: `None` for UTF-8, whose documented contract requires both
+/// default-character pointers to be null, and `?` otherwise.
+fn default_ansi_char(utf8: bool) -> Option<&'static [u8]> {
+    if utf8 { None } else { Some(DEFAULT_ANSI_CHAR) }
+}
+
+/// `path` converted through the ANSI code page, without its terminator. `Err` is the failed conversion's Win32 error.
+fn narrow_path(path: &[u16]) -> Result<Vec<u8>, u32> {
+    narrow_path_in(CP_ACP, path)
 }
 
 /// `path` converted to `code_page`, without its terminator. `Err` is the failed conversion's Win32 error, or
-/// `ERROR_INVALID_PARAMETER` for a failure that left the error at zero or a violated UTF-8 default-character contract.
+/// `ERROR_INVALID_PARAMETER` for a failure that left the error at zero.
 fn narrow_path_in(code_page: u32, path: &[u16]) -> Result<Vec<u8>, u32> {
     let mut wide = Vec::with_capacity(path.len() + 1);
     wide.extend_from_slice(path);
     wide.push(0);
     // SAFETY: `GetACP` takes no arguments and touches no memory.
     let ansi_code_page = unsafe { kernel32::GetACP() };
-    let utf8 = code_page == CP_UTF8 || (code_page == CP_ACP && ansi_code_page == CP_UTF8);
-    let default_char = if utf8 {
-        ptr::null()
-    } else {
-        DEFAULT_ANSI_CHAR.as_ptr()
-    };
-    // The documented contract for CP_UTF8 requires both default-character pointers to be NULL. Check it here rather
-    // than trust the call: this Windows build accepts a non-null `lpDefaultChar` instead of failing, so a conversion
-    // that relied on that leniency would break on a build that enforces the documented rule.
-    if utf8 && !default_char.is_null() {
-        return Err(ERROR_INVALID_PARAMETER);
-    }
+    let default_char = default_ansi_char(utf8_code_page(code_page, ansi_code_page))
+        .map_or(ptr::null(), |bytes| bytes.as_ptr());
     // SAFETY: `wide` is NUL-terminated and outlives the call; a null output with length 0 is a size query.
     let required = unsafe {
         kernel32::WideCharToMultiByte(
@@ -553,7 +552,12 @@ unsafe fn get_module_file_name_a_with_code_page(
         && (module.is_null() || module as usize == title.base().get() as usize)
     {
         let path: Vec<u16> = title.path().as_os_str().encode_wide().collect();
-        let path = match narrow_path_in(code_page, &path) {
+        let narrow = if code_page == CP_ACP {
+            narrow_path(&path)
+        } else {
+            narrow_path_in(code_page, &path)
+        };
+        let path = match narrow {
             Ok(path) => path,
             Err(error) => {
                 // SAFETY: `SetLastError` only writes the calling thread's error slot. Win32 leaves the buffer contents
@@ -983,6 +987,20 @@ mod tests {
     }
 
     #[test]
+    fn utf8_code_page_is_utf8_directly_or_through_the_ansi_page() {
+        assert!(utf8_code_page(CP_UTF8, 1252));
+        assert!(utf8_code_page(CP_ACP, CP_UTF8));
+        assert!(!utf8_code_page(CP_ACP, 1252));
+        assert!(!utf8_code_page(1252, CP_UTF8));
+    }
+
+    #[test]
+    fn default_ansi_char_is_null_only_for_utf8() {
+        assert_eq!(default_ansi_char(true), None);
+        assert_eq!(default_ansi_char(false), Some(b"?\0".as_slice()));
+    }
+
+    #[test]
     fn get_module_file_name_a_fails_with_a_real_error_when_conversion_fails() {
         let title = title();
         let base = base(&title);
@@ -1408,7 +1426,7 @@ mod tests {
         let title = title();
         let base = base(&title);
         let path: Vec<u16> = title.path().as_os_str().encode_wide().collect();
-        let narrow = narrow_path(&path);
+        let narrow = narrow_path(&path).expect("the title path fits the ANSI code page");
         assert_eq!(narrow, title.path().to_string_lossy().as_bytes());
         let length = narrow.len();
 
