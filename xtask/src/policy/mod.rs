@@ -838,7 +838,9 @@ impl fmt::Display for FindingKind {
 
 #[cfg(test)]
 mod tests {
-    use super::shell::{block_scalar_indent, strip_shell_comment};
+    use super::shell::{
+        block_scalar_indent, run_block, shell_commands, strip_shell_comment, workflow_lines,
+    };
     use super::workflow::{
         ALLOWED_IGNORED_COMMANDS, is_hosted_runner_label, runs_on_key_values,
         workflow_may_be_self_hosted,
@@ -4745,6 +4747,13 @@ jobs:
     fn quoted_filter_special_characters_do_not_split_the_command() {
         let special = TITLE_CMD.replace("test_title", "test_title#;&&");
         let text = format!("      - run: |\n          {special}\n");
+        let lines = workflow_lines(&text);
+        let block = run_block(&lines, 1);
+        assert_eq!(
+            shell_commands(&block.text).len(),
+            1,
+            "the quoted #, ; and && must stay inside one shell command"
+        );
         assert_eq!(
             unfiltered_findings(".github/workflows/test-title.yml", text.as_bytes()),
             vec![2],
