@@ -279,20 +279,25 @@ static ARGV_POINTER: AtomicPtr<*mut c_char> = AtomicPtr::new(std::ptr::null_mut(
 /// It must run before any title thread reads the accessors, because the values it publishes are not re-synchronised
 /// afterwards.
 pub unsafe extern "C" fn configure_narrow_argv(mode: i32) -> i32 {
+    configure(title::module(), &process_command_line(), mode)
+}
+
+/// The body of [`configure_narrow_argv`], with the title and the command line passed explicitly so a test can pin
+/// the wildcard-mode behaviour against a known line instead of the host process's own.
+fn configure(title: Option<&TitleModule>, command_line: &[u16], mode: i32) -> i32 {
     if ARGV.get().is_some() {
         return 0;
     }
     if mode == EXPANDED_ARGUMENTS_MODE {
         tracing::debug!(mode, "argv wildcard expansion is not supported; unexpanded");
     }
-    let Some(module) = title::module() else {
+    let Some(module) = title else {
         tracing::warn!(
             "argv configuration ran before a title was published; returning an invalid-argument status"
         );
         return EINVAL;
     };
-    let command_line = process_command_line();
-    let (arguments, lossy) = build_argv(module.path(), &command_line, CP_ACP);
+    let (arguments, lossy) = build_argv(module.path(), command_line, CP_ACP);
     if lossy {
         tracing::debug!("a title argument is not representable in the ANSI code page");
     }
@@ -421,8 +426,8 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        CP_ACP, EINVAL, EXPANDED_ARGUMENTS_MODE, ThrowArguments, build_argv, configure_narrow_argv,
-        p_argc, p_argv, process_command_line, throw_arguments, title_args, to_narrow,
+        EINVAL, EXPANDED_ARGUMENTS_MODE, ThrowArguments, build_argv, configure,
+        configure_narrow_argv, p_argc, p_argv, throw_arguments, title_args, to_narrow,
     };
     use crate::title::{self, TitleModule, TitleVa};
 
@@ -557,8 +562,9 @@ mod tests {
     #[test]
     fn to_narrow_reports_lossy_characters() {
         assert_eq!(to_narrow(&utf16("é"), 1252), (vec![0xE9], false));
-        // CP1252 best-fits Greek letters (for example `Ω` becomes `O`) without setting `used_default`, so the
-        // unrepresentable control is a letter the code page has no look-alike for.
+        // CP1252 best-fits Greek letters without setting `used_default`: `Ω` becomes `O` (0x4F). The lossy control
+        // is a letter the code page has no look-alike for.
+        assert_eq!(to_narrow(&utf16("Ω"), 1252), (vec![b'O'], false));
         assert_eq!(to_narrow(&utf16("Ж"), 1252), (vec![b'?'], true));
     }
 
@@ -645,18 +651,15 @@ mod tests {
     #[test]
     fn configure_in_expanded_mode_publishes_the_unexpanded_argv() {
         let path = Path::new(r"C:\titles\a\game.exe");
-        assert!(
-            title::publish(TitleModule::new(TitleVa::new(0x1_4000_0000), 0x2000, path)),
-            "this test process starts with an empty title slot"
-        );
-
-        let (expected, _) = build_argv(path, &process_command_line(), CP_ACP);
+        let module = TitleModule::new(TitleVa::new(0x1_4000_0000), 0x2000, path);
         assert_eq!(EXPANDED_ARGUMENTS_MODE, 2, "UCRT's expanded-arguments mode");
 
-        // SAFETY: the entry point only reads the process line and the published title and writes the
-        // process-lifetime cells; this test process stands in for the title's single-threaded CRT startup.
         assert_eq!(
-            unsafe { configure_narrow_argv(EXPANDED_ARGUMENTS_MODE) },
+            configure(
+                Some(&module),
+                &utf16(r#"C:\h\host.exe -- *.dll"#),
+                EXPANDED_ARGUMENTS_MODE
+            ),
             0,
             "the wildcard mode is accepted without expansion"
         );
@@ -666,32 +669,25 @@ mod tests {
         assert!(!argc.is_null(), "the argc cell has a stable address");
         assert!(!argv.is_null(), "the argv cell has a stable address");
         // SAFETY: `argc` is the process-lifetime cell the call above just wrote.
-        let count = usize::try_from(unsafe { *argc }).unwrap();
-        assert_eq!(
-            count,
-            expected.len(),
-            "the mode leaves the argument count alone"
-        );
+        assert_eq!(unsafe { *argc }, 2, "argv[0] and the wildcard argument");
 
         // SAFETY: the call above published a `char**` array whose last element is a null pointer.
         let array = unsafe { *argv };
         assert!(!array.is_null(), "the title's argv array is published");
-        let mut published = Vec::new();
-        for index in 0..expected.len() {
-            // SAFETY: `argc` is the published count, so every index below it is a live array slot, and the call
-            // above published `argc` NUL-terminated strings.
-            let argument = unsafe { *array.add(index) };
-            assert!(!argument.is_null(), "argv[{index}] is published");
-            // SAFETY: as above: the slot is a live NUL-terminated string for the process's lifetime.
-            published.push(unsafe { CStr::from_ptr(argument) }.to_bytes().to_vec());
-        }
+        // SAFETY: `argv[0]` is a live NUL-terminated string the process owns.
         assert_eq!(
-            published, expected,
-            "the wildcard mode leaves every argument unexpanded, argv[0] included"
+            unsafe { CStr::from_ptr(*array) }.to_bytes(),
+            br"C:\titles\a\game.exe"
+        );
+        // SAFETY: `argv[1]` is a live NUL-terminated string the process owns.
+        assert_eq!(
+            unsafe { CStr::from_ptr(*array.add(1)) }.to_bytes(),
+            b"*.dll",
+            "the wildcard survives as a literal argument"
         );
         // SAFETY: the array is null-terminated after its `argc` strings, as the configure above published it.
         assert!(
-            unsafe { *array.add(expected.len()) }.is_null(),
+            unsafe { *array.add(2) }.is_null(),
             "the array ends exactly after argc strings"
         );
     }

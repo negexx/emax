@@ -117,7 +117,7 @@
     - `r#"h -- "a b" c\"d e\\\"f"#` gives `["a b", "c\"d", "e\\\"f"]`, using the MSVC 2008+ rules (2n backslashes + quote → n backslashes and a quote toggle; 2n+1 → n backslashes and a literal quote).
     - `r#"h "--" x"#` gives `["x"]`.
     - `h -- "" y` gives `["", "y"]`.
-  - `to_narrow_reports_lossy_characters`: `to_narrow("é", 1252)` gives `([0xE9], false)`, and `to_narrow("Ω", 1252)` gives `([b'?'], true)`.
+  - `to_narrow_reports_lossy_characters`: `to_narrow("é", 1252)` gives `([0xE9], false)`, `to_narrow("Ω", 1252)` best-fits to `([b'O'], false)`, and `to_narrow("Ж", 1252)` gives `([b'?'], true)`.
   - `build_argv_starts_with_the_title_path`: path `C:\t\game.exe`, line `h -- x`, code page 1252 gives `[b"C:\\t\\game.exe", b"x"]`, not lossy.
 
 - [ ] **Step 2: Run and see it fail.**

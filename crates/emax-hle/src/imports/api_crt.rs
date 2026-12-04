@@ -1577,7 +1577,8 @@ mod tests {
                 Key::Name(symbol) if CONTRACTS.contains(&row.dll) => {
                     Some((row.dll, *symbol, RuleSource::of(row.rule).kind))
                 }
-                _ => None,
+                Key::Name(_) => None,
+                Key::Ordinal(_) => panic!("the CRT contract family has no ordinal rows"),
             })
             .collect();
         assert_eq!(
