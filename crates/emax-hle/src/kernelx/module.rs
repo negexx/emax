@@ -696,8 +696,8 @@ fn refused_export_at(module: *mut c_void, address: *mut c_void) -> Option<&'stat
 /// `GetProcAddress`'s decision for a known or absent title.
 ///
 /// # Safety
-/// As `GetProcAddress`: `module` is a module handle, and `name` is null or a NUL-terminated ANSI name whose high word
-/// is zero, or a low-word ordinal.
+/// As `GetProcAddress`: `module` is a module handle, and `name` is null or a low-word ordinal (high word zero), or a
+/// NUL-terminated ANSI name.
 unsafe fn get_proc_address_for(
     title: Option<&TitleModule>,
     module: *mut c_void,
@@ -852,8 +852,8 @@ pub unsafe extern "system" fn LoadLibraryW(name: *const u16) -> *mut c_void {
 /// query unchanged.
 ///
 /// # Safety
-/// As `GetProcAddress`: `module` is a module handle, and `name` is null or a NUL-terminated ANSI name whose low word
-/// is zero, or a low-word ordinal.
+/// As `GetProcAddress`: `module` is a module handle, and `name` is null or a low-word ordinal (high word zero), or a
+/// NUL-terminated ANSI name.
 pub unsafe extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void {
     // SAFETY: the caller upholds `GetProcAddress`'s contract; the title slot is immutable for the process lifetime.
     unsafe { get_proc_address_for(crate::title::module(), module, name) }
