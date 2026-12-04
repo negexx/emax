@@ -14,19 +14,21 @@
 
 use std::collections::HashMap;
 use std::ffi::{OsString, c_void};
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use emax_hle::imports::{ImportKey, Rule, RuleKind, RuleSource};
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE,
     ERROR_GEN_FAILURE, ERROR_INVALID_HANDLE, ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER,
-    ERROR_NOT_SUPPORTED, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, GetLastError,
-    HANDLE, INVALID_HANDLE_VALUE, SetLastError, WIN32_ERROR,
+    ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, GENERIC_READ,
+    GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, SetLastError, WIN32_ERROR,
 };
+use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows::Win32::Storage::FileSystem::{
     CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, OPEN_EXISTING,
 };
@@ -399,6 +401,223 @@ fn names_dll(dll: &str, stem: &str) -> bool {
     named.eq_ignore_ascii_case(stem)
 }
 
+/// The platform root one console drive letter mounts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Root {
+    Title,
+}
+
+/// The console's mount table: `G:\` is the title package's own drive.
+const CONSOLE_DRIVES: &[(u16, Root)] = &[(b'G' as u16, Root::Title)];
+
+/// Why a title path cannot be made title-relative, with the Win32 error the hook reports for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PathRefusal {
+    /// A drive other than the title's own directory or a console drive.
+    Drive(u16),
+    /// A UNC share.
+    Unc,
+    /// A `\\?\` or `\\.\` device path.
+    Device,
+    /// A path whose first component is `..`.
+    RelativeUp,
+    /// The remainder's own validated-path code, passed through unchanged.
+    Invalid(u32),
+}
+
+impl PathRefusal {
+    #[allow(dead_code)] // Consumed by the file hooks in the next task.
+    fn win32(&self) -> u32 {
+        match self {
+            Self::Invalid(code) => *code,
+            Self::Drive(_) | Self::Unc | Self::Device | Self::RelativeUp => ERROR_PATH_NOT_FOUND.0,
+        }
+    }
+}
+
+/// The number of title paths the translator has refused.
+///
+/// `emax-loader` has no `tracing` dependency, so a refusal is counted here instead of emitting a tracing event.
+/// The count is the whole record: the refusal variant carries the class, and no path, file name or title string is
+/// kept.
+static REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+fn record_refusal() {
+    REFUSALS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The refusal count, for tests of the counted-event contract.
+#[cfg(test)]
+pub(crate) fn refusal_events() -> u64 {
+    REFUSALS.load(Ordering::Relaxed)
+}
+
+/// Maps one title path to the title-relative overlay path it names.
+///
+/// A path under the title's own absolute directory, or under a [`CONSOLE_DRIVES`] mount, is stripped to its
+/// remainder; an already relative path is passed through. Every other root is refused with
+/// [`ERROR_PATH_NOT_FOUND`](PathRefusal::win32), except a remainder the core's path validator rejects, whose own
+/// code is passed through. A refusal is counted once, and no path text enters the count.
+#[allow(dead_code)] // Consumed by the file hooks in the next task.
+pub(crate) fn translate(raw: &[u16], title_dir: &Path) -> Result<OverlayPath, PathRefusal> {
+    let result = translate_inner(raw, title_dir);
+    if result.is_err() {
+        record_refusal();
+    }
+    result
+}
+
+fn translate_inner(raw: &[u16], title_dir: &Path) -> Result<OverlayPath, PathRefusal> {
+    if let Some(remainder) = strip_title_dir(raw, title_dir) {
+        return if remainder.is_empty() {
+            Ok(OverlayPath::root())
+        } else {
+            finish_path(&remainder)
+        };
+    }
+    if is_device_path(raw) {
+        return Err(PathRefusal::Device);
+    }
+    if starts_with_unc(raw) {
+        return Err(PathRefusal::Unc);
+    }
+    if let Some(letter) = absolute_drive(raw) {
+        let upper = ascii_upper(letter);
+        let console = CONSOLE_DRIVES
+            .iter()
+            .any(|(drive, root)| *root == Root::Title && *drive == upper);
+        if console {
+            return if raw.len() == 3 {
+                Ok(OverlayPath::root())
+            } else {
+                finish_path(&raw[3..])
+            };
+        }
+        return Err(PathRefusal::Drive(upper));
+    }
+    if let Some(letter) = drive_letter(raw) {
+        return Err(PathRefusal::Drive(ascii_upper(letter)));
+    }
+    finish_path(raw)
+}
+
+/// Turns the remainder after a root strip into the core's validated path, mapping its refusal to `Invalid`.
+fn finish_path(units: &[u16]) -> Result<OverlayPath, PathRefusal> {
+    if starts_with_parent(units) {
+        return Err(PathRefusal::RelativeUp);
+    }
+    let owned = OsString::from_wide(units);
+    OverlayPath::parse(Path::new(&owned)).map_err(|error| PathRefusal::Invalid(win32_code(&error)))
+}
+
+/// Strips the title directory's own prefix, returning the remainder, or `None` when `raw` is outside it.
+///
+/// The comparison is component-wise and case-insensitive (the Windows ordinal comparison), so mixed case and either
+/// separator match. The directory itself, with or without one trailing separator, leaves an empty remainder.
+fn strip_title_dir(raw: &[u16], title_dir: &Path) -> Option<Vec<u16>> {
+    let title: Vec<u16> = title_dir.as_os_str().encode_wide().collect();
+    let title_parts = components(&title);
+    let mut title_len = title_parts.len();
+    while title_len > 0 && title_parts[title_len - 1].is_empty() {
+        title_len -= 1;
+    }
+    if title_len == 0 {
+        return None;
+    }
+    let raw_parts = components(raw);
+    if raw_parts.len() < title_len {
+        return None;
+    }
+    for (raw_part, title_part) in raw_parts.iter().zip(&title_parts[..title_len]) {
+        if !ordinal_eq(raw_part, title_part) {
+            return None;
+        }
+    }
+    let remainder = &raw_parts[title_len..];
+    if remainder.is_empty() || (remainder.len() == 1 && remainder[0].is_empty()) {
+        return Some(Vec::new());
+    }
+    let mut units = Vec::new();
+    for (index, part) in remainder.iter().enumerate() {
+        if index > 0 {
+            units.push(b'\\' as u16);
+        }
+        units.extend_from_slice(part);
+    }
+    Some(units)
+}
+
+/// Splits a wide path on both Win32 separators without collapsing repeated ones.
+fn components(units: &[u16]) -> Vec<&[u16]> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (index, unit) in units.iter().enumerate() {
+        if is_separator(*unit) {
+            parts.push(&units[start..index]);
+            start = index + 1;
+        }
+    }
+    parts.push(&units[start..]);
+    parts
+}
+
+fn is_separator(unit: u16) -> bool {
+    unit == b'\\' as u16 || unit == b'/' as u16
+}
+
+/// Windows' case-insensitive ordinal comparison over two same-length spans.
+fn ordinal_eq(left: &[u16], right: &[u16]) -> bool {
+    if left.is_empty() || right.is_empty() {
+        return left.is_empty() && right.is_empty();
+    }
+    // SAFETY: both slices are live UTF-16 spans and the call reads only their stated lengths.
+    unsafe { CompareStringOrdinal(left, right, true) == CSTR_EQUAL }
+}
+
+fn is_device_path(units: &[u16]) -> bool {
+    units.len() >= 4
+        && is_separator(units[0])
+        && is_separator(units[1])
+        && (units[2] == b'?' as u16 || units[2] == b'.' as u16)
+        && is_separator(units[3])
+}
+
+fn starts_with_unc(units: &[u16]) -> bool {
+    units.len() >= 2 && is_separator(units[0]) && is_separator(units[1])
+}
+
+fn starts_with_parent(units: &[u16]) -> bool {
+    units.len() >= 2
+        && units[0] == b'.' as u16
+        && units[1] == b'.' as u16
+        && (units.len() == 2 || is_separator(units[2]))
+}
+
+/// The ASCII drive letter of an `X:` prefix, in either case.
+fn drive_letter(units: &[u16]) -> Option<u16> {
+    if units.len() < 2 || units[1] != b':' as u16 {
+        return None;
+    }
+    let letter = units[0];
+    let alpha = (b'a' as u16..=b'z' as u16).contains(&letter)
+        || (b'A' as u16..=b'Z' as u16).contains(&letter);
+    alpha.then_some(letter)
+}
+
+/// The drive letter of an absolute `X:\` or `X:/` path.
+fn absolute_drive(units: &[u16]) -> Option<u16> {
+    let letter = drive_letter(units)?;
+    (units.len() >= 3 && is_separator(units[2])).then_some(letter)
+}
+
+fn ascii_upper(unit: u16) -> u16 {
+    if (b'a' as u16..=b'z' as u16).contains(&unit) {
+        unit - (b'a' as u16 - b'A' as u16)
+    } else {
+        unit
+    }
+}
+
 /// Reads a NUL-terminated UTF-16 title path bounded by the core's path limit plus its terminator.
 ///
 /// # Safety
@@ -665,6 +884,14 @@ mod tests {
         text.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    fn path_units(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    fn translate_text(text: &str, title_dir: &Path) -> Result<OverlayPath, PathRefusal> {
+        translate(&path_units(text), title_dir)
+    }
+
     fn null_handle() -> HANDLE {
         HANDLE(ptr::null_mut())
     }
@@ -782,6 +1009,110 @@ mod tests {
             Err(error) => panic!("opening the fixture overlay failed: {error}"),
         };
         FileHooks::new(overlay)
+    }
+
+    #[test]
+    fn translate_maps_title_dir_absolute_paths() {
+        let title = Path::new(r"C:\Games\T");
+        let mapped = translate_text(r"C:\Games\T\data\a.bin", title)
+            .expect("a path under the title dir maps to a title-relative path");
+        assert_eq!(mapped.as_relative_path(), Path::new(r"data\a.bin"));
+
+        for own in [r"C:\Games\T", r"C:\Games\T\", r"c:\games\t"] {
+            let path = translate_text(own, title).expect("the title dir itself maps to the root");
+            assert!(path.is_root(), "{own:?} must map to the title root");
+        }
+
+        let upper = translate_text(r"C:\Games\T\data\a.bin", title)
+            .expect("the title-dir prefix is case-insensitive");
+        let lower = translate_text(r"c:\games\t\DATA\A.BIN", title)
+            .expect("the title-dir prefix is case-insensitive");
+        assert_eq!(lower, upper, "mixed case names one title path");
+    }
+
+    #[test]
+    fn translate_maps_console_g_drive() {
+        let title = Path::new(r"C:\Games\T");
+        for console in [r"G:\data\a.bin", "g:/data/a.bin"] {
+            let mapped = translate_text(console, title)
+                .expect("the console's own drive maps to the title root");
+            assert_eq!(mapped.as_relative_path(), Path::new(r"data\a.bin"));
+        }
+        assert!(
+            translate_text(r"G:\", title)
+                .expect("the console root maps to the title root")
+                .is_root()
+        );
+    }
+
+    #[test]
+    fn translate_keeps_relative_paths() {
+        let title = Path::new(r"C:\Games\T");
+        let mapped = translate_text(r"data\a.bin", title)
+            .expect("an already relative path stays relative to the title root");
+        assert_eq!(mapped.as_relative_path(), Path::new(r"data\a.bin"));
+    }
+
+    #[test]
+    fn translate_refuses_other_roots() {
+        let title = Path::new(r"C:\Games\T");
+        let cases: &[(&str, PathRefusal)] = &[
+            (r"D:\x", PathRefusal::Drive(b'D' as u16)),
+            (r"\\srv\s\x", PathRefusal::Unc),
+            (r"\\?\C:\x", PathRefusal::Device),
+            (r"\\.\pipe\x", PathRefusal::Device),
+            (r"..\x", PathRefusal::RelativeUp),
+            (r"G:\..\x", PathRefusal::RelativeUp),
+            (r"C:\Other\x", PathRefusal::Drive(b'C' as u16)),
+            (r"C:\Games\T2\data", PathRefusal::Drive(b'C' as u16)),
+            (r"G:data\a.bin", PathRefusal::Drive(b'G' as u16)),
+            ("", PathRefusal::Invalid(ERROR_INVALID_NAME.0)),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                translate_text(input, title),
+                Err(*expected),
+                "{input:?} must be refused as {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn translate_maps_parse_refusals_and_counts_every_refusal() {
+        let title = Path::new(r"C:\Games\T");
+        let before = refusal_events();
+        let too_long = "a".repeat(OverlayPath::MAX_PATH_UNITS + 1);
+        let refusal = translate_text(&too_long, title).expect_err("an over-long path is refused");
+        assert_eq!(refusal.win32(), ERROR_FILENAME_EXCED_RANGE.0);
+        assert_eq!(
+            translate_text(r"D:\x", title)
+                .expect_err("an unmapped drive is refused")
+                .win32(),
+            ERROR_PATH_NOT_FOUND.0
+        );
+        assert_eq!(
+            translate_text(r"\\srv\s\x", title)
+                .expect_err("a UNC path is refused")
+                .win32(),
+            ERROR_PATH_NOT_FOUND.0
+        );
+        for refusal in [
+            PathRefusal::Drive(b'D' as u16),
+            PathRefusal::Unc,
+            PathRefusal::Device,
+            PathRefusal::RelativeUp,
+        ] {
+            assert_eq!(refusal.win32(), ERROR_PATH_NOT_FOUND.0);
+        }
+        assert_eq!(
+            PathRefusal::Invalid(ERROR_INVALID_NAME.0).win32(),
+            ERROR_INVALID_NAME.0,
+            "an invalid remainder passes its own code through"
+        );
+        assert!(
+            refusal_events() >= before + 3,
+            "every refusal records one event"
+        );
     }
 
     /// Polls the membership registry until `key` is absent, or the bounded wait expires.
