@@ -13,27 +13,83 @@
 //! `VirtualAlloc2` placeholder reservation is tracked so later physical-page maps can find it,
 //! but it is never eligible for a `WholeAllocation` pin.
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use emax_core::TitleVa;
-use emax_gpu::memory::{Backing, TitleMemory, TitleRange};
+use emax_gpu::memory::{Backing, RawHandle, TitleMemory, TitleRange};
 
 use windows::Win32::Foundation::{
-    ERROR_BUSY, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, GetLastError, SetLastError,
+    DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_BUSY, ERROR_INVALID_PARAMETER,
+    ERROR_NOT_SUPPORTED, GetLastError, HANDLE, SetLastError,
 };
 use windows::Win32::System::Memory::{
-    MEM_COMMIT, MEM_PRIVATE, MEM_RELEASE, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
-    MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, PAGE_READWRITE, VIRTUAL_ALLOCATION_TYPE,
+    MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_PRIVATE, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
+    MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
+    MapViewOfFile3, PAGE_NOACCESS, PAGE_READWRITE, UnmapViewOfFile2, VIRTUAL_ALLOCATION_TYPE,
     VirtualAlloc2, VirtualQuery,
 };
+use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::core::Owned;
 
 /// The page granularity `VirtualAlloc`, `VirtualFree` and `VirtualProtect` round to.
 const PAGE: usize = 0x1000;
 
 /// `VirtualAlloc2` placeholder reservations are laid out on the 64 KiB allocation granularity.
 const PLACEHOLDER: usize = 0x1_0000;
+
+/// The documented `VirtualFree` modifier that merges two adjacent placeholders. The `windows`
+/// crate binds `MEM_PRESERVE_PLACEHOLDER` but not this one; the value is from the `VirtualFree`
+/// reference's `dwFreeType` table.
+const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
+
+/// A section handle borrowed for the duration of one registry call. `windows` 0.62 has no
+/// `BorrowedHandle` type: borrowed handles are plain references, and the registry duplicates the
+/// handle before it records a view.
+pub(super) type BorrowedHandle<'a> = &'a HANDLE;
+
+/// The registry's own handle to a section backing a mapped view. The duplicate keeps the section
+/// open for every pin of the view even after the physical-page table drops its original owner.
+struct SectionHandle(Owned<HANDLE>);
+
+// SAFETY: a section handle is a process-wide kernel object identifier, not an address, and
+// `CloseHandle` is valid on any thread; the registry state mutex is its only owner.
+unsafe impl Send for SectionHandle {}
+
+impl SectionHandle {
+    fn raw(&self) -> HANDLE {
+        *self.0
+    }
+}
+
+/// One mapped section view registered at a placeholder range.
+struct View {
+    /// The registry's duplicate of the section handle, open until the view is unmapped.
+    section: SectionHandle,
+    /// The offset into the section the view starts at.
+    offset: u64,
+}
+
+/// What one `map_section` call left for the publish step.
+#[derive(Default)]
+struct MapOutcome {
+    console: ConsoleBits,
+    mapped: bool,
+    /// The placeholder pieces the native split left when the map itself failed; `None` when a
+    /// successful recovery coalesced them back or nothing was split.
+    recovered: Option<Vec<(usize, usize)>>,
+}
+
+/// What one `unmap_section` call left for the publish step.
+#[derive(Default)]
+struct UnmapOutcome {
+    console: ConsoleBits,
+    /// The placeholder pieces the native unmap and coalescing left, in ascending order.
+    pieces: Vec<(usize, usize)>,
+    unmapped: bool,
+}
 
 /// The console-only bits of one `XMemVirtualAlloc` request, kept for phase 2.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -96,6 +152,8 @@ struct Entry {
     eligible: bool,
     /// Whether this entry is a physical-page placeholder reservation.
     placeholder: bool,
+    /// The mapped section view this entry is, when it is one.
+    view: Option<View>,
     /// The console-only bits of the request that created the entry, kept for phase 2.
     console: ConsoleBits,
 }
@@ -407,6 +465,7 @@ impl TitleMemoryRegistry {
                 size,
                 ConsoleBits {
                     page_size: Some(PLACEHOLDER),
+                    base_protect: PAGE_READWRITE.0,
                     ..ConsoleBits::default()
                 },
             )
@@ -496,8 +555,230 @@ impl TitleMemoryRegistry {
         outcome.unwrap_or(std::ptr::null_mut())
     }
 
+    /// The mapped section view containing `at`, as its base and length.
+    pub(super) fn view_covering(&self, at: usize) -> Option<(usize, usize)> {
+        let state = self.lock_state();
+        state
+            .entries
+            .iter()
+            .find(|entry| entry.view.is_some() && entry.base <= at && at < entry.end)
+            .map(|entry| (entry.base, entry.end - entry.base))
+    }
+
+    /// Maps a view of `section` at the placeholder covering `[at, at + len)`, replacing the
+    /// placeholder.
+    ///
+    /// The placeholder is split so the view's range is a placeholder of exactly `len` bytes,
+    /// then `MapViewOfFile3(MEM_REPLACE_PLACEHOLDER)` maps the section there. A failed map
+    /// coalesces the split pieces back and leaves the registry describing the native state. Any
+    /// live pin overlapping the range refuses the call with `ERROR_BUSY` before a placeholder is
+    /// touched, and a range the reservation does not cover is refused with
+    /// `ERROR_INVALID_PARAMETER` before any split.
+    ///
+    /// # Safety
+    /// As `MapViewOfFile3`: `at` is a 64 KiB-aligned address of a placeholder reservation in this
+    /// process, `section` a live section handle, and `offset`/`len` a valid range within it.
+    pub(super) unsafe fn map_section(
+        &self,
+        at: *mut c_void,
+        section: BorrowedHandle<'_>,
+        offset: u64,
+        len: usize,
+    ) -> Result<(), u32> {
+        let at = at as usize;
+        if at == 0 || at & (PLACEHOLDER - 1) != 0 || len == 0 || len & (PLACEHOLDER - 1) != 0 {
+            return Err(ERROR_INVALID_PARAMETER.0);
+        }
+        let Some(end) = at.checked_add(len) else {
+            return Err(ERROR_INVALID_PARAMETER.0);
+        };
+        let Some(handle) = duplicate_section(*section) else {
+            return Err(last_error());
+        };
+        let view = View {
+            section: handle,
+            offset,
+        };
+        let section = *section;
+        let outcome = RefCell::new(MapOutcome::default());
+        let outcome_ref = &outcome;
+
+        let result = self.guarded(
+            Some(PageRange { start: at, end }),
+            || {
+                let coverage = {
+                    let state = self.lock_state();
+                    state
+                        .entries
+                        .iter()
+                        .find(|entry| entry.placeholder && entry.base <= at && end <= entry.end)
+                        .map(|entry| (entry.base, entry.end, entry.console))
+                };
+                let Some((base, placeholder_end, console)) = coverage else {
+                    return Err(ERROR_INVALID_PARAMETER.0);
+                };
+                outcome_ref.borrow_mut().console = console;
+
+                // Split the prefix, then the suffix, so the target itself is a placeholder of
+                // exactly `len` bytes; `MapViewOfFile3` requires a size match.
+                let mut split_prefix = false;
+                let mut split_suffix = false;
+                if at > base {
+                    split_placeholder(base, at - base)?;
+                    split_prefix = true;
+                }
+                if end < placeholder_end {
+                    if let Err(error) = split_placeholder(at, len) {
+                        outcome_ref.borrow_mut().recovered = recover_placeholder(
+                            base,
+                            at,
+                            len,
+                            placeholder_end,
+                            split_prefix,
+                            split_suffix,
+                        );
+                        return Err(error);
+                    }
+                    split_suffix = true;
+                }
+
+                let protection = if console.base_protect == 0 {
+                    PAGE_READWRITE.0
+                } else {
+                    console.base_protect
+                };
+                let mapped = map_view(section, at, offset, len, protection);
+                if mapped.is_null() {
+                    let error = last_error();
+                    outcome_ref.borrow_mut().recovered = recover_placeholder(
+                        base,
+                        at,
+                        len,
+                        placeholder_end,
+                        split_prefix,
+                        split_suffix,
+                    );
+                    return Err(error);
+                }
+                outcome_ref.borrow_mut().mapped = true;
+                Ok(())
+            },
+            |_| (),
+            |state, _| {
+                let outcome = outcome_ref.borrow();
+                if outcome.mapped {
+                    publish_view(state, at, end, view, outcome.console);
+                } else if let Some(pieces) = &outcome.recovered {
+                    publish_placeholder_pieces(state, at, pieces);
+                }
+            },
+        );
+        match result {
+            Some(Ok(())) => Ok(()),
+            Some(Err(error)) => Err(error),
+            None => Err(ERROR_BUSY.0),
+        }
+    }
+
+    /// Unmaps the section view covering `[at, at + len)` and restores its placeholder.
+    ///
+    /// The view is unmapped back to a placeholder with `UnmapViewOfFile2(MEM_PRESERVE_
+    /// PLACEHOLDER)`, then merged with an adjacent placeholder on either side. A live pin over
+    /// the view refuses the call with `ERROR_BUSY`; a range that is not exactly one registered
+    /// view is refused with `ERROR_INVALID_PARAMETER`; on a native failure the view stays
+    /// registered.
+    ///
+    /// # Safety
+    /// As `UnmapViewOfFile2`: `at` is the base of a view this registry mapped and `len` its
+    /// length.
+    pub(super) unsafe fn unmap_section(&self, at: *mut c_void, len: usize) -> Result<(), u32> {
+        let at = at as usize;
+        if at == 0 || at & (PLACEHOLDER - 1) != 0 || len == 0 || len & (PLACEHOLDER - 1) != 0 {
+            return Err(ERROR_INVALID_PARAMETER.0);
+        }
+        let Some(end) = at.checked_add(len) else {
+            return Err(ERROR_INVALID_PARAMETER.0);
+        };
+        let outcome = RefCell::new(UnmapOutcome::default());
+        let outcome_ref = &outcome;
+
+        let result = self.guarded(
+            Some(PageRange { start: at, end }),
+            || {
+                let (left, right, console) =
+                    {
+                        let state = self.lock_state();
+                        let Some(entry) = state.entries.iter().find(|entry| {
+                            entry.view.is_some() && entry.base == at && entry.end == end
+                        }) else {
+                            return Err(ERROR_INVALID_PARAMETER.0);
+                        };
+                        let console = entry.console;
+                        let left = state
+                            .entries
+                            .iter()
+                            .find(|entry| entry.placeholder && entry.end == at)
+                            .map(|entry| (entry.base, entry.end));
+                        let right = state
+                            .entries
+                            .iter()
+                            .find(|entry| entry.placeholder && entry.base == end)
+                            .map(|entry| (entry.base, entry.end));
+                        (left, right, console)
+                    };
+
+                unmap_view(at)?;
+
+                // The view is a placeholder again. Merge it with its registered neighbours; a
+                // failed merge leaves the pieces as separate placeholders, and the registry is
+                // published with whatever the native state actually is.
+                let mut merged_start = at;
+                let mut merged_end = end;
+                let mut pieces = Vec::new();
+                if let Some((left_base, left_end)) = left {
+                    if coalesce_placeholders(left_base, merged_end - left_base) {
+                        merged_start = left_base;
+                    } else {
+                        pieces.push((left_base, left_end));
+                    }
+                }
+                let mut merged = right.is_none();
+                if let Some((right_base, right_end)) = right {
+                    if coalesce_placeholders(merged_start, right_end - merged_start) {
+                        merged_end = right_end;
+                        merged = true;
+                    } else {
+                        pieces.push((merged_start, merged_end));
+                        pieces.push((right_base, right_end));
+                    }
+                }
+                if merged {
+                    pieces.push((merged_start, merged_end));
+                }
+
+                let mut state = outcome_ref.borrow_mut();
+                state.console = console;
+                state.pieces = pieces;
+                state.unmapped = true;
+                Ok(())
+            },
+            |_| (),
+            |state, _| {
+                let outcome = outcome_ref.borrow();
+                if outcome.unmapped {
+                    publish_unmap(state, at, end, outcome.console, &outcome.pieces);
+                }
+            },
+        );
+        match result {
+            Some(Ok(())) => Ok(()),
+            Some(Err(error)) => Err(error),
+            None => Err(ERROR_BUSY.0),
+        }
+    }
+
     #[cfg(test)]
-    fn set_before_native(&self, hook: Option<BeforeNative>) {
+    pub(super) fn set_before_native(&self, hook: Option<BeforeNative>) {
         *self
             .before_native
             .lock()
@@ -522,7 +803,9 @@ impl TitleMemoryRegistry {
 // its native call. A pin therefore either commits before a mutation sees it (and the mutation
 // refuses with `ERROR_BUSY`) or sees the marker and returns `None`. `unpin` only removes a
 // recorded pin. A reported `WholeAllocation` is one whole, committed, uniformly read-write
-// private allocation `[base, end)`, confirmed by `VirtualQuery` at registration.
+// private allocation `[base, end)`, confirmed by `VirtualQuery` at registration. A reported
+// `SectionView` is one registered view whose duplicate section handle the registry holds open
+// until the view is unmapped, and an unmap of a pinned view is refused.
 unsafe impl TitleMemory for TitleMemoryRegistry {
     fn try_pin(&self, va: TitleVa, len: u64) -> Option<TitleRange> {
         let base = usize::try_from(va.get()).ok()?;
@@ -537,15 +820,26 @@ unsafe impl TitleMemory for TitleMemoryRegistry {
         {
             return None;
         }
-        let entry = state
-            .entries
-            .iter_mut()
-            .find(|entry| entry.eligible && entry.base == base && entry.end == end)?;
+        let entry = state.entries.iter_mut().find(|entry| {
+            entry.base <= base
+                && end <= entry.end
+                && (entry.view.is_some()
+                    || (entry.eligible && entry.base == base && entry.end == end))
+        })?;
+        let backing = match &entry.view {
+            Some(view) => Backing::SectionView {
+                section: RawHandle(view.section.raw().0 as isize),
+                offset: view
+                    .offset
+                    .checked_add(u64::try_from(base - entry.base).ok()?)?,
+            },
+            None => Backing::WholeAllocation,
+        };
         entry.pins = entry.pins.checked_add(1)?;
         Some(TitleRange {
             va: TitleVa::new(base as u64),
             len: len as u64,
-            backing: Backing::WholeAllocation,
+            backing,
         })
     }
 
@@ -560,11 +854,12 @@ unsafe impl TitleMemory for TitleMemoryRegistry {
             return;
         };
         let mut state = self.lock_state();
-        if let Some(entry) = state
-            .entries
-            .iter_mut()
-            .find(|entry| entry.base == base && entry.end == end)
-        {
+        if let Some(entry) = state.entries.iter_mut().find(|entry| {
+            entry.base <= base
+                && end <= entry.end
+                && (entry.view.is_some()
+                    || (entry.eligible && entry.base == base && entry.end == end))
+        }) {
             entry.pins = entry.pins.saturating_sub(1);
         }
     }
@@ -574,6 +869,244 @@ fn refuse() {
     // SAFETY: `SetLastError` writes only this thread's last-error value; `ERROR_BUSY` is the
     // refusal the bound forwards document.
     unsafe { SetLastError(ERROR_BUSY) };
+}
+
+/// This thread's last-error code as a plain Win32 error value.
+fn last_error() -> u32 {
+    // SAFETY: `GetLastError` reads only this thread's last-error value.
+    unsafe { GetLastError().0 }
+}
+
+/// Duplicates `section` into a handle the registry owns for a view's lifetime.
+fn duplicate_section(section: HANDLE) -> Option<SectionHandle> {
+    let mut duplicate = HANDLE::default();
+    // SAFETY: `GetCurrentProcess` returns this process's pseudo handle and has no preconditions.
+    let process = unsafe { GetCurrentProcess() };
+    // SAFETY: both source and target process handles are this process's pseudo handle, `section`
+    // is a live section handle and `duplicate` is a valid out word; `DUPLICATE_SAME_ACCESS`
+    // copies the section's access.
+    unsafe {
+        DuplicateHandle(
+            process,
+            section,
+            process,
+            &mut duplicate,
+            0,
+            false,
+            DUPLICATE_SAME_ACCESS,
+        )
+        .ok()?;
+    }
+    // SAFETY: the native call returned a new handle this process owns; the token is its only
+    // owner and closes it with `CloseHandle` on drop.
+    Some(SectionHandle(unsafe { Owned::new(duplicate) }))
+}
+
+/// Splits the placeholder starting at `base` after `len` bytes, leaving two adjacent placeholders.
+fn split_placeholder(base: usize, len: usize) -> Result<(), u32> {
+    // SAFETY: `base`/`len` name a subrange of a live placeholder; the documented release pair
+    // keeps the address space reserved as placeholders.
+    let split = unsafe {
+        native::VirtualFree(
+            base as *mut c_void,
+            len,
+            MEM_RELEASE.0 | MEM_PRESERVE_PLACEHOLDER.0,
+        )
+    };
+    if split != 0 {
+        Ok(())
+    } else {
+        Err(last_error())
+    }
+}
+
+/// Merges the adjacent placeholders covering `[base, base + len)` into one placeholder.
+fn coalesce_placeholders(base: usize, len: usize) -> bool {
+    // SAFETY: the caller proves `base`/`len` exactly cover adjacent placeholders; the documented
+    // release pair merges them and keeps the range reserved.
+    let coalesced = unsafe {
+        native::VirtualFree(
+            base as *mut c_void,
+            len,
+            MEM_RELEASE.0 | MEM_COALESCE_PLACEHOLDERS,
+        )
+    };
+    coalesced != 0
+}
+
+/// Maps `section` into the placeholder at `at` and returns the view address, or null.
+fn map_view(section: HANDLE, at: usize, offset: u64, len: usize, protection: u32) -> *mut c_void {
+    // SAFETY: `section` is the live duplicate of the section being mapped, `at`/`len` exactly
+    // match the placeholder the caller split off, and `MEM_REPLACE_PLACEHOLDER` is the
+    // documented replacement flag.
+    unsafe {
+        MapViewOfFile3(
+            section,
+            None,
+            Some(at as *const c_void),
+            offset,
+            len,
+            VIRTUAL_ALLOCATION_TYPE(MEM_REPLACE_PLACEHOLDER.0),
+            protection,
+            None,
+        )
+        .Value
+    }
+}
+
+/// Unmaps the view at `at`, preserving the address as a placeholder.
+fn unmap_view(at: usize) -> Result<(), u32> {
+    // SAFETY: `at` is the base of a view this registry mapped in this process, and
+    // `MEM_PRESERVE_PLACEHOLDER` restores the address as a placeholder.
+    unsafe {
+        UnmapViewOfFile2(
+            GetCurrentProcess(),
+            MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: at as *mut c_void,
+            },
+            MEM_PRESERVE_PLACEHOLDER,
+        )
+    }
+    .map_err(|_| last_error())
+}
+
+/// Re-coalesces the pieces a split left after a failed map, returning the placeholder ranges that
+/// remain when a merge failed; `None` means the native range is the original placeholder again.
+fn recover_placeholder(
+    base: usize,
+    at: usize,
+    len: usize,
+    end: usize,
+    split_prefix: bool,
+    split_suffix: bool,
+) -> Option<Vec<(usize, usize)>> {
+    if !split_prefix && !split_suffix {
+        return None;
+    }
+    // The pieces the split actually left: a prefix, the target, and either the suffix after a
+    // successful suffix split or the whole remainder when the suffix split never happened.
+    let mut pieces = Vec::new();
+    if split_prefix {
+        pieces.push((base, at));
+    }
+    if split_suffix {
+        pieces.push((at, at + len));
+        pieces.push((at + len, end));
+    } else {
+        pieces.push((at, end));
+    }
+
+    if split_prefix && pieces.len() >= 2 {
+        let start = pieces[0].0;
+        let next_end = pieces[1].1;
+        if coalesce_placeholders(start, next_end - start) {
+            pieces.remove(1);
+            pieces[0].1 = next_end;
+        }
+    }
+    if split_suffix && pieces.len() >= 2 {
+        let last = pieces.len() - 1;
+        let start = pieces[last - 1].0;
+        let end = pieces[last].1;
+        if coalesce_placeholders(start, end - start) {
+            pieces.truncate(last);
+            pieces[last - 1].1 = end;
+        }
+    }
+    if pieces.len() == 1 && pieces[0] == (base, end) {
+        None
+    } else {
+        Some(pieces)
+    }
+}
+
+/// Replaces the placeholder entry covering `at` with the view entry and the placeholder pieces
+/// left around it.
+fn publish_view(state: &mut State, at: usize, end: usize, view: View, console: ConsoleBits) {
+    if let Some(index) = state
+        .entries
+        .iter()
+        .position(|entry| entry.placeholder && entry.base <= at && at < entry.end)
+    {
+        let base = state.entries[index].base;
+        let placeholder_end = state.entries[index].end;
+        state.entries.remove(index);
+        if base < at {
+            state.entries.push(placeholder_entry(base, at, console));
+        }
+        if end < placeholder_end {
+            state
+                .entries
+                .push(placeholder_entry(end, placeholder_end, console));
+        }
+    }
+    state.entries.push(Entry {
+        base: at,
+        end,
+        pins: 0,
+        eligible: false,
+        placeholder: false,
+        view: Some(view),
+        console,
+    });
+}
+
+/// Replaces the placeholder entry covering `at` with the pieces a failed map's recovery left.
+fn publish_placeholder_pieces(state: &mut State, at: usize, pieces: &[(usize, usize)]) {
+    if let Some(index) = state
+        .entries
+        .iter()
+        .position(|entry| entry.placeholder && entry.base <= at && at < entry.end)
+    {
+        let console = state.entries[index].console;
+        state.entries.remove(index);
+        for &(base, end) in pieces {
+            state.entries.push(placeholder_entry(base, end, console));
+        }
+    }
+}
+
+/// Removes the unmapped view and the placeholder neighbours it merged with, then registers the
+/// merged pieces.
+fn publish_unmap(
+    state: &mut State,
+    at: usize,
+    end: usize,
+    console: ConsoleBits,
+    pieces: &[(usize, usize)],
+) {
+    let Some(union_start) = pieces.first().map(|piece| piece.0) else {
+        return;
+    };
+    let Some(union_end) = pieces.last().map(|piece| piece.1) else {
+        return;
+    };
+    state.entries.retain(|entry| {
+        !((entry.placeholder || entry.view.is_some())
+            && entry.base >= union_start
+            && entry.end <= union_end)
+    });
+    // Defensive: the exact view is never left registered after a successful native unmap.
+    state
+        .entries
+        .retain(|entry| !(entry.view.is_some() && entry.base == at && entry.end == end));
+    for &(base, piece_end) in pieces {
+        state
+            .entries
+            .push(placeholder_entry(base, piece_end, console));
+    }
+}
+
+fn placeholder_entry(base: usize, end: usize, console: ConsoleBits) -> Entry {
+    Entry {
+        base,
+        end,
+        pins: 0,
+        eligible: false,
+        placeholder: true,
+        view: None,
+        console,
+    }
 }
 
 fn eligible_shape(allocation_type: u32, protect: u32) -> bool {
@@ -653,6 +1186,7 @@ fn register_entry(state: &mut State, base: usize, end: usize, console: ConsoleBi
             entry.end = end;
             entry.eligible = true;
             entry.placeholder = false;
+            entry.view = None;
             entry.console = console;
         }
     } else {
@@ -662,6 +1196,7 @@ fn register_entry(state: &mut State, base: usize, end: usize, console: ConsoleBi
             pins: 0,
             eligible: true,
             placeholder: false,
+            view: None,
             console,
         });
     }
@@ -673,6 +1208,7 @@ fn register_placeholder(state: &mut State, base: usize, end: usize, console: Con
             entry.end = end;
             entry.eligible = false;
             entry.placeholder = true;
+            entry.view = None;
             entry.console = console;
         }
     } else {
@@ -682,6 +1218,7 @@ fn register_placeholder(state: &mut State, base: usize, end: usize, console: Con
             pins: 0,
             eligible: false,
             placeholder: true,
+            view: None,
             console,
         });
     }

@@ -162,18 +162,37 @@ struct PhysicalAlloc {
 // the token, so sending the owner to another thread is sound.
 unsafe impl Send for PhysicalAlloc {}
 
+/// One mapped view of a physical-page section, recorded so an unmap can clear the exact pages it
+/// held. `start` is the first page index within the allocation's section.
+struct MappedView {
+    base: usize,
+    id: u32,
+    generation: u32,
+    start: u32,
+    pages: usize,
+}
+
 /// The process-wide physical-page slab: a free list, the slot generations, and one live flag per
 /// page so a freed page number is refused even while its section still backs other pages.
 #[derive(Default)]
 struct PhysicalTable {
     slots: Vec<Option<PhysicalAlloc>>,
     live: Vec<Vec<bool>>,
+    /// How many live views currently map each page. A page is free to release only at zero, and
+    /// one page may be aliased into several views.
+    mapped_pages: Vec<Vec<u32>>,
     remaining: Vec<usize>,
     generations: Vec<u32>,
     free: Vec<u32>,
+    /// The views this layer mapped, keyed by their base address.
+    views: Vec<MappedView>,
 }
 
 /// The physical-page table, keyed by slot id.
+///
+/// Lock order: this table's mutex is taken before the title-memory registry's locks, because a
+/// map or unmap updates the per-page state only after the registry accepts the call; the
+/// registry never calls back into this table, so the two cannot deadlock.
 static PHYSICAL_PAGES: OnceLock<Mutex<PhysicalTable>> = OnceLock::new();
 
 /// A test-only count of physical-page calls this layer refused, so a test can prove the refusal
@@ -225,6 +244,7 @@ fn take_slot(table: &mut PhysicalTable) -> Option<u32> {
     }
     table.slots.push(None);
     table.live.push(Vec::new());
+    table.mapped_pages.push(Vec::new());
     table.remaining.push(0);
     table.generations.push(0);
     Some(id)
@@ -257,10 +277,136 @@ fn check_page(table: &PhysicalTable, page: u64) -> PageCheck {
     if !live {
         return PageCheck::Refused;
     }
-    if allocation.mapped > 0 {
+    if table
+        .mapped_pages
+        .get(id as usize)
+        .and_then(|mapped| mapped.get(index as usize))
+        .is_some_and(|mapped| *mapped > 0)
+    {
         return PageCheck::Mapped;
     }
     PageCheck::Live { id, index }
+}
+
+/// One page number decoded against the table and still live.
+#[derive(Clone, Copy)]
+struct LivePage {
+    id: u32,
+    generation: u32,
+    index: u32,
+    section: HANDLE,
+    page_size: usize,
+}
+
+/// Validates a page number for mapping. A page already mapped elsewhere is allowed: aliasing the
+/// same physical page into several views is the point of the API.
+fn live_page(table: &PhysicalTable, page: u64) -> Option<LivePage> {
+    let (id, generation, index) = decode(page)?;
+    let allocation = table.slots.get(id as usize)?.as_ref()?;
+    if allocation.generation != generation {
+        return None;
+    }
+    if !table
+        .live
+        .get(id as usize)
+        .and_then(|live| live.get(index as usize))
+        .copied()?
+    {
+        return None;
+    }
+    Some(LivePage {
+        id,
+        generation,
+        index,
+        section: *allocation.section,
+        page_size: allocation.page_size,
+    })
+}
+
+/// Maps one run of consecutive pages of one allocation as one section view and records the
+/// per-page mapped state only after the registry accepted the map.
+fn map_run_locked(
+    table: &mut PhysicalTable,
+    base: usize,
+    first: LivePage,
+    pages: usize,
+) -> Result<(), u32> {
+    if first.page_size != PAGE_SIZE_64KB {
+        return Err(ERROR_NOT_SUPPORTED.0);
+    }
+    let Some(len) = pages.checked_mul(first.page_size) else {
+        return Err(ERROR_INVALID_PARAMETER.0);
+    };
+    let Some(offset) = u64::from(first.index).checked_mul(first.page_size as u64) else {
+        return Err(ERROR_INVALID_PARAMETER.0);
+    };
+    // SAFETY: `base` is a live 64 KiB-aligned placeholder the caller validated, the table lock
+    // keeps the section handle open for the call, and `offset`/`len` lie within the section.
+    match unsafe {
+        super::title_memory::registry().map_section(
+            base as *mut c_void,
+            &first.section,
+            offset,
+            len,
+        )
+    } {
+        Ok(()) => {
+            table.views.push(MappedView {
+                base,
+                id: first.id,
+                generation: first.generation,
+                start: first.index,
+                pages,
+            });
+            for index in first.index..first.index + pages as u32 {
+                if let Some(count) = table
+                    .mapped_pages
+                    .get_mut(first.id as usize)
+                    .and_then(|mapped| mapped.get_mut(index as usize))
+                {
+                    *count += 1;
+                }
+            }
+            if let Some(allocation) = table.slots[first.id as usize].as_mut() {
+                allocation.mapped += pages;
+            }
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Unmaps the view at `base` through the registry and clears the pages it held, only after the
+/// registry accepted the unmap.
+fn unmap_view_locked(table: &mut PhysicalTable, base: usize, len: usize) -> Result<(), u32> {
+    // SAFETY: `base`/`len` name a view this layer mapped; the table lock keeps its section open
+    // until the registry has unmapped it.
+    match unsafe { super::title_memory::registry().unmap_section(base as *mut c_void, len) } {
+        Ok(()) => {
+            if let Some(position) = table.views.iter().position(|view| view.base == base) {
+                let view = table.views.swap_remove(position);
+                for index in view.start..view.start + view.pages as u32 {
+                    if let Some(count) = table
+                        .mapped_pages
+                        .get_mut(view.id as usize)
+                        .and_then(|mapped| mapped.get_mut(index as usize))
+                    {
+                        *count = count.saturating_sub(1);
+                    }
+                }
+                if let Some(allocation) = table
+                    .slots
+                    .get_mut(view.id as usize)
+                    .and_then(|slot| slot.as_mut())
+                    && allocation.generation == view.generation
+                {
+                    allocation.mapped = allocation.mapped.saturating_sub(view.pages);
+                }
+            }
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Records one physical-page refusal with fixed text and numbers only: no title strings, paths or
@@ -840,6 +986,7 @@ pub unsafe extern "system" fn XMemAllocatePhysicalPages(
         generation,
     });
     table.live[id as usize] = vec![true; requested];
+    table.mapped_pages[id as usize] = vec![0; requested];
     table.remaining[id as usize] = requested;
     // SAFETY: the public contract makes `pages` writable for the requested count, and `requested`
     // is at most the count read above.
@@ -981,31 +1128,293 @@ pub unsafe extern "system" fn XMemIsToolsMemAvailable() -> i32 {
 /// Maps physical pages into a reservation, page `XMemMapPhysicalPages`:
 /// `PVOID XMemMapPhysicalPages(PVOID VirtualAddress, ULONG_PTR NumberOfPages, PULONG_PTR PageArray)`.
 ///
+/// The address must be a 64 KiB placeholder reserved through `XMemVirtualAlloc` with
+/// `MEM_RESERVE` and `MEM_64K_PAGES`. A non-null page array names live page numbers from one
+/// physical-page allocation; they must be one contiguous run, which maps as one section view,
+/// so several calls over the same pages alias. A view already covering the range is unmapped
+/// first, as the public contract documents. A null page array unmaps the view at `address` and
+/// restores its placeholder. The return value is the mapped address, or null with the native
+/// error on failure.
+///
 /// # Safety
-/// As the public contract: `address` is null or a range reserved through `XMemVirtualAlloc`, and `pages` points
-/// to `count` page numbers or is null to unmap.
+/// As the public contract: `address` is null or a range reserved through `XMemVirtualAlloc`, and
+/// `pages` points to `count` page numbers or is null to unmap.
 pub unsafe extern "system" fn XMemMapPhysicalPages(
-    _address: *mut c_void,
-    _count: usize,
-    _pages: *mut usize,
+    address: *mut c_void,
+    count: usize,
+    pages: *mut usize,
 ) -> *mut c_void {
-    stub("XMemMapPhysicalPages");
-    std::ptr::null_mut()
+    const FUNCTION: &str = "XMemMapPhysicalPages";
+    let base = address as usize;
+    if address.is_null() || base & (PAGE_SIZE_64KB - 1) != 0 {
+        refuse_physical(
+            FUNCTION,
+            "the virtual address is null or not 64 KiB-aligned",
+            ERROR_INVALID_PARAMETER,
+        );
+        return std::ptr::null_mut();
+    }
+
+    let mut table = lock_physical_pages();
+    if pages.is_null() {
+        let registry = super::title_memory::registry();
+        let Some((view_base, view_len)) = registry.view_covering(base) else {
+            drop(table);
+            refuse_physical(
+                FUNCTION,
+                "the address has no mapped view to unmap",
+                ERROR_INVALID_PARAMETER,
+            );
+            return std::ptr::null_mut();
+        };
+        let Some(requested) = count.checked_mul(PAGE_SIZE_64KB) else {
+            drop(table);
+            refuse_physical(
+                FUNCTION,
+                "the unmap size overflows",
+                ERROR_INVALID_PARAMETER,
+            );
+            return std::ptr::null_mut();
+        };
+        if view_base != base || requested != view_len {
+            drop(table);
+            refuse_physical(
+                FUNCTION,
+                "the page count does not match the mapped view",
+                ERROR_INVALID_PARAMETER,
+            );
+            return std::ptr::null_mut();
+        }
+        return match unmap_view_locked(&mut table, base, view_len) {
+            Ok(()) => {
+                drop(table);
+                tracing::debug!(address = base, "XMemMapPhysicalPages unmapped a view");
+                address
+            }
+            Err(error) => {
+                drop(table);
+                refuse_physical(FUNCTION, "the native unmap failed", WIN32_ERROR(error));
+                std::ptr::null_mut()
+            }
+        };
+    }
+
+    if count == 0 {
+        drop(table);
+        return address;
+    }
+    // SAFETY: the public contract makes `pages` a readable array of `count` page numbers.
+    let numbers = unsafe { std::slice::from_raw_parts(pages, count) };
+    let Some(first) = live_page(&table, numbers[0] as u64) else {
+        drop(table);
+        refuse_physical(
+            FUNCTION,
+            "a page number is forged, stale or already freed",
+            ERROR_INVALID_PARAMETER,
+        );
+        return std::ptr::null_mut();
+    };
+    if first.page_size != PAGE_SIZE_64KB {
+        drop(table);
+        refuse_physical(
+            FUNCTION,
+            "2 MiB clusters need a 2 MiB reservation, which this layer does not create",
+            ERROR_NOT_SUPPORTED,
+        );
+        return std::ptr::null_mut();
+    }
+    for (index, &page) in numbers.iter().enumerate() {
+        let Some(live) = live_page(&table, page as u64) else {
+            drop(table);
+            refuse_physical(
+                FUNCTION,
+                "a page number is forged, stale or already freed",
+                ERROR_INVALID_PARAMETER,
+            );
+            return std::ptr::null_mut();
+        };
+        if live.id != first.id
+            || live.generation != first.generation
+            || live.page_size != first.page_size
+            || live.index != first.index.wrapping_add(index as u32)
+        {
+            drop(table);
+            refuse_physical(
+                FUNCTION,
+                "the page array is not one contiguous run of one allocation",
+                ERROR_INVALID_PARAMETER,
+            );
+            return std::ptr::null_mut();
+        }
+    }
+    match map_run_locked(&mut table, base, first, count) {
+        Ok(()) => {
+            drop(table);
+            tracing::debug!(
+                address = base,
+                pages = count,
+                offset = u64::from(first.index) * PAGE_SIZE_64KB as u64,
+                "XMemMapPhysicalPages"
+            );
+            address
+        }
+        Err(error) => {
+            drop(table);
+            refuse_physical(FUNCTION, "the native map failed", WIN32_ERROR(error));
+            std::ptr::null_mut()
+        }
+    }
 }
 
 /// Maps one physical page per address, page `XMemMapPhysicalPagesScatter`:
 /// `BOOL XMemMapPhysicalPagesScatter(PVOID *VirtualAddressArray, ULONG_PTR NumberOfPages, PULONG_PTR PageArray)`.
 ///
+/// The arrays are parallel. A non-null page array maps each address to its page; consecutive
+/// pages landing on consecutive addresses map as one section view, so `[0, 1, 4, 5]` becomes two
+/// views. Every non-zero page number is validated before any mapping; a zero entry unmaps the
+/// view at that address. A null page array unmaps every address. The function returns `TRUE` on
+/// success and `FALSE` with the native error on failure.
+///
 /// # Safety
-/// As the public contract: `addresses` points to `count` reserved addresses and `pages` to `count` page numbers
-/// or is null to unmap them all.
+/// As the public contract: `addresses` points to `count` reserved addresses and `pages` to
+/// `count` page numbers or is null to unmap them all.
 pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(
-    _addresses: *const *mut c_void,
-    _count: usize,
-    _pages: *mut usize,
+    addresses: *const *mut c_void,
+    count: usize,
+    pages: *mut usize,
 ) -> i32 {
-    stub("XMemMapPhysicalPagesScatter");
-    0
+    const FUNCTION: &str = "XMemMapPhysicalPagesScatter";
+    if addresses.is_null() {
+        refuse_physical(
+            FUNCTION,
+            "the address array is null",
+            ERROR_INVALID_PARAMETER,
+        );
+        return 0;
+    }
+    if count == 0 {
+        return 1;
+    }
+    // SAFETY: the public contract makes `addresses` a readable array of `count` addresses.
+    let addresses = unsafe { std::slice::from_raw_parts(addresses, count) };
+    let mut table = lock_physical_pages();
+    if pages.is_null() {
+        for &address in addresses {
+            let Some(address) = aligned_address(address) else {
+                drop(table);
+                refuse_physical(
+                    FUNCTION,
+                    "an address is null or not 64 KiB-aligned",
+                    ERROR_INVALID_PARAMETER,
+                );
+                return 0;
+            };
+            if let Some((view_base, view_len)) =
+                super::title_memory::registry().view_covering(address)
+                && let Err(error) = unmap_view_locked(&mut table, view_base, view_len)
+            {
+                drop(table);
+                refuse_physical(FUNCTION, "the native unmap failed", WIN32_ERROR(error));
+                return 0;
+            }
+        }
+        drop(table);
+        tracing::debug!(count, "XMemMapPhysicalPagesScatter unmapped");
+        return 1;
+    }
+
+    // SAFETY: the public contract makes `pages` a readable array of `count` page numbers.
+    let pages = unsafe { std::slice::from_raw_parts(pages, count) };
+    let mut live: Vec<Option<LivePage>> = Vec::with_capacity(count);
+    for (address, &page) in addresses.iter().zip(pages) {
+        if aligned_address(*address).is_none() {
+            drop(table);
+            refuse_physical(
+                FUNCTION,
+                "an address is null or not 64 KiB-aligned",
+                ERROR_INVALID_PARAMETER,
+            );
+            return 0;
+        }
+        if page == 0 {
+            live.push(None);
+            continue;
+        }
+        let Some(page) = live_page(&table, page as u64) else {
+            drop(table);
+            refuse_physical(
+                FUNCTION,
+                "a page number is forged, stale or already freed",
+                ERROR_INVALID_PARAMETER,
+            );
+            return 0;
+        };
+        if page.page_size != PAGE_SIZE_64KB {
+            drop(table);
+            refuse_physical(
+                FUNCTION,
+                "2 MiB clusters need a 2 MiB reservation, which this layer does not create",
+                ERROR_NOT_SUPPORTED,
+            );
+            return 0;
+        }
+        live.push(Some(page));
+    }
+
+    let mut index = 0;
+    while index < count {
+        let address = addresses[index] as usize;
+        let Some(first) = live[index] else {
+            if let Some((view_base, view_len)) =
+                super::title_memory::registry().view_covering(address)
+                && let Err(error) = unmap_view_locked(&mut table, view_base, view_len)
+            {
+                drop(table);
+                refuse_physical(FUNCTION, "the native unmap failed", WIN32_ERROR(error));
+                return 0;
+            }
+            index += 1;
+            continue;
+        };
+
+        let mut run_end = index + 1;
+        while run_end < count {
+            let Some(next) = live[run_end] else { break };
+            let Some(previous) = live[run_end - 1] else {
+                break;
+            };
+            let consecutive_pages = previous.index.checked_add(1) == Some(next.index);
+            let consecutive_addresses = (addresses[run_end - 1] as usize)
+                .checked_add(PAGE_SIZE_64KB)
+                == Some(addresses[run_end] as usize);
+            if next.id != first.id
+                || next.generation != first.generation
+                || next.page_size != first.page_size
+                || !consecutive_pages
+                || !consecutive_addresses
+            {
+                break;
+            }
+            run_end += 1;
+        }
+
+        let run_pages = run_end - index;
+        if let Err(error) = map_run_locked(&mut table, address, first, run_pages) {
+            drop(table);
+            refuse_physical(FUNCTION, "the native map failed", WIN32_ERROR(error));
+            return 0;
+        }
+        index = run_end;
+    }
+    drop(table);
+    tracing::debug!(count, "XMemMapPhysicalPagesScatter");
+    1
+}
+
+/// The address as a `usize` when it is non-null and 64 KiB-aligned.
+fn aligned_address(address: *mut c_void) -> Option<usize> {
+    let address = address as usize;
+    (address != 0 && address & (PAGE_SIZE_64KB - 1) == 0).then_some(address)
 }
 
 /// Moves memory between title and system, page `XMemTransferMemory`. The public page is authorization-restricted,
@@ -1142,6 +1551,10 @@ mod native {
 #[cfg(test)]
 mod tests {
     use std::mem::size_of;
+    use std::sync::mpsc;
+    use std::sync::{Arc, Barrier, Mutex};
+    use std::thread;
+    use std::time::Duration;
 
     use emax_core::TitleVa;
     use emax_gpu::memory::Backing;
@@ -1151,7 +1564,7 @@ mod tests {
     };
     use windows::Win32::System::Memory::{
         MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
-        PAGE_GUARD, PAGE_NOCACHE, PAGE_READONLY, VirtualQuery,
+        PAGE_GUARD, PAGE_NOCACHE, PAGE_READONLY, VIRTUAL_ALLOCATION_TYPE, VirtualQuery,
     };
 
     use super::*;
@@ -1810,6 +2223,7 @@ mod tests {
         let (id, _, _) = decode(pages[0] as u64).expect("the page number decodes");
         {
             let mut table = lock_physical_pages();
+            table.mapped_pages[id as usize][0] += 1;
             table.slots[id as usize]
                 .as_mut()
                 .expect("the allocation is tabled")
@@ -1838,6 +2252,7 @@ mod tests {
         }
         {
             let mut table = lock_physical_pages();
+            table.mapped_pages[id as usize][0] -= 1;
             table.slots[id as usize]
                 .as_mut()
                 .expect("the allocation is tabled")
@@ -2068,5 +2483,612 @@ mod tests {
         );
         // SAFETY: reading this thread's last-error code.
         assert_eq!(unsafe { GetLastError() }, ERROR_INVALID_HANDLE);
+    }
+
+    /// Reserves `size` bytes as the 64 KiB placeholder the public mapping contract requires.
+    fn reserve(size: usize) -> *mut c_void {
+        // SAFETY: a null address lets Windows choose the region; the test releases it.
+        unsafe {
+            XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                size,
+                MEM_RESERVE.0 | MEM_64K_PAGES,
+                0x23,
+                PAGE_READWRITE.0,
+            )
+        }
+    }
+
+    /// Maps `pages` at `address` through the public entry point.
+    fn map(address: *mut c_void, pages: &mut [usize]) -> *mut c_void {
+        // SAFETY: `address` is a live placeholder and `pages` holds page numbers this layer
+        // issued for its whole length.
+        unsafe { XMemMapPhysicalPages(address, pages.len(), pages.as_mut_ptr()) }
+    }
+
+    /// Unmaps `count` pages at `address` through the public entry point.
+    fn unmap(address: *mut c_void, count: usize) -> *mut c_void {
+        // SAFETY: `address` names a live placeholder range and the null page array is the
+        // documented unmap.
+        unsafe { XMemMapPhysicalPages(address, count, std::ptr::null_mut()) }
+    }
+
+    /// Releases a whole allocation or placeholder this test created.
+    fn release(address: *mut c_void) {
+        // SAFETY: `address` is a full range the test created and holds no mapped view.
+        let released = unsafe { crate::kernelx::VirtualFree(address, 0, MEM_RELEASE.0) };
+        assert_ne!(released, 0, "the test releases its address space");
+    }
+
+    /// The page state Win32 reports at `address`.
+    fn state_at(address: *mut c_void) -> VIRTUAL_ALLOCATION_TYPE {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: `info` is a valid out structure and `address` is a live range in this process.
+        let written = unsafe {
+            VirtualQuery(
+                Some(address.cast_const()),
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        assert_eq!(written, size_of::<MEMORY_BASIC_INFORMATION>());
+        info.State
+    }
+
+    #[test]
+    fn two_views_alias() {
+        let mut pages = allocate_physical(MEM_64K_PAGES_FLAGS, 1).expect("a physical page");
+        let placeholder = reserve(2 * PAGE_SIZE_64KB) as usize;
+        let first = placeholder as *mut c_void;
+        let second = (placeholder + PAGE_SIZE_64KB) as *mut c_void;
+        assert_eq!(map(first, &mut pages), first, "the first view maps");
+        assert_eq!(map(second, &mut pages), second, "the second view maps");
+
+        // SAFETY: both placeholders are writable views of the same live page for their whole
+        // extent.
+        unsafe {
+            first.cast::<u8>().write(0x5a);
+            assert_eq!(
+                second.cast::<u8>().read(),
+                0x5a,
+                "a write through the first view is visible through the second"
+            );
+            second.cast::<u8>().write(0xa5);
+            assert_eq!(
+                first.cast::<u8>().read(),
+                0xa5,
+                "the aliasing is bidirectional"
+            );
+        }
+
+        assert_eq!(unmap(first, 1), first);
+        assert_eq!(unmap(second, 1), second);
+        free_physical(&mut pages);
+        release(placeholder as *mut c_void);
+    }
+
+    #[test]
+    fn unmap_restores_the_placeholder() {
+        let registry = crate::kernelx::title_memory::registry();
+        let mut pages = allocate_physical(MEM_64K_PAGES_FLAGS, 1).expect("a physical page");
+        let placeholder = reserve(PAGE_SIZE_64KB);
+        assert!(!placeholder.is_null(), "the reservation succeeds");
+        let base = placeholder as usize;
+
+        assert_eq!(map(placeholder, &mut pages), placeholder, "the view maps");
+        assert_eq!(
+            state_at(placeholder),
+            MEM_COMMIT,
+            "the range is committed by the view"
+        );
+        assert!(
+            registry.placeholder(base).is_none(),
+            "the placeholder became a view"
+        );
+        assert_eq!(
+            registry.view_covering(base),
+            Some((base, PAGE_SIZE_64KB)),
+            "the view is registered"
+        );
+
+        assert_eq!(unmap(placeholder, 1), placeholder, "the unmap succeeds");
+        assert_eq!(
+            state_at(placeholder),
+            MEM_RESERVE,
+            "the reservation is a placeholder again"
+        );
+        assert_eq!(
+            registry.placeholder(base).map(|(end, _)| end),
+            Some(base + PAGE_SIZE_64KB),
+            "the registry lists the placeholder again"
+        );
+        assert_eq!(
+            registry.view_covering(base),
+            None,
+            "the view is gone from the registry"
+        );
+
+        assert_eq!(
+            map(placeholder, &mut pages),
+            placeholder,
+            "the restored placeholder maps again"
+        );
+        assert_eq!(unmap(placeholder, 1), placeholder);
+        free_physical(&mut pages);
+        release(placeholder);
+    }
+
+    #[test]
+    fn scatter_maps_runs_as_views() {
+        let registry = crate::kernelx::title_memory::registry();
+        let provider = crate::kernelx::title_memory();
+        let mut pages = allocate_physical(MEM_64K_PAGES_FLAGS, 6).expect("six physical pages");
+        let base = reserve(4 * PAGE_SIZE_64KB) as usize;
+        let addresses = [
+            base as *mut c_void,
+            (base + PAGE_SIZE_64KB) as *mut c_void,
+            (base + 2 * PAGE_SIZE_64KB) as *mut c_void,
+            (base + 3 * PAGE_SIZE_64KB) as *mut c_void,
+        ];
+        let mut array = [pages[0], pages[1], pages[4], pages[5]];
+        // SAFETY: the addresses are a live placeholder range in ascending order and every page
+        // number is live and unmapped.
+        let mapped = unsafe {
+            XMemMapPhysicalPagesScatter(addresses.as_ptr(), addresses.len(), array.as_mut_ptr())
+        };
+        assert_ne!(mapped, 0, "the scatter maps");
+        assert_eq!(
+            registry.view_covering(base),
+            Some((base, 2 * PAGE_SIZE_64KB)),
+            "pages [0,1] map as one view"
+        );
+        assert_eq!(
+            registry.view_covering(base + PAGE_SIZE_64KB),
+            Some((base, 2 * PAGE_SIZE_64KB)),
+            "the second page is inside that view"
+        );
+        assert_eq!(
+            registry.view_covering(base + 2 * PAGE_SIZE_64KB),
+            Some((base + 2 * PAGE_SIZE_64KB, 2 * PAGE_SIZE_64KB)),
+            "pages [4,5] map as a second view"
+        );
+        assert_eq!(
+            registry.view_covering(base + 3 * PAGE_SIZE_64KB),
+            Some((base + 2 * PAGE_SIZE_64KB, 2 * PAGE_SIZE_64KB)),
+            "the fourth page is inside the second view"
+        );
+
+        let first = provider
+            .try_pin(TitleVa::new(base as u64), (2 * PAGE_SIZE_64KB) as u64)
+            .expect("the first run pins");
+        match &first.backing {
+            Backing::SectionView { offset, .. } => {
+                assert_eq!(*offset, 0, "the first run starts at offset zero")
+            }
+            other => panic!("expected a section view, got {other:?}"),
+        }
+        let second = provider
+            .try_pin(
+                TitleVa::new((base + 2 * PAGE_SIZE_64KB) as u64),
+                (2 * PAGE_SIZE_64KB) as u64,
+            )
+            .expect("the second run pins");
+        match &second.backing {
+            Backing::SectionView { offset, .. } => assert_eq!(
+                *offset,
+                (4 * PAGE_SIZE_64KB) as u64,
+                "the second run starts at its first page index"
+            ),
+            other => panic!("expected a section view, got {other:?}"),
+        }
+        // SAFETY: both tokens are the armed tokens of their successful pins.
+        unsafe {
+            provider.unpin(&first);
+            provider.unpin(&second);
+        }
+
+        // SAFETY: every address is a page of the live range and the null array is the unmap.
+        let unmapped = unsafe {
+            XMemMapPhysicalPagesScatter(addresses.as_ptr(), addresses.len(), std::ptr::null_mut())
+        };
+        assert_ne!(unmapped, 0, "the scatter unmaps");
+        assert_eq!(
+            registry.placeholder(base).map(|(end, _)| end),
+            Some(base + 4 * PAGE_SIZE_64KB),
+            "the reservation is one placeholder again"
+        );
+        free_physical(&mut pages);
+        release(base as *mut c_void);
+    }
+
+    #[test]
+    fn map_past_reservation_is_refused() {
+        let registry = crate::kernelx::title_memory::registry();
+        let mut pages = allocate_physical(MEM_64K_PAGES_FLAGS, 2).expect("two physical pages");
+        let placeholder = reserve(PAGE_SIZE_64KB);
+        let base = placeholder as usize;
+        let entries = registry.entry_count();
+
+        // SAFETY: the request names the live one-page placeholder, so its second page runs past
+        // the reservation and must be refused before any split.
+        let refused = unsafe { XMemMapPhysicalPages(placeholder, 2, pages.as_mut_ptr()) };
+        assert!(refused.is_null(), "a map past the reservation is refused");
+        // SAFETY: reading this thread's last-error code.
+        assert_eq!(unsafe { GetLastError() }, ERROR_INVALID_PARAMETER);
+        assert_eq!(
+            state_at(placeholder),
+            MEM_RESERVE,
+            "the placeholder was not split"
+        );
+        assert_eq!(
+            registry.placeholder(base).map(|(end, _)| end),
+            Some(base + PAGE_SIZE_64KB),
+            "the placeholder extent is intact"
+        );
+        assert_eq!(
+            registry.entry_count(),
+            entries,
+            "the refusal registers nothing"
+        );
+        assert_eq!(registry.view_covering(base), None, "no view is registered");
+
+        assert_eq!(
+            map(placeholder, &mut pages[..1]),
+            placeholder,
+            "the intact placeholder still maps its own extent"
+        );
+        assert_eq!(unmap(placeholder, 1), placeholder);
+        free_physical(&mut pages);
+        release(placeholder);
+    }
+
+    #[test]
+    fn pinned_view_refuses_unmap() {
+        let registry = crate::kernelx::title_memory::registry();
+        let provider = crate::kernelx::title_memory();
+        let mut pages = allocate_physical(MEM_64K_PAGES_FLAGS, 1).expect("a physical page");
+        let placeholder = reserve(PAGE_SIZE_64KB);
+        assert_eq!(map(placeholder, &mut pages), placeholder);
+        let base = placeholder as usize;
+        let pinned = provider
+            .try_pin(TitleVa::new(base as u64), PAGE_SIZE_64KB as u64)
+            .expect("the mapped view pins");
+
+        let refused = unmap(placeholder, 1);
+        assert!(refused.is_null(), "a pinned view refuses the unmap");
+        // SAFETY: reading this thread's last-error code.
+        assert_eq!(unsafe { GetLastError() }, ERROR_BUSY);
+        assert_eq!(
+            registry.view_covering(base),
+            Some((base, PAGE_SIZE_64KB)),
+            "the view stays registered"
+        );
+
+        // SAFETY: `pinned` is the armed token of the successful pin.
+        unsafe { provider.unpin(&pinned) };
+        assert_eq!(
+            unmap(placeholder, 1),
+            placeholder,
+            "the unpinned view unmaps"
+        );
+        free_physical(&mut pages);
+        release(placeholder);
+    }
+
+    #[test]
+    fn pin_and_unmap_linearise() {
+        let registry = crate::kernelx::title_memory::registry();
+        let provider = crate::kernelx::title_memory();
+        let mut pages = allocate_physical(MEM_64K_PAGES_FLAGS, 1).expect("a physical page");
+        let placeholder = reserve(PAGE_SIZE_64KB);
+        let base = placeholder as usize;
+        assert_eq!(map(placeholder, &mut pages), placeholder);
+
+        // Pin first: the unmap is refused with ERROR_BUSY.
+        let pinned = provider
+            .try_pin(TitleVa::new(base as u64), PAGE_SIZE_64KB as u64)
+            .expect("the view pins");
+        // SAFETY: `base` is the live view base and the pin above covers it.
+        assert_eq!(
+            unsafe { registry.unmap_section(base as *mut c_void, PAGE_SIZE_64KB) },
+            Err(ERROR_BUSY.0),
+            "a pin-first unmap is refused"
+        );
+        // SAFETY: `pinned` is the armed token.
+        unsafe { provider.unpin(&pinned) };
+
+        // Mutation first, native call paused: a pin cannot be certified while the unmap may run.
+        let (reached_tx, reached_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        registry.set_before_native(Some(Arc::new(move || {
+            let _ = reached_tx.send(());
+            let _ = release_rx
+                .lock()
+                .expect("the release gate is not poisoned")
+                .recv();
+        })));
+        let mutation = {
+            thread::spawn(move || {
+                // SAFETY: `base` is the live view base and no pin is held.
+                unsafe { registry.unmap_section(base as *mut c_void, PAGE_SIZE_64KB) }
+            })
+        };
+        reached_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the unmap reaches its native call");
+        assert!(
+            provider
+                .try_pin(TitleVa::new(base as u64), PAGE_SIZE_64KB as u64)
+                .is_none(),
+            "a pin cannot be certified while the unmap is in progress"
+        );
+        release_tx.send(()).expect("the paused unmap resumes");
+        assert_eq!(
+            mutation.join().expect("the mutation thread finishes"),
+            Ok(()),
+            "the unmap succeeds"
+        );
+        registry.set_before_native(None);
+        assert!(
+            provider
+                .try_pin(TitleVa::new(base as u64), PAGE_SIZE_64KB as u64)
+                .is_none(),
+            "the view is gone"
+        );
+
+        // The restored placeholder maps again and its view pins.
+        assert_eq!(map(placeholder, &mut pages), placeholder);
+        let pinned = provider
+            .try_pin(TitleVa::new(base as u64), PAGE_SIZE_64KB as u64)
+            .expect("the remapped view pins");
+        // SAFETY: `pinned` is the armed token.
+        unsafe { provider.unpin(&pinned) };
+        assert_eq!(unmap(placeholder, 1), placeholder);
+        free_physical(&mut pages);
+        release(placeholder);
+    }
+
+    #[test]
+    fn concurrent_map_unmap() {
+        const ROUNDS: u32 = 1_000;
+        let registry = crate::kernelx::title_memory::registry();
+        let mut pages = allocate_physical(MEM_64K_PAGES_FLAGS, 1).expect("a physical page");
+        let page = pages[0];
+        let placeholder = reserve(PAGE_SIZE_64KB);
+        let base = placeholder as usize;
+        let results: Arc<Mutex<Vec<(usize, WIN32_ERROR)>>> =
+            Arc::new(Mutex::new(Vec::with_capacity(2)));
+        let gate = Arc::new(Barrier::new(3));
+        let done = Arc::new(Barrier::new(3));
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let results = Arc::clone(&results);
+                let gate = Arc::clone(&gate);
+                let done = Arc::clone(&done);
+                thread::spawn(move || {
+                    for round in 0..ROUNDS {
+                        gate.wait();
+                        let mut array = [page];
+                        // SAFETY: `base` is the live placeholder and `page` is its live page
+                        // number; the null array at odd rounds is the documented unmap.
+                        let (result, error) = unsafe {
+                            if round % 2 == 0 {
+                                let mapped = XMemMapPhysicalPages(
+                                    base as *mut c_void,
+                                    1,
+                                    array.as_mut_ptr(),
+                                );
+                                (mapped as usize, GetLastError())
+                            } else {
+                                let unmapped = XMemMapPhysicalPages(
+                                    base as *mut c_void,
+                                    1,
+                                    std::ptr::null_mut(),
+                                );
+                                (unmapped as usize, GetLastError())
+                            }
+                        };
+                        results
+                            .lock()
+                            .expect("the result list is not poisoned")
+                            .push((result, error));
+                        done.wait();
+                    }
+                })
+            })
+            .collect();
+
+        for round in 0..ROUNDS {
+            results
+                .lock()
+                .expect("the result list is not poisoned")
+                .clear();
+            gate.wait();
+            done.wait();
+            let observed: Vec<(usize, WIN32_ERROR)> = results
+                .lock()
+                .expect("the result list is not poisoned")
+                .drain(..)
+                .collect();
+            assert_eq!(observed.len(), 2, "both threads report round {round}");
+            let successes = observed.iter().filter(|(result, _)| *result != 0).count();
+            assert_eq!(successes, 1, "round {round}: exactly one call succeeds");
+            for (result, error) in &observed {
+                if *result == 0 {
+                    assert!(
+                        *error == ERROR_BUSY || *error == ERROR_INVALID_PARAMETER,
+                        "round {round}: a losing call reports ERROR_BUSY or ERROR_INVALID_PARAMETER, got {error:?}"
+                    );
+                }
+            }
+            if round % 2 == 0 {
+                assert_eq!(
+                    registry.view_covering(base),
+                    Some((base, PAGE_SIZE_64KB)),
+                    "round {round}: the winning map leaves one view"
+                );
+            } else {
+                assert_eq!(
+                    registry.view_covering(base),
+                    None,
+                    "round {round}: the winning unmap leaves no view"
+                );
+                assert_eq!(
+                    registry.placeholder(base).map(|(end, _)| end),
+                    Some(base + PAGE_SIZE_64KB),
+                    "round {round}: the placeholder is never left split and unregistered"
+                );
+            }
+        }
+        for worker in workers {
+            worker.join().expect("the worker finishes");
+        }
+        free_physical(&mut pages);
+        release(placeholder);
+    }
+
+    #[test]
+    fn pin_across_views_is_none() {
+        let registry = crate::kernelx::title_memory::registry();
+        let provider = crate::kernelx::title_memory();
+        let mut pages = allocate_physical(MEM_64K_PAGES_FLAGS, 3).expect("three physical pages");
+        let base = reserve(2 * PAGE_SIZE_64KB) as usize;
+        let addresses = [base as *mut c_void, (base + PAGE_SIZE_64KB) as *mut c_void];
+        let mut array = [pages[0], pages[2]];
+        // SAFETY: two reserved addresses and two live, non-consecutive page numbers force two
+        // single-page views.
+        let mapped =
+            unsafe { XMemMapPhysicalPagesScatter(addresses.as_ptr(), 2, array.as_mut_ptr()) };
+        assert_ne!(mapped, 0, "the two views map");
+        assert_eq!(
+            registry.view_covering(base),
+            Some((base, PAGE_SIZE_64KB)),
+            "the left view is one page"
+        );
+        assert_eq!(
+            registry.view_covering(base + PAGE_SIZE_64KB),
+            Some((base + PAGE_SIZE_64KB, PAGE_SIZE_64KB)),
+            "the right view is one page"
+        );
+
+        assert!(
+            provider
+                .try_pin(TitleVa::new(base as u64), (2 * PAGE_SIZE_64KB) as u64)
+                .is_none(),
+            "a pin across two adjacent views returns None"
+        );
+        let left = provider
+            .try_pin(TitleVa::new(base as u64), PAGE_SIZE_64KB as u64)
+            .expect("the left view pins alone");
+        let right = provider
+            .try_pin(
+                TitleVa::new((base + PAGE_SIZE_64KB) as u64),
+                PAGE_SIZE_64KB as u64,
+            )
+            .expect("the right view pins alone");
+        // SAFETY: both tokens are the armed tokens of their successful pins.
+        unsafe {
+            provider.unpin(&left);
+            provider.unpin(&right);
+        }
+        // SAFETY: the two reserved addresses and the null page array request the unmap.
+        assert_ne!(
+            unsafe { XMemMapPhysicalPagesScatter(addresses.as_ptr(), 2, std::ptr::null_mut()) },
+            0
+        );
+        free_physical(&mut pages);
+        release(base as *mut c_void);
+    }
+
+    #[test]
+    fn pin_returns_section_view_offset() {
+        let provider = crate::kernelx::title_memory();
+        let mut pages = allocate_physical(MEM_64K_PAGES_FLAGS, 4).expect("four physical pages");
+        let base = reserve(2 * PAGE_SIZE_64KB) as usize;
+        let mut array = [pages[2], pages[3]];
+        assert_eq!(
+            map(base as *mut c_void, &mut array),
+            base as *mut c_void,
+            "the pages map"
+        );
+
+        let pinned = provider
+            .try_pin(TitleVa::new(base as u64), (2 * PAGE_SIZE_64KB) as u64)
+            .expect("the view pins");
+        match &pinned.backing {
+            Backing::SectionView { section, offset } => {
+                assert_eq!(
+                    *offset,
+                    (2 * PAGE_SIZE_64KB) as u64,
+                    "the offset is the first page index times the page size"
+                );
+                let mut flags = 0u32;
+                // SAFETY: the pinned section handle is open for the pin's lifetime and `flags`
+                // is a valid out word.
+                assert!(
+                    unsafe { GetHandleInformation(HANDLE(section.0 as *mut c_void), &mut flags) }
+                        .is_ok(),
+                    "the pinned section handle is open"
+                );
+            }
+            other => panic!("expected a section view, got {other:?}"),
+        }
+
+        let tail = provider
+            .try_pin(
+                TitleVa::new((base + PAGE_SIZE_64KB) as u64),
+                PAGE_SIZE_64KB as u64,
+            )
+            .expect("a sub-range of the view pins");
+        match &tail.backing {
+            Backing::SectionView { offset, .. } => assert_eq!(
+                *offset,
+                (3 * PAGE_SIZE_64KB) as u64,
+                "the sub-range offset is its page index times the page size"
+            ),
+            other => panic!("expected a section view, got {other:?}"),
+        }
+
+        // SAFETY: both tokens are the armed tokens of their successful pins.
+        unsafe {
+            provider.unpin(&pinned);
+            provider.unpin(&tail);
+        }
+        assert_eq!(unmap(base as *mut c_void, 2), base as *mut c_void);
+        free_physical(&mut pages);
+        release(base as *mut c_void);
+    }
+
+    #[test]
+    fn free_unmapped_sibling_while_mapped() {
+        let mut pages = allocate_physical(MEM_64K_PAGES_FLAGS, 2).expect("two physical pages");
+        let placeholder = reserve(PAGE_SIZE_64KB);
+        assert_eq!(
+            map(placeholder, &mut pages[..1]),
+            placeholder,
+            "the first page maps"
+        );
+
+        let mut sibling = [pages[1]];
+        assert_ne!(
+            free_physical(&mut sibling),
+            0,
+            "an unmapped sibling page frees while the other is mapped"
+        );
+        let mut mapped = [pages[0]];
+        let before = refused_physical();
+        assert_eq!(
+            free_physical(&mut mapped),
+            0,
+            "the mapped page refuses its free"
+        );
+        // SAFETY: reading this thread's last-error code.
+        assert_eq!(unsafe { GetLastError() }, ERROR_BUSY);
+        assert_eq!(refused_physical(), before + 1, "the refusal is counted");
+
+        assert_eq!(unmap(placeholder, 1), placeholder);
+        assert_ne!(free_physical(&mut mapped), 0, "the unmapped page frees");
+        release(placeholder);
     }
 }
