@@ -1,14 +1,14 @@
 //! Rows for the plain Windows DLLs the title imports directly — `ws2_32`, `winhttp`, `bcrypt`, `advapi32`, `mfplat` and
-//! `mfreadwrite` — the census family `system`. This slice binds the title's forwards; the offline slice appends the
-//! refusing HLE rows. `family_ownership` in `mod.rs` checks that every row names one of the six DLLs.
+//! `mfreadwrite` — the census family `system`. It binds the title's forwards and the refusing offline HLE rows from
+//! `crate::offline`. `family_ownership` in `mod.rs` checks that every row names one of the six DLLs.
 
 use super::{ImportRule, Key, Rule, RuleTable};
 use crate::offline;
 
 pub(super) static ROWS: RuleTable = RuleTable(&[
     // WS2_32 imports by ordinal. Every call that takes a socket forwards natively and, because `socket` is an offline
-    // HLE row in the offline slice, only ever sees an invalid socket. Ordinals 23 `socket`, 52 `gethostbyname` and 57
-    // `gethostname` are the offline HLE rows; an unlisted ordinal such as 5 keeps the unknown-import trap.
+    // HLE row, only ever sees an invalid socket. Ordinals 23 `socket`, 52 `gethostbyname` and 57 `gethostname` are the
+    // offline HLE rows; an unlisted ordinal such as 5 keeps the unknown-import trap.
     ImportRule {
         dll: "ws2_32",
         key: Key::Ordinal(1),
@@ -452,12 +452,11 @@ mod tests {
         (151, "__WSAFDIsSet"),
     ];
 
-    /// The ordinal rows the offline slice binds to HLE, with the published export name each ordinal answers.
+    /// The ordinal rows bound to the offline HLE, with the published export name each ordinal answers.
     const WS2_32_OFFLINE_HLE: [(u16, &str); 3] =
         [(23, "socket"), (52, "gethostbyname"), (57, "gethostname")];
 
-    /// The reviewed WinHTTP forwards: every imported name except `WinHttpSendRequest`, which the offline slice answers
-    /// with HLE.
+    /// The reviewed WinHTTP forwards: every imported name except `WinHttpSendRequest`, which the offline HLE answers.
     const WINHTTP_FORWARDS: [&str; 14] = [
         "WinHttpAddRequestHeaders",
         "WinHttpCloseHandle",
