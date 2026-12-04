@@ -1547,26 +1547,21 @@ pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(
             }
             zero_index += 1;
         }
-        if check_run(address, run_pages).is_ok() {
-            continue;
-        }
+        let refusal = match check_run(address, run_pages) {
+            Ok(()) => continue,
+            Err(refusal) => refusal,
+        };
         let Some(len) = run_pages.checked_mul(PAGE_SIZE_64KB) else {
             drop(table);
-            refuse_physical(
-                FUNCTION,
-                "the run size overflows",
-                WIN32_ERROR(ERROR_INVALID_PARAMETER.0),
-            );
+            refuse_physical(FUNCTION, refusal.1, WIN32_ERROR(refusal.0));
             return 0;
         };
         let inside_an_unmapped_view = earlier_views.iter().any(|&(view_base, view_len)| {
             view_base <= address && address + len <= view_base + view_len
         });
         if !inside_an_unmapped_view {
-            let (error, reason) = check_run(address, run_pages)
-                .expect_err("the run failed validation above, so it has a refusal");
             drop(table);
-            refuse_physical(FUNCTION, reason, WIN32_ERROR(error));
+            refuse_physical(FUNCTION, refusal.1, WIN32_ERROR(refusal.0));
             return 0;
         }
     }
