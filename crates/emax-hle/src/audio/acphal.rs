@@ -1,22 +1,157 @@
 //! The nine `acphal` exports: the APU coprocessor interface and the heap entry points.
 //!
 //! The heap and SHAPE context entry points are backed by [`super::apu`]'s process-wide address space. `AcpHalCreate`
-//! still answers as a counted stub until the coprocessor interface lands.
+//! boxes a [`Coprocessor`] whose first field points at the six-slot [`VTBL`]; the title calls Connect, Submit,
+//! Disconnect and Release through it, and the two message slots no call site uses answer `E_NOTIMPL`.
 
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::apu;
 use super::{E_INVALIDARG, E_NOTIMPL, E_POINTER, S_OK, first_call, first_value};
 
+/// The six-slot method table a [`Coprocessor`] points at, in the order the title calls it: Connect, Disconnect,
+/// Submit, two message slots no call site uses, and Release.
+#[repr(C)]
+#[allow(dead_code)] // The title reads the slots through the ABI; Rust only builds the table.
+struct Vtbl {
+    connect: unsafe extern "system" fn(*mut c_void, u32, u32) -> i32,
+    disconnect: unsafe extern "system" fn(*mut c_void) -> i32,
+    submit: unsafe extern "system" fn(*mut c_void, u32, u64, u32, *const c_void, u32) -> i32,
+    slot3: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32,
+    slot4: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32,
+    release: unsafe extern "system" fn(*mut c_void) -> i32,
+}
+
+/// The coprocessor interface object: the vtable pointer first, then the connection flag the two connection slots
+/// maintain. The title owns the box after `AcpHalCreate` and frees it through slot 5.
+#[repr(C)]
+struct Coprocessor {
+    #[allow(dead_code)]
+    // Read by the title through the ABI; the HLE only inspects the connection flag.
+    vtbl: *const Vtbl,
+    connected: AtomicBool,
+}
+
+/// The one method table every created interface points at. Code addresses live for the process.
+static VTBL: Vtbl = Vtbl {
+    connect,
+    disconnect,
+    submit,
+    slot3,
+    slot4,
+    release,
+};
+
+#[cfg(test)]
+static LIVE_COPROCESSORS: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Slot 0: records the connection and answers `S_OK`.
+///
+/// # Safety
+/// The Connect ABI: `self_ptr` is null or the interface object `AcpHalCreate` wrote; the two sizes are integers.
+unsafe extern "system" fn connect(self_ptr: *mut c_void, _buffer: u32, _size: u32) -> i32 {
+    first_call("AcpCoprocessor::Connect");
+    // SAFETY: `self_ptr` is null or the live object `AcpHalCreate` returned; `as_ref` reads only null-ness, and the
+    // object stays alive until Release.
+    let Some(coprocessor) = (unsafe { self_ptr.cast::<Coprocessor>().as_ref() }) else {
+        return E_POINTER;
+    };
+    coprocessor.connected.store(true, Ordering::Relaxed);
+    S_OK
+}
+
+/// Slot 1: records the disconnection and answers `S_OK`.
+///
+/// # Safety
+/// The Disconnect ABI: `self_ptr` is null or the interface object `AcpHalCreate` wrote.
+unsafe extern "system" fn disconnect(self_ptr: *mut c_void) -> i32 {
+    first_call("AcpCoprocessor::Disconnect");
+    // SAFETY: as in Connect.
+    let Some(coprocessor) = (unsafe { self_ptr.cast::<Coprocessor>().as_ref() }) else {
+        return E_POINTER;
+    };
+    coprocessor.connected.store(false, Ordering::Relaxed);
+    S_OK
+}
+
+/// Slot 2: acknowledges a command and counts the first call of each command kind.
+///
+/// # Safety
+/// The Submit ABI: `self_ptr` is null or the interface object `AcpHalCreate` wrote; `data` is null or a readable
+/// block the HLE never dereferences.
+unsafe extern "system" fn submit(
+    self_ptr: *mut c_void,
+    command: u32,
+    _id: u64,
+    _frame: u32,
+    _data: *const c_void,
+    _flags: u32,
+) -> i32 {
+    first_call("AcpCoprocessor::Submit");
+    if self_ptr.is_null() {
+        return E_POINTER;
+    }
+    first_value("AcpCoprocessor::Submit command", command);
+    S_OK
+}
+
+/// Slot 3: a message slot no title call site uses; answers `E_NOTIMPL` and never touches its arguments.
+///
+/// # Safety
+/// The slot ABI is not established by any call site; the pointer arguments are never read or written.
+unsafe extern "system" fn slot3(_first: *mut c_void, _second: *mut c_void) -> i32 {
+    first_call("AcpCoprocessor::Slot3");
+    E_NOTIMPL
+}
+
+/// Slot 4: the second unused message slot; answers `E_NOTIMPL` and never touches its arguments.
+///
+/// # Safety
+/// The slot ABI is not established by any call site; the pointer arguments are never read or written.
+unsafe extern "system" fn slot4(_first: *mut c_void, _second: *mut c_void) -> i32 {
+    first_call("AcpCoprocessor::Slot4");
+    E_NOTIMPL
+}
+
+/// Slot 5: frees the interface object and answers `S_OK`.
+///
+/// # Safety
+/// The Release ABI: `self_ptr` is null or the pointer `AcpHalCreate` returned, which is released exactly once; the
+/// title never uses the object again.
+unsafe extern "system" fn release(self_ptr: *mut c_void) -> i32 {
+    first_call("AcpCoprocessor::Release");
+    if self_ptr.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `self_ptr` came from `Box::into_raw` in `AcpHalCreate` and the title calls Release once per object.
+    unsafe { drop(Box::from_raw(self_ptr.cast::<Coprocessor>())) };
+    #[cfg(test)]
+    LIVE_COPROCESSORS.fetch_sub(1, Ordering::Relaxed);
+    S_OK
+}
+
 /// Creates the coprocessor interface object and writes it to `out`.
 ///
 /// # Safety
-/// The `AcpHalCreate` ABI: `out` is null or points to a writable interface slot. The stub reads and writes nothing.
+/// The `AcpHalCreate` ABI: `out` is null or points to a writable interface slot. A null `out` gives `E_POINTER`;
+/// otherwise the function writes the new boxed object's address.
 pub unsafe extern "system" fn AcpHalCreate(out: *mut *mut c_void) -> i32 {
-    let _ = out;
     first_call("AcpHalCreate");
-    E_NOTIMPL
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let coprocessor = Box::new(Coprocessor {
+        vtbl: &VTBL,
+        connected: AtomicBool::new(false),
+    });
+    let coprocessor = Box::into_raw(coprocessor);
+    #[cfg(test)]
+    LIVE_COPROCESSORS.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: `out` is non-null and writable for one interface pointer per the ABI; the null case returned above.
+    unsafe { out.write(coprocessor.cast::<c_void>()) };
+    S_OK
 }
 
 /// Allocates one zeroed array per non-zero count in the 0x60-byte SHAPE contexts struct.
@@ -133,12 +268,14 @@ pub unsafe extern "system" fn ApuMapApuAddress(apu: u32) -> *mut c_void {
 mod tests {
     use std::ffi::c_void;
     use std::ptr;
+    use std::sync::atomic::Ordering;
 
-    use crate::audio::{E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, E_POINTER, S_OK};
+    use crate::audio::{E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, S_OK};
 
     use super::{
-        AcpHalAllocateShapeContexts, AcpHalReleaseShapeContexts, ApuAlloc, ApuCreateHeap, ApuFree,
-        ApuIsVirtualAddressValid, ApuMapApuAddress, ApuMapVirtualAddress,
+        AcpHalAllocateShapeContexts, AcpHalCreate, AcpHalReleaseShapeContexts, ApuAlloc,
+        ApuCreateHeap, ApuFree, ApuIsVirtualAddressValid, ApuMapApuAddress, ApuMapVirtualAddress,
+        Coprocessor, LIVE_COPROCESSORS, Vtbl,
     };
 
     const SHAPE_APU: u32 = 0x1000_0000;
@@ -503,5 +640,112 @@ mod tests {
             unsafe { AcpHalAllocateShapeContexts(ptr::null_mut()) },
             E_POINTER
         );
+    }
+
+    fn create_coprocessor() -> *mut c_void {
+        let mut iface = ptr::null_mut();
+        // SAFETY: `iface` is a valid writable out-pointer.
+        assert_eq!(unsafe { AcpHalCreate(&mut iface) }, S_OK);
+        assert!(!iface.is_null(), "AcpHalCreate writes the object");
+        iface
+    }
+
+    fn coprocessor_vtbl(iface: *mut c_void) -> &'static Vtbl {
+        // SAFETY: `iface` is a live object from `AcpHalCreate`; its first field is a pointer to the static vtable.
+        unsafe { &*(*iface.cast::<*const Vtbl>()) }
+    }
+
+    #[test]
+    fn create_null_out_is_pointer_error() {
+        // SAFETY: a null out-pointer is the invalid argument under test.
+        assert_eq!(unsafe { AcpHalCreate(ptr::null_mut()) }, E_POINTER);
+    }
+
+    #[test]
+    fn interface_slots() {
+        let baseline = LIVE_COPROCESSORS.load(Ordering::Relaxed);
+        let iface = create_coprocessor();
+        let vtbl = coprocessor_vtbl(iface);
+
+        // SAFETY: a null self pointer is the invalid case under test; Connect must answer without touching it.
+        assert_eq!(unsafe { (vtbl.connect)(ptr::null_mut(), 0, 0) }, E_POINTER);
+        // SAFETY: `iface` is the live object `AcpHalCreate` returned.
+        assert_eq!(unsafe { (vtbl.connect)(iface, 0x1000, 0x1000) }, S_OK);
+        // SAFETY: `iface` is live and points at a `Coprocessor`.
+        assert!(unsafe {
+            (*iface.cast::<Coprocessor>())
+                .connected
+                .load(Ordering::Relaxed)
+        });
+
+        let data = 0xC0u32;
+        // SAFETY: `iface` is live and `data` is a readable dword; Submit ignores every argument but its own object
+        // and the command number.
+        assert_eq!(
+            unsafe {
+                (vtbl.submit)(
+                    iface,
+                    2,
+                    0x1234_5678_9ABC_DEF0,
+                    0xFFFF_FFFF,
+                    (&data as *const u32).cast(),
+                    0,
+                )
+            },
+            S_OK
+        );
+        for command in [5u32, 7, 0x12] {
+            // SAFETY: `iface` is live; the data pointer is null and Submit never reads it.
+            assert_eq!(
+                unsafe { (vtbl.submit)(iface, command, 0, 0xFFFF_FFFF, ptr::null(), 0) },
+                S_OK,
+                "command {command:#x}"
+            );
+        }
+        // SAFETY: a null self pointer is the invalid case under test.
+        assert_eq!(
+            unsafe { (vtbl.submit)(ptr::null_mut(), 0, 0, 0, ptr::null(), 0) },
+            E_POINTER
+        );
+
+        // SAFETY: a null self pointer is the invalid case under test.
+        assert_eq!(unsafe { (vtbl.disconnect)(ptr::null_mut()) }, E_POINTER);
+        // SAFETY: `iface` is live and points at a `Coprocessor`.
+        assert_eq!(unsafe { (vtbl.disconnect)(iface) }, S_OK);
+        // SAFETY: as above.
+        assert!(!unsafe {
+            (*iface.cast::<Coprocessor>())
+                .connected
+                .load(Ordering::Relaxed)
+        });
+
+        // SAFETY: a null self pointer is the invalid case under test; Release must not free it.
+        assert_eq!(unsafe { (vtbl.release)(ptr::null_mut()) }, E_POINTER);
+        // SAFETY: `iface` was created once and is released once here.
+        assert_eq!(unsafe { (vtbl.release)(iface) }, S_OK);
+        assert_eq!(
+            LIVE_COPROCESSORS.load(Ordering::Relaxed),
+            baseline,
+            "Release frees exactly one object"
+        );
+    }
+
+    #[test]
+    fn unused_slots_are_not_implemented() {
+        let iface = create_coprocessor();
+        let vtbl = coprocessor_vtbl(iface);
+        // SAFETY: `ptr::dangling_mut` is not null but names no object; the slots must never dereference either
+        // argument, and a read would fault.
+        assert_eq!(
+            unsafe { (vtbl.slot3)(ptr::dangling_mut(), ptr::dangling_mut()) },
+            E_NOTIMPL
+        );
+        // SAFETY: null is equally invalid and must not be dereferenced.
+        assert_eq!(
+            unsafe { (vtbl.slot4)(ptr::null_mut(), ptr::null_mut()) },
+            E_NOTIMPL
+        );
+        // SAFETY: `iface` was created once and is released once here.
+        assert_eq!(unsafe { (vtbl.release)(iface) }, S_OK);
     }
 }
