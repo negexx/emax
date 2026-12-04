@@ -11,8 +11,11 @@ use super::{ImportRule, Key, Rule, RuleTable};
 
 pub(super) static ROWS: RuleTable = RuleTable(&[
     // System32 only: every row loads the PC's installed v14 redistributable by file name, so the search never falls
-    // back to the title folder. Every row is a call the title makes or an address it reads, so a missing export must
-    // trap rather than install the optional `E_FAIL` stub.
+    // back to the title folder. The required form keeps every row away from the optional `E_FAIL` stub: a missing
+    // export traps instead of handing the title a stub. For a data export that trap is still a code address the title
+    // reads and never calls, so the trap never fires; every listed data export has shipped in msvcp140 since 14.0, and
+    // the export-existence test checks each one on the test machine. A data-export rule that fails the bind instead is
+    // a recorded follow-up.
     //
     // The v14 ABI: startup, exception dispatch, RTTI and the C memory intrinsics the compiler emits.
     ImportRule {
@@ -178,7 +181,10 @@ pub(super) static ROWS: RuleTable = RuleTable(&[
     },
     // The v14 C++ standard library: stream, locale, iostream and concurrency machinery. The data exports among
     // them (`??_7...` vtables, `?id@...` locale ids, `?_Id_cnt...`) need the required form: the title reads the
-    // address, and an `E_FAIL` stub would hand it a code address as data.
+    // address, and an `E_FAIL` stub would hand it a code address as data. The required form still traps a missing
+    // export as a trap thunk, which the title reads and never calls; every listed data export has shipped in msvcp140
+    // since 14.0, and the export-existence test checks each one on the test machine. A data-export rule that fails the
+    // bind instead is a recorded follow-up.
     ImportRule {
         dll: "msvcp140",
         key: Key::Name("??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ"),

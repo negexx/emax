@@ -105,3 +105,7 @@ K owns `imports/api_core.rs`, `imports/ext_ms.rs`, `kernelx.rs` and `kernelx/**`
 - Row order and the wording of comments in the two family files.
 - The internal shape of `crt` (pure `build_argv` plus thin `extern "system"` entry points is the expected split).
 - How the export-existence test gets the export address. Use the existing test helpers if one fits.
+
+## Follow-ups
+
+- **Data exports that trap.** A missing `msvcp140` data export resolves to a trap thunk, which a title that reads the slot as a vtable or an id never calls; the failure surfaces somewhere unrelated. The loader should fail the bind with a typed `BindError` for a required data export instead (owner: loader).
