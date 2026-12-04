@@ -113,6 +113,16 @@ const SENSITIVE_EXPORTS: &[&str] = &[
     "NtAllocateVirtualMemoryEx",
     "NtProtectVirtualMemory",
     "NtFreeVirtualMemory",
+    // Memory writes.
+    "WriteProcessMemory",
+    "NtWriteVirtualMemory",
+    "AllocateUserPhysicalPages",
+    "AllocateUserPhysicalPagesNuma",
+    "MapUserPhysicalPages",
+    "MapUserPhysicalPagesScatter",
+    "OpenFileMappingA",
+    "OpenFileMappingW",
+    "OpenFileMappingFromApp",
     // File mappings.
     "CreateFileMappingA",
     "CreateFileMappingW",
@@ -140,6 +150,13 @@ const SENSITIVE_EXPORTS: &[&str] = &[
     "NtCreateSectionEx",
     "NtOpenSection",
     "NtExtendSection",
+    // NT file entry points. Their `Zw*` spellings are covered by the same-module alias check.
+    "NtCreateFile",
+    "NtOpenFile",
+    "NtWriteFile",
+    "NtWriteFileGather",
+    "NtSetInformationFile",
+    "NtDeleteFile",
     // File and directory entry points.
     "CreateFileA",
     "CreateFileW",
@@ -200,6 +217,21 @@ const SENSITIVE_EXPORTS: &[&str] = &[
     "SetFileAttributesTransactedA",
     "SetFileAttributesTransactedW",
     "SetFileAttributesFromAppW",
+    // File writes and links.
+    "SetFileInformationByHandle",
+    "CreateHardLinkA",
+    "CreateHardLinkW",
+    "CreateHardLinkTransactedA",
+    "CreateHardLinkTransactedW",
+    "CreateSymbolicLinkA",
+    "CreateSymbolicLinkW",
+    "CreateSymbolicLinkTransactedA",
+    "CreateSymbolicLinkTransactedW",
+    "OpenFile",
+    "_lcreat",
+    "_lopen",
+    "_lwrite",
+    "_hwrite",
 ];
 
 /// The replacement for a wide character the ANSI code page cannot represent.
@@ -1621,6 +1653,93 @@ mod tests {
             );
             assert_eq!(last_error(), ERROR_PROC_NOT_FOUND, "{symbol}");
         }
+    }
+
+    #[test]
+    fn get_proc_address_refuses_the_file_and_memory_write_exports() {
+        for (module_name, symbol) in [
+            // NT file entry points.
+            ("ntdll.dll", "NtCreateFile"),
+            ("ntdll.dll", "NtOpenFile"),
+            ("ntdll.dll", "NtWriteFile"),
+            ("ntdll.dll", "NtWriteFileGather"),
+            ("ntdll.dll", "NtSetInformationFile"),
+            ("ntdll.dll", "NtDeleteFile"),
+            // Win32 file entry points.
+            ("kernel32.dll", "SetFileInformationByHandle"),
+            ("kernel32.dll", "CreateHardLinkA"),
+            ("kernel32.dll", "CreateHardLinkW"),
+            ("kernel32.dll", "CreateHardLinkTransactedA"),
+            ("kernel32.dll", "CreateHardLinkTransactedW"),
+            ("kernel32.dll", "CreateSymbolicLinkA"),
+            ("kernel32.dll", "CreateSymbolicLinkW"),
+            ("kernel32.dll", "CreateSymbolicLinkTransactedA"),
+            ("kernel32.dll", "CreateSymbolicLinkTransactedW"),
+            ("kernel32.dll", "OpenFile"),
+            ("kernel32.dll", "_lcreat"),
+            ("kernel32.dll", "_lopen"),
+            ("kernel32.dll", "_lwrite"),
+            ("kernel32.dll", "_hwrite"),
+            // Memory writes.
+            ("kernel32.dll", "WriteProcessMemory"),
+            ("ntdll.dll", "NtWriteVirtualMemory"),
+            ("kernel32.dll", "AllocateUserPhysicalPages"),
+            ("kernel32.dll", "AllocateUserPhysicalPagesNuma"),
+            ("kernel32.dll", "MapUserPhysicalPages"),
+            ("kernel32.dll", "MapUserPhysicalPagesScatter"),
+            ("kernel32.dll", "OpenFileMappingA"),
+            ("kernel32.dll", "OpenFileMappingW"),
+            ("kernelbase.dll", "OpenFileMappingFromApp"),
+        ] {
+            assert!(
+                SENSITIVE_EXPORTS.contains(&symbol),
+                "{symbol} is in the deny set"
+            );
+            assert!(
+                imports::hle_owner(symbol).is_none(),
+                "the premise: {symbol} has no HLE owner, so the deny set is its only guard"
+            );
+            let name = wide(module_name);
+            // SAFETY: `name` is NUL-terminated and outlives the call; no title is published.
+            let module = unsafe { get_module_handle_w_for(None, name.as_ptr()) };
+            assert!(!module.is_null(), "{module_name} is loaded");
+            assert!(
+                !real_export(module, symbol).is_null(),
+                "the premise: {module_name}!{symbol} is a real export"
+            );
+
+            let proc = CString::new(symbol).expect("the name has no NUL");
+            // SAFETY: `module` is live and `proc` is a NUL-terminated ANSI string.
+            let ours = unsafe { get_proc_address_for(None, module, proc.as_ptr().cast()) };
+            assert!(
+                ours.is_null(),
+                "{module_name}!{symbol} must not leave as the raw export"
+            );
+            assert_eq!(last_error(), ERROR_PROC_NOT_FOUND, "{symbol}");
+        }
+
+        let name = wide("ntdll.dll");
+        // SAFETY: `name` is NUL-terminated and outlives the call; no title is published.
+        let ntdll = unsafe { get_module_handle_w_for(None, name.as_ptr()) };
+        assert!(!ntdll.is_null(), "ntdll.dll is loaded");
+        let nt = real_export(ntdll, "NtCreateFile");
+        let zw = real_export(ntdll, "ZwCreateFile");
+        assert!(
+            !nt.is_null(),
+            "the premise: ntdll.dll!NtCreateFile is a real export"
+        );
+        assert_eq!(
+            zw, nt,
+            "the premise: ZwCreateFile is an alias of NtCreateFile"
+        );
+        let proc = CString::new("ZwCreateFile").expect("the name has no NUL");
+        // SAFETY: `ntdll` is live and `proc` is a NUL-terminated ANSI string.
+        let ours = unsafe { get_proc_address_for(None, ntdll, proc.as_ptr().cast()) };
+        assert!(
+            ours.is_null(),
+            "ntdll.dll!ZwCreateFile must not leave as the raw alias"
+        );
+        assert_eq!(last_error(), ERROR_PROC_NOT_FOUND, "ZwCreateFile");
     }
 
     #[test]
