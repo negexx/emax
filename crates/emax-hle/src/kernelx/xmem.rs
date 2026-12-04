@@ -17,12 +17,15 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use super::title_memory::ConsoleBits;
 
 use windows::Win32::Foundation::{
-    ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, HANDLE, SetLastError,
+    ERROR_BUSY, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, HANDLE,
+    INVALID_HANDLE_VALUE, SetLastError, WIN32_ERROR,
 };
 use windows::Win32::System::Memory::{
     HEAP_FLAGS, HeapAlloc, HeapCreate, HeapFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
-    PAGE_NOACCESS, PAGE_READWRITE, PAGE_WRITECOMBINE,
+    PAGE_NOACCESS, PAGE_READWRITE, PAGE_WRITECOMBINE, SEC_COMMIT, SECTION_MAP_READ,
+    SECTION_MAP_WRITE,
 };
+use windows::core::Owned;
 
 /// `XALLOC_ATTRIBUTES` alignment field: the field is the log2 of the requested byte alignment.
 const ALIGNMENT_SHIFT: u32 = 24;
@@ -65,6 +68,27 @@ const HOST_ALLOCATION_MASK: u32 = MEM_COMMIT.0 | MEM_RESERVE.0;
 /// A 2 MiB console page.
 const PAGE_SIZE_2MB: usize = 0x20_0000;
 
+/// The page-number layout: a four-bit tag, then sixteen bits of slot generation, twenty bits of
+/// slot id and twenty bits of page index. The low four bits stay zero so the number reads as a
+/// 4 KiB frame number, the form the public `XMemMapPhysicalPages` page calls its page array.
+const PAGE_NUMBER_TAG: u64 = 0xa;
+const PAGE_NUMBER_TAG_SHIFT: u32 = 60;
+const PAGE_NUMBER_LOW_BITS: u32 = 4;
+const PAGE_INDEX_BITS: u32 = 20;
+const PAGE_INDEX_SHIFT: u32 = PAGE_NUMBER_LOW_BITS;
+const PAGE_INDEX_MASK: u64 = (1 << PAGE_INDEX_BITS) - 1;
+const PAGE_ID_BITS: u32 = 20;
+const PAGE_ID_SHIFT: u32 = PAGE_INDEX_SHIFT + PAGE_INDEX_BITS;
+const PAGE_ID_MASK: u64 = (1 << PAGE_ID_BITS) - 1;
+const PAGE_GENERATION_BITS: u32 = 16;
+const PAGE_GENERATION_SHIFT: u32 = PAGE_ID_SHIFT + PAGE_ID_BITS;
+const PAGE_GENERATION_MASK: u64 = (1 << PAGE_GENERATION_BITS) - 1;
+/// One allocation can encode at most this many page indices.
+const MAX_PAGES_PER_ALLOCATION: usize = 1 << PAGE_INDEX_BITS;
+
+/// The smallest physical page a section view can back: the host's 64 KiB allocation granularity.
+const PHYSICAL_PAGE_FLOOR: usize = PAGE_SIZE_64KB;
+
 /// The documented host protection bits: the eight base protections (`0xff`) and the guard,
 /// nocache and write-combine modifiers (`Memory Protection Constants`, winnt.h).
 const HOST_PROTECTION_MASK: u32 = 0x7ff;
@@ -101,6 +125,147 @@ static REFUSED_FREES: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 /// A test-only count of 2 MiB page-mode refusals, so a test can prove the refusal path ran.
 #[cfg(test)]
 static REFUSED_2MB_PAGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A section handle owned by the physical-page table. The `windows` crate at this version names
+/// its owner `Owned<HANDLE>` rather than `OwnedHandle`; the token closes the section on drop.
+type OwnedHandle = Owned<HANDLE>;
+
+/// One `XMemAllocatePhysicalPages` allocation: one page-file-backed section, its page size and
+/// the number of its pages a title currently has mapped.
+struct PhysicalAlloc {
+    /// The section that backs every page of this allocation.
+    #[allow(dead_code)] // Task 4 maps this section as a view and reads the field.
+    section: OwnedHandle,
+    /// The number of pages the allocation contains.
+    pages: usize,
+    /// The size of one page, from the documented `XALLOC_ATTRIBUTES` page-size field.
+    page_size: usize,
+    /// How many pages are currently mapped; `XMemMapPhysicalPages` owns this count.
+    mapped: usize,
+    /// The slot generation this allocation was issued at; a freed and reused slot increments it.
+    generation: u32,
+}
+
+// SAFETY: a section handle is a process-wide kernel object identifier, not an address, and
+// `CloseHandle` is valid on any thread. The table's mutex is the only thing that moves or releases
+// the token, so sending the owner to another thread is sound.
+unsafe impl Send for PhysicalAlloc {}
+
+/// The process-wide physical-page slab: a free list, the slot generations, and one live flag per
+/// page so a freed page number is refused even while its section still backs other pages.
+#[derive(Default)]
+struct PhysicalTable {
+    slots: Vec<Option<PhysicalAlloc>>,
+    live: Vec<Vec<bool>>,
+    remaining: Vec<usize>,
+    generations: Vec<u32>,
+    free: Vec<u32>,
+}
+
+/// The physical-page table, keyed by slot id.
+static PHYSICAL_PAGES: OnceLock<Mutex<PhysicalTable>> = OnceLock::new();
+
+/// A test-only count of physical-page calls this layer refused, so a test can prove the refusal
+/// path ran.
+#[cfg(test)]
+static REFUSED_PHYSICAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn physical_pages() -> &'static Mutex<PhysicalTable> {
+    PHYSICAL_PAGES.get_or_init(|| Mutex::new(PhysicalTable::default()))
+}
+
+fn lock_physical_pages() -> MutexGuard<'static, PhysicalTable> {
+    physical_pages()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Encodes one `(id, generation, index)` page number. Fields wider than their slot are masked;
+/// the allocator keeps every value in range.
+fn encode(id: u32, generation: u32, index: u32) -> u64 {
+    (PAGE_NUMBER_TAG << PAGE_NUMBER_TAG_SHIFT)
+        | ((u64::from(generation) & PAGE_GENERATION_MASK) << PAGE_GENERATION_SHIFT)
+        | ((u64::from(id) & PAGE_ID_MASK) << PAGE_ID_SHIFT)
+        | ((u64::from(index) & PAGE_INDEX_MASK) << PAGE_INDEX_SHIFT)
+}
+
+/// Decodes a page number this layer issued, or `None` for a number that is not in its layout.
+fn decode(page: u64) -> Option<(u32, u32, u32)> {
+    if page & ((1 << PAGE_NUMBER_LOW_BITS) - 1) != 0
+        || page >> PAGE_NUMBER_TAG_SHIFT != PAGE_NUMBER_TAG
+    {
+        return None;
+    }
+    Some((
+        ((page >> PAGE_ID_SHIFT) & PAGE_ID_MASK) as u32,
+        ((page >> PAGE_GENERATION_SHIFT) & PAGE_GENERATION_MASK) as u32,
+        ((page >> PAGE_INDEX_SHIFT) & PAGE_INDEX_MASK) as u32,
+    ))
+}
+
+/// Reserves one table slot, reusing the most recently freed id first.
+fn take_slot(table: &mut PhysicalTable) -> Option<u32> {
+    if let Some(id) = table.free.pop() {
+        return Some(id);
+    }
+    let id = u32::try_from(table.slots.len()).ok()?;
+    if u64::from(id) > PAGE_ID_MASK {
+        return None;
+    }
+    table.slots.push(None);
+    table.live.push(Vec::new());
+    table.remaining.push(0);
+    table.generations.push(0);
+    Some(id)
+}
+
+/// What one page number names in the table.
+enum PageCheck {
+    Live { id: u32, index: u32 },
+    Mapped,
+    Refused,
+}
+
+fn check_page(table: &PhysicalTable, page: u64) -> PageCheck {
+    let Some((id, generation, index)) = decode(page) else {
+        return PageCheck::Refused;
+    };
+    let Some(allocation) = table.slots.get(id as usize).and_then(|slot| slot.as_ref()) else {
+        return PageCheck::Refused;
+    };
+    if allocation.generation != generation {
+        return PageCheck::Refused;
+    }
+    let Some(&live) = table
+        .live
+        .get(id as usize)
+        .and_then(|live| live.get(index as usize))
+    else {
+        return PageCheck::Refused;
+    };
+    if !live {
+        return PageCheck::Refused;
+    }
+    if allocation.mapped > 0 {
+        return PageCheck::Mapped;
+    }
+    PageCheck::Live { id, index }
+}
+
+/// Records one physical-page refusal with fixed text and numbers only: no title strings, paths or
+/// handles.
+fn record_refusal(function: &'static str, reason: &'static str) {
+    tracing::warn!(function, reason, "xmem physical-page call refused");
+    #[cfg(test)]
+    REFUSED_PHYSICAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Refuses one physical-page call with the documented last error and a counted event.
+fn refuse_physical(function: &'static str, reason: &'static str, error: WIN32_ERROR) {
+    record_refusal(function, reason);
+    // SAFETY: `SetLastError` writes this thread's last-error value only.
+    unsafe { SetLastError(error) };
+}
 
 /// The fields of the 64-bit `XALLOC_ATTRIBUTES` word the default allocator acts on.
 ///
@@ -505,29 +670,243 @@ pub unsafe extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: 
     }
 }
 
+/// Creates one page-file-backed section of `bytes`, committed at once, so its pages can be mapped
+/// as section views.
+fn create_section(bytes: u64) -> Option<OwnedHandle> {
+    // SAFETY: `INVALID_HANDLE_VALUE` asks for a page-file-backed section; there are no security
+    // attributes, the handle asks for the read and write section access its views need, and
+    // `PAGE_READWRITE` with `SEC_COMMIT` is the documented committed read-write shape. The section
+    // is unnamed and has no extended parameters.
+    let handle = unsafe {
+        native::CreateFileMapping2(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            (SECTION_MAP_READ | SECTION_MAP_WRITE).0,
+            PAGE_READWRITE.0,
+            SEC_COMMIT.0,
+            bytes,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        )
+    };
+    if handle.is_invalid() {
+        return None;
+    }
+    // SAFETY: the native call returned a new section handle this process owns; the returned token
+    // is its only owner and closes it with `CloseHandle` on drop.
+    Some(unsafe { Owned::new(handle) })
+}
+
 /// Allocates contiguous physical pages, page `XMemAllocatePhysicalPages`:
 /// `BOOL XMemAllocatePhysicalPages(ULONGLONG Attributes, PULONG_PTR NumberOfPages, PULONG_PTR PageArray)`.
 ///
+/// The public reference gives `Attributes` the documented `XALLOC_ATTRIBUTES` layout (page
+/// `XALLOC_ATTRIBUTES`); its two-bit page-size field selects 4 KiB, 64 KiB or 4 MiB pages. No
+/// public page gives the 4 KiB field value a separate numeric marker, so the request is derived
+/// from that field and refused with `ERROR_NOT_SUPPORTED` rather than copied: the host maps
+/// section views only on its 64 KiB allocation granularity, and the public `XMemMapPhysicalPages`
+/// page describes 64 KiB pages. One page-file-backed section backs the whole call.
+/// `NumberOfPages` is in/out: it is replaced by the number of page numbers written, which can be
+/// smaller than the request when the table cannot encode more, and zero on failure.
+///
+/// Each returned number is opaque, nonzero and unique to this allocation and page index; it
+/// carries the table slot and generation, so a forged, freed or reused number is refused.
+///
 /// # Safety
-/// As the public contract: `count` points to a writable page count and `pages` to room for that many numbers.
+/// As the public contract: `count` points to a writable page count and `pages` to room for that
+/// many numbers.
 pub unsafe extern "system" fn XMemAllocatePhysicalPages(
-    _attributes: u64,
-    _count: *mut usize,
-    _pages: *mut usize,
+    attributes: u64,
+    count: *mut usize,
+    pages: *mut usize,
 ) -> i32 {
-    stub("XMemAllocatePhysicalPages");
-    0
+    const FUNCTION: &str = "XMemAllocatePhysicalPages";
+    if count.is_null() {
+        refuse_physical(FUNCTION, "the page count is null", ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // SAFETY: the public contract makes `count` a writable in/out page count.
+    let requested = unsafe { count.read() };
+    let refuse = |reason: &'static str, error: WIN32_ERROR| {
+        // SAFETY: `count` is non-null and writable per the public contract.
+        unsafe { count.write(0) };
+        refuse_physical(FUNCTION, reason, error);
+        0
+    };
+    if requested == 0 {
+        return 1;
+    }
+    if pages.is_null() {
+        return refuse("the page array is null", ERROR_INVALID_PARAMETER);
+    }
+    let decoded = match Attributes::decode(attributes) {
+        Ok(decoded) => decoded,
+        Err(raw) => {
+            tracing::warn!(
+                attributes = raw,
+                "XMemAllocatePhysicalPages refused an attributes word with an undocumented field"
+            );
+            return refuse(
+                "the attributes word is not documented",
+                ERROR_INVALID_PARAMETER,
+            );
+        }
+    };
+    if decoded.page_size < PHYSICAL_PAGE_FLOOR {
+        return refuse(
+            "a page below the 64 KiB section-view floor",
+            ERROR_NOT_SUPPORTED,
+        );
+    }
+    let requested = requested.min(MAX_PAGES_PER_ALLOCATION);
+    let bytes = match u64::try_from(requested)
+        .ok()
+        .and_then(|requested| requested.checked_mul(decoded.page_size as u64))
+    {
+        Some(bytes) if bytes != 0 => bytes,
+        _ => {
+            return refuse(
+                "the physical-page allocation size overflows",
+                ERROR_INVALID_PARAMETER,
+            );
+        }
+    };
+    let Some(section) = create_section(bytes) else {
+        // Keep the native `CreateFileMapping2` last error for the caller.
+        record_refusal(FUNCTION, "the native section creation failed");
+        // SAFETY: `count` is non-null and writable per the public contract.
+        unsafe { count.write(0) };
+        return 0;
+    };
+    let mut table = lock_physical_pages();
+    let Some(id) = take_slot(&mut table) else {
+        drop(table);
+        drop(section);
+        return refuse("the physical-page table is full", ERROR_NOT_ENOUGH_MEMORY);
+    };
+    let generation = table.generations[id as usize] & (PAGE_GENERATION_MASK as u32);
+    table.slots[id as usize] = Some(PhysicalAlloc {
+        section,
+        pages: requested,
+        page_size: decoded.page_size,
+        mapped: 0,
+        generation,
+    });
+    table.live[id as usize] = vec![true; requested];
+    table.remaining[id as usize] = requested;
+    // SAFETY: the public contract makes `pages` writable for the requested count, and `requested`
+    // is at most the count read above.
+    unsafe {
+        for (index, page) in std::slice::from_raw_parts_mut(pages, requested)
+            .iter_mut()
+            .enumerate()
+        {
+            *page = encode(id, generation, index as u32) as usize;
+        }
+        count.write(requested);
+    }
+    tracing::debug!(
+        id,
+        generation,
+        pages = requested,
+        page_size = decoded.page_size,
+        "XMemAllocatePhysicalPages"
+    );
+    1
 }
 
 /// Releases physical pages, page `XMemFreePhysicalPages`:
 /// `BOOL XMemFreePhysicalPages(ULONG_PTR NumberOfPages, PULONG_PTR PageArray)`.
 ///
+/// The call frees pages by number and is all-or-nothing on this ABI: a named page that is still
+/// mapped refuses the whole call with `ERROR_BUSY`, and a forged, stale, already-freed or
+/// repeated number refuses it with `ERROR_INVALID_PARAMETER`, in both cases without freeing any
+/// page. The section stays open until its last page is freed; that free removes the table entry
+/// and increments the slot generation, so every page number of the old allocation is stale. The
+/// public page's in/out `NumberOfPages` cannot be updated through this by-value signature, so a
+/// refusal frees nothing and reports `FALSE`.
+///
 /// # Safety
 /// As the public contract: `pages` points to `count` page numbers previously returned by
 /// [`XMemAllocatePhysicalPages`].
-pub unsafe extern "system" fn XMemFreePhysicalPages(_count: usize, _pages: *mut usize) -> i32 {
-    stub("XMemFreePhysicalPages");
-    0
+pub unsafe extern "system" fn XMemFreePhysicalPages(count: usize, pages: *mut usize) -> i32 {
+    const FUNCTION: &str = "XMemFreePhysicalPages";
+    if count == 0 {
+        return 1;
+    }
+    if pages.is_null() {
+        refuse_physical(FUNCTION, "the page array is null", ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // SAFETY: the public contract makes `pages` a readable array of `count` page numbers.
+    let numbers = unsafe { std::slice::from_raw_parts(pages, count) };
+    let mut sorted = Vec::with_capacity(count);
+    sorted.extend_from_slice(numbers);
+    sorted.sort_unstable();
+    if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
+        refuse_physical(
+            FUNCTION,
+            "a page number is repeated",
+            ERROR_INVALID_PARAMETER,
+        );
+        return 0;
+    }
+    let mut table = lock_physical_pages();
+    let mut found = Vec::with_capacity(count);
+    for &page in &sorted {
+        match check_page(&table, page as u64) {
+            PageCheck::Live { id, index } => found.push((id, index)),
+            PageCheck::Mapped => {
+                drop(table);
+                refuse_physical(FUNCTION, "a named page is still mapped", ERROR_BUSY);
+                return 0;
+            }
+            PageCheck::Refused => {
+                drop(table);
+                refuse_physical(
+                    FUNCTION,
+                    "a page number is forged, stale or already freed",
+                    ERROR_INVALID_PARAMETER,
+                );
+                return 0;
+            }
+        }
+    }
+    // Every page was validated under this lock, so this pass cannot fail.
+    let mut touched = Vec::with_capacity(found.len());
+    for (id, index) in found {
+        table.live[id as usize][index as usize] = false;
+        table.remaining[id as usize] = table.remaining[id as usize].saturating_sub(1);
+        touched.push(id);
+    }
+    touched.sort_unstable();
+    touched.dedup();
+    let mut closed = Vec::new();
+    for id in touched {
+        let index = id as usize;
+        if table.remaining[index] == 0
+            && let Some(allocation) = table.slots[index].take()
+        {
+            table.generations[index] =
+                allocation.generation.wrapping_add(1) & (PAGE_GENERATION_MASK as u32);
+            table.live[index].clear();
+            table.remaining[index] = 0;
+            table.free.push(id);
+            closed.push(allocation);
+        }
+    }
+    drop(table);
+    for allocation in &closed {
+        tracing::debug!(
+            generation = allocation.generation,
+            pages = allocation.pages,
+            page_size = allocation.page_size,
+            "XMemFreePhysicalPages released a section"
+        );
+    }
+    // The removed `PhysicalAlloc` owners drop here, after the table lock, closing their sections.
+    1
 }
 
 /// Reports working-set statistics, page `XMemGetWorkingSetStatistics`:
@@ -692,13 +1071,37 @@ pub unsafe extern "system" fn XMemVirtualAlloc(
     allocated
 }
 
+mod native {
+    use std::ffi::c_void;
+
+    use windows::Win32::Foundation::HANDLE;
+
+    // `CreateFileMapping2` is not bound by the `windows` features this crate enables (its
+    // `SECURITY_ATTRIBUTES` parameter would need `Win32_Security`), so the call is declared here
+    // with the same kernelbase.dll export and x64 signature.
+    windows::core::link!("kernelbase.dll" "system" fn CreateFileMapping2(
+        file: HANDLE,
+        security_attributes: *const c_void,
+        desired_access: u32,
+        page_protection: u32,
+        allocation_attributes: u32,
+        maximum_size: u64,
+        name: *const u16,
+        extended_parameters: *const c_void,
+        parameter_count: u32,
+    ) -> HANDLE);
+}
+
 #[cfg(test)]
 mod tests {
     use std::mem::size_of;
 
     use emax_core::TitleVa;
     use emax_gpu::memory::Backing;
-    use windows::Win32::Foundation::GetLastError;
+    use windows::Win32::Foundation::{
+        ERROR_BUSY, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+        GetHandleInformation, GetLastError,
+    };
     use windows::Win32::System::Memory::{
         MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
         PAGE_GUARD, PAGE_NOCACHE, PAGE_READONLY, VirtualQuery,
@@ -1274,5 +1677,264 @@ mod tests {
             entries,
             "the refusal registers nothing"
         );
+    }
+
+    /// A documented `XALLOC_ATTRIBUTES` word for a physical-page request: no object type, the
+    /// given page-size field, allocator id 0, default alignment, heap memory type.
+    fn physical(page_size: u64) -> u64 {
+        attributes(0, page_size, 0, 0, 0)
+    }
+
+    fn refused_physical() -> usize {
+        REFUSED_PHYSICAL.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Allocates `count` pages through the public entry point and returns the page array.
+    fn allocate_physical(attributes: u64, count: usize) -> Option<Vec<usize>> {
+        let mut length = count;
+        let mut pages = vec![0usize; count];
+        // SAFETY: `length` and `pages` are a valid in/out count and a writable array of that
+        // length, which is what the public call requires.
+        let allocated =
+            unsafe { XMemAllocatePhysicalPages(attributes, &mut length, pages.as_mut_ptr()) };
+        (allocated != 0 && length == count).then_some(pages)
+    }
+
+    /// Frees a page array through the public entry point.
+    fn free_physical(pages: &mut [usize]) -> i32 {
+        // SAFETY: `pages` holds the page numbers this layer returned for its whole length.
+        unsafe { XMemFreePhysicalPages(pages.len(), pages.as_mut_ptr()) }
+    }
+
+    #[test]
+    fn page_numbers_encode_and_decode() {
+        for (id, generation, index) in [(0u32, 0u32, 0u32), (1, 2, 3), (0x3ff, 0xff, 0xf_ffff)] {
+            let page = encode(id, generation, index);
+            assert_ne!(page, 0, "a page number is never the unmap value");
+            assert_eq!(decode(page), Some((id, generation, index)));
+        }
+        for forged in [
+            0u64,
+            1,
+            0x1000,
+            u64::MAX,
+            0x1234_5678_9abc_def0,
+            encode(1, 1, 1) + 1,
+        ] {
+            assert_eq!(decode(forged), None, "{forged:#x} is not a page number");
+        }
+    }
+
+    #[test]
+    fn allocate_fills_distinct_page_numbers() {
+        const COUNT: usize = 8;
+        let mut pages = allocate_physical(physical(1), COUNT).expect("a 64 KiB page allocation");
+        let (id, generation, _) = decode(pages[0] as u64).expect("the first page number decodes");
+        let unique: std::collections::HashSet<_> = pages.iter().copied().collect();
+        assert_eq!(unique.len(), COUNT, "every page number is distinct");
+        for (index, &page) in pages.iter().enumerate() {
+            assert_eq!(decode(page as u64), Some((id, generation, index as u32)));
+        }
+        {
+            let table = lock_physical_pages();
+            let allocation = table.slots[id as usize]
+                .as_ref()
+                .expect("the allocation is tabled");
+            assert_eq!(allocation.pages, COUNT);
+            assert_eq!(allocation.page_size, PAGE_SIZE_64KB);
+            assert_eq!(allocation.mapped, 0);
+            assert_eq!(allocation.generation, generation);
+            assert_eq!(
+                table.live[id as usize].iter().filter(|live| **live).count(),
+                COUNT,
+                "every page starts live"
+            );
+        }
+        assert_ne!(free_physical(&mut pages), 0, "the allocation is released");
+        assert!(
+            lock_physical_pages().slots[id as usize].is_none(),
+            "the table entry is removed after the last page"
+        );
+    }
+
+    #[test]
+    fn free_while_mapped_is_refused() {
+        const COUNT: usize = 2;
+        let mut pages = allocate_physical(physical(1), COUNT).expect("a 64 KiB page allocation");
+        let (id, _, _) = decode(pages[0] as u64).expect("the page number decodes");
+        {
+            let mut table = lock_physical_pages();
+            table.slots[id as usize]
+                .as_mut()
+                .expect("the allocation is tabled")
+                .mapped = 1;
+        }
+        let before = refused_physical();
+        assert_eq!(
+            free_physical(&mut pages),
+            0,
+            "a mapped page refuses the free"
+        );
+        // SAFETY: reading this thread's last-error code.
+        assert_eq!(unsafe { GetLastError() }, ERROR_BUSY);
+        assert_eq!(refused_physical(), before + 1, "the refusal is counted");
+        {
+            let table = lock_physical_pages();
+            assert!(
+                table.slots[id as usize].is_some(),
+                "the section is still open"
+            );
+            assert!(
+                table.live[id as usize].iter().all(|live| *live),
+                "no page was freed"
+            );
+            assert_eq!(table.remaining[id as usize], COUNT);
+        }
+        {
+            let mut table = lock_physical_pages();
+            table.slots[id as usize]
+                .as_mut()
+                .expect("the allocation is tabled")
+                .mapped = 0;
+        }
+        assert_ne!(free_physical(&mut pages), 0, "the clean-up free succeeds");
+    }
+
+    #[test]
+    fn stale_page_numbers_are_refused() {
+        let mut first = allocate_physical(physical(1), 1).expect("the first allocation");
+        let (first_id, first_generation, _) =
+            decode(first[0] as u64).expect("the page number decodes");
+        assert_ne!(free_physical(&mut first), 0, "the first allocation frees");
+
+        let mut second = allocate_physical(physical(1), 1).expect("the second allocation");
+        let (second_id, second_generation, _) =
+            decode(second[0] as u64).expect("the page number decodes");
+        assert_eq!(second_id, first_id, "the freed id slot is reused");
+        assert_ne!(
+            second_generation, first_generation,
+            "the reused slot increments its generation"
+        );
+
+        let before = refused_physical();
+        assert_eq!(
+            free_physical(&mut first),
+            0,
+            "a stale page number is refused"
+        );
+        // SAFETY: reading this thread's last-error code.
+        assert_eq!(unsafe { GetLastError() }, ERROR_INVALID_PARAMETER);
+        assert_eq!(refused_physical(), before + 1, "the refusal is counted");
+        {
+            let table = lock_physical_pages();
+            assert!(
+                table.slots[second_id as usize].is_some(),
+                "the new allocation is untouched"
+            );
+            assert!(
+                table.live[second_id as usize][0],
+                "the new page is still live"
+            );
+        }
+        assert_ne!(free_physical(&mut second), 0, "the new allocation frees");
+    }
+
+    #[test]
+    fn page_below_floor_is_refused() {
+        let live_before = lock_physical_pages()
+            .slots
+            .iter()
+            .filter(|slot| slot.is_some())
+            .count();
+        let mut count = 1usize;
+        let mut pages = [0usize; 1];
+        let before = refused_physical();
+        // SAFETY: the count and the array are valid for the call; a 4 KiB page request must be
+        // refused before any section is created.
+        let allocated =
+            unsafe { XMemAllocatePhysicalPages(physical(0), &mut count, pages.as_mut_ptr()) };
+        assert_eq!(allocated, 0, "a 4 KiB physical page is refused");
+        // SAFETY: reading this thread's last-error code.
+        assert_eq!(unsafe { GetLastError() }, ERROR_NOT_SUPPORTED);
+        assert_eq!(
+            refused_physical(),
+            before + 1,
+            "the floor refusal is counted"
+        );
+        assert_eq!(count, 0, "the reported count is zero");
+        assert_eq!(pages, [0], "the page array is untouched");
+        let live_after = lock_physical_pages()
+            .slots
+            .iter()
+            .filter(|slot| slot.is_some())
+            .count();
+        assert_eq!(live_after, live_before, "no allocation is tabled");
+    }
+
+    #[test]
+    fn free_closes_the_section_after_the_last_page() {
+        const COUNT: usize = 3;
+        let mut pages = allocate_physical(physical(1), COUNT).expect("a 64 KiB page allocation");
+        let (id, _, _) = decode(pages[0] as u64).expect("the page number decodes");
+        let section = {
+            let table = lock_physical_pages();
+            *table.slots[id as usize]
+                .as_ref()
+                .expect("the allocation is tabled")
+                .section
+        };
+        let mut flags = 0u32;
+        // SAFETY: `section` is the live section handle and `flags` is a valid out word.
+        assert!(
+            unsafe { GetHandleInformation(section, &mut flags) }.is_ok(),
+            "the section is open"
+        );
+
+        assert_ne!(
+            free_physical(&mut pages[..1]),
+            0,
+            "one page frees while the rest stay live"
+        );
+        {
+            let table = lock_physical_pages();
+            assert!(
+                table.slots[id as usize].is_some(),
+                "the section stays tabled while pages remain"
+            );
+            assert_eq!(table.remaining[id as usize], COUNT - 1);
+        }
+        // SAFETY: `section` is still open and `flags` is a valid out word.
+        assert!(
+            unsafe { GetHandleInformation(section, &mut flags) }.is_ok(),
+            "the section is still open"
+        );
+
+        let mut freed_page = [pages[0]];
+        let before = refused_physical();
+        assert_eq!(
+            free_physical(&mut freed_page),
+            0,
+            "a page cannot be freed twice"
+        );
+        // SAFETY: reading this thread's last-error code.
+        assert_eq!(unsafe { GetLastError() }, ERROR_INVALID_PARAMETER);
+        assert_eq!(refused_physical(), before + 1, "the refusal is counted");
+
+        assert_ne!(free_physical(&mut pages[1..]), 0, "the last pages free");
+        {
+            let table = lock_physical_pages();
+            assert!(
+                table.slots[id as usize].is_none(),
+                "the table entry is removed"
+            );
+            assert!(table.free.contains(&id), "the id slot is reusable");
+        }
+        // SAFETY: `section` was closed by the last free; the query only inspects the handle value.
+        assert!(
+            unsafe { GetHandleInformation(section, &mut flags) }.is_err(),
+            "the section handle is closed"
+        );
+        // SAFETY: reading this thread's last-error code.
+        assert_eq!(unsafe { GetLastError() }, ERROR_INVALID_HANDLE);
     }
 }
