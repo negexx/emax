@@ -1,5 +1,5 @@
-//! The opt-in overlay workload: two modes that drive every file operation through the
-//! `KERNELBASE` imports the loader binds to the copy-on-write overlay.
+//! The file-hook workload: three modes that drive every file operation through the
+//! `KERNELBASE` imports the loader binds to its file hooks.
 //!
 //! Compiled only with the `overlay-fixture` feature and built by `cargo xtask gen-test-title`
 //! into `target/test-titles/overlay`, so the baseline artifact keeps its current import table.
@@ -10,6 +10,11 @@
 //! returns `0x45` only after every stage passed and a distinct code naming the failing stage
 //! otherwise. Every path is title-relative and every call goes through the import table: no
 //! `std::fs` and no native kernel32 path is reachable from this module.
+//!
+//! `--emax-mode=read-only` drives the same image in a boot without an overlay: reads succeed
+//! natively, including through the `G:\` console-drive mapping, every write, create and delete
+//! is refused with `ERROR_ACCESS_DENIED`, and a traversal name is refused with
+//! `ERROR_PATH_NOT_FOUND`.
 
 use core::ffi::c_void;
 use core::ptr::{null, null_mut};
@@ -28,12 +33,14 @@ const OPEN_EXISTING: u32 = 3;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
 /// The errors this workload asserts (`GetLastError` values, public Win32 docs).
 const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_PATH_NOT_FOUND: u32 = 3;
+const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_NOT_SUPPORTED: u32 = 50;
-const ERROR_INVALID_NAME: u32 = 123;
 
-/// The two modes this feature adds.
+/// The three modes this feature adds.
 const WRITE_MODE: &[u8] = b"--emax-mode=overlay-write";
 const REOPEN_MODE: &[u8] = b"--emax-mode=overlay-reopen";
+const READ_ONLY_MODE: &[u8] = b"--emax-mode=read-only";
 
 /// First-run failure codes, one per stage, all clear of the baseline modes' codes.
 const READ_UNTOUCHED_BROKEN: u32 = 0x60;
@@ -47,14 +54,21 @@ const REOPEN_INPUT_BROKEN: u32 = 0x70;
 const REOPEN_UNTOUCHED_BROKEN: u32 = 0x71;
 const REOPEN_NEW_BROKEN: u32 = 0x72;
 const RETIRE_NOT_WHITEOUTED: u32 = 0x73;
+/// Read-only-run failure codes, one per stage.
+const READ_ONLY_UNTOUCHED_BROKEN: u32 = 0x80;
+const READ_ONLY_CONSOLE_DRIVE_BROKEN: u32 = 0x81;
+const READ_ONLY_WRITE_OPEN_ACCEPTED: u32 = 0x82;
+const READ_ONLY_CREATE_NEW_ACCEPTED: u32 = 0x83;
+const READ_ONLY_DELETE_ACCEPTED: u32 = 0x84;
+const READ_ONLY_ESCAPE_ACCEPTED: u32 = 0x85;
 
 /// The widest title-relative name this workload uses, with its terminator.
 const NAME_UNITS: usize = 24;
 /// The read buffer: larger than every file this workload reads.
 const READ_UNITS: usize = 16;
 
-// The six imports the loader resolves to its file hooks when the boot opts into an overlay. They
-// are declared here, not in `imports.rs`, so only the `overlay-fixture` artifact carries them.
+// The six imports the loader resolves to its file hooks in every boot. They are declared here,
+// not in `imports.rs`, so only the `overlay-fixture` artifact carries them.
 #[link(name = "KERNELBASE", kind = "raw-dylib")]
 unsafe extern "system" {
     // source: public Win32 docs, CreateFileW (learn.microsoft.com)
@@ -96,12 +110,14 @@ unsafe extern "system" {
     fn GetLastError() -> u32;
 }
 
-/// Runs the mode this title argument selects, or `None` when neither overlay mode is named.
+/// Runs the mode this title argument selects, or `None` when no file-hook mode is named.
 pub(crate) fn selected_mode() -> Option<u32> {
     if mode_is(WRITE_MODE) {
         Some(write_run())
     } else if mode_is(REOPEN_MODE) {
         Some(reopen_run())
+    } else if mode_is(READ_ONLY_MODE) {
+        Some(read_only_run())
     } else {
         None
     }
@@ -134,7 +150,7 @@ fn write_run() -> u32 {
     if tuple_error != ERROR_NOT_SUPPORTED {
         return UNSUPPORTED_TUPLE_ACCEPTED;
     }
-    // A traversal name is refused by the core's path parser, not opened natively.
+    // A traversal name is refused by the translator before the core's path parser sees it.
     let escape = wide(b"..\\escape.dat");
     let handle = open(&escape, GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING);
     let path_error = last_error();
@@ -142,7 +158,7 @@ fn write_run() -> u32 {
         close(handle);
         return REJECTED_PATH_ACCEPTED;
     }
-    if path_error != ERROR_INVALID_NAME {
+    if path_error != ERROR_PATH_NOT_FOUND {
         return REJECTED_PATH_ACCEPTED;
     }
     EXIT_CODE
@@ -170,6 +186,57 @@ fn reopen_run() -> u32 {
         return RETIRE_NOT_WHITEOUTED;
     }
     EXIT_CODE
+}
+
+/// The read-only run: native reads under both spellings, and every write-class call refused.
+fn read_only_run() -> u32 {
+    if !read_expect(b"untouched.dat", b"READ") {
+        return READ_ONLY_UNTOUCHED_BROKEN;
+    }
+    if !read_expect(b"G:\\untouched.dat", b"READ") {
+        return READ_ONLY_CONSOLE_DRIVE_BROKEN;
+    }
+    // Both existing-file write tuples are refused before the filesystem sees them; no handle opens.
+    let input = wide(b"input.dat");
+    if !refused(&input, GENERIC_WRITE, 0, OPEN_EXISTING) {
+        return READ_ONLY_WRITE_OPEN_ACCEPTED;
+    }
+    if !refused(&input, GENERIC_READ | GENERIC_WRITE, 0, OPEN_EXISTING) {
+        return READ_ONLY_WRITE_OPEN_ACCEPTED;
+    }
+    let created = wide(b"new.dat");
+    if !refused(&created, GENERIC_READ | GENERIC_WRITE, 0, CREATE_NEW) {
+        return READ_ONLY_CREATE_NEW_ACCEPTED;
+    }
+    let retire = wide(b"retire.dat");
+    let deleted = delete(&retire);
+    let delete_error = last_error();
+    if deleted || delete_error != ERROR_ACCESS_DENIED {
+        return READ_ONLY_DELETE_ACCEPTED;
+    }
+    // The translator refuses a traversal name before the read-only open can see it.
+    let escape = wide(b"..\\escape.dat");
+    let handle = open(&escape, GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING);
+    let path_error = last_error();
+    if !invalid(handle) {
+        close(handle);
+        return READ_ONLY_ESCAPE_ACCEPTED;
+    }
+    if path_error != ERROR_PATH_NOT_FOUND {
+        return READ_ONLY_ESCAPE_ACCEPTED;
+    }
+    EXIT_CODE
+}
+
+/// Runs one write-class open that must fail with `INVALID_HANDLE_VALUE` and `ERROR_ACCESS_DENIED`.
+fn refused(name: &[u16], access: u32, share: u32, disposition: u32) -> bool {
+    let handle = open(name, access, share, disposition);
+    let error = last_error();
+    if !invalid(handle) {
+        close(handle);
+        return false;
+    }
+    error == ERROR_ACCESS_DENIED
 }
 
 /// Opens `input.dat` for update and writes `XY` at offset zero, so the copy-up reads back `XYCD`.
