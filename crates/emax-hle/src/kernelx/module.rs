@@ -720,6 +720,7 @@ enum ExportMatch {
 /// The HLE-owned or deny-only symbol that `module` really exports at `address`, if any. An owned name wins when the
 /// same address is also in the deny set, since the HLE owns it either way.
 fn refused_export_at(module: *mut c_void, address: *mut c_void) -> Option<ExportMatch> {
+    // Cost: resolves the HLE-owned and deny-set names on every forwarded query, with no cache (spec "Follow-ups").
     let owned = imports::hle_names().find(|symbol| real_export(module, symbol) == address);
     if let Some(symbol) = owned {
         return Some(ExportMatch::Owned(symbol));

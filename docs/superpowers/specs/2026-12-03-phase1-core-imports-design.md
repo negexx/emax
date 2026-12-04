@@ -84,6 +84,10 @@ These are accepted for phase 1 and recorded so a later slice can close them.
 - **Command line.** `GetCommandLineW` and the forwarded `GetCommandLineA` return the host's command line, `"<host>" -- <args>`. `argv[0]` is the host, not the title path `GetModuleFileName` reports, and `argv[1]` is a literal `--`. A title-shaped command line for both forms is a recorded follow-up.
 - **Title-name matching.** `GetModuleHandleW(L"game")` matches the title even though Win32 would append `.dll`; slash-form and `\\?\` spellings of the title path fall through to a refusal; and the host's own exe name still resolves to the host's base.
 
+## Follow-ups
+
+- **`GetProcAddress` alias scan.** Every forwarded by-name `GetProcAddress` resolves the HLE-owned and deny-set names on the same handle (about 250 real `GetProcAddress` calls) to catch aliases, with no cache. A per-handle cache would need clearing when a module unloads. The decision is to measure the call count and time on a real boot before adding one.
+
 ## File ownership (parallel with slice R)
 
 K may edit only these files. A needed change outside them stops the task and is reported.
