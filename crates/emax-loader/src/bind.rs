@@ -20,7 +20,7 @@
 
 use std::mem::size_of;
 
-use emax_hle::imports::{E_FAIL, ImportKey, Rule, RuleSource, lookup};
+use emax_hle::imports::{E_FAIL, ImportKey, Rule, RuleSource, dll_matches, lookup};
 use emax_pe::{ImportEntry, ImportModule, PeImage};
 
 use windows::Win32::Foundation::{FreeLibrary, GetLastError, HMODULE};
@@ -84,7 +84,7 @@ fn refuse_overlay_unsupported_import(pe: &PeImage<'_>) -> Result<(), BindError> 
     let normal = pe.imports().map_err(BindError::ImportTable)?;
     let delay = pe.delay_imports().map_err(BindError::ImportTable)?;
     for module in normal.iter().chain(delay.iter()) {
-        if !names_dll(&module.dll, OVERLAY_UNSUPPORTED_DLL) {
+        if !dll_matches(OVERLAY_UNSUPPORTED_DLL, &module.dll) {
             continue;
         }
         let imports_close_handle = module.entries.iter().any(|entry| {
@@ -101,16 +101,6 @@ fn refuse_overlay_unsupported_import(pe: &PeImage<'_>) -> Result<(), BindError> 
         }
     }
     Ok(())
-}
-
-/// Whether `dll` names `stem` under the binder's ASCII case-insensitive, optional-`.dll` convention.
-fn names_dll(dll: &str, stem: &str) -> bool {
-    let keep = dll.len().saturating_sub(".dll".len());
-    let named = match dll.get(keep..) {
-        Some(tail) if tail.eq_ignore_ascii_case(".dll") => &dll[..keep],
-        _ => dll,
-    };
-    named.eq_ignore_ascii_case(stem)
 }
 
 /// The opted-in lookup: the file-hook bridge answers its six supported imports; everything else is the shipped

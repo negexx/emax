@@ -146,8 +146,9 @@ pub(crate) fn hle_names() -> impl Iterator<Item = &'static str> {
     })
 }
 
-/// True when `queried` names `table`, ignoring ASCII case and a `.dll` suffix on either side.
-fn dll_matches(table: &str, queried: &str) -> bool {
+/// True when `queried` names `table`, ignoring ASCII case and a `.dll` suffix on either side. The binder uses the
+/// same matcher for its overlay contract checks, so a rule lookup and those checks cannot disagree about a DLL name.
+pub fn dll_matches(table: &str, queried: &str) -> bool {
     strip_dll_suffix(table).eq_ignore_ascii_case(strip_dll_suffix(queried))
 }
 
