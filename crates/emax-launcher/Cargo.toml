@@ -27,7 +27,7 @@ windows = { workspace = true, features = [
 [dev-dependencies]
 # The control-character escaping agreement test compares the launcher's local copy with the
 # original in emax-diag. Test-only: the shipping launcher does not depend on emax-diag.
-emax-diag = { path = "../emax-diag" }
+emax-diag = { workspace = true }
 insta = { workspace = true }
 
 [lints]

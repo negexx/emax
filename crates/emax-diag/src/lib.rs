@@ -6,7 +6,10 @@ mod error;
 mod init;
 mod ring;
 
-pub use bounded::{MAX_EVENT_BYTES, escape_control};
+pub use bounded::MAX_EVENT_BYTES;
+/// Public only for the launcher's dev-only escaping agreement test.
+#[doc(hidden)]
+pub use bounded::escape_control;
 pub use error::DiagError;
 pub use init::{DiagConfig, DiagGuard, init};
 pub use ring::{RecordedEvent, RingBuffer, RingBufferLayer};

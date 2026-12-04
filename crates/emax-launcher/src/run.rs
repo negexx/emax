@@ -577,8 +577,9 @@ pub(crate) fn host_message(stderr: &[u8]) -> String {
 /// `text` with every control character escaped the way the `emax_diag::ring` bounded sink escapes one: newline,
 /// carriage return and tab become `\n`, `\r` and `\t`; every other control character becomes its Unicode escape.
 ///
-/// That sink's `BoundedText` is private to its crate and this crate does not depend on `emax-diag`, so this is a local
-/// copy of its escaping; the tests pin the same cases the sink's tests do.
+/// The shipping launcher does not depend on `emax-diag`; this is a local copy of its escaping,
+/// and its agreement with the original is pinned by the dev-only
+/// `escape_control_agrees_with_emax_diag_on_the_control_table` test.
 fn escape_control(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for ch in text.chars() {

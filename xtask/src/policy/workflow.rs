@@ -193,7 +193,8 @@ pub(super) fn check_run_ignored(path: &Path, bytes: &[u8]) -> Vec<Finding> {
 }
 
 /// True when a workflow line names any ignored-test flag. A quoted mention is re-checked as a
-/// shell word before it can produce a finding.
+/// shell word before it can produce a finding. This is an accident guard on raw text, not an
+/// adversarial one; shell quoting tricks such as `--run-ig""nored` are out of scope.
 pub(super) fn mentions_ignored_flag(line: &str) -> bool {
     line.contains("--run-ignored")
         || line.contains("--ignored")

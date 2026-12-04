@@ -181,6 +181,11 @@ impl<'writer> FormatFields<'writer> for BoundedFields {
             return Ok(());
         }
         if !current.fields.is_empty() {
+            // A separator is only useful when at least one field byte fits after it; otherwise
+            // the stored text would end in a trailing space with no truncation marker.
+            if current.fields.len() + 1 >= self.limit {
+                return Ok(());
+            }
             current.fields.push(' ');
         }
         let remaining = self.limit.saturating_sub(current.fields.len());
@@ -390,9 +395,9 @@ mod tests {
     #[test]
     fn add_fields_caps_the_total_span_text() {
         #[derive(Clone)]
-        struct RecordedLength(Arc<Mutex<usize>>);
+        struct RecordedText(Arc<Mutex<String>>);
 
-        impl<S> Layer<S> for RecordedLength
+        impl<S> Layer<S> for RecordedText
         where
             S: Subscriber + for<'a> LookupSpan<'a>,
         {
@@ -405,15 +410,15 @@ mod tests {
                 let span = ctx.span(id).expect("the span exists");
                 let extensions = span.extensions();
                 if let Some(fields) = extensions.get::<FormattedFields<BoundedFields>>() {
-                    *self.0.lock().expect("length lock") = fields.fields.len();
+                    *self.0.lock().expect("text lock") = fields.fields.clone();
                 }
             }
         }
 
-        let length = Arc::new(Mutex::new(0));
+        let text = Arc::new(Mutex::new(String::new()));
         let subscriber = Registry::default()
             .with(tracing_subscriber::fmt::layer().fmt_fields(BoundedFields::default()))
-            .with(RecordedLength(Arc::clone(&length)));
+            .with(RecordedText(Arc::clone(&text)));
 
         tracing::subscriber::with_default(subscriber, || {
             let span = tracing::info_span!("span", field = tracing::field::Empty);
@@ -423,10 +428,15 @@ mod tests {
             }
         });
 
-        let stored = *length.lock().expect("length lock");
+        let stored = text.lock().expect("text lock");
         assert!(
-            stored <= MAX_SPAN_BYTES + TRUNCATED_MARKER.len(),
-            "stored {stored} bytes in one span's formatted fields"
+            stored.len() <= MAX_SPAN_BYTES + TRUNCATED_MARKER.len(),
+            "stored {} bytes in one span's formatted fields",
+            stored.len()
+        );
+        assert!(
+            !stored.ends_with(' '),
+            "a full field must not leave a trailing separator: {stored:?}"
         );
     }
 }
