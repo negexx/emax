@@ -1394,16 +1394,18 @@ fn check_run(address: usize, pages: usize) -> Result<(), (u32, &'static str)> {
 ///
 /// The arrays are parallel. A non-null page array maps each address to its page; consecutive
 /// pages landing on consecutive addresses map as one section view, so `[0, 1, 4, 5]` becomes two
-/// views. Every non-zero page number is validated before any mapping, and every run's placeholder
-/// coverage and base protection are validated before any run is mapped, so a validation refusal
-/// leaves nothing mapped. A native map failure can still leave the earlier runs mapped; that is
-/// the same partial-failure shape as the underlying `MapViewOfFile3` call. A zero entry unmaps
-/// the whole view containing that address, and a null page array unmaps every address's view; a
-/// multi-page view is never split to unmap one page of it. That whole-view behaviour is a known
-/// deviation from a partial unmap, flagged for the first title observation. A placeholder whose
-/// recorded base protection grants execute access is refused with `ERROR_NOT_SUPPORTED`, as in
-/// `XMemMapPhysicalPages`. The function returns `TRUE` on success and `FALSE` with the native
-/// error on failure.
+/// views. Every non-zero page number is validated before any mapping. A map run that no
+/// placeholder covers, and that no earlier zero entry of this call unmaps, is refused before any
+/// native call. A run that depends on an earlier zero entry of the same call is validated when it
+/// maps, and a refusal there leaves the earlier runs of the call mapped; so can a native map
+/// failure, which is the partial-failure shape of the underlying `MapViewOfFile3` call.
+/// Overlapping runs in one call are invalid title input and fail the second run's coverage check.
+/// A zero entry unmaps the whole view containing that address, and a null page array unmaps every
+/// address's view; a multi-page view is never split to unmap one page of it. That whole-view
+/// behaviour is a known deviation from a partial unmap, flagged for the first title observation. A
+/// placeholder whose recorded base protection grants execute access is refused with
+/// `ERROR_NOT_SUPPORTED`, as in `XMemMapPhysicalPages`. The function returns `TRUE` on success and
+/// `FALSE` with the native error on failure.
 ///
 /// # Safety
 /// As the public contract: `addresses` points to `count` reserved addresses and `pages` to
@@ -1491,9 +1493,15 @@ pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(
         live.push(Some(page));
     }
 
-    // The runs are computed first and every map run's coverage and base protection checked before
-    // any native call, so a later run that no placeholder covers cannot leave earlier runs mapped.
+    // The runs are computed first and every map run is validated before any native call. A run
+    // that no placeholder covers, and that no earlier zero entry of this call unmaps, is refused
+    // before any native call. A run that depends on an earlier zero entry is validated when it
+    // maps, which `map_section` re-checks under the mutations lock; a refusal there leaves the
+    // earlier runs of the call mapped. Overlapping runs in one call (for example the same address
+    // twice with two pages) are invalid title input: the second run fails `map_section`'s
+    // coverage check and the call returns `FALSE` with the first run left mapped.
     let mut runs: Vec<(usize, usize, LivePage)> = Vec::new();
+    let mut run_firsts: Vec<usize> = Vec::new();
     let mut index = 0;
     while index < count {
         let Some(first) = live[index] else {
@@ -1520,11 +1528,43 @@ pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(
             }
             run_end += 1;
         }
+        run_firsts.push(index);
         runs.push((addresses[index] as usize, run_end - index, first));
         index = run_end;
     }
-    for &(address, run_pages, _) in &runs {
-        if let Err((error, reason)) = check_run(address, run_pages) {
+    // The views the zero entries before each run will unmap, so a run that maps into one of them
+    // is validated against the state the call itself leaves rather than the state it found.
+    let mut earlier_views: Vec<(usize, usize)> = Vec::new();
+    let mut zero_index = 0;
+    for (run_number, &(address, run_pages, _)) in runs.iter().enumerate() {
+        let first_index = run_firsts[run_number];
+        while zero_index < first_index {
+            if live[zero_index].is_none()
+                && let Some(view) =
+                    super::title_memory::registry().view_covering(addresses[zero_index] as usize)
+            {
+                earlier_views.push(view);
+            }
+            zero_index += 1;
+        }
+        if check_run(address, run_pages).is_ok() {
+            continue;
+        }
+        let Some(len) = run_pages.checked_mul(PAGE_SIZE_64KB) else {
+            drop(table);
+            refuse_physical(
+                FUNCTION,
+                "the run size overflows",
+                WIN32_ERROR(ERROR_INVALID_PARAMETER.0),
+            );
+            return 0;
+        };
+        let inside_an_unmapped_view = earlier_views.iter().any(|&(view_base, view_len)| {
+            view_base <= address && address + len <= view_base + view_len
+        });
+        if !inside_an_unmapped_view {
+            let (error, reason) = check_run(address, run_pages)
+                .expect_err("the run failed validation above, so it has a refusal");
             drop(table);
             refuse_physical(FUNCTION, reason, WIN32_ERROR(error));
             return 0;
@@ -2629,6 +2669,59 @@ mod tests {
         assert_eq!(registry.view_covering(base), None, "no view is registered");
 
         assert_ne!(free_physical(&mut pages), 0, "the page frees");
+        release(placeholder);
+    }
+
+    #[test]
+    fn scatter_zero_entry_then_remap_in_one_call() {
+        let registry = crate::kernelx::title_memory::registry();
+        let mut pages = allocate_physical(MEM_64K_PAGES_FLAGS, 2).expect("two physical pages");
+        let (first_id, _, _) = decode(pages[0] as u64).expect("the first page decodes");
+        let (second_id, _, second_index) =
+            decode(pages[1] as u64).expect("the second page decodes");
+        assert_eq!(second_id, first_id, "the pages share one allocation");
+        assert_eq!(second_index, 1, "the second page is index 1");
+        let placeholder = reserve(PAGE_SIZE_64KB);
+        assert!(!placeholder.is_null(), "the reservation succeeds");
+        let base = placeholder as usize;
+
+        // SAFETY: `placeholder` is a live placeholder and the page number is live and unmapped.
+        let mut first = [pages[0]];
+        let mapped = unsafe { XMemMapPhysicalPagesScatter(&placeholder, 1, first.as_mut_ptr()) };
+        assert_ne!(mapped, 0, "the first page maps");
+        assert_eq!(
+            registry.view_covering(base),
+            Some((base, PAGE_SIZE_64KB)),
+            "the view is registered"
+        );
+
+        // One call unmaps the view and maps the second page into the same address.
+        let addresses = [placeholder, placeholder];
+        let mut pages_array = [0usize, pages[1]];
+        // SAFETY: both addresses are the same live placeholder and the second page is live; the
+        // first entry is the documented zero "unmap" value.
+        let remapped =
+            unsafe { XMemMapPhysicalPagesScatter(addresses.as_ptr(), 2, pages_array.as_mut_ptr()) };
+        assert_ne!(remapped, 0, "the zero entry then remap succeeds");
+        assert_eq!(
+            registry.view_covering(base),
+            Some((base, PAGE_SIZE_64KB)),
+            "the view is registered again"
+        );
+        {
+            let table = lock_physical_pages();
+            assert_eq!(
+                table.mapped_pages[first_id as usize][0], 0,
+                "the first page's count returned to zero"
+            );
+            assert_eq!(
+                table.mapped_pages[second_id as usize][1], 1,
+                "the second page is mapped once"
+            );
+        }
+
+        assert_eq!(unmap(placeholder, 1), placeholder, "the view unmaps");
+        assert_ne!(free_physical(&mut pages), 0, "the pages free");
         release(placeholder);
     }
 
