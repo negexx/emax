@@ -216,46 +216,51 @@ pub fn build_argv(title_path: &Path, command_line: &[u16], code_page: u32) -> (V
     (argv, lossy)
 }
 
-/// The title's argument vector: the narrowed arguments, leaked for the process's lifetime, and the null-terminated
-/// `char*` array `__p___argv` publishes.
+/// The title's argument vector: the narrowed strings and the null-terminated `char*` array `__p___argv` publishes,
+/// both leaked for the process's lifetime.
 struct Argv {
-    /// The narrowed arguments; every pointer in `pointers` addresses one of these buffers.
-    arguments: &'static [CString],
-    /// The `char*` values `__p___argv` publishes, ending in a null pointer.
-    pointers: Box<[*mut c_char]>,
+    /// The number of strings, as `__p___argc` publishes it.
+    count: i32,
+    /// The `char*` values `__p___argv` publishes, ending in a null pointer. The array itself, and every string it
+    /// points at, belongs to the title after publication.
+    pointers: *mut *mut c_char,
 }
 
-// SAFETY: `arguments` is immutable after construction and `pointers` is built once in `new` and never changed, so
-// the raw pointers it holds stay valid and may be handed to any thread.
+// SAFETY: the strings and the pointer array are leaked for the process's lifetime. `configure` publishes them before
+// any other title thread reads them, and the title owns writes to both afterwards, so nothing aliases them through a
+// shared reference and Rust never frees them.
 unsafe impl Send for Argv {}
 unsafe impl Sync for Argv {}
 
 impl Argv {
     fn new(arguments: Vec<Vec<u8>>) -> Option<Self> {
+        let count = i32::try_from(arguments.len()).unwrap_or(i32::MAX);
         let arguments: Vec<CString> = arguments
             .into_iter()
             .map(CString::new)
             .collect::<Result<_, _>>()
             .ok()?;
-        // Leaked: the title keeps pointers into these buffers for the rest of the process's life.
-        let arguments: &'static [CString] = Box::leak(arguments.into_boxed_slice());
-        let mut pointers: Vec<*mut c_char> = arguments
-            .iter()
-            .map(|argument| argument.as_ptr().cast_mut())
-            .collect();
+        let mut pointers: Vec<*mut c_char> = Vec::with_capacity(arguments.len() + 1);
+        for argument in arguments {
+            // Leaked: the title keeps a pointer to this buffer, and may rewrite it, for the rest of the process's
+            // life.
+            pointers.push(argument.into_raw());
+        }
         pointers.push(std::ptr::null_mut());
+        // Leaked: `__p___argv` hands the array itself to the title, which may reorder its entries.
+        let pointers = Box::leak(pointers.into_boxed_slice());
         Some(Self {
-            arguments,
-            pointers: pointers.into_boxed_slice(),
+            count,
+            pointers: pointers.as_mut_ptr(),
         })
     }
 
     fn argc(&self) -> i32 {
-        i32::try_from(self.arguments.len()).unwrap_or(i32::MAX)
+        self.count
     }
 
     fn argv(&self) -> *mut *mut c_char {
-        self.pointers.as_ptr().cast_mut()
+        self.pointers
     }
 }
 
@@ -692,5 +697,55 @@ mod tests {
             unsafe { *array.add(2) }.is_null(),
             "the array ends exactly after argc strings"
         );
+    }
+
+    #[test]
+    fn configure_publishes_a_argv_the_title_may_write() {
+        let path = Path::new(r"C:\titles\a\game.exe");
+        let module = TitleModule::new(TitleVa::new(0x1_4000_0000), 0x2000, path);
+        assert_eq!(configure(Some(&module), &utf16("h -- arg"), 1), 0);
+
+        let argc = p_argc();
+        let argv = p_argv();
+        // SAFETY: the configure above wrote the process-lifetime argc cell.
+        assert_eq!(unsafe { *argc }, 2, "argv[0] and the argument");
+
+        // SAFETY: the configure above published a `char**` array whose last element is a null pointer.
+        let array = unsafe { *argv };
+        assert!(!array.is_null(), "the title's argv array is published");
+        // SAFETY: `argv[1]` is a live NUL-terminated string the process owns.
+        assert_eq!(unsafe { CStr::from_ptr(*array.add(1)) }.to_bytes(), b"arg");
+
+        // The C runtime lets the title rewrite an argument's string in place; this process stands in for the
+        // single-threaded title.
+        // SAFETY: `argv[1]` addresses `arg\0`, four writable bytes the title owns after publication.
+        unsafe {
+            let second = *array.add(1);
+            *second = b'A' as std::ffi::c_char;
+        }
+        // SAFETY: the buffer is still NUL-terminated at offset 3.
+        assert_eq!(
+            unsafe { CStr::from_ptr(*array.add(1)) }.to_bytes(),
+            b"Arg",
+            "a title write through the published pointer is visible on read-back"
+        );
+
+        // The title may also reorder the array's entries.
+        // SAFETY: both entries address live strings and the trailing null stays in place, so swapping the
+        // two non-null slots keeps every pointer the title can reach valid.
+        unsafe {
+            let first = *array;
+            let second = *array.add(1);
+            *array = second;
+            *array.add(1) = first;
+        }
+        // SAFETY: both entries still address the live strings read above.
+        unsafe {
+            assert_eq!(CStr::from_ptr(*array).to_bytes(), b"Arg");
+            assert_eq!(
+                CStr::from_ptr(*array.add(1)).to_bytes(),
+                br"C:\titles\a\game.exe"
+            );
+        }
     }
 }
