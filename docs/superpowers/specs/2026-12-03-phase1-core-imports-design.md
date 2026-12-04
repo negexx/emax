@@ -58,6 +58,8 @@ Of the 106: 68 forward to Windows, 14 are HLE, 1 is a counted stub, 2 keep the t
 - A title closing a handle it was never given. `CloseHandle` forwards, and title code cannot obtain a host handle value except by guessing.
 
   **Overlay boots are not supported with this row until slice F.** Under `--overlay`, a file opened through the hooked contract `CreateFileW` has a native handle owned by the overlay registry. A forwarded `CloseHandle` would close it behind the registry's back, and the registry's later close could hit a reused handle value. Slice F routes `handle-l1-1-0!CloseHandle` through the hooks under an overlay boot, falling back to the native close. F must land before any `--overlay` observation. The binder enforces this: `bind_imports_with_overlay` refuses an image that imports `handle-l1-1-0!CloseHandle` with `BindError::OverlayUnsupportedImport` before a rule is resolved or a slot is written. An ordinal import from the same contract is refused too, named `#<ordinal>`, because an API-set ordinal cannot be mapped to a name at bind time and may be `CloseHandle`. The A5 runbook already runs without `--overlay`, so nothing changes for it. The row's comment states this limit.
+
+  Slice F's scope also covers `GetProcAddress(kernel32 or kernelbase, "CloseHandle")`. On an overlay boot that path forwards the raw close and reaches the same handle-reuse hazard the binder refusal prevents. Slice F must answer it with the hook, or refuse it while an overlay is installed. That needs overlay state that the loader publishes to emax-hle.
 - Any title name, path, or the listing itself in the repository or a log.
 
 ## Approaches
@@ -83,10 +85,14 @@ These are accepted for phase 1 and recorded so a later slice can close them.
 
 - **Command line.** `GetCommandLineW` and the forwarded `GetCommandLineA` return the host's command line, `"<host>" -- <args>`. `argv[0]` is the host, not the title path `GetModuleFileName` reports, and `argv[1]` is a literal `--`. A title-shaped command line for both forms is a recorded follow-up.
 - **Title-name matching.** `GetModuleHandleW(L"game")` matches the title even though Win32 would append `.dll`; slash-form and `\\?\` spellings of the title path fall through to a refusal; and the host's own exe name still resolves to the host's base.
+- **Accidental bypass only.** `GetProcAddress`'s deny set guards against an accidental bypass, not a determined one. `GetModuleHandle` hands out real module bases, so a title can still walk an export table itself. Phase 1 doesn't treat the title as adversarial.
+- **Overlay dynamic file queries.** On an overlay boot, a dynamic `GetProcAddress` of a hooked file name (for example `CreateFileW`) returns NULL, while the static import binds to the file hook.
 
 ## Follow-ups
 
 - **`GetProcAddress` alias scan.** Every forwarded by-name `GetProcAddress` resolves the HLE-owned and deny-set names on the same handle (about 250 real `GetProcAddress` calls) to catch aliases, with no cache. A per-handle cache would need clearing when a module unloads. The decision is to measure the call count and time on a real boot before adding one.
+- **Cross-module aliases.** The alias check compares only within the queried module. A kernel32 or kernelbase name that forwards to a denied ntdll function under a different spelling is caught only when it is listed by hand. A fix: also compare against the denied names resolved once on ntdll and kernelbase, which never unload.
+- **Longer term, an allow-list.** `GetProcAddress` would forward only names the rule table forwards, plus an explicit set of capability probes, so static imports and dynamic lookups follow one policy.
 
 ## File ownership (parallel with slice R)
 

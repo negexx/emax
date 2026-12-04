@@ -50,6 +50,7 @@ const MAX_MODULE_NAME_UNITS: usize = 32 * 1024;
 /// The loader, module, memory-mutation and file entry points that must never leave `GetProcAddress` as raw Win32
 /// functions, whether or not a rule row owns them. Spellings are listed explicitly: a prefix comparison would also
 /// catch unrelated exports.
+/// This guards against accidental bypass only, not a determined one: a title can still walk an export table itself.
 const SENSITIVE_EXPORTS: &[&str] = &[
     // Library loading and release.
     "LoadLibraryA",
