@@ -129,6 +129,23 @@ pub fn lookup(dll: &str, key: ImportKey<'_>) -> Option<RuleSource> {
         .map(|rule| RuleSource::of(rule.rule))
 }
 
+/// The HLE address that answers `name` under any row, so a module query can hand out the HLE entry instead of the raw
+/// Win32 export. `None` means no row binds the name to HLE.
+pub(crate) fn hle_owner(name: &str) -> Option<*const ()> {
+    rows().find_map(|rule| match (&rule.key, rule.rule) {
+        (Key::Name(symbol), Rule::Hle(address)) if *symbol == name => Some(address),
+        _ => None,
+    })
+}
+
+/// Every name any row binds to HLE, for checks that must resolve each owned export on a module handle.
+pub(crate) fn hle_names() -> impl Iterator<Item = &'static str> {
+    rows().filter_map(|rule| match (&rule.key, rule.rule) {
+        (Key::Name(name), Rule::Hle(_)) => Some(*name),
+        _ => None,
+    })
+}
+
 /// True when `queried` names `table`, ignoring ASCII case and a `.dll` suffix on either side.
 fn dll_matches(table: &str, queried: &str) -> bool {
     strip_dll_suffix(table).eq_ignore_ascii_case(strip_dll_suffix(queried))
@@ -330,6 +347,29 @@ mod tests {
                     key_text(&later.key),
                 );
             }
+        }
+    }
+
+    #[test]
+    fn no_name_maps_to_two_different_hle_addresses() {
+        // A name owned by HLE must answer with one address wherever it appears, or `hle_owner` would make
+        // `GetProcAddress` depend on row order.
+        let mut seen: Vec<(&str, *const ())> = Vec::new();
+        for row in rows() {
+            let Key::Name(name) = &row.key else {
+                continue;
+            };
+            let Rule::Hle(address) = row.rule else {
+                continue;
+            };
+            let name = *name;
+            match seen.iter().find(|(known, _)| *known == name) {
+                Some((_, known)) => assert_eq!(*known, address, "`{name}` has two HLE addresses"),
+                None => seen.push((name, address)),
+            }
+        }
+        for (name, address) in seen {
+            assert_eq!(hle_owner(name), Some(address), "{name}");
         }
     }
 

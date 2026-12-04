@@ -13,6 +13,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::ptr;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+use crate::imports;
 use crate::title::TitleModule;
 
 use super::kernel32;
@@ -43,6 +44,136 @@ const REWRITTEN_LOAD_FLAGS: u32 = 0x0000_0008
 
 /// The longest module name accepted before the search for its NUL gives up.
 const MAX_MODULE_NAME_UNITS: usize = 32 * 1024;
+
+/// The loader, module, memory-mutation and file entry points that must never leave `GetProcAddress` as raw Win32
+/// functions, whether or not a rule row owns them. Spellings are listed explicitly: a prefix comparison would also
+/// catch unrelated exports.
+const SENSITIVE_EXPORTS: &[&str] = &[
+    // Library loading and release.
+    "LoadLibraryA",
+    "LoadLibraryW",
+    "LoadLibraryExA",
+    "LoadLibraryExW",
+    "LoadPackagedLibrary",
+    "FreeLibrary",
+    "FreeLibraryAndExitThread",
+    // Module handles, exports and paths.
+    "GetModuleHandleA",
+    "GetModuleHandleW",
+    "GetModuleHandleExA",
+    "GetModuleHandleExW",
+    "GetProcAddress",
+    "GetModuleFileNameA",
+    "GetModuleFileNameW",
+    "GetModuleFileNameExA",
+    "GetModuleFileNameExW",
+    "LdrLoadDll",
+    "LdrGetProcedureAddress",
+    "LdrGetProcedureAddressEx",
+    "LdrGetProcedureAddressForCaller",
+    "LdrGetDllHandle",
+    "LdrGetDllHandleEx",
+    "LdrGetDllHandleByMapping",
+    "LdrGetDllHandleByName",
+    // Memory allocation and protection.
+    "VirtualAlloc",
+    "VirtualAlloc2",
+    "VirtualAlloc2FromApp",
+    "VirtualAllocEx",
+    "VirtualAllocExNuma",
+    "VirtualAllocFromApp",
+    "VirtualFree",
+    "VirtualFreeEx",
+    "VirtualLock",
+    "VirtualProtect",
+    "VirtualProtectEx",
+    "VirtualProtectFromApp",
+    "VirtualQuery",
+    "VirtualQueryEx",
+    "VirtualUnlock",
+    "VirtualUnlockEx",
+    "NtAllocateVirtualMemory",
+    "NtAllocateVirtualMemoryEx",
+    "NtProtectVirtualMemory",
+    "NtFreeVirtualMemory",
+    // File mappings.
+    "CreateFileMappingA",
+    "CreateFileMappingW",
+    "CreateFileMapping2",
+    "CreateFileMappingNumaA",
+    "CreateFileMappingNumaW",
+    "CreateFileMappingFromApp",
+    "MapViewOfFile",
+    "MapViewOfFile2",
+    "MapViewOfFile3",
+    "MapViewOfFile3FromApp",
+    "MapViewOfFileEx",
+    "MapViewOfFileExNuma",
+    "MapViewOfFileFromApp",
+    "MapViewOfFileNuma2",
+    "UnmapViewOfFile",
+    "UnmapViewOfFile2",
+    "UnmapViewOfFileEx",
+    // File and directory entry points.
+    "CreateFileA",
+    "CreateFileW",
+    "CreateFile2",
+    "CreateFile3",
+    "CreateFile2FromAppW",
+    "CreateFileFromAppW",
+    "CreateFileTransactedA",
+    "CreateFileTransactedW",
+    "DeleteFileA",
+    "DeleteFileW",
+    "DeleteFile2A",
+    "DeleteFile2W",
+    "DeleteFileTransactedA",
+    "DeleteFileTransactedW",
+    "DeleteFileFromAppW",
+    "MoveFileA",
+    "MoveFileW",
+    "MoveFileExA",
+    "MoveFileExW",
+    "MoveFileWithProgressA",
+    "MoveFileWithProgressW",
+    "MoveFileWithProgressTransactedW",
+    "MoveFileTransactedA",
+    "MoveFileTransactedW",
+    "MoveFileFromAppW",
+    "CopyFileA",
+    "CopyFileW",
+    "CopyFile2",
+    "CopyFileExA",
+    "CopyFileExW",
+    "CopyFileTransactedA",
+    "CopyFileTransactedW",
+    "CopyFileFromAppW",
+    "ReplaceFile",
+    "ReplaceFileA",
+    "ReplaceFileW",
+    "ReplaceFileFromAppW",
+    "CreateDirectoryA",
+    "CreateDirectoryW",
+    "CreateDirectory2A",
+    "CreateDirectory2W",
+    "CreateDirectoryExA",
+    "CreateDirectoryExW",
+    "CreateDirectoryTransactedA",
+    "CreateDirectoryTransactedW",
+    "CreateDirectoryFromAppW",
+    "RemoveDirectoryA",
+    "RemoveDirectoryW",
+    "RemoveDirectory2A",
+    "RemoveDirectory2W",
+    "RemoveDirectoryTransactedA",
+    "RemoveDirectoryTransactedW",
+    "RemoveDirectoryFromAppW",
+    "SetFileAttributesA",
+    "SetFileAttributesW",
+    "SetFileAttributesTransactedA",
+    "SetFileAttributesTransactedW",
+    "SetFileAttributesFromAppW",
+];
 
 /// The replacement for a wide character the ANSI code page cannot represent.
 const DEFAULT_ANSI_CHAR: &[u8] = b"?\0";
@@ -476,10 +607,34 @@ unsafe fn load_library_w_for(title: Option<&TitleModule>, name: *const u16) -> *
     unsafe { load_library_ex_w_for(title, name, ptr::null_mut(), 0) }
 }
 
+/// Whether `name` is `GetProcAddress`'s ordinal form: an ordinal lives in the low word and the high word is zero.
+fn is_ordinal(name: *const u8) -> bool {
+    name as usize >> 16 == 0
+}
+
+/// `module`'s real export of `symbol`, resolved through Win32 rather than the HLE, or null when the module lacks it.
+fn real_export(module: *mut c_void, symbol: &str) -> *mut c_void {
+    let mut name = Vec::with_capacity(symbol.len() + 1);
+    name.extend_from_slice(symbol.as_bytes());
+    name.push(0);
+    // SAFETY: `name` is NUL-terminated and outlives the call; `module` is a module handle per the caller's contract.
+    unsafe { kernel32::GetProcAddress(module, name.as_ptr()) }
+}
+
+/// The HLE-owned or denied symbol that `module` really exports at `address`, if any.
+fn refused_export_at(module: *mut c_void, address: *mut c_void) -> Option<&'static str> {
+    let owned = imports::hle_names().find(|symbol| real_export(module, symbol) == address);
+    let denied = SENSITIVE_EXPORTS
+        .iter()
+        .find(|symbol| real_export(module, symbol) == address)
+        .copied();
+    owned.or(denied)
+}
+
 /// `GetProcAddress`'s decision for a known or absent title.
 ///
 /// # Safety
-/// As `GetProcAddress`: `module` is a module handle, and `name` is null or a NUL-terminated ANSI name whose low word
+/// As `GetProcAddress`: `module` is a module handle, and `name` is null or a NUL-terminated ANSI name whose high word
 /// is zero, or a low-word ordinal.
 unsafe fn get_proc_address_for(
     title: Option<&TitleModule>,
@@ -488,6 +643,44 @@ unsafe fn get_proc_address_for(
 ) -> *mut c_void {
     if title_base(title) == Some(module as usize) {
         // SAFETY: `SetLastError` only writes the calling thread's error slot; the name pointer is never read.
+        unsafe { kernel32::SetLastError(ERROR_PROC_NOT_FOUND) };
+        return ptr::null_mut();
+    }
+    if module.is_null() || name.is_null() {
+        // SAFETY: the caller upholds `GetProcAddress`'s contract; a null handle or name is forwarded so Win32 reports
+        // the failure with its own last error.
+        return unsafe { kernel32::GetProcAddress(module, name) };
+    }
+    if is_ordinal(name) {
+        // SAFETY: the caller upholds `GetProcAddress`'s contract; a low-word pointer is an ordinal lookup.
+        let address = unsafe { kernel32::GetProcAddress(module, name) };
+        if address.is_null() {
+            return address;
+        }
+        // SAFETY: `GetLastError` only reads the calling thread's error slot.
+        let error = unsafe { kernel32::GetLastError() };
+        if let Some(symbol) = refused_export_at(module, address) {
+            tracing::warn!(symbol, "GetProcAddress refused a sensitive export");
+            // SAFETY: `SetLastError` only writes the calling thread's error slot.
+            unsafe { kernel32::SetLastError(ERROR_PROC_NOT_FOUND) };
+            return ptr::null_mut();
+        }
+        // The comparisons above called `GetProcAddress` again, so restore the forwarded call's real last error.
+        // SAFETY: `SetLastError` only writes the calling thread's error slot.
+        unsafe { kernel32::SetLastError(error) };
+        return address;
+    }
+    // SAFETY: the caller guarantees a non-ordinal name is a readable NUL-terminated ANSI string.
+    let symbol = unsafe { std::ffi::CStr::from_ptr(name.cast()) }.to_bytes();
+    let symbol = std::str::from_utf8(symbol).ok();
+    if let Some(address) = symbol.and_then(imports::hle_owner) {
+        return address as usize as *mut c_void;
+    }
+    if let Some(symbol) = symbol
+        && SENSITIVE_EXPORTS.contains(&symbol)
+    {
+        tracing::warn!(symbol, "GetProcAddress refused a sensitive export");
+        // SAFETY: `SetLastError` only writes the calling thread's error slot.
         unsafe { kernel32::SetLastError(ERROR_PROC_NOT_FOUND) };
         return ptr::null_mut();
     }
@@ -593,7 +786,8 @@ pub unsafe extern "system" fn LoadLibraryW(name: *const u16) -> *mut c_void {
     unsafe { load_library_w_for(crate::title::module(), name) }
 }
 
-/// Returns no export for the title's base and forwards every other module unchanged.
+/// Answers an HLE-owned name with its HLE entry, refuses the loader's sensitive exports, and forwards every other
+/// query unchanged.
 ///
 /// # Safety
 /// As `GetProcAddress`: `module` is a module handle, and `name` is null or a NUL-terminated ANSI name whose low word
@@ -852,6 +1046,82 @@ mod tests {
             let win32 = unsafe { kernel32::GetProcAddress(kernel32, pointer) };
             assert_eq!(ours, win32, "ordinal {ordinal}");
         }
+    }
+
+    #[test]
+    fn get_proc_address_answers_owned_names_with_their_hle_address() {
+        let name = wide("kernel32.dll");
+        // SAFETY: `name` is NUL-terminated and outlives the call; no title is published.
+        let kernel32 = unsafe { get_module_handle_w_for(None, name.as_ptr()) };
+        assert!(!kernel32.is_null());
+
+        for (symbol, hle) in [
+            ("LoadLibraryExW", LoadLibraryExW as *const ()),
+            ("GetProcAddress", GetProcAddress as *const ()),
+        ] {
+            let proc = CString::new(symbol).expect("the name has no NUL");
+            // SAFETY: `kernel32` is a live module handle and `proc` is a NUL-terminated ANSI string.
+            let ours = unsafe { get_proc_address_for(None, kernel32, proc.as_ptr().cast()) };
+            // SAFETY: as above; the raw answer is the host's own kernel32 export.
+            let raw = unsafe { kernel32::GetProcAddress(kernel32, proc.as_ptr().cast()) };
+            assert_eq!(ours, hle as *mut c_void, "{symbol} is answered by HLE");
+            assert!(!raw.is_null(), "{symbol} is a real kernel32 export");
+            assert_ne!(ours, raw, "{symbol} must not leave as the raw export");
+        }
+    }
+
+    #[test]
+    fn get_proc_address_refuses_a_denied_name_without_an_hle_owner() {
+        for (module_name, symbol) in [
+            ("ntdll.dll", "LdrLoadDll"),
+            ("kernelbase.dll", "MapViewOfFile3"),
+        ] {
+            let name = wide(module_name);
+            // SAFETY: `name` is NUL-terminated and outlives the call; no title is published.
+            let module = unsafe { get_module_handle_w_for(None, name.as_ptr()) };
+            assert!(!module.is_null(), "{module_name} is loaded");
+            let proc = CString::new(symbol).expect("the name has no NUL");
+            // SAFETY: `module` is live and `proc` is a NUL-terminated ANSI string.
+            let raw = unsafe { kernel32::GetProcAddress(module, proc.as_ptr().cast()) };
+            assert!(!raw.is_null(), "{module_name}!{symbol} is a real export");
+
+            // SAFETY: as above.
+            let ours = unsafe { get_proc_address_for(None, module, proc.as_ptr().cast()) };
+            assert!(
+                ours.is_null(),
+                "{module_name}!{symbol} must not leave as the raw export"
+            );
+            assert_eq!(last_error(), ERROR_PROC_NOT_FOUND, "{symbol}");
+        }
+    }
+
+    #[test]
+    fn get_proc_address_refuses_the_ordinal_of_an_owned_export() {
+        let name = wide("kernel32.dll");
+        // SAFETY: `name` is NUL-terminated and outlives the call; no title is published.
+        let kernel32 = unsafe { get_module_handle_w_for(None, name.as_ptr()) };
+        assert!(!kernel32.is_null());
+        let owned = CString::new("LoadLibraryExW").expect("the name has no NUL");
+        // SAFETY: `kernel32` is live and `owned` is a NUL-terminated ANSI string.
+        let real = unsafe { kernel32::GetProcAddress(kernel32, owned.as_ptr().cast()) };
+        assert!(!real.is_null(), "the named export exists");
+
+        // kernel32 exports `LoadLibraryExW` at a low ordinal; find that ordinal rather than hard-coding it.
+        let ordinal = (1..=2000u16)
+            .map(|ordinal| ordinal as usize as *const u8)
+            .find(|&ordinal| {
+                // SAFETY: a pointer with a zero high word is `GetProcAddress`'s ordinal form, and `kernel32` is live.
+                (unsafe { kernel32::GetProcAddress(kernel32, ordinal) }) == real
+            })
+            .expect("kernel32 exports LoadLibraryExW by ordinal");
+
+        // SAFETY: `ordinal` is the low-word ordinal found above.
+        let ours = unsafe { get_proc_address_for(None, kernel32, ordinal) };
+        assert!(
+            ours.is_null(),
+            "the ordinal of an HLE-owned export is refused"
+        );
+        assert_eq!(last_error(), ERROR_PROC_NOT_FOUND);
     }
 
     #[test]

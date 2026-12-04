@@ -74,6 +74,7 @@ mod kernel32 {
         lpprocname: *const u8,
     ) -> *mut c_void);
     windows::core::link!("kernel32.dll" "system" fn FreeLibrary(hlibmodule: *mut c_void) -> i32);
+    windows::core::link!("kernel32.dll" "system" fn GetLastError() -> u32);
     windows::core::link!("kernel32.dll" "system" fn SetLastError(dwerrcode: u32));
     windows::core::link!("kernel32.dll" "system" fn MultiByteToWideChar(
         codepage: u32,
