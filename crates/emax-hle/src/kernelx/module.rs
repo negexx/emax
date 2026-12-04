@@ -1435,6 +1435,7 @@ mod tests {
             ("NtUnmapViewOfSection", "ZwUnmapViewOfSection"),
             ("NtCreateSectionEx", "ZwCreateSectionEx"),
             ("NtMapViewOfSectionEx", "ZwMapViewOfSectionEx"),
+            ("NtUnmapViewOfSectionEx", "ZwUnmapViewOfSectionEx"),
         ] {
             let nt = real_export(ntdll, nt_name);
             let zw = real_export(ntdll, zw_name);
