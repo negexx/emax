@@ -166,6 +166,7 @@ impl fmt::Debug for BindError {
             Self::SystemDll { code, .. } => {
                 f.debug_struct("SystemDll").field("code", code).finish()
             }
+            Self::OverlayUnsupportedImport { .. } => f.write_str("OverlayUnsupportedImport"),
             Self::ThunkPage(code) => f.debug_tuple("ThunkPage").field(code).finish(),
             Self::ThunkSetTooLarge { thunks } => f
                 .debug_struct("ThunkSetTooLarge")
