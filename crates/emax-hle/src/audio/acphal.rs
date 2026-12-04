@@ -598,6 +598,31 @@ mod tests {
     }
 
     #[test]
+    fn shape_contexts_out_of_memory_leaves_struct_untouched() {
+        // 65_537 * 256 bytes is 16 MiB + 256, one slot past the SHAPE region; the six `u32::MAX` counts overflow it
+        // by far. Neither call may write a pointer or APU address, and neither may mark the contexts live.
+        for counts in [[65_537u32, 0, 0, 0, 0, 0], [u32::MAX; 6]] {
+            let mut buffer = [GUARD; 0x70];
+            assert_eq!(
+                allocate_shape(counts, &mut buffer),
+                E_OUTOFMEMORY,
+                "{counts:?}"
+            );
+            for (index, count) in counts.iter().enumerate() {
+                assert_eq!(read_u32(&buffer, index * 4), *count, "count {index}");
+            }
+            assert_eq!(&buffer[0x18..], &[GUARD; 0x70 - 0x18], "{counts:?}");
+        }
+
+        let mut buffer = [GUARD; 0x70];
+        assert_eq!(
+            allocate_shape([0, 0, 0, 0, 350, 0], &mut buffer),
+            S_OK,
+            "a failed call must not leave the contexts live"
+        );
+    }
+
+    #[test]
     fn shape_contexts_twice_fails() {
         let mut buffer = [0u8; 0x70];
         assert_eq!(allocate_shape([0, 0, 0, 0, 350, 0], &mut buffer), S_OK);
