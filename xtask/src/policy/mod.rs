@@ -4484,4 +4484,95 @@ jobs:
             "policy findings in the repository: {findings:#?}"
         );
     }
+
+    fn exact_allowed_and_changed_flagged(text: &str) {
+        assert!(
+            kinds(".github/workflows/test-title.yml", text.as_bytes()).is_empty(),
+            "the exact hosted command must be clean: {text:?}"
+        );
+        let changed = text.replace("test_title", "test_titlX");
+        assert_eq!(
+            kinds(".github/workflows/test-title.yml", changed.as_bytes()),
+            vec![FindingKind::UnfilteredRunIgnored],
+            "one changed filter character must be a finding: {text:?}"
+        );
+    }
+
+    #[test]
+    fn exact_hosted_command_in_a_folded_block_is_parsed() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace --profile ci --run-ignored only
+          -E 'test(/test_title/)' --no-tests=fail
+";
+        exact_allowed_and_changed_flagged(text);
+    }
+
+    #[test]
+    fn exact_hosted_command_in_a_literal_continuation_is_parsed() {
+        let text = "\
+      - run: |
+          cargo nextest run --workspace --profile ci --run-ignored only \\
+            -E 'test(/test_title/)' --no-tests=fail
+";
+        exact_allowed_and_changed_flagged(text);
+    }
+
+    #[test]
+    fn exact_hosted_command_after_a_more_indented_backslash_is_parsed() {
+        let text = "\
+      - run: >-
+          cargo nextest run --workspace --profile ci --run-ignored only \\
+            -E 'test(/test_title/)' --no-tests=fail
+";
+        exact_allowed_and_changed_flagged(text);
+    }
+
+    #[test]
+    fn exact_hosted_command_nested_in_an_if_is_parsed() {
+        let text = "\
+      - run: |
+          if [ -n \"$CI\" ]; then
+            cargo nextest run --workspace --profile ci --run-ignored only \\
+              -E 'test(/test_title/)' --no-tests=fail
+          fi
+";
+        exact_allowed_and_changed_flagged(text);
+    }
+
+    #[test]
+    fn exact_hosted_command_in_an_inline_quoted_scalar_is_parsed() {
+        let text = "      - run: \"cargo nextest run --workspace --profile ci --run-ignored only -E 'test(/test_title/)' --no-tests=fail\"\n";
+        exact_allowed_and_changed_flagged(text);
+    }
+
+    #[test]
+    fn exact_hosted_command_after_a_comment_marker_is_parsed() {
+        let text = "\
+      - run: |
+          # hosted test-title selection
+          cargo nextest run --workspace --profile ci --run-ignored only -E 'test(/test_title/)' --no-tests=fail
+";
+        exact_allowed_and_changed_flagged(text);
+    }
+
+    #[test]
+    fn exact_hosted_command_with_a_sibling_comment_is_parsed() {
+        let text = "\
+  - run: >-
+      cargo nextest run --workspace --profile ci --run-ignored only
+      -E 'test(/test_title/)' --no-tests=fail
+    # Not part of the block.
+";
+        exact_allowed_and_changed_flagged(text);
+    }
+
+    #[test]
+    fn exact_hosted_command_with_a_trailing_shell_comment_is_parsed() {
+        let text = "\
+      - run: |
+          cargo nextest run --workspace --profile ci --run-ignored only -E 'test(/test_title/)' --no-tests=fail # hosted selection
+";
+        exact_allowed_and_changed_flagged(text);
+    }
 }
