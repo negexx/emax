@@ -8,6 +8,12 @@ use std::ffi::{c_char, c_void};
 
 use super::HcError;
 
+/// One call record, owned by the library and reached through an opaque handle.
+///
+/// The fields that hold the request and the response arrive with the next slice; the record is declared here so the
+/// library's registry has its element type from the start.
+pub(crate) struct Call {}
+
 /// Creates a call and writes its handle.
 ///
 /// # Safety
