@@ -1,7 +1,7 @@
 //! The A1 import rule table: `(dll, name-or-ordinal)` → how the loader resolves the import.
 //!
 //! One table searched linearly, kept as one file per census family (`platform`, `system`, `api_core`, `api_crt`,
-//! `msvc_runtime`, `ext_ms`, `console_audio`) so work on different families never edits the same file. The resolver's order of
+//! `msvc_runtime`, `ext_ms`, `console_audio`, `http_client`) so work on different families never edits the same file. The resolver's order of
 //! precedence (config alias → own HLE → pass-through → title's own DLL → allowlisted system DLL → logging stub, from
 //! `.claude/rules/loader-hle.md`) is what [`RuleKind`] names; the table has one row per `(dll, key)` across all
 //! families, so no two rules can compete for the same import yet and the order the families are searched in does not
@@ -103,6 +103,7 @@ mod api_core;
 mod api_crt;
 mod console_audio;
 mod ext_ms;
+mod http_client;
 mod msvc_runtime;
 mod platform;
 mod system;
@@ -111,7 +112,7 @@ mod system;
 /// file; `lookup` searches them all, and `no_two_rows_share_a_dll_and_key_pair` keeps that search order-free. The
 /// census bucket `api_set_other` (an `api-ms-*` contract that is neither core nor crt) has no file yet: the first
 /// slice that binds one adds it here, because no existing family's ownership rule accepts it.
-static FAMILIES: [&RuleTable; 7] = [
+static FAMILIES: [&RuleTable; 8] = [
     &platform::ROWS,
     &system::ROWS,
     &api_core::ROWS,
@@ -119,6 +120,7 @@ static FAMILIES: [&RuleTable; 7] = [
     &msvc_runtime::ROWS,
     &ext_ms::ROWS,
     &console_audio::ROWS,
+    &http_client::ROWS,
 ];
 
 /// Every row of every family.
@@ -426,6 +428,16 @@ mod tests {
         CONSOLE_AUDIO_DLLS.iter().any(|stem| dll_matches(stem, dll))
     }
 
+    /// The libHttpClient DLL the `http_client` family owns, as the import table spells its stem. `dll_matches` strips
+    /// only a `.dll` suffix, so `.gdk` stays part of the stem.
+    const HTTP_CLIENT_DLLS: [&str; 1] = ["libhttpclient.gdk"];
+
+    /// True when `dll` names the libHttpClient DLL the `http_client` family owns, ignoring ASCII case and an optional
+    /// `.dll` suffix.
+    fn is_http_client_dll(dll: &str) -> bool {
+        HTTP_CLIENT_DLLS.iter().any(|stem| dll_matches(stem, dll))
+    }
+
     fn is_api_set(dll: &str) -> bool {
         let dll = dll.to_ascii_lowercase();
         dll.starts_with("api-ms-") || dll.starts_with("ext-ms-")
@@ -439,13 +451,14 @@ mod tests {
     }
 
     /// Each family file with the DLLs it owns: exactly the DLLs of its census bucket.
-    fn families() -> [Family; 7] {
+    fn families() -> [Family; 8] {
         [
             ("platform", &platform::ROWS, |dll| {
                 !is_api_set(dll)
                     && !is_msvc_runtime(dll)
                     && !is_system_dll(dll)
                     && !is_console_audio_dll(dll)
+                    && !is_http_client_dll(dll)
             }),
             ("system", &system::ROWS, is_system_dll),
             ("api_core", &api_core::ROWS, |dll| {
@@ -459,6 +472,7 @@ mod tests {
                 dll.to_ascii_lowercase().starts_with("ext-ms-")
             }),
             ("console_audio", &console_audio::ROWS, is_console_audio_dll),
+            ("http_client", &http_client::ROWS, is_http_client_dll),
         ]
     }
 
@@ -504,6 +518,9 @@ mod tests {
             ("AcpHal.dll", Some("console_audio")),
             ("xapu", Some("console_audio")),
             ("CHAD.DLL", Some("console_audio")),
+            ("libhttpclient.gdk", Some("http_client")),
+            ("libHttpClient.GDK.dll", Some("http_client")),
+            ("LIBHTTPCLIENT.GDK.DLL", Some("http_client")),
         ] {
             let owners: Vec<&str> = families()
                 .into_iter()
@@ -552,6 +569,34 @@ mod tests {
                 .map(|(name, _, _)| name)
                 .collect();
             assert_eq!(owners, ["console_audio"], "{dll}");
+            assert!(
+                !families()
+                    .into_iter()
+                    .any(|(name, _, owns)| name == "platform" && owns(dll)),
+                "{dll} must no longer belong to platform"
+            );
+        }
+    }
+
+    #[test]
+    fn http_client_family_owns_its_dlls() {
+        // The one libHttpClient DLL, under the spellings the import table and the tests use, belongs to the
+        // `http_client` family alone: `platform` must no longer claim it.
+        for dll in [
+            "libhttpclient.gdk",
+            "libHttpClient.GDK.dll",
+            "LIBHTTPCLIENT.GDK.DLL",
+        ] {
+            assert!(
+                is_http_client_dll(dll),
+                "{dll} belongs to the http_client family"
+            );
+            let owners: Vec<&str> = families()
+                .into_iter()
+                .filter(|(_, _, owns)| owns(dll))
+                .map(|(name, _, _)| name)
+                .collect();
+            assert_eq!(owners, ["http_client"], "{dll}");
             assert!(
                 !families()
                     .into_iter()
