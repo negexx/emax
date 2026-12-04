@@ -124,6 +124,13 @@ const SENSITIVE_EXPORTS: &[&str] = &[
     "UnmapViewOfFile",
     "UnmapViewOfFile2",
     "UnmapViewOfFileEx",
+    // NT section and view entry points.
+    "NtMapViewOfSection",
+    "NtUnmapViewOfSection",
+    "NtUnmapViewOfSectionEx",
+    "NtCreateSection",
+    "NtOpenSection",
+    "NtExtendSection",
     // File and directory entry points.
     "CreateFileA",
     "CreateFileW",
@@ -756,7 +763,22 @@ unsafe fn get_proc_address_for(
         return ptr::null_mut();
     }
     // SAFETY: the caller upholds `GetProcAddress`'s contract.
-    unsafe { kernel32::GetProcAddress(module, name) }
+    let address = unsafe { kernel32::GetProcAddress(module, name) };
+    if address.is_null() {
+        return address;
+    }
+    // SAFETY: `GetLastError` only reads the calling thread's error slot.
+    let error = unsafe { kernel32::GetLastError() };
+    if let Some(symbol) = refused_export_at(module, address) {
+        tracing::warn!(symbol, "GetProcAddress refused a sensitive export");
+        // SAFETY: `SetLastError` only writes the calling thread's error slot.
+        unsafe { kernel32::SetLastError(ERROR_PROC_NOT_FOUND) };
+        return ptr::null_mut();
+    }
+    // The comparisons above called `GetProcAddress` again, so restore the forward's real last error.
+    // SAFETY: `SetLastError` only writes the calling thread's error slot.
+    unsafe { kernel32::SetLastError(error) };
+    address
 }
 
 /// `FreeLibrary`'s decision for a known or absent title.
@@ -857,8 +879,8 @@ pub unsafe extern "system" fn LoadLibraryW(name: *const u16) -> *mut c_void {
     unsafe { load_library_w_for(crate::title::module(), name) }
 }
 
-/// Answers an HLE-owned name with its HLE entry, refuses the loader's sensitive exports, and forwards every other
-/// query unchanged.
+/// Answers an HLE-owned name with its HLE entry, refuses the loader's sensitive exports and any alias of one, and
+/// forwards every other query unchanged.
 ///
 /// # Safety
 /// As `GetProcAddress`: `module` is a module handle, and `name` is null or a low-word ordinal (high word zero), or a
@@ -1375,6 +1397,111 @@ mod tests {
                 !raw.is_null(),
                 "the premise: {module_name}!{symbol} is a real export"
             );
+
+            // SAFETY: as above.
+            let ours = unsafe { get_proc_address_for(None, module, proc.as_ptr().cast()) };
+            assert!(
+                ours.is_null(),
+                "{module_name}!{symbol} must not leave as the raw export"
+            );
+            assert_eq!(last_error(), ERROR_PROC_NOT_FOUND, "{symbol}");
+        }
+    }
+
+    #[test]
+    fn get_proc_address_refuses_zw_aliases_of_denied_nt_exports() {
+        let name = wide("ntdll.dll");
+        // SAFETY: `name` is NUL-terminated and outlives the call; no title is published.
+        let ntdll = unsafe { get_module_handle_w_for(None, name.as_ptr()) };
+        assert!(!ntdll.is_null(), "ntdll.dll is loaded");
+
+        for (nt_name, zw_name) in [
+            ("NtAllocateVirtualMemory", "ZwAllocateVirtualMemory"),
+            ("NtProtectVirtualMemory", "ZwProtectVirtualMemory"),
+            ("NtFreeVirtualMemory", "ZwFreeVirtualMemory"),
+        ] {
+            let nt = real_export(ntdll, nt_name);
+            let zw = real_export(ntdll, zw_name);
+            assert!(
+                !nt.is_null(),
+                "the premise: ntdll.dll!{nt_name} is a real export"
+            );
+            assert_eq!(zw, nt, "the premise: {zw_name} is an alias of {nt_name}");
+
+            let proc = CString::new(zw_name).expect("the name has no NUL");
+            // SAFETY: `ntdll` is live and `proc` is a NUL-terminated ANSI string.
+            let ours = unsafe { get_proc_address_for(None, ntdll, proc.as_ptr().cast()) };
+            assert!(
+                ours.is_null(),
+                "ntdll.dll!{zw_name} must not leave as the raw alias"
+            );
+            assert_eq!(last_error(), ERROR_PROC_NOT_FOUND, "{zw_name}");
+        }
+    }
+
+    #[test]
+    fn get_proc_address_refuses_k32_aliases_of_denied_module_path_exports() {
+        let name = wide("kernelbase.dll");
+        // SAFETY: `name` is NUL-terminated and outlives the call; no title is published.
+        let kernelbase = unsafe { get_module_handle_w_for(None, name.as_ptr()) };
+        assert!(!kernelbase.is_null(), "kernelbase.dll is loaded");
+
+        for (plain, alias) in [
+            ("GetModuleFileNameExA", "K32GetModuleFileNameExA"),
+            ("GetModuleFileNameExW", "K32GetModuleFileNameExW"),
+        ] {
+            let real = real_export(kernelbase, plain);
+            let k32 = real_export(kernelbase, alias);
+            assert!(
+                !real.is_null(),
+                "the premise: kernelbase.dll!{plain} is a real export"
+            );
+            assert_eq!(k32, real, "the premise: {alias} is an alias of {plain}");
+
+            let proc = CString::new(alias).expect("the name has no NUL");
+            // SAFETY: `kernelbase` is live and `proc` is a NUL-terminated ANSI string.
+            let ours = unsafe { get_proc_address_for(None, kernelbase, proc.as_ptr().cast()) };
+            assert!(
+                ours.is_null(),
+                "kernelbase.dll!{alias} must not leave as the raw alias"
+            );
+            assert_eq!(last_error(), ERROR_PROC_NOT_FOUND, "{alias}");
+        }
+    }
+
+    #[test]
+    fn get_proc_address_refuses_the_nt_section_exports() {
+        let name = wide("ntdll.dll");
+        // SAFETY: `name` is NUL-terminated and outlives the call; no title is published.
+        let ntdll = unsafe { get_module_handle_w_for(None, name.as_ptr()) };
+        assert!(!ntdll.is_null(), "ntdll.dll is loaded");
+
+        for symbol in [
+            "NtMapViewOfSection",
+            "NtUnmapViewOfSection",
+            "NtUnmapViewOfSectionEx",
+            "NtCreateSection",
+            "NtOpenSection",
+            "NtExtendSection",
+        ] {
+            assert!(
+                SENSITIVE_EXPORTS.contains(&symbol),
+                "{symbol} is in the deny set"
+            );
+            let raw = real_export(ntdll, symbol);
+            assert!(
+                !raw.is_null(),
+                "the premise: ntdll.dll!{symbol} is a real export"
+            );
+
+            let proc = CString::new(symbol).expect("the name has no NUL");
+            // SAFETY: `ntdll` is live and `proc` is a NUL-terminated ANSI string.
+            let ours = unsafe { get_proc_address_for(None, ntdll, proc.as_ptr().cast()) };
+            assert!(
+                ours.is_null(),
+                "ntdll.dll!{symbol} must not leave as the raw export"
+            );
+            assert_eq!(last_error(), ERROR_PROC_NOT_FOUND, "{symbol}");
         }
     }
 
