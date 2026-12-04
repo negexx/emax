@@ -24,6 +24,12 @@ use crate::title::{self, TitleModule, TitleVa};
 const EXPANDED_ARGUMENTS_MODE: i32 = 2;
 /// `CP_ACP` (`winnls.h`): the system's default Windows ANSI code page, which the narrow startup state uses.
 const CP_ACP: u32 = 0;
+/// `CP_UTF7` (`winnls.h`): the UTF-7 code page, which requires null default-character pointers.
+const CP_UTF7: u32 = 65000;
+/// `CP_UTF8` (`winnls.h`): the UTF-8 code page, which requires null default-character pointers.
+const CP_UTF8: u32 = 65001;
+/// `ERROR_ARITHMETIC_OVERFLOW` (`winerror.h`): the input length does not fit the API's `int`.
+const ERROR_ARITHMETIC_OVERFLOW: u32 = 534;
 /// The largest command line Windows can hold, in UTF-16 units, terminator included (`CreateProcessW`'s limit).
 const MAX_COMMAND_LINE: usize = 0x8000;
 
@@ -58,6 +64,10 @@ mod kernel32 {
     ) -> i32);
 
     windows::core::link!("kernel32.dll" "system" fn GetCommandLineW() -> windows::core::PCWSTR);
+
+    windows::core::link!("kernel32.dll" "system" fn GetACP() -> u32);
+
+    windows::core::link!("kernel32.dll" "system" fn GetLastError() -> u32);
 
     windows::core::link!("kernel32.dll" "system" fn RaiseException(
         dwexceptioncode: u32,
@@ -148,21 +158,39 @@ fn is_separator(argument: &[u16]) -> bool {
 /// Narrows `arg` in `code_page`, returning the bytes and whether the conversion replaced any character with the
 /// default `?`.
 ///
-/// The title's CRT startup calls `WideCharToMultiByte` exactly as this does: `CP_ACP`, no flags, `?` as the default
-/// character, and the `used_default` flag collected so the caller can report a lossy argument without the bytes.
-pub fn to_narrow(arg: &[u16], code_page: u32) -> (Vec<u8>, bool) {
+/// `code_page` may be `CP_ACP` or an explicit code page. The UTF-7 and UTF-8 code pages require both
+/// default-character pointers to be null, so this passes nulls and reports no lossy characters: UTF-8 represents every
+/// valid UTF-16 string. Other code pages use `?` as the default character and report whether it was used. A failed
+/// conversion returns the Win32 error code from `GetLastError`.
+pub fn to_narrow(arg: &[u16], code_page: u32) -> Result<(Vec<u8>, bool), u32> {
     let Ok(length) = i32::try_from(arg.len()) else {
-        return (Vec::new(), true);
+        return Err(ERROR_ARITHMETIC_OVERFLOW);
     };
     if length == 0 {
-        return (Vec::new(), false);
+        return Ok((Vec::new(), false));
     }
+    let effective_code_page = if code_page == CP_ACP {
+        // SAFETY: `GetACP` takes no arguments and returns the process's ANSI code page.
+        unsafe { kernel32::GetACP() }
+    } else {
+        code_page
+    };
+    let null_default = effective_code_page == CP_UTF7 || effective_code_page == CP_UTF8;
     let wide = windows::core::PCWSTR(arg.as_ptr());
-    let default_char = windows::core::PCSTR(c"?".as_ptr().cast());
+    let default_char = if null_default {
+        windows::core::PCSTR::null()
+    } else {
+        windows::core::PCSTR(c"?".as_ptr().cast())
+    };
+    let mut used_default = 0i32;
+    let used_default_ptr = if null_default {
+        std::ptr::null_mut()
+    } else {
+        &mut used_default as *mut i32
+    };
     // SAFETY: `arg` is a live slice of `length` UTF-16 units; a null output buffer with a zero size is
-    // `WideCharToMultiByte`'s size query. `default_char` points at a NUL-terminated buffer: the API reads the
-    // default character, one byte for these code pages, and the terminator there means no adjacent byte can be
-    // read.
+    // `WideCharToMultiByte`'s size query. `default_char` is null for the UTF code pages and otherwise points at a
+    // NUL-terminated `?` byte, and `used_default_ptr` is null for those pages and otherwise a live `BOOL` slot.
     let required = unsafe {
         kernel32::WideCharToMultiByte(
             code_page,
@@ -172,16 +200,16 @@ pub fn to_narrow(arg: &[u16], code_page: u32) -> (Vec<u8>, bool) {
             std::ptr::null_mut(),
             0,
             default_char,
-            std::ptr::null_mut(),
+            used_default_ptr,
         )
     };
     if required <= 0 {
-        return (Vec::new(), true);
+        // SAFETY: `GetLastError` takes no arguments and reports the failing call's error.
+        return Err(unsafe { kernel32::GetLastError() });
     }
     let mut bytes = vec![0u8; required as usize];
-    let mut used_default = 0i32;
-    // SAFETY: `bytes` is writable for exactly the byte count the size query reported for this input, and
-    // `used_default` is a live `BOOL` slot.
+    // SAFETY: `bytes` is writable for exactly the byte count the size query reported for this input; `default_char`
+    // and `used_default_ptr` have the same null-or-live shapes as the size query.
     let written = unsafe {
         kernel32::WideCharToMultiByte(
             code_page,
@@ -191,29 +219,34 @@ pub fn to_narrow(arg: &[u16], code_page: u32) -> (Vec<u8>, bool) {
             bytes.as_mut_ptr(),
             required,
             default_char,
-            &mut used_default,
+            used_default_ptr,
         )
     };
     if written <= 0 {
-        return (Vec::new(), true);
+        // SAFETY: `GetLastError` takes no arguments and reports the failing call's error.
+        return Err(unsafe { kernel32::GetLastError() });
     }
     bytes.truncate(written as usize);
-    (bytes, used_default != 0)
+    Ok((bytes, used_default != 0))
 }
 
 /// Narrows `title_path` and every title argument in `command_line`, returning `argv` and whether any argument was
 /// lossy. `argv[0]` is the title path, never the host's.
-pub fn build_argv(title_path: &Path, command_line: &[u16], code_page: u32) -> (Vec<Vec<u8>>, bool) {
+pub fn build_argv(
+    title_path: &Path,
+    command_line: &[u16],
+    code_page: u32,
+) -> Result<(Vec<Vec<u8>>, bool), u32> {
     let mut argv = Vec::new();
     let path: Vec<u16> = title_path.as_os_str().encode_wide().collect();
-    let (path, mut lossy) = to_narrow(&path, code_page);
+    let (path, mut lossy) = to_narrow(&path, code_page)?;
     argv.push(path);
     for argument in title_args(command_line) {
-        let (argument, argument_lossy) = to_narrow(&argument, code_page);
+        let (argument, argument_lossy) = to_narrow(&argument, code_page)?;
         argv.push(argument);
         lossy |= argument_lossy;
     }
-    (argv, lossy)
+    Ok((argv, lossy))
 }
 
 /// The title's argument vector: the narrowed strings and the null-terminated `char*` array `__p___argv` publishes,
@@ -284,12 +317,13 @@ static ARGV_POINTER: AtomicPtr<*mut c_char> = AtomicPtr::new(std::ptr::null_mut(
 /// It must run before any title thread reads the accessors, because the values it publishes are not re-synchronised
 /// afterwards.
 pub unsafe extern "C" fn configure_narrow_argv(mode: i32) -> i32 {
-    configure(title::module(), &process_command_line(), mode)
+    configure(title::module(), &process_command_line(), mode, CP_ACP)
 }
 
 /// The body of [`configure_narrow_argv`], with the title and the command line passed explicitly so a test can pin
-/// the wildcard-mode behaviour against a known line instead of the host process's own.
-fn configure(title: Option<&TitleModule>, command_line: &[u16], mode: i32) -> i32 {
+/// the wildcard-mode behaviour against a known line instead of the host process's own. `code_page` is the narrowing
+/// code page; the entry point passes `CP_ACP`.
+fn configure(title: Option<&TitleModule>, command_line: &[u16], mode: i32, code_page: u32) -> i32 {
     if ARGV.get().is_some() {
         return 0;
     }
@@ -302,7 +336,16 @@ fn configure(title: Option<&TitleModule>, command_line: &[u16], mode: i32) -> i3
         );
         return EINVAL;
     };
-    let (arguments, lossy) = build_argv(module.path(), command_line, CP_ACP);
+    let (arguments, lossy) = match build_argv(module.path(), command_line, code_page) {
+        Ok(arguments) => arguments,
+        Err(error) => {
+            tracing::warn!(
+                error,
+                "an argument could not be converted to the ANSI code page; returning an invalid-argument status"
+            );
+            return EINVAL;
+        }
+    };
     if lossy {
         tracing::debug!("a title argument is not representable in the ANSI code page");
     }
@@ -431,8 +474,8 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        EINVAL, EXPANDED_ARGUMENTS_MODE, ThrowArguments, build_argv, configure,
-        configure_narrow_argv, p_argc, p_argv, throw_arguments, title_args, to_narrow,
+        CP_ACP, CP_UTF7, CP_UTF8, EINVAL, EXPANDED_ARGUMENTS_MODE, ThrowArguments, build_argv,
+        configure, configure_narrow_argv, p_argc, p_argv, throw_arguments, title_args, to_narrow,
     };
     use crate::title::{self, TitleModule, TitleVa};
 
@@ -566,22 +609,63 @@ mod tests {
 
     #[test]
     fn to_narrow_reports_lossy_characters() {
-        assert_eq!(to_narrow(&utf16("é"), 1252), (vec![0xE9], false));
+        assert_eq!(to_narrow(&utf16("é"), 1252), Ok((vec![0xE9], false)));
         // CP1252 best-fits Greek letters without setting `used_default`: `Ω` becomes `O` (0x4F). The lossy control
         // is a letter the code page has no look-alike for.
-        assert_eq!(to_narrow(&utf16("Ω"), 1252), (vec![b'O'], false));
-        assert_eq!(to_narrow(&utf16("Ж"), 1252), (vec![b'?'], true));
+        assert_eq!(to_narrow(&utf16("Ω"), 1252), Ok((vec![b'O'], false)));
+        assert_eq!(to_narrow(&utf16("Ж"), 1252), Ok((vec![b'?'], true)));
+    }
+
+    #[test]
+    fn to_narrow_encodes_utf8_without_a_default_character() {
+        assert_eq!(
+            to_narrow(&utf16("é"), CP_UTF8),
+            Ok((vec![0xC3, 0xA9], false))
+        );
+        assert_eq!(
+            to_narrow(&utf16("Ж"), CP_UTF8),
+            Ok((vec![0xD0, 0x96], false))
+        );
+        assert_eq!(to_narrow(&utf16(""), CP_UTF8), Ok((vec![], false)));
+    }
+
+    #[test]
+    fn to_narrow_encodes_utf7_without_a_default_character() {
+        assert_eq!(
+            to_narrow(&utf16("abc"), CP_UTF7),
+            Ok((vec![b'a', b'b', b'c'], false))
+        );
+    }
+
+    #[test]
+    fn to_narrow_reports_the_win32_error_for_an_invalid_code_page() {
+        // 12345 names no installed code page; measured on this machine, `WideCharToMultiByte` fails with
+        // `ERROR_INVALID_PARAMETER` (87).
+        assert_eq!(to_narrow(&utf16("x"), 12345), Err(87));
     }
 
     #[test]
     fn build_argv_starts_with_the_title_path() {
-        let (argv, lossy) = build_argv(Path::new(r"C:\t\game.exe"), &utf16("h -- x"), 1252);
+        let (argv, lossy) = build_argv(Path::new(r"C:\t\game.exe"), &utf16("h -- x"), 1252)
+            .expect("the 1252 conversion succeeds");
         assert_eq!(
             argv,
             vec![b"C:\\t\\game.exe".to_vec(), b"x".to_vec()],
             "argv starts with the title path and carries its parsed arguments"
         );
         assert!(!lossy, "the arguments are representable");
+    }
+
+    #[test]
+    fn build_argv_encodes_utf8_paths_and_arguments() {
+        let (argv, lossy) = build_argv(Path::new(r"C:\t\é.exe"), &utf16("h -- é"), CP_UTF8)
+            .expect("the UTF-8 conversion succeeds");
+        assert_eq!(
+            argv,
+            vec![r"C:\t\é.exe".as_bytes().to_vec(), "é".as_bytes().to_vec()],
+            "the title path and its argument use UTF-8 bytes"
+        );
+        assert!(!lossy, "UTF-8 represents both strings");
     }
 
     #[test]
@@ -606,6 +690,19 @@ mod tests {
         assert_eq!(unsafe { configure_narrow_argv(1) }, EINVAL);
         assert_eq!(EINVAL, 22);
         // SAFETY: the failed call published no arguments, so the cells still hold their initial values.
+        assert_eq!(unsafe { *p_argc() }, 0);
+        // SAFETY: as above: the argv cell is still the initial null pointer.
+        assert!(unsafe { *p_argv() }.is_null());
+    }
+
+    #[test]
+    fn configure_with_an_invalid_code_page_returns_einval_without_publishing() {
+        let path = Path::new(r"C:\titles\a\game.exe");
+        let module = TitleModule::new(TitleVa::new(0x1_4000_0000), 0x2000, path);
+        // 12345 names no installed code page; the conversion fails with `ERROR_INVALID_PARAMETER` (87).
+        assert_eq!(configure(Some(&module), &utf16("h -- x"), 1, 12345), EINVAL);
+        // SAFETY: the failed call published no arguments, so the cells still hold their initial values; a later call
+        // can retry.
         assert_eq!(unsafe { *p_argc() }, 0);
         // SAFETY: as above: the argv cell is still the initial null pointer.
         assert!(unsafe { *p_argv() }.is_null());
@@ -665,7 +762,8 @@ mod tests {
             configure(
                 Some(&module),
                 &utf16(r#"C:\h\host.exe -- *.toml"#),
-                EXPANDED_ARGUMENTS_MODE
+                EXPANDED_ARGUMENTS_MODE,
+                CP_ACP
             ),
             0,
             "the wildcard mode is accepted without expansion"
@@ -703,7 +801,7 @@ mod tests {
     fn configure_publishes_a_argv_the_title_may_write() {
         let path = Path::new(r"C:\titles\a\game.exe");
         let module = TitleModule::new(TitleVa::new(0x1_4000_0000), 0x2000, path);
-        assert_eq!(configure(Some(&module), &utf16("h -- arg"), 1), 0);
+        assert_eq!(configure(Some(&module), &utf16("h -- arg"), 1, CP_ACP), 0);
 
         let argc = p_argc();
         let argv = p_argv();
