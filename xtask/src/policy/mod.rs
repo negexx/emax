@@ -4235,6 +4235,52 @@ jobs:
     }
 
     #[test]
+    fn flags_jobs_that_are_self_hosted_by_their_runs_on_value() {
+        for runs_on in [
+            "    runs-on: [gpu-box]",
+            "    runs-on: ${{ vars.RUNNER }}",
+            "    runs-on:\n      group: amd",
+            "  gpu: {runs-on: my-gpu, steps: []}",
+        ] {
+            let text = if runs_on.starts_with("  gpu:") {
+                format!("on:\n  push:\n    branches: [main]\njobs:\n{runs_on}\n")
+            } else {
+                format!("on:\n  push:\n    branches: [main]\njobs:\n  gpu:\n{runs_on}\n")
+            };
+            assert_eq!(
+                kinds(".github/workflows/gpu-amd.yml", text.as_bytes()),
+                vec![FindingKind::SelfHostedGuardrail(
+                    "job `gpu` has no repository and pull_request guard".to_owned()
+                )],
+                "the job must be checked from its runs-on value: {runs_on:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_a_hosted_job_beside_a_guarded_self_hosted_job() {
+        let text = "\
+on:
+  push:
+    branches: [main]
+jobs:
+  amd:
+    runs-on: [self-hosted, windows, amd-gpu]
+    if: github.repository == 'owner/emax' && github.event_name != 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+  hosted:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+";
+        assert!(
+            kinds(".github/workflows/gpu-amd.yml", text.as_bytes()).is_empty(),
+            "the hosted job does not need the self-hosted job's guard"
+        );
+    }
+
+    #[test]
     fn self_hosted_rule_ignores_comments_and_hosted_workflows() {
         let text = "\
 # The self-hosted AMD runner is never used here.

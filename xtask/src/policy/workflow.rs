@@ -400,7 +400,10 @@ fn runs_on_value(line: &str, start: usize, flow: bool) -> (Option<String>, usize
     )
 }
 
-pub(super) fn workflow_may_be_self_hosted(lines: &[&str]) -> bool {
+/// True when any line names a self-hosted label, or carries a `runs-on` value that is absent,
+/// unreadable or not a hosted label. The workflow check and the per-job guard check both use
+/// this predicate so they cannot disagree about which jobs are self-hosted.
+pub(super) fn lines_may_be_self_hosted(lines: &[&str]) -> bool {
     for line in lines {
         if line_mentions_self_hosted(line) {
             return true;
@@ -413,6 +416,10 @@ pub(super) fn workflow_may_be_self_hosted(lines: &[&str]) -> bool {
         }
     }
     false
+}
+
+pub(super) fn workflow_may_be_self_hosted(lines: &[&str]) -> bool {
+    lines_may_be_self_hosted(lines)
 }
 
 /// Rules for a workflow that runs on a self-hosted runner: that machine holds a copy of the
@@ -872,7 +879,7 @@ pub(super) fn check_self_hosted_job_guards(path: &Path, lines: &[&str]) -> Vec<F
     for (position, &start) in starts.iter().enumerate() {
         let end = starts.get(position + 1).copied().unwrap_or(jobs_end);
         let block = &lines[start..end];
-        if !block.iter().any(|line| line_mentions_self_hosted(line)) {
+        if !lines_may_be_self_hosted(block) {
             continue;
         }
         let child_indent = block[1..]
@@ -887,7 +894,13 @@ pub(super) fn check_self_hosted_job_guards(path: &Path, lines: &[&str]) -> Vec<F
         {
             continue;
         }
-        let name = strip_quotes(lines[start].trim_start().trim_end_matches(':').trim());
+        let name = strip_quotes(
+            lines[start]
+                .trim_start()
+                .split_once(':')
+                .map_or(lines[start].trim_start(), |(name, _)| name)
+                .trim(),
+        );
         findings.push(finding(
             path,
             Some(start + 1),
