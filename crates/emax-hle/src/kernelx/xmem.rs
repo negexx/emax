@@ -139,6 +139,9 @@ static ALLOCATIONS: OnceLock<Mutex<HashMap<usize, AllocRecord>>> = OnceLock::new
 static HEAP: OnceLock<Option<usize>> = OnceLock::new();
 
 /// A test-only count of frees this allocator refused, so a test can prove the refusal path ran.
+///
+/// The `REFUSED_*` and `TOOLS_MEMORY_*` counters below are process-global: the tests that read
+/// them rely on nextest's process-per-test isolation, and plain `cargo test` can interleave them.
 #[cfg(test)]
 static REFUSED_FREES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -1623,9 +1626,10 @@ fn aligned_address(address: *mut c_void) -> Option<usize> {
     (address != 0 && address & (PAGE_SIZE_64KB - 1) == 0).then_some(address)
 }
 
-/// Moves memory between title and system, page `XMemTransferMemory`. The public page is authorization-restricted,
-/// so neither its parameter layout nor its success conditions are publicly specified; the function refuses rather
-/// than guessing. `direction` follows the public `XMEM_TRANSFER_TYPE` enumeration and `size` is in bytes.
+/// Moves memory between title and system, page `XMemTransferMemory`. The public page is
+/// authorization-restricted, so neither its parameter layout nor its success conditions are
+/// publicly specified; the function refuses rather than guessing. Both arguments are scalars the
+/// stub never reads, and the parameter names are placeholders.
 ///
 /// # Safety
 /// The function takes only scalar arguments and touches no caller memory.

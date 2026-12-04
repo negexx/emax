@@ -717,10 +717,11 @@ impl TitleMemoryRegistry {
     /// Unmaps the section view covering `[at, at + len)` and restores its placeholder.
     ///
     /// The view is unmapped back to a placeholder with `UnmapViewOfFile2(MEM_PRESERVE_
-    /// PLACEHOLDER)`, then merged with an adjacent placeholder on either side. A live pin over
-    /// the view refuses the call with `ERROR_BUSY`; a range that is not exactly one registered
-    /// view is refused with `ERROR_INVALID_PARAMETER`; on a native failure the view stays
-    /// registered.
+    /// PLACEHOLDER)`, then merged with an adjacent placeholder on either side of its own
+    /// reservation. A live pin over the view refuses the call with `ERROR_BUSY`; a range that is
+    /// not exactly one registered view is refused with `ERROR_INVALID_PARAMETER`; on a native
+    /// failure the view stays registered. The split-failure and coalesce-failure branches are not
+    /// covered by a test yet; a native-call failure seam is a follow-up.
     ///
     /// # Safety
     /// As `UnmapViewOfFile2`: `at` is the base of a view this registry mapped and `len` its
@@ -1022,6 +1023,8 @@ fn unmap_view(at: usize) -> Result<(), u32> {
 
 /// Re-coalesces the pieces a split left after a failed map, returning the placeholder ranges that
 /// remain when a merge failed; `None` means the native range is the original placeholder again.
+/// The split-failure and coalesce-failure branches are not covered by a test yet; a native-call
+/// failure seam is a follow-up.
 fn recover_placeholder(
     base: usize,
     at: usize,
