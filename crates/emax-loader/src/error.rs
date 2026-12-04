@@ -40,8 +40,9 @@ pub enum LoaderError {
     Carrier(CarrierError),
     /// Binding the import table failed.
     Bind(BindError),
-    /// A boot opted into an overlay and the mount, or the publication of its file hooks, failed. The inner error keeps
-    /// the typed detail; [`Display`](fmt::Display) names the failure kind without the operator's path.
+    /// A boot opted into an overlay and the mount, or the publication of its overlay file hooks, failed. The inner
+    /// error keeps the typed detail; [`Display`](fmt::Display) names the failure kind without the operator's path. A
+    /// boot without an overlay publishes read-only hooks and has no mount to fail.
     Overlay(crate::overlay::OverlayError),
     /// The image's structurally valid load config asks for a feature this loader does not support.
     LoadConfig(emax_pe::UnsupportedLoadConfig),

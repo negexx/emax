@@ -279,6 +279,11 @@ impl Overlay {
     pub(crate) fn session(&self) -> &Arc<Session> {
         &self.session
     }
+
+    /// The verified base installation directory: the title directory every title path is relative to.
+    pub(crate) fn base(&self) -> &Path {
+        self.session.roots().base()
+    }
 }
 
 /// The live ownership of one overlay root.

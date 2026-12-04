@@ -42,6 +42,7 @@ use crate::events::{
     WireError, flush_stdout, terminate_without_detach,
 };
 use crate::exit::TerminalKind;
+use crate::file_hooks::{FileHooks, Mode};
 use crate::map::{BasePolicy, MappedImage, ReservedImage, protection_length};
 use crate::overlay::{Overlay, OverlayError};
 use crate::tls::{TlsCallback, install, set_title_callbacks};
@@ -266,12 +267,12 @@ pub unsafe fn boot_with_channels(
 
 /// [`boot_with_channels`] with an optional copy-on-write overlay mounted over the image's parent directory.
 ///
-/// With `overlay_root` set, the overlay is mounted once after the image is parsed and validated, its hook state is
-/// published before any import is bound, and the six supported `kernelbase` imports resolve to the file hooks for
-/// this boot. A mount or publication failure returns [`LoaderError::Overlay`] and writes the bounded
+/// In every boot the file hooks are published before any import is bound. With `overlay_root` set, the overlay is
+/// mounted once after the image is parsed and validated and the six supported `kernelbase` imports resolve to the
+/// hooks for this boot. A mount or publication failure returns [`LoaderError::Overlay`] and writes the bounded
 /// [`RefusalReason::OverlayUnavailable`] refusal in place of `Mapped`, so no title code runs against an unavailable
-/// view. `None` keeps the exact behaviour of the other entry points: no overlay, no hook publication, and the
-/// shipped import table only.
+/// view. Without an overlay, the hooks are installed over the image's parent directory and every read is served
+/// natively while every write is refused, so a run without `--overlay` can still start the title.
 ///
 /// # Safety
 ///
@@ -805,9 +806,8 @@ fn prepare_with_reader(
             .map_err(LoaderError::LoadConfig)?;
     }
 
-    // The overlay mounts only once the image itself is parsed and validated, and its hooks are published before any
-    // import is bound: a mount failure returns here, with the reservation still uncommitted, so no title callback or
-    // entry can observe a half-mounted view.
+    // The hooks are published before any import is bound: a mount failure returns here, with the reservation still
+    // uncommitted, so no title callback or entry can observe a half-mounted view.
     let overlay_hooks = match overlay_root {
         Some(overlay_root) => {
             // A descriptor names an absolute image, so it always has a parent; the guard keeps a directly-called API
@@ -822,7 +822,22 @@ fn prepare_with_reader(
             install_hooks(hooks, overlay_root)?;
             true
         }
-        None => false,
+        None => {
+            // Without an overlay, the image's parent directory is the read-only root the translated paths are opened
+            // under. A relative image names its directory relative to the working directory; a parentless one
+            // (`C:\`) has no title directory to map under.
+            let root = path.parent().unwrap_or_else(|| Path::new(""));
+            let hooks = FileHooks::new(Mode::ReadOnly {
+                root: root.to_path_buf(),
+            });
+            if !crate::file_hooks::install(hooks) {
+                // This process publishes one hook table. A real second boot is refused before preparation; the
+                // private preparation seam can run more than once in a test process, and each later run keeps the
+                // first read-only table.
+                tracing::debug!("the file hooks are already published");
+            }
+            false
+        }
     };
 
     let writable = Writable {
@@ -843,7 +858,7 @@ fn mount_overlay(
     overlay_root: &Path,
 ) -> Result<crate::file_hooks::FileHooks, LoaderError> {
     let overlay = Overlay::open(base, overlay_root).map_err(LoaderError::Overlay)?;
-    Ok(crate::file_hooks::FileHooks::new(overlay))
+    Ok(crate::file_hooks::FileHooks::new(Mode::Overlay(overlay)))
 }
 
 /// Publishes the mounted hook state for the process's life.

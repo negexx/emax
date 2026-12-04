@@ -1,12 +1,13 @@
-//! Synchronous KERNELBASE file hooks over the copy-on-write overlay.
+//! Synchronous KERNELBASE file hooks over the copy-on-write overlay or a read-only title tree.
 //!
 //! The six `kernelbase` imports (`CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, `DeleteFileW` and
 //! `GetLastError`) and four `api-ms-win-core-file-l1-1-0` file-contract names (`CreateFileW`, `ReadFile`, `WriteFile`
-//! and `DeleteFileW`) are bound to the wrappers here instead of the PC's kernel32 when a boot is opted into an overlay.
-//! A successful open keeps the core's [`OverlayFile`] in a process-local registry keyed by the real synchronous Win32
-//! handle value, so the title's own handle is both the registry key and the handle the native I/O calls use. Reads and
-//! writes go through the native synchronous ABI on that handle; a close waits for admitted I/O, then releases the
-//! native handle before the lease and session reference the core holds.
+//! and `DeleteFileW`) are bound to the wrappers here in every boot. Under an overlay, a successful open keeps the
+//! core's [`OverlayFile`] in a process-local registry keyed by the real synchronous Win32 handle value, so the title's
+//! own handle is both the registry key and the handle the native I/O calls use. Without an overlay, reads are opened
+//! natively under the title directory and every create, write and delete is refused with `ERROR_ACCESS_DENIED` before
+//! the filesystem sees it. Reads and writes go through the native synchronous ABI on that handle; a close waits for
+//! admitted I/O, then releases the native handle before the lease and session reference the core holds.
 //!
 //! The registry lock covers membership only. Each entry owns a lock that serializes I/O and close for that handle, so
 //! an operation captures the entry under the registry lock and then checks its liveness under the entry lock. A closed
@@ -15,8 +16,8 @@
 use std::collections::HashMap;
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::io::AsRawHandle;
-use std::path::Path;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -25,32 +26,78 @@ use emax_hle::imports::{ImportKey, Rule, RuleKind, RuleSource};
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE,
     ERROR_GEN_FAILURE, ERROR_INVALID_HANDLE, ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER,
-    ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, GENERIC_READ,
+    ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, GENERIC_ALL, GENERIC_READ,
     GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, SetLastError, WIN32_ERROR,
 };
 use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows::Win32::Storage::FileSystem::{
-    CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, OPEN_EXISTING,
+    CREATE_NEW, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED,
+    FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, OPEN_EXISTING,
+    WRITE_DAC, WRITE_OWNER,
 };
+use windows::Win32::System::SystemServices::MAXIMUM_ALLOWED;
 
 use crate::overlay::{
     Overlay, OverlayError, OverlayFile, OverlayPath, PathFault, WriteAccess, WriteDisposition,
 };
 
-/// The one overlay session a dedicated host publishes for the life of the process.
+/// The one hook table a dedicated host publishes for the life of the process.
 static INSTALLED: OnceLock<FileHooks> = OnceLock::new();
+
+/// How one boot serves the title's file calls.
+pub(crate) enum Mode {
+    /// Copy-on-write through a mounted overlay, over the overlay's base installation.
+    Overlay(Overlay),
+    /// Native reads under `root`, with every write refused before it reaches the installation.
+    ReadOnly { root: PathBuf },
+}
+
+impl Mode {
+    /// The title directory every title path is translated against.
+    fn title_dir(&self) -> &Path {
+        match self {
+            Self::Overlay(overlay) => overlay.base(),
+            Self::ReadOnly { root } => root,
+        }
+    }
+}
 
 /// The process-local ownership of every title handle the hooks handed out.
 pub(crate) struct FileHooks {
-    overlay: Overlay,
+    mode: Mode,
     registry: Mutex<HashMap<HandleKey, Arc<Entry>>>,
     #[cfg(test)]
     stall: Mutex<Option<Arc<test_seam::IoStall>>>,
 }
 
-/// One live registry entry: the core handle and the lock that serializes its I/O and close.
+/// One live registry entry: the open file and the lock that serializes its I/O and close.
 struct Entry {
-    state: Mutex<Option<OverlayFile>>,
+    state: Mutex<Option<EntryFile>>,
+}
+
+/// A handle this process issued: an overlay-owned file or a native read-only open.
+enum EntryFile {
+    Overlay(OverlayFile),
+    /// The native handle closes when this entry drops, which is the `CloseHandle` the hook reports.
+    Native(OwnedHandle),
+}
+
+impl EntryFile {
+    /// The native handle both kinds of entry drive their synchronous I/O through.
+    fn native_handle(&self) -> HANDLE {
+        match self {
+            Self::Overlay(file) => HANDLE(file.raw_handle().as_raw_handle()),
+            Self::Native(handle) => HANDLE(handle.as_raw_handle()),
+        }
+    }
+
+    /// Whether the entry was opened for writing; a read-only native handle never is.
+    fn writable(&self) -> bool {
+        match self {
+            Self::Overlay(file) => file.writable(),
+            Self::Native(_) => false,
+        }
+    }
 }
 
 /// The numeric Win32 handle value one registry entry is keyed by.
@@ -78,22 +125,43 @@ enum OpenPlan {
     ReadWriteCreateNew,
 }
 
+/// The access rights a read-only boot refuses: each one can create, write, delete or re-permission the file, and
+/// `MAXIMUM_ALLOWED` could be resolved to any of them.
+const WRITE_ACCESS: u32 = GENERIC_WRITE.0
+    | GENERIC_ALL.0
+    | MAXIMUM_ALLOWED
+    | DELETE.0
+    | WRITE_DAC.0
+    | WRITE_OWNER.0
+    | FILE_WRITE_DATA.0
+    | FILE_APPEND_DATA.0
+    | FILE_WRITE_EA.0
+    | FILE_WRITE_ATTRIBUTES.0;
+
 impl FileHooks {
-    /// Creates the hook state for one mounted overlay. Nothing is published until [`install`].
-    pub(crate) fn new(overlay: Overlay) -> FileHooks {
+    /// Creates the hook state for one boot mode. Nothing is published until [`install`].
+    pub(crate) fn new(mode: Mode) -> FileHooks {
         FileHooks {
-            overlay,
+            mode,
             registry: Mutex::new(HashMap::new()),
             #[cfg(test)]
             stall: Mutex::new(None),
         }
     }
 
-    /// The shared body of `CreateFileW`: validate the whole tuple, then open through the overlay only.
+    /// The title directory every title path is translated against.
+    fn title_dir(&self) -> &Path {
+        self.mode.title_dir()
+    }
+
+    /// The shared body of `CreateFileW`: validate the tuple and flags, translate the path, then open through the boot
+    /// mode.
     ///
     /// The tuple is checked before any core call, so an unsupported access, sharing, disposition, security, template
-    /// or flag combination can never publish a copy-up. A failure returns [`INVALID_HANDLE_VALUE`] with the mapped
-    /// Win32 error set; on success the real native handle is both the returned value and the registry key.
+    /// or flag combination can never publish a copy-up. An overlapped open is refused before either boot mode sees it,
+    /// so a read-only boot reports `ERROR_NOT_SUPPORTED`, never the write refusal. A failure returns
+    /// [`INVALID_HANDLE_VALUE`] with the mapped Win32 error set; on success the real native handle is both the returned
+    /// value and the registry key.
     ///
     /// # Safety
     /// `name` is null or points to a NUL-terminated UTF-16 string; `security` and `template` are only inspected for
@@ -115,9 +183,40 @@ impl FileHooks {
         if !security.is_null() || !template.0.is_null() {
             return fail_handle(ERROR_NOT_SUPPORTED.0);
         }
+        if flags & FILE_FLAG_OVERLAPPED.0 != 0 {
+            return fail_handle(ERROR_NOT_SUPPORTED.0);
+        }
         if flags != 0 && flags != FILE_ATTRIBUTE_NORMAL.0 {
             return fail_handle(ERROR_NOT_SUPPORTED.0);
         }
+        // SAFETY: the caller supplies a NUL-terminated UTF-16 title path.
+        let raw = match unsafe { scan_path(name) } {
+            Ok(raw) => raw,
+            Err(code) => return fail_handle(code),
+        };
+        let path = match translate(raw, self.title_dir()) {
+            Ok(path) => path,
+            Err(refusal) => return fail_handle(refusal.win32()),
+        };
+        match &self.mode {
+            Mode::Overlay(overlay) => {
+                self.overlay_create(overlay, &path, desired_access, share_mode, disposition)
+            }
+            Mode::ReadOnly { root } => {
+                self.read_only_create(root, &path, desired_access, share_mode, disposition, flags)
+            }
+        }
+    }
+
+    /// Opens one translated path through the overlay under the subset's exact tuple.
+    fn overlay_create(
+        &self,
+        overlay: &Overlay,
+        path: &OverlayPath,
+        desired_access: u32,
+        share_mode: u32,
+        disposition: u32,
+    ) -> HANDLE {
         let plan = match (desired_access, share_mode, disposition) {
             (access, share, disposition)
                 if access == GENERIC_READ.0
@@ -142,21 +241,13 @@ impl FileHooks {
             }
             _ => return fail_handle(ERROR_NOT_SUPPORTED.0),
         };
-        // SAFETY: the caller supplies a NUL-terminated UTF-16 title path.
-        let path = match unsafe { parse_path(name) } {
-            Ok(path) => path,
-            Err(code) => return fail_handle(code),
-        };
         let opened = match plan {
-            OpenPlan::Read => self.overlay.open_read(&path),
-            OpenPlan::ReadWriteExisting => self.overlay.open_write(
-                &path,
-                WriteDisposition::OpenExisting,
-                WriteAccess::ReadWrite,
-            ),
+            OpenPlan::Read => overlay.open_read(path),
+            OpenPlan::ReadWriteExisting => {
+                overlay.open_write(path, WriteDisposition::OpenExisting, WriteAccess::ReadWrite)
+            }
             OpenPlan::ReadWriteCreateNew => {
-                self.overlay
-                    .open_write(&path, WriteDisposition::CreateNew, WriteAccess::ReadWrite)
+                overlay.open_write(path, WriteDisposition::CreateNew, WriteAccess::ReadWrite)
             }
         };
         let file = match opened {
@@ -168,19 +259,75 @@ impl FileHooks {
             }
         };
         let key = HandleKey::of(HANDLE(file.raw_handle().as_raw_handle()));
+        self.register(key, EntryFile::Overlay(file))
+    }
+
+    /// Opens one translated path natively under the read-only root; every create, write or delete disposition is
+    /// refused before the filesystem sees it.
+    fn read_only_create(
+        &self,
+        root: &Path,
+        path: &OverlayPath,
+        desired_access: u32,
+        share_mode: u32,
+        disposition: u32,
+        flags: u32,
+    ) -> HANDLE {
+        if disposition != OPEN_EXISTING.0 || desired_access & WRITE_ACCESS != 0 {
+            return self.refuse_write("create");
+        }
+        let native = root.join(path.as_relative_path());
+        let wide: Vec<u16> = native
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is a NUL-terminated path that outlives the call, the optional pointers are null, and the
+        // requested tuple is the read-only one just checked.
+        let handle = unsafe {
+            kernel32::CreateFileW(
+                wide.as_ptr(),
+                desired_access,
+                share_mode,
+                ptr::null(),
+                disposition,
+                flags,
+                HANDLE(ptr::null_mut()),
+            )
+        };
+        if handle.is_invalid() {
+            // SAFETY: GetLastError reads only the calling thread's error code.
+            return fail_handle(unsafe { GetLastError() }.0);
+        }
+        // SAFETY: `CreateFileW` just returned a live handle this call owns; `OwnedHandle` becomes its only owner, and
+        // dropping the registry entry is then the one native close.
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+        let key = HandleKey::of(HANDLE(handle.as_raw_handle()));
+        self.register(key, EntryFile::Native(handle))
+    }
+
+    /// Registers one owned entry and returns the handle value the title receives.
+    fn register(&self, key: HandleKey, file: EntryFile) -> HANDLE {
         let entry = Arc::new(Entry {
             state: Mutex::new(Some(file)),
         });
         let mut registry = lock(&self.registry);
         if let Some(displaced) = registry.insert(key, Arc::clone(&entry)) {
             // A live native handle value cannot collide with a registered one, so this is an internal failure:
-            // restore the original entry instead of closing it through the collision.
+            // restore the original entry instead of closing it through the collision. The rejected entry releases its
+            // own file when this returns.
             registry.insert(key, displaced);
             drop(registry);
             return fail_handle(ERROR_GEN_FAILURE.0);
         }
         drop(registry);
         key.handle()
+    }
+
+    /// Refuses one write-class open or delete in a read-only boot, with one counted event.
+    fn refuse_write(&self, operation: &'static str) -> HANDLE {
+        record_write_refusal(operation);
+        fail_handle(ERROR_ACCESS_DENIED.0)
     }
 
     /// The shared body of `ReadFile`, using the native synchronous ABI on the registered handle.
@@ -215,9 +362,8 @@ impl FileHooks {
             return fail_bool(ERROR_INVALID_HANDLE.0);
         };
         self.stall_after_admission();
-        let borrowed = file.raw_handle();
-        let native = HANDLE(borrowed.as_raw_handle());
-        // SAFETY: the borrow keeps the owning `File` alive for the call; the caller supplies a buffer valid for
+        let native = file.native_handle();
+        // SAFETY: the entry keeps the owning handle alive for the call; the caller supplies a buffer valid for
         // `length` bytes, a live count pointer and a null `OVERLAPPED`.
         let ok =
             unsafe { kernel32::ReadFile(native, buffer, length, count.as_ptr(), ptr::null_mut()) };
@@ -267,9 +413,8 @@ impl FileHooks {
             return fail_bool(ERROR_ACCESS_DENIED.0);
         }
         self.stall_after_admission();
-        let borrowed = file.raw_handle();
-        let native = HANDLE(borrowed.as_raw_handle());
-        // SAFETY: the borrow keeps the owning `File` alive for the call; the caller supplies a buffer valid for
+        let native = file.native_handle();
+        // SAFETY: the entry keeps the owning handle alive for the call; the caller supplies a buffer valid for
         // `length` bytes, a live count pointer and a null `OVERLAPPED`.
         let ok =
             unsafe { kernel32::WriteFile(native, buffer, length, count.as_ptr(), ptr::null_mut()) };
@@ -288,7 +433,7 @@ impl FileHooks {
     ///
     /// The entry leaves the registry before the wait, so a repeated close or a new operation on the same value is
     /// rejected rather than racing the release. Dropping the core owner closes the native handle before it releases
-    /// the path lease and its session reference.
+    /// the path lease and its session reference; dropping a native read-only owner is the native close itself.
     pub(crate) fn close_handle(&self, handle: HANDLE) -> i32 {
         let entry = lock(&self.registry).remove(&HandleKey::of(handle));
         let Some(entry) = entry else {
@@ -305,6 +450,9 @@ impl FileHooks {
 
     /// The shared body of `DeleteFileW`: the same path validation and lease rules as every other hook.
     ///
+    /// An overlay boot publishes a whiteout through the core. A read-only boot refuses the delete with
+    /// `ERROR_ACCESS_DENIED` and one counted event, so the base tree is never touched.
+    ///
     /// # Safety
     /// `name` is null or points to a NUL-terminated UTF-16 string.
     pub(crate) unsafe fn delete_file(&self, name: *const u16) -> i32 {
@@ -312,16 +460,26 @@ impl FileHooks {
             return fail_bool(ERROR_INVALID_PARAMETER.0);
         }
         // SAFETY: the caller supplies a NUL-terminated UTF-16 title path.
-        let path = match unsafe { parse_path(name) } {
-            Ok(path) => path,
+        let raw = match unsafe { scan_path(name) } {
+            Ok(raw) => raw,
             Err(code) => return fail_bool(code),
         };
-        match self.overlay.delete_file(&path) {
-            Ok(()) => 1,
-            Err(error) => {
-                let code = win32_code(&error);
-                drop(error);
-                fail_bool(code)
+        let path = match translate(raw, self.title_dir()) {
+            Ok(path) => path,
+            Err(refusal) => return fail_bool(refusal.win32()),
+        };
+        match &self.mode {
+            Mode::Overlay(overlay) => match overlay.delete_file(&path) {
+                Ok(()) => 1,
+                Err(error) => {
+                    let code = win32_code(&error);
+                    drop(error);
+                    fail_bool(code)
+                }
+            },
+            Mode::ReadOnly { .. } => {
+                record_write_refusal("delete");
+                fail_bool(ERROR_ACCESS_DENIED.0)
             }
         }
     }
@@ -349,14 +507,14 @@ impl FileHooks {
     }
 }
 
-/// Publishes the one hook state a dedicated host uses for the rest of the process.
+/// Publishes the one hook table a dedicated host uses for the rest of the process.
 ///
-/// The first call wins; a second call is refused and drops its argument, so the published session is never replaced.
+/// The first call wins; a second call is refused and drops its argument, so the published table is never replaced.
 pub(crate) fn install(hooks: FileHooks) -> bool {
     INSTALLED.set(hooks).is_ok()
 }
 
-/// Resolves the six `kernelbase` imports and four file-contract names to their hook addresses.
+/// Resolves the six `kernelbase` imports and four file-contract names to their hook addresses in every boot mode.
 ///
 /// DLL names follow the binder's ASCII case-insensitive, optional-`.dll` convention; the file contract is
 /// `api-ms-win-core-file-l1-1-0`, whose four names are `CreateFileW`, `ReadFile`, `WriteFile` and `DeleteFileW`.
@@ -426,7 +584,6 @@ pub(crate) enum PathRefusal {
 }
 
 impl PathRefusal {
-    #[allow(dead_code)] // Consumed by the file hooks in the next task.
     fn win32(&self) -> u32 {
         match self {
             Self::Invalid(code) => *code,
@@ -464,13 +621,29 @@ pub(crate) fn refusal_events() -> u64 {
     REFUSALS.load(Ordering::Relaxed)
 }
 
+/// The number of write calls a read-only boot has refused.
+///
+/// The count and the event are the whole record: an entry carries only its class and operation, never a path, file
+/// name or title string.
+static WRITE_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+fn record_write_refusal(operation: &'static str) {
+    WRITE_REFUSALS.fetch_add(1, Ordering::Relaxed);
+    tracing::debug!(class = "read-only-write", operation, "title write refused");
+}
+
+/// The write-refusal count, for tests of the counted-event contract.
+#[cfg(test)]
+pub(crate) fn write_refusal_events() -> u64 {
+    WRITE_REFUSALS.load(Ordering::Relaxed)
+}
+
 /// Maps one title path to the title-relative overlay path it names.
 ///
 /// A path under the title's own absolute directory, or under a [`CONSOLE_DRIVES`] mount, is stripped to its
 /// remainder; an already relative path is passed through. Every other root is refused with
 /// [`ERROR_PATH_NOT_FOUND`](PathRefusal::win32), except a remainder the core's path validator rejects, whose own
 /// code is passed through. A refusal is counted and emits one event, and no path text enters either.
-#[allow(dead_code)] // Consumed by the file hooks in the next task.
 pub(crate) fn translate(raw: &[u16], title_dir: &Path) -> Result<OverlayPath, PathRefusal> {
     let result = translate_inner(raw, title_dir);
     if let Err(refusal) = &result {
@@ -630,11 +803,12 @@ fn ascii_upper(unit: u16) -> u16 {
     }
 }
 
-/// Reads a NUL-terminated UTF-16 title path bounded by the core's path limit plus its terminator.
+/// Scans a NUL-terminated UTF-16 title path, bounded by the core's path limit plus its terminator, and returns the
+/// units before the terminator: the translator never sees the NUL.
 ///
 /// # Safety
-/// `name` is non-null and points to a readable, NUL-terminated UTF-16 string.
-unsafe fn parse_path(name: *const u16) -> Result<OverlayPath, u32> {
+/// `name` is non-null and points to a readable, NUL-terminated UTF-16 string that stays live for the returned borrow.
+unsafe fn scan_path<'a>(name: *const u16) -> Result<&'a [u16], u32> {
     let mut length = 0usize;
     loop {
         if length > OverlayPath::MAX_PATH_UNITS {
@@ -646,10 +820,9 @@ unsafe fn parse_path(name: *const u16) -> Result<OverlayPath, u32> {
         }
         length += 1;
     }
-    // SAFETY: the scan proved that `length` readable UTF-16 units precede the terminator.
-    let units = unsafe { std::slice::from_raw_parts(name, length) };
-    let owned = OsString::from_wide(units);
-    OverlayPath::parse(Path::new(&owned)).map_err(|error| win32_code(&error))
+    // SAFETY: the scan proved that `length` readable UTF-16 units precede the terminator; the caller keeps the string
+    // live for the whole call and the borrow is consumed before it ends.
+    Ok(unsafe { std::slice::from_raw_parts(name, length) })
 }
 
 /// Maps one typed core failure to the subset's Win32 error.
@@ -789,6 +962,15 @@ mod kernel32 {
 
     use windows::Win32::Foundation::HANDLE;
 
+    windows::core::link!("kernel32.dll" "system" fn CreateFileW(
+        lpfilename: *const u16,
+        dwdesiredaccess: u32,
+        dwsharemode: u32,
+        lpsecurityattributes: *const c_void,
+        dwcreationdisposition: u32,
+        dwflagsandattributes: u32,
+        htemplatefile: HANDLE,
+    ) -> HANDLE);
     windows::core::link!("kernel32.dll" "system" fn ReadFile(
         hfile: HANDLE,
         lpbuffer: *mut u8,
@@ -874,10 +1056,15 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+    use emax_pe::ImportEntry;
     use windows::Win32::Foundation::GetLastError as native_get_last_error;
     use windows::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, OPEN_ALWAYS,
+        FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OVERLAPPED, OPEN_ALWAYS,
+        TRUNCATE_EXISTING,
     };
+
+    use crate::bind::classify_default_import;
+    use crate::events::BindRule;
 
     use super::test_seam::IoStall;
     use super::*;
@@ -1020,7 +1207,189 @@ mod tests {
             Ok(overlay) => overlay,
             Err(error) => panic!("opening the fixture overlay failed: {error}"),
         };
-        FileHooks::new(overlay)
+        FileHooks::new(Mode::Overlay(overlay))
+    }
+
+    fn read_only_hooks(root: &Path) -> FileHooks {
+        FileHooks::new(Mode::ReadOnly {
+            root: root.to_path_buf(),
+        })
+    }
+
+    #[test]
+    fn read_only_mode_reads_natively() {
+        let tree = TempTree::new("file-hooks-read-only-read");
+        tree.file("base/a.bin", b"native bytes");
+        let base = tree.dir("base");
+        let hooks = read_only_hooks(&base);
+        let base_before = tree.manifest("base");
+
+        let unmapped = create(
+            &hooks,
+            r"D:\a.bin",
+            GENERIC_READ.0,
+            FILE_SHARE_READ.0,
+            OPEN_EXISTING.0,
+        );
+        assert!(unmapped.is_invalid(), "an unmapped path cannot open");
+        assert_eq!(last_error(), ERROR_PATH_NOT_FOUND.0);
+
+        let handle = opened(
+            &hooks,
+            r"G:\a.bin",
+            GENERIC_READ.0,
+            FILE_SHARE_READ.0,
+            OPEN_EXISTING.0,
+        );
+        let mut buffer = [0u8; 16];
+        assert_eq!(
+            read(&hooks, handle, &mut buffer),
+            (1, 12),
+            "the native read handle serves the base bytes"
+        );
+        assert_eq!(&buffer[..12], b"native bytes");
+        assert_eq!(
+            write(&hooks, handle, b"X"),
+            (0, 0),
+            "a native read handle refuses every write"
+        );
+        assert_eq!(last_error(), ERROR_ACCESS_DENIED.0);
+        assert_eq!(hooks.close_handle(handle), 1, "the native close succeeds");
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "a native read changes nothing"
+        );
+    }
+
+    #[test]
+    fn read_only_mode_refuses_every_write() {
+        let tree = TempTree::new("file-hooks-read-only-write");
+        tree.file("base/a.bin", b"base bytes");
+        let base = tree.dir("base");
+        let hooks = read_only_hooks(&base);
+        let base_before = tree.manifest("base");
+        let refusals_before = write_refusal_events();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = EventLog {
+            events: Arc::clone(&events),
+        };
+
+        tracing::subscriber::with_default(subscriber, || {
+            for (access, share, disposition) in [
+                (GENERIC_WRITE.0, 0, OPEN_EXISTING.0),
+                (GENERIC_READ.0 | GENERIC_WRITE.0, 0, CREATE_NEW.0),
+                (GENERIC_READ.0 | GENERIC_WRITE.0, 0, OPEN_ALWAYS.0),
+                (GENERIC_READ.0 | GENERIC_WRITE.0, 0, TRUNCATE_EXISTING.0),
+            ] {
+                let handle = create(&hooks, r"G:\a.bin", access, share, disposition);
+                assert!(
+                    handle.is_invalid(),
+                    "a write-class open is refused: access={access:#x} disposition={disposition}"
+                );
+                assert_eq!(last_error(), ERROR_ACCESS_DENIED.0);
+            }
+            let target = wide(r"G:\a.bin");
+            // SAFETY: `target` is a live NUL-terminated UTF-16 name.
+            assert_eq!(unsafe { hooks.delete_file(target.as_ptr()) }, 0);
+            assert_eq!(last_error(), ERROR_ACCESS_DENIED.0);
+        });
+
+        let recorded = lock(&events);
+        assert_eq!(
+            recorded.len(),
+            5,
+            "one counted event per refused write: {recorded:?}"
+        );
+        for event in recorded.iter() {
+            assert!(
+                event.contains("class=read-only-write"),
+                "the event names the refusal class: {event}"
+            );
+            for leaked in ["a.bin", "G:", "base", "base bytes"] {
+                assert!(
+                    !event.contains(leaked),
+                    "the event must not carry path text: {event}"
+                );
+            }
+        }
+        assert_eq!(
+            write_refusal_events(),
+            refusals_before + 5,
+            "every refused write also increments the counted stat"
+        );
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "no refused write reaches the base tree"
+        );
+    }
+
+    #[test]
+    fn overlapped_open_is_refused() {
+        let tree = TempTree::new("file-hooks-overlapped");
+        tree.file("base/a.bin", b"base");
+        let overlay_hooks = hooks_for(&tree);
+        let read_only = read_only_hooks(&tree.dir("base"));
+        let before = tree.manifest("");
+
+        for (label, hooks) in [("overlay", &overlay_hooks), ("read-only", &read_only)] {
+            let name = wide(r"G:\a.bin");
+            let handle = create_full(
+                hooks,
+                &name,
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                0,
+                CREATE_NEW.0,
+                CreateArgs {
+                    flags: FILE_FLAG_OVERLAPPED.0,
+                    ..CreateArgs::plain()
+                },
+            );
+            assert!(
+                handle.is_invalid(),
+                "{label}: an overlapped open is refused before any write refusal"
+            );
+            assert_eq!(last_error(), ERROR_NOT_SUPPORTED.0, "{label}");
+        }
+
+        assert_eq!(
+            tree.manifest(""),
+            before,
+            "a refused overlapped open changes neither tree"
+        );
+        assert!(
+            !tree.join("overlay/data/a.bin").exists(),
+            "a refused overlapped open publishes no copy-up"
+        );
+    }
+
+    #[test]
+    fn census_classifies_file_rows_as_hooks() {
+        let by_name = |name: &str| ImportEntry::ByName {
+            hint: 0,
+            name: name.to_owned(),
+        };
+        for name in ["CreateFileW", "ReadFile", "WriteFile", "DeleteFileW"] {
+            assert_eq!(
+                classify_default_import("api-ms-win-core-file-l1-1-0", &by_name(name))
+                    .expect("the census classifies the file contract"),
+                BindRule::Hle,
+                "the census must see the file hook for {name}"
+            );
+        }
+        assert_eq!(
+            classify_default_import("kernelx.dll", &by_name("VirtualAlloc"))
+                .expect("the census classifies a shipped HLE row"),
+            BindRule::Hle,
+            "a non-file import keeps its existing classification"
+        );
+        assert_eq!(
+            classify_default_import("emax-unknown.dll", &by_name("NoSuchImport"))
+                .expect("the census classifies an unlisted row"),
+            BindRule::Trap,
+            "a non-file import with no rule still traps"
+        );
     }
 
     #[test]
@@ -1436,18 +1805,18 @@ mod tests {
         let between_before = tree.manifest("");
         let base_before = tree.manifest("base");
 
-        for name in [
-            r"..\escape.bin",
-            r"data\..\escape.bin",
-            r"C:\title\data.bin",
-            r"\\server\share\file.bin",
-            r"\\?\C:\title\file.bin",
-            r"\rooted.bin",
-            "/rooted.bin",
-            "file.bin:stream",
-            ":stream",
-            "CON",
-            "",
+        for (name, expected) in [
+            (r"..\escape.bin", ERROR_PATH_NOT_FOUND.0),
+            (r"data\..\escape.bin", ERROR_INVALID_NAME.0),
+            (r"C:\title\data.bin", ERROR_PATH_NOT_FOUND.0),
+            (r"\\server\share\file.bin", ERROR_PATH_NOT_FOUND.0),
+            (r"\\?\C:\title\file.bin", ERROR_PATH_NOT_FOUND.0),
+            (r"\rooted.bin", ERROR_INVALID_NAME.0),
+            ("/rooted.bin", ERROR_INVALID_NAME.0),
+            ("file.bin:stream", ERROR_INVALID_NAME.0),
+            (":stream", ERROR_INVALID_NAME.0),
+            ("CON", ERROR_INVALID_NAME.0),
+            ("", ERROR_INVALID_NAME.0),
         ] {
             let path = wide(name);
             let handle = create_full(
@@ -1459,11 +1828,11 @@ mod tests {
                 CreateArgs::plain(),
             );
             assert!(handle.is_invalid(), "{name:?} must not open");
-            assert_eq!(last_error(), ERROR_INVALID_NAME.0, "{name:?}");
+            assert_eq!(last_error(), expected, "{name:?}");
             // SAFETY: `path` is a live NUL-terminated UTF-16 name.
             let deleted = unsafe { hooks.delete_file(path.as_ptr()) };
             assert_eq!(deleted, 0, "{name:?} must not delete");
-            assert_eq!(last_error(), ERROR_INVALID_NAME.0, "{name:?}");
+            assert_eq!(last_error(), expected, "{name:?}");
         }
 
         let too_long = "a".repeat(OverlayPath::MAX_PATH_UNITS + 1);
@@ -1673,7 +2042,7 @@ mod tests {
             Err(error) => panic!("opening the fixture overlay failed: {error}"),
         };
         let session = Arc::clone(overlay.session());
-        let hooks = FileHooks::new(overlay);
+        let hooks = FileHooks::new(Mode::Overlay(overlay));
 
         let handle = opened(
             &hooks,
@@ -1950,7 +2319,7 @@ mod tests {
             Err(error) => panic!("the ABI child cannot open its fixture: {error}"),
         };
         assert!(
-            install(FileHooks::new(overlay)),
+            install(FileHooks::new(Mode::Overlay(overlay))),
             "the first publication must be accepted"
         );
 
@@ -1971,7 +2340,7 @@ mod tests {
             Err(error) => panic!("the ABI child cannot open its second fixture: {error}"),
         };
         assert!(
-            !install(FileHooks::new(second)),
+            !install(FileHooks::new(Mode::Overlay(second))),
             "a second publication must be refused"
         );
 
@@ -2050,7 +2419,7 @@ mod tests {
         );
         let error = unsafe { get_last_error() };
         assert_eq!(
-            error, ERROR_INVALID_NAME.0,
+            error, ERROR_PATH_NOT_FOUND.0,
             "the exported GetLastError reads the error the CreateFileW hook set"
         );
 
