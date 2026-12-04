@@ -65,11 +65,13 @@ const SENSITIVE_EXPORTS: &[&str] = &[
     "GetModuleHandleExA",
     "GetModuleHandleExW",
     "GetProcAddress",
+    "GetProcAddressForCaller",
     "GetModuleFileNameA",
     "GetModuleFileNameW",
     "GetModuleFileNameExA",
     "GetModuleFileNameExW",
     "LdrLoadDll",
+    "LdrUnloadDll",
     "LdrGetProcedureAddress",
     "LdrGetProcedureAddressEx",
     "LdrGetProcedureAddressForCaller",
@@ -77,6 +79,12 @@ const SENSITIVE_EXPORTS: &[&str] = &[
     "LdrGetDllHandleEx",
     "LdrGetDllHandleByMapping",
     "LdrGetDllHandleByName",
+    "LdrResolveDelayLoadedAPI",
+    "LdrResolveDelayLoadsFromDll",
+    "ResolveDelayLoadedAPI",
+    "ResolveDelayLoadsFromDll",
+    "TpCallbackUnloadDllOnCompletion",
+    "RtlFindExportedRoutineByName",
     // Memory allocation and protection.
     "VirtualAlloc",
     "VirtualAlloc2",
@@ -153,6 +161,7 @@ const SENSITIVE_EXPORTS: &[&str] = &[
     "ReplaceFile",
     "ReplaceFileA",
     "ReplaceFileW",
+    "ReplaceFileExInternal",
     "ReplaceFileFromAppW",
     "CreateDirectoryA",
     "CreateDirectoryW",
@@ -1312,6 +1321,60 @@ mod tests {
                 "{module_name}!{symbol} must not leave as the raw export"
             );
             assert_eq!(last_error(), ERROR_PROC_NOT_FOUND, "{symbol}");
+        }
+    }
+
+    #[test]
+    fn get_proc_address_refuses_raw_export_and_loader_entry_points() {
+        for (module_name, symbol) in [
+            ("kernelbase.dll", "GetProcAddressForCaller"),
+            ("ntdll.dll", "RtlFindExportedRoutineByName"),
+            ("kernelbase.dll", "ReplaceFileExInternal"),
+        ] {
+            let name = wide(module_name);
+            // SAFETY: `name` is NUL-terminated and outlives the call; no title is published.
+            let module = unsafe { get_module_handle_w_for(None, name.as_ptr()) };
+            assert!(!module.is_null(), "{module_name} is loaded");
+            let proc = CString::new(symbol).expect("the name has no NUL");
+            // SAFETY: `module` is live and `proc` is a NUL-terminated ANSI string.
+            let raw = unsafe { kernel32::GetProcAddress(module, proc.as_ptr().cast()) };
+            assert!(
+                !raw.is_null(),
+                "the premise: {module_name}!{symbol} is a real export"
+            );
+
+            // SAFETY: as above.
+            let ours = unsafe { get_proc_address_for(None, module, proc.as_ptr().cast()) };
+            assert!(
+                ours.is_null(),
+                "{module_name}!{symbol} must not leave as the raw export"
+            );
+            assert_eq!(last_error(), ERROR_PROC_NOT_FOUND, "{symbol}");
+        }
+
+        for (module_name, symbol) in [
+            ("ntdll.dll", "LdrUnloadDll"),
+            ("kernelbase.dll", "ResolveDelayLoadedAPI"),
+            ("kernelbase.dll", "ResolveDelayLoadsFromDll"),
+            ("ntdll.dll", "LdrResolveDelayLoadedAPI"),
+            ("ntdll.dll", "LdrResolveDelayLoadsFromDll"),
+            ("ntdll.dll", "TpCallbackUnloadDllOnCompletion"),
+        ] {
+            assert!(
+                SENSITIVE_EXPORTS.contains(&symbol),
+                "{symbol} is in the deny set"
+            );
+            let name = wide(module_name);
+            // SAFETY: `name` is NUL-terminated and outlives the call; no title is published.
+            let module = unsafe { get_module_handle_w_for(None, name.as_ptr()) };
+            assert!(!module.is_null(), "{module_name} is loaded");
+            let proc = CString::new(symbol).expect("the name has no NUL");
+            // SAFETY: `module` is live and `proc` is a NUL-terminated ANSI string.
+            let raw = unsafe { kernel32::GetProcAddress(module, proc.as_ptr().cast()) };
+            assert!(
+                !raw.is_null(),
+                "the premise: {module_name}!{symbol} is a real export"
+            );
         }
     }
 
