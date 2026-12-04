@@ -20,7 +20,7 @@
 
 use std::mem::size_of;
 
-use emax_hle::imports::{E_FAIL, ImportKey, Rule, RuleSource, dll_matches, lookup};
+use emax_hle::imports::{E_FAIL, ImportKey, Rule, RuleSource, lookup};
 use emax_pe::{ImportEntry, ImportModule, PeImage};
 
 use windows::Win32::Foundation::{FreeLibrary, GetLastError, HMODULE};
@@ -56,9 +56,9 @@ pub(crate) fn bind_imports_with_telemetry(
     bind_imports_with(pe, image, sink, lookup_with_file_hooks, telemetry)
 }
 
-/// [`bind_imports_with_telemetry`] for a boot opted into the file overlay: the six `kernelbase` imports and four
-/// `api-ms-win-core-file-l1-1-0` file names resolve to the hook wrappers first, and every other import keeps the
-/// shipped table's rule (or its trap). The overlay entry point additionally refuses `handle-l1-1-0!CloseHandle`.
+/// [`bind_imports_with_telemetry`] for a boot that opted into the file overlay: the `kernelbase` imports and the file
+/// and handle contracts' names resolve to the hook wrappers first, and every other import keeps the shipped table's
+/// rule (or its trap).
 ///
 /// The normal and delay-import tables still go through the one plan `bind_imports_with` builds, so an opted-in boot
 /// cannot end up with two different resolutions for the same import.
@@ -68,42 +68,7 @@ pub(crate) fn bind_imports_with_overlay(
     sink: &'static dyn EventSink,
     telemetry: Telemetry,
 ) -> Result<BoundImports, BindError> {
-    refuse_overlay_unsupported_import(pe)?;
-    bind_imports_with(pe, image, sink, lookup_with_file_hooks, telemetry)
-}
-
-/// The handle contract whose `CloseHandle` cannot be bound under an overlay boot until slice F routes it through the
-/// file hooks.
-const OVERLAY_UNSUPPORTED_DLL: &str = "api-ms-win-core-handle-l1-1-0";
-/// The handle contract's close entry point; a forwarded close can drop a native handle the overlay registry owns.
-const OVERLAY_UNSUPPORTED_SYMBOL: &str = "CloseHandle";
-
-/// Refuses an overlay boot whose normal or delay import table names `handle-l1-1-0!CloseHandle` by name or imports any
-/// ordinal from that contract, before a rule is resolved or an address-table slot is written. An API-set ordinal
-/// cannot be mapped to a name at bind time, so every handle-contract ordinal is treated as possibly `CloseHandle`.
-/// Slice F routes the contract through the file hooks.
-fn refuse_overlay_unsupported_import(pe: &PeImage<'_>) -> Result<(), BindError> {
-    let normal = pe.imports().map_err(BindError::ImportTable)?;
-    let delay = pe.delay_imports().map_err(BindError::ImportTable)?;
-    for module in normal.iter().chain(delay.iter()) {
-        if !dll_matches(OVERLAY_UNSUPPORTED_DLL, &module.dll) {
-            continue;
-        }
-        let unsupported = module.entries.iter().find_map(|entry| match entry {
-            ImportEntry::ByName { name, .. } if name == OVERLAY_UNSUPPORTED_SYMBOL => {
-                Some(OVERLAY_UNSUPPORTED_SYMBOL.to_owned())
-            }
-            ImportEntry::ByOrdinal(ordinal) => Some(format!("#{ordinal}")),
-            _ => None,
-        });
-        if let Some(symbol) = unsupported {
-            return Err(BindError::OverlayUnsupportedImport {
-                dll: module.dll.clone(),
-                symbol,
-            });
-        }
-    }
-    Ok(())
+    bind_imports_with_telemetry(pe, image, sink, telemetry)
 }
 
 /// The lookup both bind entry points share: the file-hook bridge answers its supported imports in every boot mode;
@@ -3169,61 +3134,60 @@ mod tests {
     }
 
     #[test]
-    fn overlay_binder_refuses_a_close_handle_contract_import() {
+    fn overlay_boot_binds_handle_close_to_the_hook() {
+        const HANDLE: &str = "api-ms-win-core-handle-l1-1-0.dll";
+
         let sink = sink();
-        let bytes = api_set_import_image("api-ms-win-core-handle-l1-1-0.dll", "CloseHandle");
+        let bytes = api_set_import_image(HANDLE, "CloseHandle");
         let pe = PeImage::parse(&bytes).expect("the fixture parses");
         let image = map(&pe, true).expect("the fixture maps elsewhere");
 
-        let error = bind_imports_with_overlay(&pe, &image, sink, Telemetry::detached())
-            .expect_err("an overlay boot that imports CloseHandle is refused");
+        let bound = bind_imports_with_overlay(&pe, &image, sink, Telemetry::detached())
+            .expect("an overlay boot binds the handle contract to the close hook");
 
-        assert!(
-            matches!(
-                &error,
-                BindError::OverlayUnsupportedImport { dll, symbol }
-                    if dll == "api-ms-win-core-handle-l1-1-0.dll" && symbol == "CloseHandle"
-            ),
-            "{error:?}"
+        assert_eq!(
+            bound.manifest().entries()[0].rule,
+            BindRule::Hle,
+            "the loader bridge answers handle-l1-1-0!CloseHandle under an overlay"
         );
-        assert!(error.to_string().contains("slice F"), "{error}");
-        assert!(sink.events().is_empty(), "nothing was bound");
+        // SAFETY: `0x2050` is the fixture's checked address-table slot, and binding has just written it.
+        assert_eq!(
+            unsafe { read_slot(&image, 0x2050) },
+            hook_address("CloseHandle"),
+            "the overlay boot's IAT slot holds the close hook itself"
+        );
+        assert!(sink.events().iter().any(|event| matches!(
+            event,
+            Event::Bound {
+                dll,
+                import,
+                rule: "hle",
+            } if dll == HANDLE && import == "CloseHandle"
+        )));
     }
 
     #[test]
-    fn overlay_binder_refuses_a_close_handle_ordinal_import() {
+    fn handle_contract_ordinal_import_traps_in_every_boot() {
+        // An API-set ordinal cannot be mapped to a name at bind time, so the ordinal keeps the trap rather than
+        // resolving the close By-name hook or failing the bind.
         let sink = sink();
         let bytes = api_set_ordinal_import_image("api-ms-win-core-handle-l1-1-0.dll", 3);
         let pe = PeImage::parse(&bytes).expect("the fixture parses");
         let image = map(&pe, true).expect("the fixture maps elsewhere");
 
-        let error = bind_imports_with_overlay(&pe, &image, sink, Telemetry::detached())
-            .expect_err("an overlay boot that imports the handle contract by ordinal is refused");
-
-        assert!(
-            matches!(
-                &error,
-                BindError::OverlayUnsupportedImport { dll, symbol }
-                    if dll == "api-ms-win-core-handle-l1-1-0.dll" && symbol == "#3"
-            ),
-            "{error:?}"
-        );
-        assert!(sink.events().is_empty(), "nothing was bound");
-    }
-
-    #[test]
-    fn close_handle_ordinal_import_binds_without_the_overlay() {
-        let sink = sink();
-        let bytes = api_set_ordinal_import_image("api-ms-win-core-handle-l1-1-0.dll", 3);
-        let pe = PeImage::parse(&bytes).expect("the fixture parses");
-        let image = map(&pe, true).expect("the fixture maps elsewhere");
-
-        let result = bind_imports_with_telemetry(&pe, &image, sink, Telemetry::detached());
-
-        assert!(
-            !matches!(&result, Err(BindError::OverlayUnsupportedImport { .. })),
-            "the refusal is overlay-only: {result:?}"
-        );
+        for (label, overlay) in [("default", false), ("overlay", true)] {
+            let bound = if overlay {
+                bind_imports_with_overlay(&pe, &image, sink, Telemetry::detached())
+            } else {
+                bind_imports_with_telemetry(&pe, &image, sink, Telemetry::detached())
+            }
+            .expect("an ordinal import binds a trap rather than an error");
+            assert_eq!(
+                bound.manifest().entries()[0].rule,
+                BindRule::Trap,
+                "{label}: an ordinal from the handle contract stays unbound"
+            );
+        }
     }
 
     #[test]
@@ -3234,7 +3198,7 @@ mod tests {
         let image = map(&pe, true).expect("the fixture maps elsewhere");
 
         let bound = bind_imports_with_overlay(&pe, &image, sink, Telemetry::detached())
-            .expect("an ordinal from an unrelated contract does not trip the refusal");
+            .expect("an ordinal from an unrelated contract is an ordinary unresolved import");
 
         assert_eq!(bound.manifest().entries()[0].rule, BindRule::Trap);
     }

@@ -684,9 +684,9 @@ pub(super) static ROWS: RuleTable = RuleTable(&[
             symbol: "GetCommandLineA",
         },
     },
-    // Under `--overlay` this forward can close an overlay-registry handle; slice F routes it through the hooks before
-    // any overlay observation. `bind_imports_with_overlay` refuses a boot that imports this row, so the forward is
-    // never reached under an overlay until slice F lands.
+    // A fallback the loader overrides: under either boot mode the loader's file-hook bridge answers the contract name
+    // with the close hook before this table is consulted, and the close hook closes a handle the registry does not own
+    // natively. The row stays a required forward so a process without hooks still answers like Win32.
     ImportRule {
         dll: "api-ms-win-core-handle-l1-1-0",
         key: Key::Name("CloseHandle"),
@@ -1561,6 +1561,38 @@ mod tests {
             lookup("api-ms-win-core-file-l1-1-0", ImportKey::Ordinal(1)),
             None,
             "an ordinal from the file contract stays unbound"
+        );
+    }
+
+    #[test]
+    fn handle_contract_close_is_a_kernel32_fallback_the_loader_overrides() {
+        const HANDLE: &str = "api-ms-win-core-handle-l1-1-0";
+        // The shipped row stays a required Kernel32 forward: it is the answer for a process that installed no file
+        // hooks. Under either boot mode the loader's bridge answers the contract name first with its close hook, so
+        // this row never drops an overlay-registry handle.
+        let expected = Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "CloseHandle",
+        };
+        for variant in [
+            HANDLE.to_owned(),
+            format!("{HANDLE}.dll"),
+            HANDLE.to_ascii_uppercase(),
+            format!("{}.DLL", HANDLE.to_ascii_uppercase()),
+        ] {
+            let source = lookup(&variant, ImportKey::Name("CloseHandle"))
+                .unwrap_or_else(|| panic!("{variant}!CloseHandle resolves"));
+            assert_eq!(source.kind, RuleKind::SystemDll, "{variant}");
+            assert_eq!(source.rule, expected, "{variant}");
+        }
+        assert!(
+            system_export("kernel32.dll", "CloseHandle").is_some(),
+            "kernel32.dll!CloseHandle is a documented export"
+        );
+        assert_eq!(
+            lookup(HANDLE, ImportKey::Ordinal(1)),
+            None,
+            "an ordinal from the handle contract has no row and keeps the trap"
         );
     }
 

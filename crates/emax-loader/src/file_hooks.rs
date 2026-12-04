@@ -3,8 +3,8 @@
 //! The six `kernelbase` imports (`CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, `DeleteFileW` and
 //! `GetLastError`), the `api-ms-win-core-file-l1-1-0` file-contract names (`CreateFileW`, `ReadFile`, `WriteFile`,
 //! `DeleteFileW`, the directory, attribute, find and free-space calls), the file-l2 `MoveFileExW` and the
-//! `api-ms-win-core-handle-l1-1-0` handle contract's `CloseHandle` are bound to the wrappers here in every boot.
-//! Under an overlay, a successful open keeps the
+//! `api-ms-win-core-handle-l1-1-0` handle contract's `CloseHandle` are bound to the wrappers here in every boot mode:
+//! the handle contract is answered whether or not an overlay was mounted. Under an overlay, a successful open keeps the
 //! core's [`OverlayFile`] in a process-local registry keyed by the real synchronous Win32 handle value, so the title's
 //! own handle is both the registry key and the handle the native I/O calls use. Without an overlay, reads are opened
 //! natively under the title directory and every create, write and delete is refused with `ERROR_ACCESS_DENIED` before
@@ -518,7 +518,9 @@ impl FileHooks {
     /// racing the release. Dropping the core owner closes the native handle before it releases the path lease and its
     /// session reference; dropping a native read-only owner is the native close itself. A handle the registry never
     /// issued is a caller-owned native handle (an event, a thread, a file the hooks did not open), so the native close
-    /// runs and its result and last error are returned unchanged.
+    /// runs and its result and last error are returned unchanged. A repeated close is therefore a registry miss and is
+    /// delegated natively, exactly as Win32: a double close is the caller's bug and fails with the native error, not a
+    /// hook rejection.
     pub(crate) fn close_handle(&self, handle: HANDLE) -> i32 {
         let entry = lock(&self.registry).remove(&HandleKey::of(handle));
         let Some(entry) = entry else {
@@ -3386,6 +3388,12 @@ mod tests {
             );
         }
         assert_eq!(
+            classify_default_import("api-ms-win-core-handle-l1-1-0", &by_name("CloseHandle"))
+                .expect("the census classifies the handle contract"),
+            BindRule::Hle,
+            "the census must see the close hook for the handle contract"
+        );
+        assert_eq!(
             classify_default_import("kernelx.dll", &by_name("VirtualAlloc"))
                 .expect("the census classifies a shipped HLE row"),
             BindRule::Hle,
@@ -4547,26 +4555,95 @@ mod tests {
     }
 
     #[test]
-    fn close_handle_closes_a_foreign_native_handle() {
+    fn close_hook_closes_foreign_handles_natively() {
+        // Review Focus 5: a native handle the hooks never issued — here an event — closes through the overlay boot's
+        // `CloseHandle` and returns TRUE, with the handle really gone afterwards.
+        mod event {
+            use std::ffi::c_void;
+
+            use windows::Win32::Foundation::HANDLE;
+
+            // The `windows` crate's `CreateEventW` is gated behind `Win32_Security`, a feature this crate does not
+            // enable; the raw ABI needs no `SECURITY_ATTRIBUTES` type.
+            windows::core::link!("kernel32.dll" "system" fn CreateEventW(
+                lpeventattributes: *const c_void,
+                bmanualreset: i32,
+                binitialstate: i32,
+                lpname: *const u16,
+            ) -> HANDLE);
+        }
+
         let tree = TempTree::new("file-hooks-foreign-close");
         let foreign_path = tree.file("base/foreign.bin", b"foreign");
-        let hooks = read_only_hooks(&tree.dir("base"));
-        let foreign = match std::fs::File::open(&foreign_path) {
+        let overlay_hooks = hooks_for(&tree);
+        let read_only = read_only_hooks(&tree.dir("base"));
+
+        for (label, hooks) in [("overlay", &overlay_hooks), ("read-only", &read_only)] {
+            // SAFETY: a null security pointer, no name, and the returned handle is the only reference the test owns.
+            let event = unsafe { event::CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+            assert!(
+                !event.is_invalid(),
+                "{label}: the event fixture is creatable (error {})",
+                last_error()
+            );
+            assert_eq!(
+                hooks.close_handle(event),
+                1,
+                "{label}: a handle the registry never issued closes natively"
+            );
+            let mut flags = 0u32;
+            // SAFETY: GetHandleInformation inspects the caller's handle value and writes one DWORD to `flags`.
+            assert!(
+                unsafe { GetHandleInformation(event, &mut flags) }.is_err(),
+                "{label}: the native close actually closed the event handle"
+            );
+
+            let foreign = match std::fs::File::open(&foreign_path) {
+                Ok(file) => file,
+                Err(error) => panic!("{label}: opening the foreign fixture failed: {error}"),
+            };
+            let raw = HANDLE(foreign.into_raw_handle());
+            assert_eq!(
+                hooks.close_handle(raw),
+                1,
+                "{label}: a foreign file handle closes natively"
+            );
+            let mut flags = 0u32;
+            // SAFETY: GetHandleInformation inspects the caller's handle value and writes one DWORD to `flags`.
+            assert!(
+                unsafe { GetHandleInformation(raw, &mut flags) }.is_err(),
+                "{label}: the native close actually closed the file handle"
+            );
+        }
+    }
+
+    #[test]
+    fn close_hook_preserves_a_native_close_failure() {
+        // A repeated close is a registry miss and is delegated natively, exactly as Win32: the native failure and its
+        // last error come back unchanged. A double close is the caller's bug, not a hook rejection.
+        let tree = TempTree::new("file-hooks-close-twice");
+        let path = tree.file("base/closed.bin", b"x");
+        let hooks = hooks_for(&tree);
+        let file = match std::fs::File::open(&path) {
             Ok(file) => file,
-            Err(error) => panic!("opening the foreign fixture failed: {error}"),
+            Err(error) => panic!("opening the fixture failed: {error}"),
         };
-        let raw = HANDLE(foreign.into_raw_handle());
+        let raw = HANDLE(file.into_raw_handle());
+        // SAFETY: `raw` is the only reference this test owns and is closed exactly once here.
+        assert!(
+            unsafe { CloseHandle(raw) }.is_ok(),
+            "the fixture handle closes natively first"
+        );
 
         assert_eq!(
             hooks.close_handle(raw),
-            1,
-            "a handle the registry never issued closes natively"
+            0,
+            "the repeated close fails natively through the hook"
         );
-        let mut flags = 0u32;
-        // SAFETY: GetHandleInformation inspects the caller's handle value and writes one DWORD to `flags`.
-        assert!(
-            unsafe { GetHandleInformation(raw, &mut flags) }.is_err(),
-            "the native close actually closed the handle"
+        assert_eq!(
+            last_error(),
+            ERROR_INVALID_HANDLE.0,
+            "the native close's last error is preserved"
         );
     }
 
