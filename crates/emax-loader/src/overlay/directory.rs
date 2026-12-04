@@ -10,11 +10,14 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, MOVE_FILE_FLAGS, MoveFileExW,
+};
 use windows::core::PCWSTR;
 
 use crate::overlay::EntryKind;
@@ -35,6 +38,12 @@ const ERROR_DIR_NOT_EMPTY: i32 = 145;
 const ERROR_DIRECTORY: i32 = 267;
 /// How many staging names one marker publication tries before it reports the collision.
 const STAGING_ATTEMPTS: u32 = 8;
+/// The internal sentinel recording a directory's own whiteout inside the marker container its children need.
+///
+/// A trailing dot is not a valid title component, so [`OverlayPath::parse`] refuses every name that could equal it
+/// and no child marker can collide with it. Win32 strips a trailing dot from an ordinary path, so the sentinel is
+/// created and inspected through its `\\?\` extended path, which preserves the name.
+const DIRECTORY_MARKER_NAME: &str = ".emax-dir-marker.";
 
 static NEXT_STAGED: AtomicU64 = AtomicU64::new(0);
 
@@ -165,7 +174,9 @@ impl Overlay {
     /// so it never re-enters the lease table through [`Overlay::list_dir`]. A directory whose merged view still holds
     /// children is [`OverlayError::DirectoryNotEmpty`]; a regular file is [`OverlayError::NotADirectory`], an absent
     /// name is [`OverlayError::NotFound`] and the title root is [`OverlayError::Unsupported`]. A base directory gets
-    /// its exact whiteout before the overlay directory is removed, so an interrupted removal leaves the base hidden.
+    /// its exact marker before the overlay directory is removed; when nested child markers already made that marker
+    /// path a container, the marker is the internal sentinel inside it. An interrupted removal leaves the base hidden
+    /// and the child markers intact, so retrying is safe.
     pub fn remove_dir(&self, path: &OverlayPath) -> Result<(), OverlayError> {
         if path.is_root() {
             return Err(unsupported(path, "the title root cannot be removed"));
@@ -278,15 +289,20 @@ fn remove_overlay_file(session: &Session, path: &OverlayPath) -> Result<(), Over
 /// Publishes the exact empty marker for `path`, reusing an already valid one.
 ///
 /// The marker is created empty in `staging` and renamed onto `whiteouts/<rel>` without replacing an existing entry,
-/// after the marker's parent directories exist. A directory at the exact marker path is a parent container for
-/// nested markers, never a marker, so publishing a marker over it is an unsupported state.
+/// after the marker's parent directories exist. A directory at the exact marker path is the parent container of
+/// nested child markers, so the directory's own marker is published as a sentinel inside that container; the child
+/// markers are never moved or removed.
 pub(super) fn publish_whiteout(session: &Session, path: &OverlayPath) -> Result<(), OverlayError> {
     if whiteout_marker(session, path)? {
         return Ok(());
     }
     let marker = session.whiteouts().join(path.as_relative_path());
     match fs::symlink_metadata(&marker) {
-        Ok(_) => {
+        Ok(metadata) => {
+            let is_reparse = metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
+            if metadata.is_dir() && !is_reparse {
+                return publish_directory_whiteout(session, path);
+            }
             return Err(OverlayError::UnsupportedFormat {
                 path: marker,
                 detail: "a whiteout marker path holds a directory or an unsupported entry",
@@ -303,6 +319,75 @@ pub(super) fn publish_whiteout(session: &Session, path: &OverlayPath) -> Result<
     guard.disarm();
     crash_point("after_whiteout");
     Ok(())
+}
+
+/// Publishes the directory sentinel beside the nested markers the container already holds.
+///
+/// The sentinel is created with `create_new` and never rewrites the container, so a crash leaves either the
+/// previous state (no sentinel, the directory visible) or the finished one (sentinel, the directory hidden).
+/// Repeating the removal therefore never unlinks a child marker first and loses it to a crash.
+fn publish_directory_whiteout(session: &Session, path: &OverlayPath) -> Result<(), OverlayError> {
+    let sentinel = directory_marker_path(session, path);
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&sentinel)
+    {
+        Ok(file) => {
+            drop(file);
+            Ok(())
+        }
+        Err(error) => match directory_marker_present(session, path) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(io_error("publish a directory whiteout", &sentinel, &error)),
+            Err(format_error) => Err(format_error),
+        },
+    }
+}
+
+/// Whether the directory-shaped container at `whiteouts/<path>` holds the sentinel for the directory's own name.
+///
+/// A container exists whenever a nested child marker does, so this separates "this directory has whiteouted
+/// children" from "this directory itself is whiteouted".
+pub(super) fn directory_marker_present(
+    session: &Session,
+    path: &OverlayPath,
+) -> Result<bool, OverlayError> {
+    let sentinel = directory_marker_path(session, path);
+    match fs::symlink_metadata(&sentinel) {
+        Ok(metadata) => {
+            let is_reparse = metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
+            if is_reparse || !metadata.is_file() || metadata.len() != 0 {
+                return Err(OverlayError::UnsupportedFormat {
+                    path: sentinel,
+                    detail: "a directory whiteout marker is not an empty regular file",
+                });
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io_error(
+            "inspect a directory whiteout marker",
+            &sentinel,
+            &error,
+        )),
+    }
+}
+
+/// The extended path of the sentinel that records `path`'s own whiteout inside its marker container.
+fn directory_marker_path(session: &Session, path: &OverlayPath) -> PathBuf {
+    let marker = session
+        .whiteouts()
+        .join(path.as_relative_path())
+        .join(DIRECTORY_MARKER_NAME);
+    extended_path(&marker)
+}
+
+/// A `\\?\` path holding a trailing dot or space that an ordinary Win32 path would strip.
+fn extended_path(path: &Path) -> PathBuf {
+    let mut wide = verbatim_wide_path(path);
+    wide.pop();
+    PathBuf::from(OsString::from_wide(&wide))
 }
 
 /// Creates the missing directories above `path` under `root`, verifying each one.
@@ -1436,6 +1521,165 @@ mod tests {
             tree.manifest("base"),
             base_before,
             "removing a base directory never changes the base"
+        );
+    }
+
+    #[test]
+    fn remove_dir_after_a_whiteouted_child() {
+        let tree = TempTree::new("directory-remove-after-child-whiteout");
+        let base = tree.dir("base");
+        tree.file("base/dir/child.bin", b"base child");
+        let overlay_dir = tree.dir("overlay");
+        let base_before = tree.manifest("base");
+
+        let overlay = open(&base, &overlay_dir);
+        deleted(&overlay, r"dir\child.bin");
+        removed(&overlay, "dir");
+        assert!(
+            names(&listing(&overlay, "")).is_empty(),
+            "the removed base directory disappears from the parent listing"
+        );
+        absent(&overlay, "dir");
+        assert!(
+            tree.join("base/dir").is_dir(),
+            "the base directory itself is never removed"
+        );
+        assert_eq!(
+            tree.read("base/dir/child.bin"),
+            b"base child",
+            "the base child behind the nested marker is untouched"
+        );
+        drop(overlay);
+
+        let overlay = open(&base, &overlay_dir);
+        assert!(
+            names(&listing(&overlay, "")).is_empty(),
+            "the removed base directory stays hidden after a reopen"
+        );
+        absent(&overlay, "dir");
+        drop(overlay);
+
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the base paths and bytes are identical after the removals"
+        );
+    }
+
+    #[test]
+    fn remove_dir_bottom_up_over_nested_whiteouts() {
+        let tree = TempTree::new("directory-remove-bottom-up");
+        let base = tree.dir("base");
+        tree.file("base/parent/child/leaf.bin", b"base leaf");
+        let overlay_dir = tree.dir("overlay");
+        let base_before = tree.manifest("base");
+
+        let overlay = open(&base, &overlay_dir);
+        deleted(&overlay, r"parent\child\leaf.bin");
+        removed(&overlay, r"parent\child");
+        assert!(
+            listing(&overlay, "parent").is_empty(),
+            "the whiteouted child directory leaves its parent empty"
+        );
+        removed(&overlay, "parent");
+        assert!(
+            names(&listing(&overlay, "")).is_empty(),
+            "the removed parent disappears from the root listing"
+        );
+        absent(&overlay, "parent");
+        absent(&overlay, r"parent\child");
+        drop(overlay);
+
+        let overlay = open(&base, &overlay_dir);
+        assert!(
+            names(&listing(&overlay, "")).is_empty(),
+            "the bottom-up removal stays hidden after a reopen"
+        );
+        absent(&overlay, "parent");
+        drop(overlay);
+
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the bottom-up removal never changes the base"
+        );
+    }
+
+    #[test]
+    fn remove_dir_overlay_only_leaves_no_whiteout() {
+        let tree = TempTree::new("directory-remove-overlay-only");
+        let base = tree.dir("base");
+        tree.file("base/keep.bin", b"base keep");
+        let overlay_dir = tree.dir("overlay");
+        let base_before = tree.manifest("base");
+
+        let overlay = open(&base, &overlay_dir);
+        created(&overlay, "made");
+        removed(&overlay, "made");
+        assert!(
+            !tree.join("overlay/data/made").exists(),
+            "the overlay directory leaves the data area"
+        );
+        assert!(
+            tree.manifest("overlay/whiteouts").is_empty(),
+            "an overlay-only directory removal publishes no marker"
+        );
+        assert_eq!(
+            names(&listing(&overlay, "")),
+            vec!["keep.bin"],
+            "the removed overlay directory disappears from the parent listing"
+        );
+        absent(&overlay, "made");
+        drop(overlay);
+
+        let overlay = open(&base, &overlay_dir);
+        absent(&overlay, "made");
+        drop(overlay);
+
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "an overlay-only directory removal never changes the base"
+        );
+    }
+
+    #[test]
+    fn remove_dir_refuses_a_regular_file() {
+        let tree = TempTree::new("directory-remove-file");
+        let base = tree.dir("base");
+        tree.file("base/file.bin", b"base file");
+        let overlay_dir = tree.dir("overlay");
+        let base_before = tree.manifest("base");
+
+        let overlay = open(&base, &overlay_dir);
+        let data_before = tree.manifest("overlay/data");
+        let whiteouts_before = tree.manifest("overlay/whiteouts");
+        let staging_before = tree.manifest("overlay/staging");
+        match remove_dir(&overlay, "file.bin") {
+            Err(error) => {
+                assert!(matches!(error, OverlayError::NotADirectory { .. }));
+                assert_eq!(
+                    error.win32(),
+                    87,
+                    "removing a regular file reports ERROR_INVALID_PARAMETER"
+                );
+            }
+            Ok(()) => panic!("a regular file cannot be removed as a directory"),
+        }
+        assert_eq!(
+            read_file(&overlay, "file.bin"),
+            b"base file",
+            "the refused removal leaves the file visible"
+        );
+        assert_eq!(tree.manifest("overlay/data"), data_before);
+        assert_eq!(tree.manifest("overlay/whiteouts"), whiteouts_before);
+        assert_eq!(tree.manifest("overlay/staging"), staging_before);
+        drop(overlay);
+
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the refused removal never changes the base"
         );
     }
 
