@@ -125,6 +125,7 @@ version = "0.0.0"
 dependencies = [
  "emax-core",
  "emax-gpu",
+ "tracing",
  "windows",
 ]
 

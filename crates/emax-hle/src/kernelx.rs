@@ -7,7 +7,14 @@
 //! loader → hle, because the rule table lives here.
 #![allow(non_snake_case)]
 
+mod appnotify;
+pub mod module;
 mod title_memory;
+
+pub use appnotify::{
+    RegisterAppConstrainedChangeNotification, RegisterAppStateChangeNotification,
+    UnregisterAppConstrainedChangeNotification, UnregisterAppStateChangeNotification,
+};
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -43,6 +50,51 @@ mod kernel32 {
         lpbuffer: *mut u16,
     ) -> u32);
     windows::core::link!("kernel32.dll" "system" fn Sleep(dwmilliseconds: u32));
+
+    windows::core::link!("kernel32.dll" "system" fn GetModuleHandleW(
+        lpmodulename: *const u16,
+    ) -> *mut c_void);
+    windows::core::link!("kernel32.dll" "system" fn GetModuleFileNameW(
+        hmodule: *mut c_void,
+        lpfilename: *mut u16,
+        nsize: u32,
+    ) -> u32);
+    windows::core::link!("kernel32.dll" "system" fn GetModuleFileNameA(
+        hmodule: *mut c_void,
+        lpfilename: *mut u8,
+        nsize: u32,
+    ) -> u32);
+    windows::core::link!("kernel32.dll" "system" fn LoadLibraryExW(
+        lplibfilename: *const u16,
+        hfile: *mut c_void,
+        dwflags: u32,
+    ) -> *mut c_void);
+    windows::core::link!("kernel32.dll" "system" fn GetProcAddress(
+        hmodule: *mut c_void,
+        lpprocname: *const u8,
+    ) -> *mut c_void);
+    windows::core::link!("kernel32.dll" "system" fn FreeLibrary(hlibmodule: *mut c_void) -> i32);
+    windows::core::link!("kernel32.dll" "system" fn GetACP() -> u32);
+    windows::core::link!("kernel32.dll" "system" fn GetLastError() -> u32);
+    windows::core::link!("kernel32.dll" "system" fn SetLastError(dwerrcode: u32));
+    windows::core::link!("kernel32.dll" "system" fn MultiByteToWideChar(
+        codepage: u32,
+        dwflags: u32,
+        lpmultibytestring: *const u8,
+        cbmultibyte: i32,
+        lpwidecharstring: *mut u16,
+        cchwidechar: i32,
+    ) -> i32);
+    windows::core::link!("kernel32.dll" "system" fn WideCharToMultiByte(
+        codepage: u32,
+        dwflags: u32,
+        lpwidecharstring: *const u16,
+        cchwidechar: i32,
+        lpmultibytestring: *mut u8,
+        cbmultibyte: i32,
+        lpdefaultchar: *const u8,
+        lpuseddefaultchar: *mut i32,
+    ) -> i32);
 }
 
 /// The one process-wide title-memory provider every bound kernelx memory entry point consults.

@@ -29,6 +29,11 @@ fn startup_title_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-titles/startup")
 }
 
+/// The generated runtime fixture's folder: the same image with the three argv imports.
+fn runtime_title_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-titles/runtime")
+}
+
 /// The accepted inactive-guard artifact's folder.
 fn guarded_title_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-titles/guarded")
@@ -1078,6 +1083,48 @@ fn run_test_title_startup_imports_cross_the_mapped_iat() {
             calls_of(&report, "emax_synthetic_delay.dll", "DelayProbe"),
             0,
             "the startup mode never calls the delay probe: {report:#?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs cargo xtask gen-test-title"]
+fn run_test_title_argv_is_title_owned() {
+    // The mode token is itself a title argument, so a broken argv shows up as the fixture's own code rather than a
+    // host failure: `argc == 2` and `argv[1] == "--emax-mode=argv"` can only hold when the title's arguments, not the
+    // host's, reached the CRT accessors. `argv[0]` must be the title image's path, not the host executable's.
+    const RUNTIME: &str = "api-ms-win-crt-runtime-l1-1-0.dll";
+    let scratch = Scratch::new("argv");
+    let title_args = [OsString::from("--emax-mode=argv")];
+    let report = run_from(
+        &runtime_title_dir(),
+        &scratch,
+        emax_loader::BasePolicy::AllowRelocate,
+        Duration::from_secs(30),
+        &title_args,
+    );
+
+    assert!(report.mapped, "{report:#?}");
+    assert!(report.protocol_complete, "{report:#?}");
+    assert!(report.incomplete.is_none(), "{report:#?}");
+    assert_eq!(report.outcome, "returned", "{report:#?}");
+    assert_eq!(
+        report.exit_code, 0x45,
+        "the fixture's argv checks all passed: {report:#?}"
+    );
+    assert_eq!(report.child_exit_code, Some(0x45), "{report:#?}");
+    assert!(report.traps.is_empty(), "{:?}", report.traps);
+    assert!(report.first_trap.is_none(), "{report:#?}");
+    assert_eq!(
+        report.imports.len(),
+        IMPORT_COUNT + 3,
+        "the runtime manifest is the baseline plus exactly the three argv rows: {report:#?}"
+    );
+    for import in ["_configure_narrow_argv", "__p___argc", "__p___argv"] {
+        assert_eq!(
+            rule_of(&report, RUNTIME, import),
+            "hle",
+            "{import}: {report:#?}"
         );
     }
 }
