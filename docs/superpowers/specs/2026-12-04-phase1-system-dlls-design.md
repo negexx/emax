@@ -60,3 +60,19 @@ S owns `crates/emax-hle/src/imports/mod.rs`, a new `crates/emax-hle/src/imports/
 
 - Whether the HLE functions share one module or split by DLL inside `offline.rs`.
 - Exact `tracing` event names.
+
+## Follow-ups
+
+- **Run-time export lookup bypasses the rule table.** The forwards keep `ws2_32`, `winhttp` and the other system DLLs
+  loaded, so a title (or libHttpClient.GDK) can call `GetModuleHandleW(L"ws2_32")` and then
+  `GetProcAddress(h, "WSASocketW")`. `kernelx/module.rs` (about lines 639–684 and 796–850) refuses only HLE-owned names
+  and `SENSITIVE_EXPORTS`, so the title receives the real export; a real socket plus the forwarded `connect` puts bytes
+  on the wire. `GetAddrInfoW`, `GetAddrInfoExW`, `gethostbyaddr`, `WSAConnectByNameW`, `WinHttpGetProxyForUrl` (WPAD)
+  and a `wininet` loaded by name are open the same way. This breaks the anti-goal "Any byte leaving the machine because
+  of the title" for any title that resolves network exports at run time. The fix is owned by the next slice that owns
+  `kernelx/module.rs`: `GetProcAddress` on one of the six system-family DLLs refuses any name no row lists (the
+  core-imports spec's allow-list follow-up, narrowed to these DLLs), or, as a smaller step, a deny set of the
+  network-creating exports. The fix needs a test that resolves `WSASocketW` and `GetAddrInfoW` through the HLE
+  `GetProcAddress` and gets a refusal.
+- **Known lookup cost.** The new HLE names add about 9 real `GetProcAddress` probes to each forwarded by-name query, on
+  top of the ~250 the core-imports spec already lists; accepted until a boot is measured.
