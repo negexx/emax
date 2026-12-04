@@ -142,16 +142,15 @@ type OwnedHandle = Owned<HANDLE>;
 /// the number of its pages a title currently has mapped.
 struct PhysicalAlloc {
     /// The section that backs every page of this allocation.
-    #[allow(dead_code)] // Task 4 maps this section as a view and reads the field.
     section: OwnedHandle,
     /// The number of pages the allocation contains.
     pages: usize,
     /// The size of one page (one 2 MiB cluster when the request names `XMEM_2MB_CLUSTERS`),
     /// from the public `XMemFlags` word.
     page_size: usize,
-    /// How many pages are currently mapped; `XMemMapPhysicalPages` owns this count. Per-page
-    /// mapped state (which page is mapped where) is a Task 4 need; this call only needs to know
-    /// whether any page is mapped so a free refuses.
+    /// How many pages are currently mapped. This total is bookkeeping across every view of the
+    /// allocation; the free decision reads the per-page `mapped_pages` count, because one page
+    /// may be aliased into several views.
     mapped: usize,
     /// The slot generation this allocation was issued at; a freed and reused slot increments it.
     generation: u32,
@@ -184,7 +183,11 @@ struct PhysicalTable {
     remaining: Vec<usize>,
     generations: Vec<u32>,
     free: Vec<u32>,
-    /// The views this layer mapped, keyed by their base address.
+    /// The views this layer mapped, keyed by their base address. A title that releases a mapped
+    /// view with `VirtualFree(MEM_RELEASE)` bypasses this table: the view entry and its
+    /// `mapped_pages` counts stay over-counted, refusing a later free of those pages, until a
+    /// unifying cleanup exists. Over-counting is the safe direction; the cross-table contract is
+    /// unchanged in this fix.
     views: Vec<MappedView>,
 }
 
@@ -1131,10 +1134,15 @@ pub unsafe extern "system" fn XMemIsToolsMemAvailable() -> i32 {
 /// The address must be a 64 KiB placeholder reserved through `XMemVirtualAlloc` with
 /// `MEM_RESERVE` and `MEM_64K_PAGES`. A non-null page array names live page numbers from one
 /// physical-page allocation; they must be one contiguous run, which maps as one section view,
-/// so several calls over the same pages alias. A view already covering the range is unmapped
-/// first, as the public contract documents. A null page array unmaps the view at `address` and
-/// restores its placeholder. The return value is the mapped address, or null with the native
-/// error on failure.
+/// so several calls over the same pages alias. The mapped range must be an unmapped placeholder:
+/// a range a view already covers is refused with `ERROR_INVALID_PARAMETER` instead of being
+/// replaced. The public page says already-mapped pages are unmapped first; this layer refuses
+/// so two concurrent maps of one placeholder cannot both succeed (Review Focus 1's
+/// exactly-one-winner rule), and the first title observation must confirm the title never
+/// remaps without unmapping. A null page array unmaps the view at `address`: `address` must be
+/// the exact view base and `NumberOfPages × 64 KiB` must equal the view's length, or the call is
+/// refused with `ERROR_INVALID_PARAMETER`. The return value is the mapped address, or null with
+/// the native error on failure.
 ///
 /// # Safety
 /// As the public contract: `address` is null or a range reserved through `XMemVirtualAlloc`, and
@@ -1271,9 +1279,11 @@ pub unsafe extern "system" fn XMemMapPhysicalPages(
 ///
 /// The arrays are parallel. A non-null page array maps each address to its page; consecutive
 /// pages landing on consecutive addresses map as one section view, so `[0, 1, 4, 5]` becomes two
-/// views. Every non-zero page number is validated before any mapping; a zero entry unmaps the
-/// view at that address. A null page array unmaps every address. The function returns `TRUE` on
-/// success and `FALSE` with the native error on failure.
+/// views. Every non-zero page number is validated before any mapping. A zero entry unmaps the
+/// whole view containing that address, and a null page array unmaps every address's view; a
+/// multi-page view is never split to unmap one page of it. That whole-view behaviour is a known
+/// deviation from a partial unmap, flagged for the first title observation. The function returns
+/// `TRUE` on success and `FALSE` with the native error on failure.
 ///
 /// # Safety
 /// As the public contract: `addresses` points to `count` reserved addresses and `pages` to
@@ -2538,6 +2548,7 @@ mod tests {
     #[test]
     fn two_views_alias() {
         let mut pages = allocate_physical(MEM_64K_PAGES_FLAGS, 1).expect("a physical page");
+        let (id, _, _) = decode(pages[0] as u64).expect("the page number decodes");
         let placeholder = reserve(2 * PAGE_SIZE_64KB) as usize;
         let first = placeholder as *mut c_void;
         let second = (placeholder + PAGE_SIZE_64KB) as *mut c_void;
@@ -2563,7 +2574,35 @@ mod tests {
 
         assert_eq!(unmap(first, 1), first);
         assert_eq!(unmap(second, 1), second);
-        free_physical(&mut pages);
+        {
+            let table = lock_physical_pages();
+            assert!(
+                table.mapped_pages[id as usize]
+                    .iter()
+                    .all(|count| *count == 0),
+                "both aliased views decrement the per-page count"
+            );
+            assert_eq!(
+                table.slots[id as usize]
+                    .as_ref()
+                    .expect("the allocation is tabled")
+                    .mapped,
+                0,
+                "the allocation has no live mapping"
+            );
+            assert!(
+                table
+                    .views
+                    .iter()
+                    .all(|view| view.base != first as usize && view.base != second as usize),
+                "both views are removed from the table"
+            );
+        }
+        assert_ne!(
+            free_physical(&mut pages),
+            0,
+            "the page frees after both aliased views are unmapped"
+        );
         release(placeholder as *mut c_void);
     }
 
@@ -2571,6 +2610,7 @@ mod tests {
     fn unmap_restores_the_placeholder() {
         let registry = crate::kernelx::title_memory::registry();
         let mut pages = allocate_physical(MEM_64K_PAGES_FLAGS, 1).expect("a physical page");
+        let (id, _, _) = decode(pages[0] as u64).expect("the page number decodes");
         let placeholder = reserve(PAGE_SIZE_64KB);
         assert!(!placeholder.is_null(), "the reservation succeeds");
         let base = placeholder as usize;
@@ -2614,7 +2654,99 @@ mod tests {
             "the restored placeholder maps again"
         );
         assert_eq!(unmap(placeholder, 1), placeholder);
-        free_physical(&mut pages);
+        {
+            let table = lock_physical_pages();
+            assert_eq!(
+                table.mapped_pages[id as usize],
+                vec![0],
+                "the per-page count returned to zero"
+            );
+            assert!(
+                !table.views.iter().any(|view| view.base == base),
+                "the view is removed from the physical table"
+            );
+        }
+        assert_ne!(
+            free_physical(&mut pages),
+            0,
+            "the page frees once its view is gone"
+        );
+        release(placeholder);
+    }
+
+    #[test]
+    fn failed_map_restores_the_placeholder() {
+        const PAGES: usize = 3;
+        let registry = crate::kernelx::title_memory::registry();
+        let mut pages = allocate_physical(MEM_64K_PAGES_FLAGS, 1).expect("a physical page");
+        let (id, _, _) = decode(pages[0] as u64).expect("the page number decodes");
+        let placeholder = reserve(PAGES * PAGE_SIZE_64KB);
+        assert!(!placeholder.is_null(), "the reservation succeeds");
+        let base = placeholder as usize;
+        let target = base + PAGE_SIZE_64KB;
+        let entries = registry.entry_count();
+        assert_eq!(
+            registry.placeholder(base).map(|(end, _)| end),
+            Some(base + PAGES * PAGE_SIZE_64KB),
+            "the placeholder covers the target before the map is attempted"
+        );
+
+        // A view of the 64 KiB section one page past its end fails in `MapViewOfFile3`, after
+        // the placeholder has been split into the prefix, the target and the suffix.
+        {
+            let table = lock_physical_pages();
+            let section = &*table.slots[id as usize]
+                .as_ref()
+                .expect("the allocation is tabled")
+                .section;
+            // SAFETY: `target` is the middle page of the live placeholder and `section` is the
+            // live section the page belongs to; the offset deliberately runs past the section so
+            // the native map fails.
+            let failed = unsafe {
+                registry.map_section(
+                    target as *mut c_void,
+                    section,
+                    PAGE_SIZE_64KB as u64,
+                    PAGE_SIZE_64KB,
+                )
+            };
+            assert!(
+                failed.is_err(),
+                "the native map past the section is refused"
+            );
+        }
+        assert_eq!(
+            registry.placeholder(base).map(|(end, _)| end),
+            Some(base + PAGES * PAGE_SIZE_64KB),
+            "the failed map coalesced the split pieces back"
+        );
+        assert_eq!(
+            registry.view_covering(target),
+            None,
+            "the failed map registers no view"
+        );
+        assert_eq!(
+            registry.entry_count(),
+            entries,
+            "the failed map leaves the registry unchanged"
+        );
+        assert_eq!(
+            state_at(placeholder),
+            MEM_RESERVE,
+            "the range is a placeholder again"
+        );
+
+        assert_eq!(
+            map(target as *mut c_void, &mut pages),
+            target as *mut c_void,
+            "the restored placeholder maps again"
+        );
+        assert_eq!(unmap(target as *mut c_void, 1), target as *mut c_void);
+        assert_ne!(
+            free_physical(&mut pages),
+            0,
+            "the page frees after the unmap"
+        );
         release(placeholder);
     }
 
@@ -2623,6 +2755,7 @@ mod tests {
         let registry = crate::kernelx::title_memory::registry();
         let provider = crate::kernelx::title_memory();
         let mut pages = allocate_physical(MEM_64K_PAGES_FLAGS, 6).expect("six physical pages");
+        let (id, _, _) = decode(pages[0] as u64).expect("the page number decodes");
         let base = reserve(4 * PAGE_SIZE_64KB) as usize;
         let addresses = [
             base as *mut c_void,
@@ -2697,7 +2830,24 @@ mod tests {
             Some(base + 4 * PAGE_SIZE_64KB),
             "the reservation is one placeholder again"
         );
-        free_physical(&mut pages);
+        {
+            let table = lock_physical_pages();
+            assert!(
+                table.mapped_pages[id as usize]
+                    .iter()
+                    .all(|count| *count == 0),
+                "every scattered view decremented its pages"
+            );
+            assert!(
+                !table.views.iter().any(|view| view.id == id),
+                "no view of the allocation stays in the table"
+            );
+        }
+        assert_ne!(
+            free_physical(&mut pages),
+            0,
+            "the pages free once every view is gone"
+        );
         release(base as *mut c_void);
     }
 
@@ -2738,7 +2888,11 @@ mod tests {
             "the intact placeholder still maps its own extent"
         );
         assert_eq!(unmap(placeholder, 1), placeholder);
-        free_physical(&mut pages);
+        assert_ne!(
+            free_physical(&mut pages),
+            0,
+            "the pages free after the unmap"
+        );
         release(placeholder);
     }
 
@@ -2771,7 +2925,11 @@ mod tests {
             placeholder,
             "the unpinned view unmaps"
         );
-        free_physical(&mut pages);
+        assert_ne!(
+            free_physical(&mut pages),
+            0,
+            "the page frees once the view is gone"
+        );
         release(placeholder);
     }
 
@@ -2788,16 +2946,20 @@ mod tests {
         let pinned = provider
             .try_pin(TitleVa::new(base as u64), PAGE_SIZE_64KB as u64)
             .expect("the view pins");
-        // SAFETY: `base` is the live view base and the pin above covers it.
-        assert_eq!(
-            unsafe { registry.unmap_section(base as *mut c_void, PAGE_SIZE_64KB) },
-            Err(ERROR_BUSY.0),
-            "a pin-first unmap is refused"
-        );
+        {
+            let mut table = lock_physical_pages();
+            assert_eq!(
+                unmap_view_locked(&mut table, base, PAGE_SIZE_64KB),
+                Err(ERROR_BUSY.0),
+                "a pin-first unmap is refused"
+            );
+        }
         // SAFETY: `pinned` is the armed token.
         unsafe { provider.unpin(&pinned) };
 
         // Mutation first, native call paused: a pin cannot be certified while the unmap may run.
+        // The unmap drives the physical table exactly as the public entry point does, so the
+        // view and its per-page count are cleared when the call commits.
         let (reached_tx, reached_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let release_rx = Mutex::new(release_rx);
@@ -2810,8 +2972,8 @@ mod tests {
         })));
         let mutation = {
             thread::spawn(move || {
-                // SAFETY: `base` is the live view base and no pin is held.
-                unsafe { registry.unmap_section(base as *mut c_void, PAGE_SIZE_64KB) }
+                let mut table = lock_physical_pages();
+                unmap_view_locked(&mut table, base, PAGE_SIZE_64KB)
             })
         };
         reached_rx
@@ -2845,18 +3007,27 @@ mod tests {
         // SAFETY: `pinned` is the armed token.
         unsafe { provider.unpin(&pinned) };
         assert_eq!(unmap(placeholder, 1), placeholder);
-        free_physical(&mut pages);
+        assert_ne!(
+            free_physical(&mut pages),
+            0,
+            "the page frees after the table saw the unmap"
+        );
         release(placeholder);
     }
 
     #[test]
     fn concurrent_map_unmap() {
         const ROUNDS: u32 = 1_000;
+        const PAGES: usize = 3;
         let registry = crate::kernelx::title_memory::registry();
         let mut pages = allocate_physical(MEM_64K_PAGES_FLAGS, 1).expect("a physical page");
         let page = pages[0];
-        let placeholder = reserve(PAGE_SIZE_64KB);
+        let placeholder = reserve(PAGES * PAGE_SIZE_64KB);
+        assert!(!placeholder.is_null(), "the reservation succeeds");
         let base = placeholder as usize;
+        // The middle page, so every winning map splits a prefix and a suffix and every winning
+        // unmap coalesces both back into the whole reservation.
+        let target = base + PAGE_SIZE_64KB;
         let results: Arc<Mutex<Vec<(usize, WIN32_ERROR)>>> =
             Arc::new(Mutex::new(Vec::with_capacity(2)));
         let gate = Arc::new(Barrier::new(3));
@@ -2870,19 +3041,20 @@ mod tests {
                     for round in 0..ROUNDS {
                         gate.wait();
                         let mut array = [page];
-                        // SAFETY: `base` is the live placeholder and `page` is its live page
-                        // number; the null array at odd rounds is the documented unmap.
+                        // SAFETY: `target` is the live middle page of the placeholder and
+                        // `page` is its live page number; the null array at odd rounds is the
+                        // documented unmap.
                         let (result, error) = unsafe {
                             if round % 2 == 0 {
                                 let mapped = XMemMapPhysicalPages(
-                                    base as *mut c_void,
+                                    target as *mut c_void,
                                     1,
                                     array.as_mut_ptr(),
                                 );
                                 (mapped as usize, GetLastError())
                             } else {
                                 let unmapped = XMemMapPhysicalPages(
-                                    base as *mut c_void,
+                                    target as *mut c_void,
                                     1,
                                     std::ptr::null_mut(),
                                 );
@@ -2924,27 +3096,67 @@ mod tests {
             }
             if round % 2 == 0 {
                 assert_eq!(
-                    registry.view_covering(base),
-                    Some((base, PAGE_SIZE_64KB)),
-                    "round {round}: the winning map leaves one view"
+                    registry.view_covering(target),
+                    Some((target, PAGE_SIZE_64KB)),
+                    "round {round}: the winning map leaves the middle view"
+                );
+                assert_eq!(
+                    registry.placeholder(base).map(|(end, _)| end),
+                    Some(target),
+                    "round {round}: the split prefix is still registered"
+                );
+                assert_eq!(
+                    registry
+                        .placeholder(target + PAGE_SIZE_64KB)
+                        .map(|(end, _)| end),
+                    Some(base + PAGES * PAGE_SIZE_64KB),
+                    "round {round}: the split suffix is still registered"
+                );
+                assert_eq!(
+                    registry.entry_count(),
+                    3,
+                    "round {round}: the registry holds the two pieces and the view, nothing else"
                 );
             } else {
                 assert_eq!(
-                    registry.view_covering(base),
+                    registry.view_covering(target),
                     None,
                     "round {round}: the winning unmap leaves no view"
                 );
                 assert_eq!(
                     registry.placeholder(base).map(|(end, _)| end),
-                    Some(base + PAGE_SIZE_64KB),
-                    "round {round}: the placeholder is never left split and unregistered"
+                    Some(base + PAGES * PAGE_SIZE_64KB),
+                    "round {round}: the split and coalesced placeholder covers the whole reservation"
+                );
+                assert_eq!(
+                    registry.entry_count(),
+                    1,
+                    "round {round}: the unmap leaves one placeholder entry, nothing else"
                 );
             }
         }
         for worker in workers {
             worker.join().expect("the worker finishes");
         }
-        free_physical(&mut pages);
+
+        // The loop ends on an unmap, so the registry reports the whole reservation again and a
+        // fresh map of the same page still succeeds.
+        assert_eq!(
+            registry.placeholder(base).map(|(end, _)| end),
+            Some(base + PAGES * PAGE_SIZE_64KB),
+            "the reservation is whole after the last unmap"
+        );
+        assert_eq!(
+            map(target as *mut c_void, &mut pages),
+            target as *mut c_void,
+            "the restored reservation maps again"
+        );
+        assert_eq!(unmap(target as *mut c_void, 1), target as *mut c_void);
+        assert_ne!(
+            free_physical(&mut pages),
+            0,
+            "the page frees once every view is gone"
+        );
         release(placeholder);
     }
 
@@ -3056,7 +3268,11 @@ mod tests {
             provider.unpin(&tail);
         }
         assert_eq!(unmap(base as *mut c_void, 2), base as *mut c_void);
-        free_physical(&mut pages);
+        assert_ne!(
+            free_physical(&mut pages),
+            0,
+            "the pages free once the view is gone"
+        );
         release(base as *mut c_void);
     }
 
