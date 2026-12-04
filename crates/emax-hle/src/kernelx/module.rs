@@ -126,9 +126,11 @@ const SENSITIVE_EXPORTS: &[&str] = &[
     "UnmapViewOfFileEx",
     // NT section and view entry points.
     "NtMapViewOfSection",
+    "NtMapViewOfSectionEx",
     "NtUnmapViewOfSection",
     "NtUnmapViewOfSectionEx",
     "NtCreateSection",
+    "NtCreateSectionEx",
     "NtOpenSection",
     "NtExtendSection",
     // File and directory entry points.
@@ -1478,9 +1480,11 @@ mod tests {
 
         for symbol in [
             "NtMapViewOfSection",
+            "NtMapViewOfSectionEx",
             "NtUnmapViewOfSection",
             "NtUnmapViewOfSectionEx",
             "NtCreateSection",
+            "NtCreateSectionEx",
             "NtOpenSection",
             "NtExtendSection",
         ] {
