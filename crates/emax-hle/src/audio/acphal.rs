@@ -546,6 +546,10 @@ mod tests {
             map_va((shape_base + SHAPE_LEN - 1) as *const c_void),
             SHAPE_APU + SHAPE_LEN as u32 - 1
         );
+        assert_eq!(
+            map_apu(SHAPE_APU + SHAPE_LEN as u32 - 1) as usize,
+            shape_base + SHAPE_LEN - 1
+        );
         assert_eq!(map_va((shape_base + SHAPE_LEN) as *const c_void), 0);
         assert!(map_apu(SHAPE_APU + SHAPE_LEN as u32).is_null());
 
@@ -557,6 +561,11 @@ mod tests {
             assert_eq!(
                 map_va((va + len as usize - 1) as *const c_void),
                 start + len - 1
+            );
+            assert_eq!(
+                map_apu(start + len - 1) as usize,
+                va + len as usize - 1,
+                "last APU byte of {start:#x} must translate"
             );
             assert!(map_apu(start + len).is_null());
             assert_eq!(map_va((va + len as usize) as *const c_void), 0);
