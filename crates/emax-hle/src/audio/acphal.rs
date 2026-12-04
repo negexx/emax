@@ -1,11 +1,13 @@
 //! The nine `acphal` exports: the APU coprocessor interface and the heap entry points.
 //!
-//! Every entry point currently answers as a counted stub: it reports its first call and returns `E_NOTIMPL`, except
-//! the address helpers, which answer 0 or null. The heap and the interface object share [`super::apu`]'s address space.
+//! The heap and SHAPE context entry points are backed by [`super::apu`]'s process-wide address space. `AcpHalCreate`
+//! still answers as a counted stub until the coprocessor interface lands.
 
 use std::ffi::c_void;
+use std::ptr;
 
-use super::{E_NOTIMPL, first_call};
+use super::apu;
+use super::{E_INVALIDARG, E_NOTIMPL, E_POINTER, S_OK, first_call, first_value};
 
 /// Creates the coprocessor interface object and writes it to `out`.
 ///
@@ -20,39 +22,41 @@ pub unsafe extern "system" fn AcpHalCreate(out: *mut *mut c_void) -> i32 {
 /// Allocates one zeroed array per non-zero count in the 0x60-byte SHAPE contexts struct.
 ///
 /// # Safety
-/// The `AcpHalAllocateShapeContexts` ABI: `contexts` is null or points to the 0x60-byte contexts struct. The stub
-/// reads and writes nothing.
+/// The `AcpHalAllocateShapeContexts` ABI: `contexts` is null or points to a writable 0x60-byte contexts struct. A null
+/// pointer gives `E_POINTER`; otherwise the six counts at +0x00 and the pointer and APU slots are written.
 pub unsafe extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut c_void) -> i32 {
-    let _ = contexts;
     first_call("AcpHalAllocateShapeContexts");
-    E_NOTIMPL
+    if contexts.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: the ABI guarantees `contexts` points to a writable 0x60-byte contexts struct; null was handled above.
+    unsafe { apu::allocate_shape_contexts(contexts) }
 }
 
 /// Releases the arrays `AcpHalAllocateShapeContexts` allocated.
 ///
 /// # Safety
-/// The `AcpHalReleaseShapeContexts` ABI: the function takes no arguments. The stub touches no memory.
+/// The `AcpHalReleaseShapeContexts` ABI: the function takes no arguments and touches no caller memory.
 pub unsafe extern "system" fn AcpHalReleaseShapeContexts() -> i32 {
     first_call("AcpHalReleaseShapeContexts");
-    E_NOTIMPL
+    apu::release_shape_contexts()
 }
 
 /// Reserves and commits the cached and non-cached parts of the APU heap.
 ///
 /// # Safety
-/// The `ApuCreateHeap` ABI: `cached` and `noncached` are the requested part sizes in bytes. The stub reads and writes
-/// nothing.
+/// The `ApuCreateHeap` ABI: `cached` and `noncached` are the requested part sizes in bytes. The function does not
+/// touch caller memory.
 pub unsafe extern "system" fn ApuCreateHeap(cached: u32, noncached: u32) -> i32 {
-    let _ = (cached, noncached);
     first_call("ApuCreateHeap");
-    E_NOTIMPL
+    apu::create_heap(cached, noncached)
 }
 
 /// Allocates a zeroed, aligned APU block and optionally reports its virtual and APU addresses.
 ///
 /// # Safety
 /// The `ApuAlloc` ABI: `va` is null or a writable pointer, `apu` is null or a writable `u32`, and the remaining
-/// arguments are integers. The stub reads and writes nothing.
+/// arguments are integers. A null `va` or an alignment that is zero or not a power of two gives `E_INVALIDARG`.
 pub unsafe extern "system" fn ApuAlloc(
     va: *mut *mut c_void,
     apu: *mut u32,
@@ -60,47 +64,413 @@ pub unsafe extern "system" fn ApuAlloc(
     align: u32,
     flags: u32,
 ) -> i32 {
-    let _ = (va, apu, size, align, flags);
     first_call("ApuAlloc");
-    E_NOTIMPL
+    first_value("ApuAlloc flags", flags);
+    if va.is_null() || align == 0 || !align.is_power_of_two() {
+        return E_INVALIDARG;
+    }
+    match apu::alloc(size, align) {
+        Ok((address, apu_address)) => {
+            // SAFETY: the caller guarantees `va` is writable; `apu` is null or writable, and both are checked above
+            // or explicitly null-tested before the write.
+            unsafe {
+                va.write(address as *mut c_void);
+                if !apu.is_null() {
+                    apu.write(apu_address);
+                }
+            }
+            S_OK
+        }
+        Err(error) => error,
+    }
 }
 
 /// Returns an APU block to the heap.
 ///
 /// # Safety
-/// The `ApuFree` ABI: `va` is null or a pointer previously returned by `ApuAlloc`. The stub reads and writes nothing.
+/// The `ApuFree` ABI: `va` is null or a pointer previously returned by `ApuAlloc`. A pointer no allocation handed out
+/// is ignored.
 pub unsafe extern "system" fn ApuFree(va: *mut c_void) {
-    let _ = va;
     first_call("ApuFree");
+    if !apu::free(va as usize) {
+        first_call("ApuFree unknown pointer");
+    }
 }
 
-/// Reports whether `va` names the start of a live APU block and is aligned.
+/// Reports whether `va` lies inside a live APU block and is aligned to a non-zero power of two.
 ///
 /// # Safety
-/// The `ApuIsVirtualAddressValid` ABI: `va` is null or an address the title believes is APU memory. The stub reads and
-/// writes nothing.
+/// The `ApuIsVirtualAddressValid` ABI: `va` is null or an address the title believes is APU memory. The function only
+/// reads the address value.
 pub unsafe extern "system" fn ApuIsVirtualAddressValid(va: *const c_void, align: u32) -> i32 {
-    let _ = (va, align);
     first_call("ApuIsVirtualAddressValid");
-    0
+    if apu::is_valid(va as usize, align) {
+        1
+    } else {
+        0
+    }
 }
 
 /// Translates an APU virtual address to its 32-bit APU address.
 ///
 /// # Safety
-/// The `ApuMapVirtualAddress` ABI: `va` is null or an APU virtual address. The stub reads and writes nothing.
+/// The `ApuMapVirtualAddress` ABI: `va` is null or an APU virtual address. The function only reads the address value.
 pub unsafe extern "system" fn ApuMapVirtualAddress(va: *const c_void) -> u32 {
-    let _ = va;
     first_call("ApuMapVirtualAddress");
-    0
+    apu::translate_va(va as usize).unwrap_or(0)
 }
 
 /// Translates a 32-bit APU address back to its APU virtual address.
 ///
 /// # Safety
-/// The `ApuMapApuAddress` ABI: `apu` is the 32-bit address the title holds. The stub reads and writes nothing.
+/// The `ApuMapApuAddress` ABI: `apu` is the 32-bit address the title holds. The function only reads the value.
 pub unsafe extern "system" fn ApuMapApuAddress(apu: u32) -> *mut c_void {
-    let _ = apu;
     first_call("ApuMapApuAddress");
-    std::ptr::null_mut()
+    apu::translate_apu(apu).map_or(ptr::null_mut(), |address| address as *mut c_void)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    use crate::audio::{E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, E_POINTER, S_OK};
+
+    use super::{
+        AcpHalAllocateShapeContexts, AcpHalReleaseShapeContexts, ApuAlloc, ApuCreateHeap, ApuFree,
+        ApuIsVirtualAddressValid, ApuMapApuAddress, ApuMapVirtualAddress,
+    };
+
+    const SHAPE_APU: u32 = 0x1000_0000;
+    const SHAPE_LEN: usize = 16 * 1024 * 1024;
+    const CACHED_APU: u32 = 0x4000_0000;
+    const NONCACHED_APU: u32 = 0x4001_0000;
+    const GUARD: u8 = 0xA5;
+
+    fn create_heap(cached: u32, noncached: u32) -> i32 {
+        // SAFETY: `ApuCreateHeap` takes two integer sizes and touches no caller memory.
+        unsafe { ApuCreateHeap(cached, noncached) }
+    }
+
+    fn allocate(size: u32, align: u32) -> (i32, *mut c_void, u32) {
+        let mut va = ptr::null_mut();
+        let mut apu = 0u32;
+        // SAFETY: both out-pointers are valid and writable for the duration of the call.
+        let result = unsafe { ApuAlloc(&mut va, &mut apu, size, align, 0) };
+        (result, va, apu)
+    }
+
+    fn free(va: *mut c_void) {
+        // SAFETY: `ApuFree` accepts any pointer; null and unknown pointers are ignored.
+        unsafe { ApuFree(va) };
+    }
+
+    fn map_va(va: *const c_void) -> u32 {
+        // SAFETY: `ApuMapVirtualAddress` only reads the address value.
+        unsafe { ApuMapVirtualAddress(va) }
+    }
+
+    fn map_apu(apu: u32) -> *mut c_void {
+        // SAFETY: `ApuMapApuAddress` only reads the address value.
+        unsafe { ApuMapApuAddress(apu) }
+    }
+
+    fn valid(va: *const c_void, align: u32) -> bool {
+        // SAFETY: `ApuIsVirtualAddressValid` only reads the address and alignment.
+        unsafe { ApuIsVirtualAddressValid(va, align) != 0 }
+    }
+
+    fn allocate_shape(counts: [u32; 6], buffer: &mut [u8; 0x70]) -> i32 {
+        for (index, count) in counts.into_iter().enumerate() {
+            // SAFETY: `buffer` is 0x70 bytes and the counts occupy +0x00..+0x18.
+            unsafe {
+                buffer
+                    .as_mut_ptr()
+                    .add(index * 4)
+                    .cast::<u32>()
+                    .write_unaligned(count);
+            }
+        }
+        // SAFETY: `buffer` is a writable 0x60-byte contexts struct.
+        unsafe { AcpHalAllocateShapeContexts(buffer.as_mut_ptr().cast()) }
+    }
+
+    fn read_u32(buffer: &[u8; 0x70], offset: usize) -> u32 {
+        // SAFETY: every caller passes an offset inside the 0x70-byte buffer.
+        unsafe { buffer.as_ptr().add(offset).cast::<u32>().read_unaligned() }
+    }
+
+    fn read_pointer(buffer: &[u8; 0x70], offset: usize) -> usize {
+        // SAFETY: every caller passes an offset inside the 0x70-byte buffer.
+        unsafe { buffer.as_ptr().add(offset).cast::<usize>().read_unaligned() }
+    }
+
+    fn write_bytes(va: *mut c_void, byte: u8, len: usize) {
+        // SAFETY: every caller passes a live, writable emax-owned block of at least `len` bytes.
+        unsafe { ptr::write_bytes(va.cast::<u8>(), byte, len) };
+    }
+
+    fn bytes<'a>(va: *const c_void, len: usize) -> &'a [u8] {
+        // SAFETY: every caller passes a live emax-owned block of at least `len` bytes, and the APU regions live for
+        // the process, so the borrow outlives the test that takes it.
+        unsafe { std::slice::from_raw_parts(va.cast::<u8>(), len) }
+    }
+
+    #[test]
+    fn heap_create_twice_fails() {
+        assert_eq!(create_heap(0x10000, 0x10000), S_OK);
+        assert_eq!(create_heap(0x10000, 0x10000), E_FAIL);
+        let (result, va, apu) = allocate(0x100, 0x40);
+        assert_eq!(result, S_OK);
+        assert!(!va.is_null());
+        assert_eq!(apu, map_va(va));
+    }
+
+    #[test]
+    fn alloc_without_heap_fails() {
+        let (result, va, apu) = allocate(0x100, 0x40);
+        assert_eq!(result, E_FAIL);
+        assert!(va.is_null());
+        assert_eq!(apu, 0);
+    }
+
+    #[test]
+    fn alloc_honours_alignment() {
+        assert_eq!(create_heap(0x20000, 0x20000), S_OK);
+        for align in [0x40u32, 0x80, 0x800, 0x10000] {
+            let (result, va, apu) = allocate(0x30, align);
+            assert_eq!(result, S_OK, "align {align:#x}");
+            assert_eq!(va as usize % align as usize, 0, "align {align:#x}");
+            assert_eq!(apu, map_va(va), "align {align:#x}");
+            assert!(
+                bytes(va, 0x30).iter().all(|&byte| byte == 0),
+                "align {align:#x}"
+            );
+            write_bytes(va, 0x5A, 0x30);
+            assert!(
+                bytes(va, 0x30).iter().all(|&byte| byte == 0x5A),
+                "align {align:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn alloc_invalid_align_or_null_va() {
+        assert_eq!(create_heap(0x10000, 0x10000), S_OK);
+        let mut va = ptr::null_mut();
+        // SAFETY: the null `va` is the invalid argument under test; the `apu` out-pointer is null, which the ABI
+        // allows.
+        assert_eq!(
+            unsafe { ApuAlloc(ptr::null_mut(), ptr::null_mut(), 0x40, 0x40, 0) },
+            E_INVALIDARG
+        );
+        for align in [0u32, 3, 0x30] {
+            // SAFETY: as above; each alignment is zero or not a power of two.
+            assert_eq!(
+                unsafe { ApuAlloc(&mut va, ptr::null_mut(), 0x40, align, 0) },
+                E_INVALIDARG
+            );
+            assert!(va.is_null());
+        }
+        let (result, va, _) = allocate(0x40, 0x40);
+        assert_eq!(result, S_OK);
+        assert!(!va.is_null());
+    }
+
+    #[test]
+    fn alloc_out_of_memory() {
+        assert_eq!(create_heap(0x2000, 0x1000), S_OK);
+        let (result, first_va, first_apu) = allocate(0x2000, 0x10);
+        assert_eq!(result, S_OK);
+        assert_eq!(first_apu, CACHED_APU);
+        let (result, second_va, second_apu) = allocate(0x1000, 0x10);
+        assert_eq!(result, S_OK);
+        assert_eq!(second_apu, NONCACHED_APU);
+        let mut va = ptr::null_mut();
+        let mut apu = 0xDEAD_BEEFu32;
+        // SAFETY: both out-pointers are valid and writable; a full heap must leave them untouched.
+        assert_eq!(
+            unsafe { ApuAlloc(&mut va, &mut apu, 1, 0x10, 0) },
+            E_OUTOFMEMORY
+        );
+        assert!(va.is_null());
+        assert_eq!(apu, 0xDEAD_BEEF);
+        assert!(!first_va.is_null());
+        assert!(!second_va.is_null());
+    }
+
+    #[test]
+    fn alloc_spills_to_noncached() {
+        assert_eq!(create_heap(0x3000, 0x4000), S_OK);
+        let (result, _, cached_apu) = allocate(0x3000, 0x40);
+        assert_eq!(result, S_OK);
+        assert_eq!(cached_apu, CACHED_APU);
+        let (result, spilled_va, spilled_apu) = allocate(0x40, 0x40);
+        assert_eq!(result, S_OK);
+        assert_eq!(spilled_apu, NONCACHED_APU);
+        assert_eq!(map_va(spilled_va), spilled_apu);
+    }
+
+    #[test]
+    fn free_then_realloc_reuses_space() {
+        assert_eq!(create_heap(0x10000, 0x10000), S_OK);
+        let (result, first_va, first_apu) = allocate(0x100, 0x40);
+        assert_eq!(result, S_OK);
+        assert_eq!(first_apu, CACHED_APU);
+        assert_eq!(allocate(0x100, 0x40).2, CACHED_APU + 0x100);
+        write_bytes(first_va, 0xAB, 0x100);
+        free(first_va);
+        let (result, reused_va, reused_apu) = allocate(0x80, 0x40);
+        assert_eq!(result, S_OK);
+        assert_eq!(reused_apu, CACHED_APU);
+        assert!(!reused_va.is_null());
+        assert!(bytes(reused_va, 0x80).iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn free_unknown_pointer_is_ignored() {
+        assert_eq!(create_heap(0x10000, 0x10000), S_OK);
+        free(ptr::null_mut());
+        let (result, va, _) = allocate(0x100, 0x40);
+        assert_eq!(result, S_OK);
+        // SAFETY: the interior address is only passed as a value; `ApuFree` ignores pointers it did not hand out.
+        free(unsafe { va.cast::<u8>().add(0x10) }.cast());
+        let (result, second_va, second_apu) = allocate(0x100, 0x40);
+        assert_eq!(result, S_OK);
+        assert_eq!(second_apu, CACHED_APU + 0x100);
+        assert!(!second_va.is_null());
+        assert!(!va.is_null());
+    }
+
+    #[test]
+    fn validity_checks_block_and_alignment() {
+        assert_eq!(create_heap(0x10000, 0x10000), S_OK);
+        let (result, va, _) = allocate(0x100, 0x40);
+        assert_eq!(result, S_OK);
+        assert!(valid(va, 0x40));
+        assert!(valid(va, 0x80), "the block starts at a 64 KiB boundary");
+        assert!(!valid(ptr::null(), 0x40));
+        assert!(!valid(va, 0));
+        assert!(!valid(va, 3));
+        assert!(!valid(0x10 as *const c_void, 0x10));
+        // SAFETY: `va` names a live 0x100-byte block, so +0x40 and +0x100 are address values inside the region.
+        let inside = unsafe { va.cast::<u8>().add(0x40) }.cast::<c_void>();
+        assert!(valid(inside, 0x40));
+        assert!(!valid(inside, 0x80));
+        let past = unsafe { va.cast::<u8>().add(0x100) }.cast::<c_void>();
+        assert!(!valid(past, 0x40));
+        let (result, second_va, _) = allocate(0x100, 0x40);
+        assert_eq!(result, S_OK);
+        assert!(valid(second_va, 0x40));
+        free(second_va);
+        assert!(!valid(second_va, 0x40));
+    }
+
+    #[test]
+    fn translation_edges() {
+        let mut contexts = [0u8; 0x70];
+        assert_eq!(allocate_shape([0, 0, 0, 0, 350, 0], &mut contexts), S_OK);
+
+        let shape_base = map_apu(SHAPE_APU) as usize;
+        assert_ne!(shape_base, 0);
+        assert_eq!(map_va(shape_base as *const c_void), SHAPE_APU);
+        assert_eq!(
+            map_va((shape_base + SHAPE_LEN - 1) as *const c_void),
+            SHAPE_APU + SHAPE_LEN as u32 - 1
+        );
+        assert_eq!(map_va((shape_base + SHAPE_LEN) as *const c_void), 0);
+        assert!(map_apu(SHAPE_APU + SHAPE_LEN as u32).is_null());
+
+        assert_eq!(create_heap(0x3000, 0x2000), S_OK);
+        for (start, len) in [(CACHED_APU, 0x3000u32), (NONCACHED_APU, 0x2000u32)] {
+            let va = map_apu(start) as usize;
+            assert_ne!(va, 0, "APU {start:#x} must translate");
+            assert_eq!(map_va(va as *const c_void), start);
+            assert_eq!(
+                map_va((va + len as usize - 1) as *const c_void),
+                start + len - 1
+            );
+            assert!(map_apu(start + len).is_null());
+            assert_eq!(map_va((va + len as usize) as *const c_void), 0);
+        }
+        assert!(map_apu(0).is_null());
+        assert_eq!(map_va(ptr::null()), 0);
+    }
+
+    #[test]
+    fn shape_contexts_layout_and_guard() {
+        let counts = [1u32, 0, 2, 1, 350, 1];
+        let mut buffer = [GUARD; 0x70];
+        assert_eq!(allocate_shape(counts, &mut buffer), S_OK);
+        let guard_pointer = usize::from_ne_bytes([GUARD; 8]);
+        let guard_apu = u32::from_ne_bytes([GUARD; 4]);
+        for (index, count) in counts.iter().enumerate() {
+            let pointer = read_pointer(&buffer, 0x18 + index * 8);
+            let apu = read_u32(&buffer, 0x48 + index * 4);
+            if *count == 0 {
+                assert_eq!(pointer, guard_pointer, "slot {index}");
+                assert_eq!(apu, guard_apu, "slot {index}");
+                continue;
+            }
+            assert_ne!(pointer, 0, "slot {index}");
+            assert_eq!(pointer % 256, 0, "slot {index}");
+            assert_eq!(apu, map_va(pointer as *const c_void), "slot {index}");
+            assert_eq!(map_apu(apu) as usize, pointer, "slot {index}");
+            let element = if index == 4 { 64 } else { 256 };
+            let len = *count as usize * element;
+            assert!(
+                bytes(pointer as *const c_void, len)
+                    .iter()
+                    .all(|&byte| byte == 0),
+                "slot {index}"
+            );
+        }
+        assert_eq!(read_u32(&buffer, 0x10), 350);
+        assert_eq!(&buffer[0x60..0x70], &[GUARD; 16]);
+    }
+
+    #[test]
+    fn shape_contexts_twice_fails() {
+        let mut buffer = [0u8; 0x70];
+        assert_eq!(allocate_shape([0, 0, 0, 0, 350, 0], &mut buffer), S_OK);
+        let first_pointer = read_pointer(&buffer, 0x38);
+        assert_ne!(first_pointer, 0);
+        assert_eq!(allocate_shape([1, 0, 0, 0, 350, 0], &mut buffer), E_FAIL);
+        assert_eq!(read_pointer(&buffer, 0x38), first_pointer);
+    }
+
+    #[test]
+    fn shape_contexts_release_then_allocate() {
+        // SAFETY: `AcpHalReleaseShapeContexts` takes no arguments and touches no caller memory.
+        assert_eq!(unsafe { AcpHalReleaseShapeContexts() }, E_FAIL);
+
+        let mut first = [0u8; 0x70];
+        assert_eq!(allocate_shape([0, 0, 0, 0, 350, 0], &mut first), S_OK);
+        let pointer = read_pointer(&first, 0x38);
+        let apu = read_u32(&first, 0x58);
+        let len = 350 * 64;
+        write_bytes(pointer as *mut c_void, 0xEE, len);
+
+        // SAFETY: `AcpHalReleaseShapeContexts` takes no arguments and touches no caller memory.
+        assert_eq!(unsafe { AcpHalReleaseShapeContexts() }, S_OK);
+
+        let mut second = [0x11u8; 0x70];
+        assert_eq!(allocate_shape([0, 0, 0, 0, 350, 0], &mut second), S_OK);
+        assert_eq!(read_pointer(&second, 0x38), pointer);
+        assert_eq!(read_u32(&second, 0x58), apu);
+        assert!(
+            bytes(pointer as *const c_void, len)
+                .iter()
+                .all(|&byte| byte == 0)
+        );
+    }
+
+    #[test]
+    fn shape_contexts_null_is_pointer_error() {
+        // SAFETY: a null contexts pointer is the invalid case under test.
+        assert_eq!(
+            unsafe { AcpHalAllocateShapeContexts(ptr::null_mut()) },
+            E_POINTER
+        );
+    }
 }

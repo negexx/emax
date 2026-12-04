@@ -18,6 +18,21 @@ pub mod xapu;
 use std::collections::HashSet;
 use std::sync::{Mutex, PoisonError};
 
+/// `S_OK` (`winerror.h`): the call succeeded.
+pub(crate) const S_OK: i32 = 0;
+
+/// `E_FAIL` (`winerror.h`): the call failed for a reason with no more specific code.
+pub(crate) const E_FAIL: i32 = 0x8000_4005u32 as i32;
+
+/// `E_POINTER` (`winerror.h`): a required pointer argument was null.
+pub(crate) const E_POINTER: i32 = 0x8000_4003u32 as i32;
+
+/// `E_INVALIDARG` (`winerror.h`): an argument was outside the call's contract.
+pub(crate) const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
+
+/// `E_OUTOFMEMORY` (`winerror.h`): the request did not fit the available APU memory.
+pub(crate) const E_OUTOFMEMORY: i32 = 0x8007_000Eu32 as i32;
+
 /// `E_NOTIMPL` (`winerror.h`): the entry point is not implemented.
 pub(crate) const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
 
@@ -32,6 +47,20 @@ fn first_call(api: &'static str) {
     let seen = seen.get_or_insert_with(HashSet::new);
     if seen.insert(api) {
         tracing::info!(api, "console audio: first call");
+    }
+}
+
+/// Reports the first call of `api` with `value` once, so a title's distinct command kinds and flags each appear in
+/// the log without a line per call.
+fn first_value(api: &'static str, value: u32) {
+    // The (API, value) pairs reported so far. Recovering a poisoned lock is sound: the set only grows and no
+    // invariant depends on its contents.
+    static SEEN: Mutex<Option<HashSet<(&'static str, u32)>>> = Mutex::new(None);
+
+    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let seen = seen.get_or_insert_with(HashSet::new);
+    if seen.insert((api, value)) {
+        tracing::info!(api, value, "console audio: first value");
     }
 }
 
