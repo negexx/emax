@@ -623,7 +623,10 @@ pub(super) static ROWS: RuleTable = RuleTable(&[
             symbol: "WaitNamedPipeW",
         },
     },
-    // The ANSI command line forwards unchanged.
+    // The ANSI command line forwards the host's own command line, `<host> -- <args>`, the same string the
+    // `GetCommandLineW` HLE returns, so the two forms agree. `argv[0]` is the host rather than the title path
+    // `GetModuleFileName` reports, and `argv[1]` is the literal `--`; a title-shaped command line for both forms is a
+    // recorded follow-up in the spec.
     ImportRule {
         dll: "api-ms-win-core-processenvironment-l1-1-0",
         key: Key::Name("GetCommandLineA"),

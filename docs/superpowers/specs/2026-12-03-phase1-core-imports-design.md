@@ -77,6 +77,13 @@ Of the 106: 68 forward to Windows, 14 are HLE, 1 is a counted stub, 2 keep the t
 - **One HLE function, several contract rows.** Each HLE entry point is registered once per `(contract, name)` row the title imports. `LoadLibraryW` sits under `libraryloader-l1-2-1` and the rest under `libraryloader-l1-2-0`. The roster tests pin each row.
 - **The negative control changes on purpose.** `unlisted_startup_names_and_memory_mutations_have_no_rule` lists `OpenThread`, which now forwards. Remove only that case. `ExitProcess`, `TerminateProcess`, `RaiseException`, `SetErrorMode` and `SetThreadContext` stay trapped and asserted.
 
+## Known deviations
+
+These are accepted for phase 1 and recorded so a later slice can close them.
+
+- **Command line.** `GetCommandLineW` and the forwarded `GetCommandLineA` return the host's command line, `"<host>" -- <args>`. `argv[0]` is the host, not the title path `GetModuleFileName` reports, and `argv[1]` is a literal `--`. A title-shaped command line for both forms is a recorded follow-up.
+- **Title-name matching.** `GetModuleHandleW(L"game")` matches the title even though Win32 would append `.dll`; slash-form and `\\?\` spellings of the title path fall through to a refusal; and the host's own exe name still resolves to the host's base.
+
 ## File ownership (parallel with slice R)
 
 K may edit only these files. A needed change outside them stops the task and is reported.
