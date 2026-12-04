@@ -107,19 +107,25 @@ pub unsafe extern "system" fn XDspActivate(
     0
 }
 
-/// Submits one DSP command; the first argument is the handle and the rest are ignored.
+/// Submits one DSP command; the call always answers 0.
+///
+/// The title's call sites do not show what the first argument is, so it is only looked up in the registry to report an
+/// unknown value, never dereferenced. The other three arguments are never touched.
 ///
 /// # Safety
-/// The `XDspSubmitCommand` ABI: `handle` is null or a live DSP handle, and the remaining arguments are pointers the
-/// HLE never touches.
+/// The `XDspSubmitCommand` ABI: the HLE dereferences none of the four arguments; each is null or a pointer it never
+/// reads or writes.
 pub unsafe extern "system" fn XDspSubmitCommand(
-    handle: *mut c_void,
+    first: *mut c_void,
     _a: *mut c_void,
     _b: *mut c_void,
     _c: *mut c_void,
 ) -> i32 {
     first_call("XDspSubmitCommand");
-    with_dsp(handle, |_| 0).unwrap_or(E_INVALIDARG)
+    if with_dsp(first, |_| ()).is_none() {
+        first_call("XDspSubmitCommand unknown handle");
+    }
+    0
 }
 
 /// Deactivates the DSP connection.
@@ -233,7 +239,11 @@ mod tests {
         // SAFETY: `handle` is live and is disconnected once here.
         assert_eq!(unsafe { XDspDisconnect(handle) }, 0, "disconnect");
 
-        assert_eq!(submit(handle), E_INVALIDARG, "a stale handle is unknown");
+        assert_eq!(
+            submit(handle),
+            0,
+            "submit succeeds whatever its first argument is"
+        );
         // SAFETY: the stale handle value is only used as a registry key.
         assert_eq!(
             unsafe { XDspDeactivate(handle) },
@@ -247,6 +257,16 @@ mod tests {
             "a stale handle is unknown"
         );
         assert_eq!(activate(handle).0, E_INVALIDARG);
+    }
+
+    #[test]
+    fn dsp_submit_ignores_its_arguments() {
+        assert_eq!(submit(ptr::null_mut()), 0, "a null first argument");
+        assert_eq!(
+            submit(0x1234_5678_usize as *mut c_void),
+            0,
+            "an unrecognised first argument"
+        );
     }
 
     #[test]
