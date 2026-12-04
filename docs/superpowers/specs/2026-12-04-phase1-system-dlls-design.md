@@ -22,7 +22,7 @@ The 2026-12-04 census on `main` shows 53 trapping imports from plain Windows DLL
 4. **bcrypt (3)** forwards: `BCryptOpenAlgorithmProvider`, `BCryptGenRandom` and `BCryptCloseAlgorithmProvider`.
 5. **Registry (3) is HLE, never the PC's registry.** `RegOpenKeyW` returns `ERROR_FILE_NOT_FOUND` and writes null to the out key. `RegQueryValueExW` returns `ERROR_FILE_NOT_FOUND` for any key, predefined `HKEY_*` handles included. `RegCloseKey` returns `ERROR_SUCCESS` for null and the predefined keys, and `ERROR_INVALID_HANDLE` otherwise.
 6. **Media Foundation (5 bind, 2 trap).** `MFStartup`, `MFShutdown`, `MFCreateAttributes`, `MFCreateMediaType` and `MFGetSystemTime` forward. `MFCreateSourceResolver` and `MFReadWrite!MFCreateSourceReaderFromMediaSource` **keep the trap** as deliberate stops: a source resolver can open `http(s)` URLs, which would break the offline rule, and host file paths, which would bypass slice F's overlay. They move to the media slice alongside A4's Bink work.
-7. **One counted event per offline refusal kind.** Each carries fixed text and the API name, never a host name, URL or key path.
+7. **One tracing debug event per offline refusal.** Each carries fixed text and the API name, never a host name, URL or key path; counting refusals per kind is left to the frame log / diagnostics work.
 
 ## Non-goals
 
@@ -76,3 +76,5 @@ S owns `crates/emax-hle/src/imports/mod.rs`, a new `crates/emax-hle/src/imports/
   `GetProcAddress` and gets a refusal.
 - **Known lookup cost.** The new HLE names add about 9 real `GetProcAddress` probes to each forwarded by-name query, on
   top of the ~250 the core-imports spec already lists; accepted until a boot is measured.
+- **Refusal counts.** The HLE emits one `tracing` debug event per refusal but keeps no counter; counting refusals per
+  kind is left to the frame log / diagnostics work.
