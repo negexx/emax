@@ -1,9 +1,9 @@
 //! The APU address space the console audio HLE exposes through `acphal`: the SHAPE context region and the cached and
 //! non-cached heap parts, with the 32-bit address translation over them.
 //!
-//! The region layout and the block lists live here; only the `acphal` entry points call into this module. A `Region`
-//! is a plain descriptor over one `VirtualAlloc` and has no `Drop`: its owner releases it through `Region::free`, and
-//! the ones held by `State` live for the whole process.
+//! The region layout and the block lists live here. The `acphal` entry points and xapu's connection buffers call into
+//! this module; nothing outside `audio` does. A `Region` is a plain descriptor over one `VirtualAlloc` and has no
+//! `Drop`: its owner releases it through `Region::free`, and the ones held by `State` live for the whole process.
 
 use std::ffi::c_void;
 use std::ptr;

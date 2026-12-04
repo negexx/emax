@@ -1,7 +1,7 @@
 //! The A1 import rule table: `(dll, name-or-ordinal)` → how the loader resolves the import.
 //!
 //! One table searched linearly, kept as one file per census family (`platform`, `system`, `api_core`, `api_crt`,
-//! `msvc_runtime`, `ext_ms`) so work on different families never edits the same file. The resolver's order of
+//! `msvc_runtime`, `ext_ms`, `console_audio`) so work on different families never edits the same file. The resolver's order of
 //! precedence (config alias → own HLE → pass-through → title's own DLL → allowlisted system DLL → logging stub, from
 //! `.claude/rules/loader-hle.md`) is what [`RuleKind`] names; the table has one row per `(dll, key)` across all
 //! families, so no two rules can compete for the same import yet and the order the families are searched in does not

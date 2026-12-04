@@ -157,6 +157,8 @@ pub unsafe extern "system" fn XDspDisconnect(handle: *mut c_void) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    // These tests share process-wide audio state (the heap, SHAPE, and the xapu and DSP registries); they need
+    // nextest's process-per-test isolation, because plain `cargo test` interleaves them.
     use std::ffi::c_void;
     use std::ptr;
 
