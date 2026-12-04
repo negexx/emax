@@ -97,9 +97,12 @@ const PAGE_INDEX_MASK: u64 = (1 << PAGE_INDEX_BITS) - 1;
 const PAGE_ID_BITS: u32 = 20;
 const PAGE_ID_SHIFT: u32 = PAGE_INDEX_SHIFT + PAGE_INDEX_BITS;
 const PAGE_ID_MASK: u64 = (1 << PAGE_ID_BITS) - 1;
-/// Sixteen bits of slot generation. The horizon is 65,536 reuses of one slot: the generation
-/// wraps, and a page number from the matching earlier generation then passes the stale check
-/// again. Documented horizon only; the encoding is not widened in this fix.
+/// Sixteen bits of slot generation. This is a diagnostic stale-number check, not a safety
+/// boundary: a stale number only reaches it through a title use-after-free, which aliases on the
+/// console too. The horizon is 65,536 reuses of one slot; first-in, first-out reuse spreads reuses
+/// across every freed slot instead of hammering one. If a number wraps onto the matching earlier
+/// generation it maps or frees the current owner's page; it never touches host memory unsafely,
+/// because the section handle stays valid and a mapped page cannot be freed.
 const PAGE_GENERATION_BITS: u32 = 16;
 const PAGE_GENERATION_SHIFT: u32 = PAGE_ID_SHIFT + PAGE_ID_BITS;
 const PAGE_GENERATION_MASK: u64 = (1 << PAGE_GENERATION_BITS) - 1;
@@ -204,7 +207,7 @@ struct PhysicalTable {
     mapped_pages: Vec<Vec<u32>>,
     remaining: Vec<usize>,
     generations: Vec<u32>,
-    free: Vec<u32>,
+    free: std::collections::VecDeque<u32>,
     /// The views this layer mapped, keyed by their base address. A title that releases a mapped
     /// view with `VirtualFree(MEM_RELEASE)` bypasses this table: the view entry and its
     /// `mapped_pages` counts stay over-counted, refusing a later free of those pages, until a
@@ -258,9 +261,13 @@ fn decode(page: u64) -> Option<(u32, u32, u32)> {
     ))
 }
 
-/// Reserves one table slot, reusing the most recently freed id first.
+/// Reserves one table slot, reusing freed ids first-in, first-out.
+///
+/// First-in, first-out spreads an allocate/free cycle across every slot that has ever been freed,
+/// instead of repeatedly reusing the most recently freed one and exhausting its generation counter
+/// far sooner.
 fn take_slot(table: &mut PhysicalTable) -> Option<u32> {
-    if let Some(id) = table.free.pop() {
+    if let Some(id) = table.free.pop_front() {
         return Some(id);
     }
     let id = u32::try_from(table.slots.len()).ok()?;
@@ -1157,7 +1164,7 @@ pub unsafe extern "system" fn XMemFreePhysicalPages(count: usize, pages: *mut us
                 allocation.generation.wrapping_add(1) & (PAGE_GENERATION_MASK as u32);
             table.live[index].clear();
             table.remaining[index] = 0;
-            table.free.push(id);
+            table.free.push_back(id);
             closed.push(allocation);
         }
     }
@@ -2439,6 +2446,35 @@ mod tests {
     fn free_physical(pages: &mut [usize]) -> i32 {
         // SAFETY: `pages` holds the page numbers this layer returned for its whole length.
         unsafe { XMemFreePhysicalPages(pages.len(), pages.as_mut_ptr()) }
+    }
+
+    #[test]
+    fn freed_slots_are_reused_in_free_order() {
+        let mut first = allocate_physical(MEM_64K_PAGES_FLAGS, 1).expect("the first allocation");
+        let mut second = allocate_physical(MEM_64K_PAGES_FLAGS, 1).expect("the second allocation");
+        let mut third = allocate_physical(MEM_64K_PAGES_FLAGS, 1).expect("the third allocation");
+        let (first_id, _, _) = decode(first[0] as u64).expect("the first page decodes");
+        let (second_id, _, _) = decode(second[0] as u64).expect("the second page decodes");
+        let (third_id, _, _) = decode(third[0] as u64).expect("the third page decodes");
+        assert_ne!(first_id, second_id);
+        assert_ne!(second_id, third_id);
+
+        assert_ne!(free_physical(&mut first), 0, "the first allocation frees");
+        assert_ne!(free_physical(&mut second), 0, "the second allocation frees");
+
+        let mut fourth = allocate_physical(MEM_64K_PAGES_FLAGS, 1).expect("the fourth allocation");
+        let mut fifth = allocate_physical(MEM_64K_PAGES_FLAGS, 1).expect("the fifth allocation");
+        let (fourth_id, _, _) = decode(fourth[0] as u64).expect("the fourth page decodes");
+        let (fifth_id, _, _) = decode(fifth[0] as u64).expect("the fifth page decodes");
+        assert_eq!(
+            fourth_id, first_id,
+            "the earliest freed slot is reused first"
+        );
+        assert_eq!(fifth_id, second_id, "the later freed slot is reused second");
+
+        assert_ne!(free_physical(&mut third), 0, "the third allocation frees");
+        assert_ne!(free_physical(&mut fourth), 0, "the fourth allocation frees");
+        assert_ne!(free_physical(&mut fifth), 0, "the fifth allocation frees");
     }
 
     #[test]
