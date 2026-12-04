@@ -50,9 +50,9 @@ pub(crate) const E_HC_NO_NETWORK: i32 = 0x8923_5006u32 as i32;
 pub(crate) enum HcError {
     InvalidArg,
     NotInitialised,
-    #[allow(dead_code)] // Constructed by the perform entry point in the next slice.
+    #[allow(dead_code)] // Constructed by the perform entry point in Task 4.
     PerformAlreadyCalled,
-    #[allow(dead_code)] // Constructed by the perform entry point in the next slice.
+    #[allow(dead_code)] // Constructed by the perform entry point in Task 4.
     NoNetwork,
     OutOfMemory,
     Fail,
@@ -156,7 +156,8 @@ pub(crate) unsafe fn read_c_string(ptr: *const c_char, cap: usize) -> Result<Vec
     bytes
         .try_reserve_exact(cap)
         .map_err(|_| HcError::OutOfMemory)?;
-    // The loop stops at `cap`, so every `add` stays inside the range the `# Safety` contract allows reading.
+    // SAFETY: the loop stops at `cap`, so every `add` stays inside the range the `# Safety` contract allows
+    // reading.
     for index in 0..cap {
         let byte = unsafe { *ptr.add(index) } as u8;
         bytes.push(byte);
