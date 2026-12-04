@@ -271,7 +271,7 @@ pub(super) fn runs_on_is_hosted(value: &str) -> bool {
 /// Every `runs-on` key on a line, with its value. `None` means the key is present but its value
 /// is empty or cannot be extracted cleanly; both fail closed. The key may be quoted, have spaces
 /// before the colon, or sit inside a flow mapping.
-fn runs_on_key_values(line: &str) -> Vec<Option<String>> {
+pub(super) fn runs_on_key_values(line: &str) -> Vec<Option<String>> {
     let line = strip_yaml_comment(line);
     let lower = line.to_ascii_lowercase();
     let bytes = line.as_bytes();
@@ -300,7 +300,7 @@ fn runs_on_key_values(line: &str) -> Vec<Option<String>> {
         {
             cursor += 1;
         }
-        let (value, next) = runs_on_value(line, cursor);
+        let (value, next) = runs_on_value(line, cursor, in_flow_mapping(line, at));
         values.push(value);
         from = next.max(at + "runs-on".len());
     }
@@ -311,16 +311,49 @@ fn runs_on_key_values(line: &str) -> Vec<Option<String>> {
     values
 }
 
-/// Reads one `runs-on` value from `start`. A flow value ends at the next top-level `,` or `}`;
-/// a block value runs to the end of the line. Nested brackets and quotes are skipped. An empty
+/// True when `at` sits inside a `{ … }` flow mapping on the same line. A `runs-on` value inside
+/// one ends at the next top-level separator; everywhere else the whole rest of the line is the
+/// value, so a comma cannot leave a hosted-looking prefix.
+fn in_flow_mapping(line: &str, at: usize) -> bool {
+    let bytes = line.as_bytes();
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut index = 0;
+    while index < at {
+        let byte = bytes[index];
+        if let Some(open) = quote {
+            if byte == b'\\' {
+                index += 2;
+                continue;
+            }
+            if byte == open {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'\'' | b'"' => quote = Some(byte),
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        index += 1;
+    }
+    depth > 0
+}
+
+/// Reads one `runs-on` value from `start`. Inside a flow mapping the value ends at the next
+/// top-level `,` or `}`, with nested brackets and quotes skipped. Outside one it runs to the end
+/// of the line: `windows-latest, foo` is a single unreadable value, not a hosted prefix. An empty
 /// value is `None` (the block-list or `group:`/`labels:` form), which fails closed.
-fn runs_on_value(line: &str, start: usize) -> (Option<String>, usize) {
+fn runs_on_value(line: &str, start: usize, flow: bool) -> (Option<String>, usize) {
     let bytes = line.as_bytes();
     let mut depth = 0usize;
     let mut quote = None;
     let mut end = line.len();
     let mut index = start;
-    while index < line.len() {
+    while flow && index < line.len() {
         let byte = bytes[index];
         if let Some(open) = quote {
             if byte == b'\\' {
@@ -352,7 +385,11 @@ fn runs_on_value(line: &str, start: usize) -> (Option<String>, usize) {
         index += 1;
     }
     let value = line[start..end].trim();
-    let next = if end < line.len() { end + 1 } else { end };
+    let next = if flow && end < line.len() {
+        end + 1
+    } else {
+        end
+    };
     (
         if value.is_empty() {
             None

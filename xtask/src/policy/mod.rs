@@ -839,7 +839,10 @@ impl fmt::Display for FindingKind {
 #[cfg(test)]
 mod tests {
     use super::shell::{block_scalar_indent, strip_shell_comment};
-    use super::workflow::{ALLOWED_IGNORED_COMMANDS, is_hosted_runner_label};
+    use super::workflow::{
+        ALLOWED_IGNORED_COMMANDS, is_hosted_runner_label, runs_on_key_values,
+        workflow_may_be_self_hosted,
+    };
     use super::*;
     use crate::testdir::TempDir;
     use std::fs;
@@ -2320,6 +2323,76 @@ jobs:
                 &FindingKind::SelfHostedGuardrail("uploads artifacts".to_owned())
             )
         );
+    }
+
+    #[test]
+    fn runs_on_key_values_reads_every_shape() {
+        for (line, expected) in [
+            (
+                "runs-on: windows-latest",
+                vec![Some("windows-latest".to_owned())],
+            ),
+            (
+                "\"runs-on\": windows-latest",
+                vec![Some("windows-latest".to_owned())],
+            ),
+            (
+                "'runs-on' : windows-latest",
+                vec![Some("windows-latest".to_owned())],
+            ),
+            (
+                "RUNS-ON: windows-latest",
+                vec![Some("windows-latest".to_owned())],
+            ),
+            (
+                "runs-on: windows-latest # comment",
+                vec![Some("windows-latest".to_owned())],
+            ),
+            (
+                "runs-on: ${{ fromJSON('[\"a\",\"b\"]') }}",
+                vec![Some("${{ fromJSON('[\"a\",\"b\"]') }}".to_owned())],
+            ),
+            (
+                "jobs: {a: {runs-on: [windows-latest, ubuntu-latest], steps: []}}",
+                vec![Some("[windows-latest, ubuntu-latest]".to_owned())],
+            ),
+            (
+                "{runs-on: {group: gpu, labels: [x]}, steps: []}",
+                vec![Some("{group: gpu, labels: [x]}".to_owned())],
+            ),
+            ("runs-on:", vec![None]),
+            (
+                "runs-on: windows-latest, foo",
+                vec![Some("windows-latest, foo".to_owned())],
+            ),
+            ("runs-on windows-latest", vec![None]),
+        ] {
+            assert_eq!(runs_on_key_values(line), expected, "line: {line:?}");
+        }
+    }
+
+    #[test]
+    fn a_block_scalar_runs_on_with_a_comma_is_self_hosted() {
+        assert!(workflow_may_be_self_hosted(&[
+            "jobs:",
+            "  gpu:",
+            "    runs-on: windows-latest, foo",
+        ]));
+    }
+
+    #[test]
+    fn hosted_runs_on_shapes_are_not_self_hosted() {
+        for lines in [
+            &["jobs:", "  gpu:", "    'runs-on': windows-latest"][..],
+            &["jobs:", "  gpu:", "    RUNS-ON: windows-latest"][..],
+            &["jobs: {a: {runs-on: [windows-latest, ubuntu-latest], steps: []}}"][..],
+            &["jobs:", "  gpu:", "    runs-on: windows-latest # comment"][..],
+        ] {
+            assert!(
+                !workflow_may_be_self_hosted(lines),
+                "{lines:?} must be hosted"
+            );
+        }
     }
 
     #[test]
