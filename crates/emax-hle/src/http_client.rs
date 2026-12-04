@@ -45,12 +45,17 @@ pub(crate) const E_HC_PERFORM_ALREADY_CALLED: i32 = 0x8923_5003u32 as i32;
 /// `E_HC_NO_NETWORK` (`httpClient/pal.h`): no network is available, so the request was never sent.
 pub(crate) const E_HC_NO_NETWORK: i32 = 0x8923_5006u32 as i32;
 
+/// The longest method, URL, header name or header value the library stores, its NUL included.
+pub(crate) const STRING_CAP: usize = 64 * 1024;
+
+/// The largest request body the library stores, in bytes (or in bytes plus NUL for a body string).
+pub(crate) const BODY_CAP: usize = 16 * 1024 * 1024;
+
 /// A libHttpClient failure, mapped to its documented HRESULT in one place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HcError {
     InvalidArg,
     NotInitialised,
-    #[allow(dead_code)] // Constructed by the perform entry point in Task 4.
     PerformAlreadyCalled,
     #[allow(dead_code)] // Constructed by the perform entry point in Task 4.
     NoNetwork,
@@ -89,13 +94,9 @@ fn first_call(api: &'static str) {
 /// The process-wide defaults `HCHttpCallCreate` copies into each new call, and that a null-call setter and getter
 /// read and write.
 struct Defaults {
-    #[allow(dead_code)] // Read by the call setters and getters in the next slice.
     retry_allowed: bool,
-    #[allow(dead_code)] // Read by the call setters and getters in the next slice.
     retry_delay: u32,
-    #[allow(dead_code)] // Read by the call setters and getters in the next slice.
     timeout: u32,
-    #[allow(dead_code)] // Read by the call setters and getters in the next slice.
     timeout_window: u32,
 }
 
@@ -115,9 +116,7 @@ impl Defaults {
 /// title's call rate is low and a single lock keeps every entry point's view consistent.
 struct Library {
     initialised: bool,
-    #[allow(dead_code)] // Read by the call setters and getters in the next slice.
     defaults: Defaults,
-    #[allow(dead_code)] // Read by the call registry entry points in the next slice.
     calls: HashMap<usize, Box<Call>>,
 }
 
@@ -146,7 +145,6 @@ fn with_library<T>(f: impl FnOnce(&mut Library) -> T) -> T {
 ///
 /// # Safety
 /// `ptr` is null or points to at least `cap` readable bytes, or to a NUL-terminated string shorter than `cap`.
-#[allow(dead_code)] // Called by the request setters in the next slice; no non-test entry point reaches it yet.
 pub(crate) unsafe fn read_c_string(ptr: *const c_char, cap: usize) -> Result<Vec<u8>, HcError> {
     if ptr.is_null() {
         return Err(HcError::InvalidArg);
