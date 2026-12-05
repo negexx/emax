@@ -492,6 +492,14 @@ mod tests {
         }
         // Every family the lookup searches is checked above.
         assert_eq!(FAMILIES.len(), families.len());
+        // Each entry of `families()` must pair the same `ROWS` static that `FAMILIES` lists at that index. Every
+        // `ROWS` is a static, so its address is unique and the pointer comparison is sound.
+        for (index, (listed, (name, rows, _))) in FAMILIES.iter().zip(&families).enumerate() {
+            assert!(
+                std::ptr::eq(*listed, *rows),
+                "families() entry {index} (`{name}`) pairs a table that FAMILIES does not list at that index",
+            );
+        }
     }
 
     #[test]
