@@ -256,12 +256,17 @@ mod tests {
     // These tests share the process-wide http client state (the initialised flag and the call registry); they need
     // nextest's process-per-test isolation, because plain `cargo test` interleaves them.
     use std::ffi::{c_char, c_void};
+    use std::fmt::Write as _;
     use std::ptr;
+    use std::sync::{Arc, Mutex, PoisonError};
 
+    use super::call::{
+        HCHttpCallCloseHandle, HCHttpCallCreate, HCHttpCallRequestSetRequestBodyBytes,
+    };
     use super::{
-        E_FAIL, E_HC_NOT_INITIALISED, E_INVALIDARG, HCCleanupAsync, HCInitialize,
-        HCSettingsGetTraceLevel, HCTraceImplMessage, HCTraceSetEtwEnabled, HcError, S_OK,
-        read_c_string,
+        BODY_CAP, E_FAIL, E_HC_NOT_INITIALISED, E_INVALIDARG, E_OUTOFMEMORY, HCCleanupAsync,
+        HCInitialize, HCSettingsGetTraceLevel, HCTraceImplMessage, HCTraceSetEtwEnabled, HcError,
+        S_OK, STRING_CAP, read_c_string,
     };
 
     #[test]
@@ -466,5 +471,107 @@ mod tests {
         unsafe { HCTraceSetEtwEnabled(1) };
         // SAFETY: as above.
         unsafe { HCTraceSetEtwEnabled(0) };
+    }
+
+    #[test]
+    fn caps_are_the_documented_values() {
+        // The spec's numbers, written as the spec writes them: 64 KiB for the method, URL, header names and
+        // header values, and 16 MiB for a body string.
+        assert_eq!(STRING_CAP, 64 * 1024);
+        assert_eq!(BODY_CAP, 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn body_bytes_above_the_cap_is_out_of_memory_at_the_boundary() {
+        // SAFETY: `HCInitialize` never reads its argument.
+        assert_eq!(unsafe { HCInitialize(ptr::null_mut()) }, S_OK);
+        let mut call = ptr::null_mut();
+        // SAFETY: `call` is a writable handle slot.
+        assert_eq!(unsafe { HCHttpCallCreate(&mut call) }, S_OK, "create");
+
+        // `BODY_CAP` is 16 MiB, so the boundary size is far below `u32::MAX`; the cast cannot truncate.
+        let over_cap = BODY_CAP + 1;
+        assert!(over_cap <= u32::MAX as usize, "BODY_CAP + 1 fits a u32");
+        let over_cap = over_cap as u32;
+
+        // The reader rejects a size over the cap before it reads `bytes`, so this pointer only has to be
+        // non-null; it is never dereferenced.
+        let never_read = ptr::without_provenance::<u8>(1);
+        // SAFETY: `never_read` is non-null and never read: the over-cap branch returns before the slice is
+        // formed, and `size` is over `BODY_CAP` by construction.
+        let result = unsafe { HCHttpCallRequestSetRequestBodyBytes(call, never_read, over_cap) };
+        assert_eq!(result, E_OUTOFMEMORY, "a body over the cap");
+
+        // SAFETY: `call` is a live call handle the test opened.
+        assert_eq!(unsafe { HCHttpCallCloseHandle(call) }, S_OK, "close");
+    }
+
+    #[test]
+    fn first_trace_level_emits_one_event_per_level() {
+        // Under nextest each test runs in its own process, so `first_level`'s set starts empty and the two
+        // level-5 messages below count as the first level-5 call.
+        let captured = Arc::new(Mutex::new(String::new()));
+        let subscriber = Capture(Arc::clone(&captured));
+        tracing::subscriber::with_default(subscriber, || {
+            // SAFETY: the dangling `area` and `format` pointers are only passed through and never read; each
+            // level is a plain `HCTraceLevel` value.
+            unsafe {
+                HCTraceImplMessage(ptr::dangling(), 5, ptr::dangling());
+                HCTraceImplMessage(ptr::dangling(), 5, ptr::dangling());
+                HCTraceImplMessage(ptr::dangling(), 1, ptr::dangling());
+            }
+        });
+
+        let captured = captured.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            captured.contains("first trace level"),
+            "the first level of each value emits its event"
+        );
+        assert_eq!(
+            captured.matches("level=5").count(),
+            1,
+            "two level-5 messages count as one event"
+        );
+        assert_eq!(
+            captured.matches("level=1").count(),
+            1,
+            "the first level-1 message counts as one event"
+        );
+    }
+
+    /// A minimal subscriber that appends every event field's debug rendering to one shared string.
+    struct Capture(Arc<Mutex<String>>);
+
+    impl tracing::Subscriber for Capture {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut text = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut visitor = Fields(&mut text);
+            event.record(&mut visitor);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// Appends every field an event carries, through `record_debug`'s rendering.
+    struct Fields<'a>(&'a mut String);
+
+    impl tracing::field::Visit for Fields<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            let _ = write!(self.0, "{}={value:?};", field.name());
+        }
     }
 }
