@@ -826,6 +826,11 @@ unsafe fn get_proc_address_for(
     // hook rather than the raw export — under an overlay and in a read-only boot, which still owns registry handles.
     // The forwarded answer doubles as the real-export check: a module that does not export the name keeps Win32's
     // null answer, exactly as for every other owned name.
+    //
+    // This by-name lookup is the only one redirected. An ordinal lookup takes the branch above and still returns
+    // kernel32's raw export, because `resolve_forwarded` maps only the HLE-owned names. That path would close a
+    // registry handle behind the registry. No title has been seen importing `CloseHandle` by ordinal through
+    // `GetProcAddress`, so this is a known gap rather than a supported path.
     if symbol == Some("CloseHandle")
         && let Some(api) = crate::title::file_api()
     {
