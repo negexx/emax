@@ -3241,8 +3241,9 @@ mod tests {
     #[test]
     fn delete_file_refuses_a_live_stream() {
         // A live stream holds a native handle with no overlay lease, so the data file is protected by the live-handle
-        // probe alone. A native `fopen` stream does not share delete, which is why native Windows answers this delete
-        // with 32; the overlay must not silently discard the stream's later writes either.
+        // probe alone. Native UCRT `fopen` streams give 32 on delete; the overlay's streams share delete, so the probe
+        // is what makes this call answer 32 too, keeping `fopen`→`remove` consistent with native UCRT for a different
+        // underlying reason.
         let tree = TempTree::new("file-hooks-delete-live-stream");
         tree.file("base/seed.bin", b"seed");
         let base_before = tree.manifest("base");

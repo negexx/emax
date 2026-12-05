@@ -3,7 +3,7 @@
 //! Every fixture is a unique directory under the system temp directory. Cleanup is best-effort and never follows a
 //! reparse point, so a junction to an off-root sentinel cannot make the drop delete the sentinel's tree.
 
-#![allow(dead_code)] // Later overlay tasks reuse these helpers.
+#![allow(dead_code)] // Shared by the overlay unit tests; each test uses only the fixtures it needs.
 
 use std::env;
 use std::ffi::{OsStr, OsString};

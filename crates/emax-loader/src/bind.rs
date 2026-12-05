@@ -56,12 +56,9 @@ pub(crate) fn bind_imports_with_telemetry(
     bind_imports_with(pe, image, sink, lookup_with_file_hooks, telemetry)
 }
 
-/// [`bind_imports_with_telemetry`] for a boot that opted into the file overlay: the `kernelbase` imports and the file
-/// and handle contracts' names resolve to the hook wrappers first, and every other import keeps the shipped table's
-/// rule (or its trap).
-///
-/// The normal and delay-import tables still go through the one plan `bind_imports_with` builds, so an opted-in boot
-/// cannot end up with two different resolutions for the same import.
+/// Retained as the overlay entry point `run.rs` calls for a boot that opted into the file overlay. It resolves
+/// identically to [`bind_imports_with_telemetry`] — the file-hook bridge answers its supported imports in every boot
+/// mode — so there is no overlay-specific resolution left to look for here.
 pub(crate) fn bind_imports_with_overlay(
     pe: &PeImage<'_>,
     image: &MappedImage,

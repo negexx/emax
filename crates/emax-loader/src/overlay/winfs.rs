@@ -387,12 +387,18 @@ fn is_absence(error: &OverlayError) -> bool {
 
 /// Refuses a mutation whose exact visible file still has a live handle.
 ///
-/// Native Windows reports `ERROR_SHARING_VIOLATION` when a name is deleted or renamed while another handle holds it
-/// without sharing delete. The overlay's own leases cover its handles, but a CRT stream holds only a plain native
-/// handle, so `root/relative` — the winning layer's exact file — is opened with `DELETE` access and an empty share
-/// mode: that is the access `DeleteFileW` and `MoveFileExW` themselves request, so a live handle that does not share
-/// delete conflicts with it and reports `ERROR_SHARING_VIOLATION`. Only that code is a live-handle signal, so a
-/// missing or denied name proceeds as before, and the probe's own handle closes on every path.
+/// The overlay's own leases cover its handles, but a CRT stream holds only a plain native handle, so `root/relative` —
+/// the winning layer's exact file — is opened with `DELETE` access and an empty share mode. Only
+/// `ERROR_SHARING_VIOLATION` is a live-handle signal, so a missing or denied name proceeds as before, and the probe's
+/// own handle closes on every path.
+///
+/// The probe is deliberately stricter than native for a holder that shares delete. Native `DeleteFileW` opens the name
+/// sharing read, write and delete, so a `GENERIC_READ` handle opened with
+/// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` is deleted successfully; the probe's share-0 `DELETE` open
+/// against that same holder fails with 32. Every overlay CRT stream is such a share-read/write/delete holder: the
+/// hooked original is closed at open and UCRT's duplicate inherits the overlay's share mode. Losing a stream's later
+/// writes is judged worse than refusing, so the stricter probe is an owner-approved deviation and its share mode must
+/// not be relaxed to match native.
 pub(crate) fn probe_live_handle(
     root: &Path,
     relative: &Path,
@@ -401,7 +407,7 @@ pub(crate) fn probe_live_handle(
     let target = root.join(relative);
     let wide = verbatim_wide_path(&target);
     // SAFETY: `wide` is a null-terminated UTF-16 copy of a live path that outlives the call, the optional pointers are
-    // null, and the empty share mode makes any live handle without delete sharing conflict. `DELETE` access is the
+    // null, and the empty share mode refuses a live handle whether or not it shares delete. `DELETE` access is the
     // right native Windows checks for the delete and rename; requesting it mutates nothing.
     let handle = unsafe {
         kernel32::CreateFileW(

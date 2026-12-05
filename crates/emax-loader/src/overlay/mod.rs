@@ -3,7 +3,7 @@
 //! The namespace is a validated relative title path with one Windows-compatible case-insensitive name identity.
 //! Roots are verified by filesystem identity before any state exists, and every entry is opened through a checked
 //! path that refuses reparse points and mutable multi-link files. Session state, resolution, leases, copy-up,
-//! whiteouts and enumeration build on these primitives in later tasks.
+//! whiteouts and enumeration build on these primitives.
 
 mod directory;
 mod error;
@@ -15,7 +15,7 @@ mod resolve;
 mod store;
 #[cfg(test)]
 pub(crate) mod test_support;
-#[allow(dead_code)] // Consumed by the session, resolver, writer and directory tasks.
+#[allow(dead_code)] // The pinned root handle and an overlay open only the unit tests call.
 mod winfs;
 mod write;
 
