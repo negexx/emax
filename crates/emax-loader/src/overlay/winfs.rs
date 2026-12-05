@@ -11,18 +11,20 @@ use std::fs::{File, OpenOptions};
 use std::mem::size_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE};
+use windows::Win32::Foundation::{
+    ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
+};
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_CASE_SENSITIVE_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, FileCaseSensitiveInfo, GETFINALPATHNAMEBYHANDLE_FLAGS,
     GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-    VOLUME_NAME_DOS,
+    OPEN_EXISTING, VOLUME_NAME_DOS,
 };
 use windows::core::Error as WindowsError;
 
@@ -37,6 +39,8 @@ const FILE_CS_FLAG_CASE_SENSITIVE_DIR: u32 = 0x0000_0001;
 const ERROR_GEN_FAILURE: i32 = 31;
 const SEPARATOR: u16 = b'\\' as u16;
 const ALT_SEPARATOR: u16 = b'/' as u16;
+/// `DELETE` (`winnt.h`): the access `DeleteFileW` and `MoveFileExW` request of the target they move or remove.
+const FILE_DELETE_ACCESS: u32 = 0x0001_0000;
 const VERBATIM_PREFIX: [u16; 4] = [SEPARATOR, SEPARATOR, b'?' as u16, SEPARATOR];
 /// `\\?\UNC\`: the verbatim form of a UNC root. Stripping only [`VERBATIM_PREFIX`] would leave the relative
 /// `UNC\server\share`, so the double separator must be restored in its place.
@@ -379,6 +383,98 @@ fn strip_verbatim(units: &[u16]) -> Vec<u16> {
 /// Whether a failed checked open means the requested name is absent.
 fn is_absence(error: &OverlayError) -> bool {
     matches!(error, OverlayError::Io { code: 2 | 3, .. })
+}
+
+/// Refuses a mutation whose exact visible file still has a live handle.
+///
+/// Native Windows reports `ERROR_SHARING_VIOLATION` when a name is deleted or renamed while another handle holds it
+/// without sharing delete. The overlay's own leases cover its handles, but a CRT stream holds only a plain native
+/// handle, so `root/relative` — the winning layer's exact file — is opened with `DELETE` access and an empty share
+/// mode: that is the access `DeleteFileW` and `MoveFileExW` themselves request, so a live handle that does not share
+/// delete conflicts with it and reports `ERROR_SHARING_VIOLATION`. Only that code is a live-handle signal, so a
+/// missing or denied name proceeds as before, and the probe's own handle closes on every path.
+pub(crate) fn probe_live_handle(
+    root: &Path,
+    relative: &Path,
+    path: &OverlayPath,
+) -> Result<(), OverlayError> {
+    let target = root.join(relative);
+    let wide = verbatim_wide_path(&target);
+    // SAFETY: `wide` is a null-terminated UTF-16 copy of a live path that outlives the call, the optional pointers are
+    // null, and the empty share mode makes any live handle without delete sharing conflict. `DELETE` access is the
+    // right native Windows checks for the delete and rename; requesting it mutates nothing.
+    let handle = unsafe {
+        kernel32::CreateFileW(
+            wide.as_ptr(),
+            FILE_DELETE_ACCESS,
+            0,
+            ptr::null(),
+            OPEN_EXISTING.0,
+            0,
+            HANDLE(ptr::null_mut()),
+        )
+    };
+    if handle.is_invalid() {
+        // SAFETY: GetLastError reads only the calling thread's error code.
+        let code = unsafe { GetLastError() }.0 as i32;
+        if code == ERROR_SHARING_VIOLATION.0 as i32 {
+            return Err(OverlayError::Busy {
+                path: path.as_relative_path().to_path_buf(),
+            });
+        }
+        return Ok(());
+    }
+    // SAFETY: `CreateFileW` just returned a live handle this call owns; `OwnedHandle` becomes its only owner and
+    // dropping it closes the handle exactly once.
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+    drop(handle);
+    Ok(())
+}
+
+/// A null-terminated `\\?\` path, so a root longer than `MAX_PATH` is still addressed by the probe.
+fn verbatim_wide_path(path: &Path) -> Vec<u16> {
+    const VERBATIM: [u16; 4] = [SEPARATOR, SEPARATOR, b'?' as u16, SEPARATOR];
+    let units: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .map(|unit| {
+            if unit == ALT_SEPARATOR {
+                SEPARATOR
+            } else {
+                unit
+            }
+        })
+        .collect();
+    let mut wide = Vec::with_capacity(units.len() + VERBATIM.len() + 6);
+    if units.starts_with(&VERBATIM) {
+        wide.extend_from_slice(&units);
+    } else if units.starts_with(&[SEPARATOR, SEPARATOR]) {
+        wide.extend_from_slice(&VERBATIM);
+        wide.extend_from_slice(&[b'U' as u16, b'N' as u16, b'C' as u16, SEPARATOR]);
+        wide.extend_from_slice(&units[2..]);
+    } else {
+        wide.extend_from_slice(&VERBATIM);
+        wide.extend_from_slice(&units);
+    }
+    wide.push(0);
+    wide
+}
+
+/// The raw `CreateFileW` the probe uses, which the `OpenOptions`-based checked open cannot express with share mode 0.
+mod kernel32 {
+    use std::ffi::c_void;
+
+    use windows::Win32::Foundation::HANDLE;
+
+    windows::core::link!("kernel32.dll" "system" fn CreateFileW(
+        lpfilename: *const u16,
+        dwdesiredaccess: u32,
+        dwsharemode: u32,
+        lpsecurityattributes: *const c_void,
+        dwcreationdisposition: u32,
+        dwflagsandattributes: u32,
+        htemplatefile: HANDLE,
+    ) -> HANDLE);
 }
 
 /// Validates the long-name identity of every existing ancestor of an absent final path.

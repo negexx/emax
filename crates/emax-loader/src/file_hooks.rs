@@ -253,6 +253,7 @@ impl FileHooks {
             return fail_handle(ERROR_NOT_SUPPORTED.0);
         }
         if flags & FILE_FLAG_OVERLAPPED.0 != 0 {
+            record_overlapped_refusal("open");
             return fail_handle(ERROR_NOT_SUPPORTED.0);
         }
         if flags != 0 && flags != FILE_ATTRIBUTE_NORMAL.0 {
@@ -441,6 +442,7 @@ impl FileHooks {
         // SAFETY: a non-null `lpNumberOfBytesRead` is the caller's writable DWORD.
         unsafe { count.write(0) };
         if !overlapped.is_null() {
+            record_overlapped_refusal("read");
             return fail_bool(ERROR_NOT_SUPPORTED.0);
         }
         let Some(entry) = self.entry(handle) else {
@@ -489,6 +491,7 @@ impl FileHooks {
         // SAFETY: a non-null `lpNumberOfBytesWritten` is the caller's writable DWORD.
         unsafe { count.write(0) };
         if !overlapped.is_null() {
+            record_overlapped_refusal("write");
             return fail_bool(ERROR_NOT_SUPPORTED.0);
         }
         let Some(entry) = self.entry(handle) else {
@@ -1274,6 +1277,29 @@ fn record_write_refusal(operation: &'static str) {
 #[cfg(test)]
 pub(crate) fn write_refusal_events() -> u64 {
     WRITE_REFUSALS.load(Ordering::Relaxed)
+}
+
+/// The number of overlapped opens, reads and writes the hooks have refused.
+///
+/// The count and the event are the whole record: an entry carries only its class token (`open`, `read` or `write`),
+/// never a path, file name or title string.
+static OVERLAPPED_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+fn record_overlapped_refusal(class: &'static str) {
+    OVERLAPPED_REFUSALS.fetch_add(1, Ordering::Relaxed);
+    tracing::debug!(class, "overlapped I/O refused");
+}
+
+/// The overlapped-refusal count, for tests of the counted-event contract.
+#[cfg(test)]
+pub(crate) fn overlapped_refusal_events() -> u64 {
+    OVERLAPPED_REFUSALS.load(Ordering::Relaxed)
+}
+
+/// Whether this process has published its one hook table, for tests of the publication gate.
+#[cfg(test)]
+pub(crate) fn installed() -> bool {
+    INSTALLED.get().is_some()
 }
 
 /// Maps one title path to the title-relative overlay path it names.
@@ -2641,6 +2667,9 @@ mod tests {
 
     #[test]
     fn fopen_write_close_reopen() {
+        // The spec's user-visible roundtrip: `fopen(w)` writes, `fclose`, and `fopen(r)` reads the bytes back. The
+        // write lease is released inside `fopen` itself, not by `fclose`, so this test claims nothing about it;
+        // `fopen_releases_the_overlay_lease_at_open` pins that guarantee.
         let tree = TempTree::new("file-hooks-crt-roundtrip");
         tree.file("base/seed.bin", b"seed");
         let base_before = tree.manifest("base");
@@ -2661,10 +2690,7 @@ mod tests {
         assert_eq!(crt_close(stream), 0);
 
         let stream = crt_open("x", "r");
-        assert!(
-            !stream.is_null(),
-            "the reopen succeeds because fclose released the write lease"
-        );
+        assert!(!stream.is_null(), "fopen(r) reopens the name");
         let mut buffer = [0u8; 16];
         // SAFETY: the buffer is live for the call and the stream is the live FILE*.
         let read = unsafe { ucrt::fread(buffer.as_mut_ptr().cast(), 1, buffer.len(), stream) };
@@ -2676,16 +2702,109 @@ mod tests {
         assert_eq!(crt_close(stream), 0);
 
         let stream = crt_open("x", "w");
-        assert!(
-            !stream.is_null(),
-            "the write lease is free after every close"
-        );
+        assert!(!stream.is_null(), "a later writer still opens the name");
         assert_eq!(crt_close(stream), 0);
         assert_eq!(
             tree.manifest("base"),
             base_before,
             "the CRT write never reaches the base tree"
         );
+    }
+
+    /// The overlay this fixture boot mounted, for a test that drives the core API directly.
+    fn fixture_overlay(hooks: &FileHooks) -> &Overlay {
+        match &hooks.mode {
+            Mode::Overlay { overlay, .. } => overlay,
+            Mode::ReadOnly { .. } => panic!("this fixture is an overlay boot"),
+        }
+    }
+
+    #[test]
+    fn fopen_releases_the_overlay_lease_at_open() {
+        // The pin for the new guarantee: the hooked original closes as soon as UCRT owns the duplicate, so the write
+        // lease is released inside `fopen`. A second open of the same path succeeds while the first stream is live,
+        // the first stream can still be written, and no registry entry or hook-level lease remains.
+        let tree = TempTree::new("file-hooks-crt-lease-at-open");
+        tree.file("base/seed.bin", b"seed");
+        let base_before = tree.manifest("base");
+        install_overlay(&tree);
+        let hooks = INSTALLED
+            .get()
+            .expect("this test installed the hook table before opening the stream");
+
+        let first = crt_open("released.bin", "w");
+        assert!(
+            !first.is_null(),
+            "the first writer opens the overlay copy: error {}",
+            last_error()
+        );
+        assert!(
+            lock(&hooks.registry).is_empty(),
+            "fopen released its hooked handle before the stream was returned"
+        );
+        let second = crt_open("released.bin", "w");
+        assert!(
+            !second.is_null(),
+            "a second open succeeds while the first stream is live: error {}",
+            last_error()
+        );
+        let payload = b"still writable";
+        // SAFETY: the payload is live for the call and the stream is the live FILE* the entry point returned.
+        assert_eq!(
+            unsafe { ucrt::fwrite(payload.as_ptr().cast(), 1, payload.len(), first) },
+            payload.len(),
+            "the first stream still writes after the lease was released"
+        );
+        let direct = match fixture_overlay(hooks).open_write(
+            &parse("released.bin"),
+            WriteDisposition::OpenExisting,
+            WriteAccess::ReadWrite,
+        ) {
+            Ok(file) => file,
+            Err(error) => {
+                panic!("a hook-level open_write of the same path must succeed immediately: {error}")
+            }
+        };
+        drop(direct);
+        assert_eq!(crt_close(first), 0);
+        assert_eq!(crt_close(second), 0);
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the released leases and closes leave the base tree unchanged"
+        );
+    }
+
+    #[test]
+    fn fopen_reports_eacces_when_a_hook_holds_the_write_lease() {
+        // The UCRT mapping end to end: the hook refuses the open with `ERROR_SHARING_VIOLATION`, and `fopen` reports
+        // `EACCES` for it.
+        let tree = TempTree::new("file-hooks-crt-eacces");
+        tree.file("base/seed.bin", b"seed");
+        let base_before = tree.manifest("base");
+        install_overlay(&tree);
+        let hooks = INSTALLED
+            .get()
+            .expect("this test installed the hook table before the open");
+
+        let held = match fixture_overlay(hooks).open_write(
+            &parse("held.bin"),
+            WriteDisposition::CreateNew,
+            WriteAccess::ReadWrite,
+        ) {
+            Ok(file) => file,
+            Err(error) => panic!("the fixture takes the write lease directly: {error}"),
+        };
+        let stream = crt_open("held.bin", "w");
+        assert!(stream.is_null(), "fopen(w) refuses while the lease is held");
+        // SAFETY: `_errno` returns the calling thread's live errno slot.
+        assert_eq!(unsafe { *ucrt::_errno() }, 13, "EACCES");
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the refused stream leaves the base tree unchanged"
+        );
+        drop(held);
     }
 
     #[test]
@@ -3081,6 +3200,162 @@ mod tests {
             tree.manifest("base"),
             base_before,
             "the refused open leaves the base tree unchanged"
+        );
+    }
+
+    #[test]
+    fn delete_file_succeeds_after_the_stream_closes() {
+        let tree = TempTree::new("file-hooks-delete-after-close");
+        tree.file("base/seed.bin", b"seed");
+        let base_before = tree.manifest("base");
+        install_overlay(&tree);
+
+        let payload = b"closed stream";
+        let stream = crt_open("closed.bin", "w");
+        assert!(!stream.is_null(), "the fixture stream opens");
+        // SAFETY: the payload is live for the call and the stream is the live FILE*.
+        assert_eq!(
+            unsafe { ucrt::fwrite(payload.as_ptr().cast(), 1, payload.len(), stream) },
+            payload.len()
+        );
+        assert_eq!(crt_close(stream), 0);
+
+        let name = wide("closed.bin");
+        // SAFETY: `name` is a live NUL-terminated UTF-16 title path.
+        assert_eq!(
+            unsafe { delete_file_w(name.as_ptr()) },
+            1,
+            "the delete succeeds once the stream has closed"
+        );
+        assert!(
+            !tree.join("overlay/data/closed.bin").exists(),
+            "the closed stream's data file is gone"
+        );
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the delete leaves the base tree unchanged"
+        );
+    }
+
+    #[test]
+    fn delete_file_refuses_a_live_stream() {
+        // A live stream holds a native handle with no overlay lease, so the data file is protected by the live-handle
+        // probe alone. A native `fopen` stream does not share delete, which is why native Windows answers this delete
+        // with 32; the overlay must not silently discard the stream's later writes either.
+        let tree = TempTree::new("file-hooks-delete-live-stream");
+        tree.file("base/seed.bin", b"seed");
+        let base_before = tree.manifest("base");
+        install_overlay(&tree);
+
+        let payload = b"live stream bytes";
+        let stream = crt_open("live.bin", "w");
+        assert!(!stream.is_null(), "the fixture stream opens");
+        // SAFETY: the payload is live for the call and the stream is the live FILE*.
+        assert_eq!(
+            unsafe { ucrt::fwrite(payload.as_ptr().cast(), 1, payload.len(), stream) },
+            payload.len()
+        );
+
+        let name = wide("live.bin");
+        // SAFETY: `name` is a live NUL-terminated UTF-16 title path.
+        assert_eq!(
+            unsafe { delete_file_w(name.as_ptr()) },
+            0,
+            "a delete against a live stream is refused"
+        );
+        assert_eq!(
+            last_error(),
+            ERROR_SHARING_VIOLATION.0,
+            "the refusal reports the native sharing violation"
+        );
+        assert!(
+            tree.join("overlay/data/live.bin").is_file(),
+            "the live stream's data file is still present"
+        );
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the refused delete leaves the base tree unchanged"
+        );
+
+        assert_eq!(crt_close(stream), 0);
+        // SAFETY: `name` is a live NUL-terminated UTF-16 title path.
+        assert_eq!(
+            unsafe { delete_file_w(name.as_ptr()) },
+            1,
+            "the same delete succeeds once the stream closes"
+        );
+        assert!(!tree.join("overlay/data/live.bin").exists());
+    }
+
+    #[test]
+    fn rename_refuses_a_live_stream() {
+        let tree = TempTree::new("file-hooks-rename-live-stream");
+        tree.file("base/seed.bin", b"seed");
+        let base_before = tree.manifest("base");
+        install_overlay(&tree);
+
+        let payload = b"renamed under a stream";
+        let held = crt_open("held.bin", "w");
+        assert!(!held.is_null(), "the destination stream opens");
+        // SAFETY: the payload is live for the call and the stream is the live FILE*.
+        assert_eq!(
+            unsafe { ucrt::fwrite(payload.as_ptr().cast(), 1, payload.len(), held) },
+            payload.len()
+        );
+
+        let source = wide("seed.bin");
+        let destination = wide("held.bin");
+        // SAFETY: both names are live NUL-terminated UTF-16 title paths.
+        assert_eq!(
+            unsafe {
+                move_file_ex_w(
+                    source.as_ptr(),
+                    destination.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING.0,
+                )
+            },
+            0,
+            "a rename onto a live stream is refused"
+        );
+        assert_eq!(
+            last_error(),
+            ERROR_SHARING_VIOLATION.0,
+            "the refusal reports the native sharing violation"
+        );
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the refused rename leaves the base tree unchanged"
+        );
+        assert!(
+            tree.join("overlay/data/held.bin").is_file(),
+            "the live stream's data file is still present"
+        );
+
+        assert_eq!(crt_close(held), 0);
+        // SAFETY: both names are live NUL-terminated UTF-16 title paths.
+        assert_eq!(
+            unsafe {
+                move_file_ex_w(
+                    source.as_ptr(),
+                    destination.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING.0,
+                )
+            },
+            1,
+            "the same rename succeeds once the stream closes"
+        );
+        assert_eq!(
+            tree.read("overlay/data/held.bin"),
+            b"seed",
+            "the completed rename moves the source bytes onto the destination"
+        );
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the completed rename leaves the base tree unchanged"
         );
     }
 
@@ -3612,27 +3887,58 @@ mod tests {
         let overlay_hooks = hooks_for(&tree);
         let read_only = read_only_hooks(&tree.dir("base"));
         let before = tree.manifest("");
+        let refusals_before = overlapped_refusal_events();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = EventLog {
+            events: Arc::clone(&events),
+        };
 
-        for (label, hooks) in [("overlay", &overlay_hooks), ("read-only", &read_only)] {
-            let name = wide(r"G:\a.bin");
-            let handle = create_full(
-                hooks,
-                &name,
-                GENERIC_READ.0 | GENERIC_WRITE.0,
-                0,
-                CREATE_NEW.0,
-                CreateArgs {
-                    flags: FILE_FLAG_OVERLAPPED.0,
-                    ..CreateArgs::plain()
-                },
-            );
+        tracing::subscriber::with_default(subscriber, || {
+            for (label, hooks) in [("overlay", &overlay_hooks), ("read-only", &read_only)] {
+                let name = wide(r"G:\a.bin");
+                let handle = create_full(
+                    hooks,
+                    &name,
+                    GENERIC_READ.0 | GENERIC_WRITE.0,
+                    0,
+                    CREATE_NEW.0,
+                    CreateArgs {
+                        flags: FILE_FLAG_OVERLAPPED.0,
+                        ..CreateArgs::plain()
+                    },
+                );
+                assert!(
+                    handle.is_invalid(),
+                    "{label}: an overlapped open is refused before any write refusal"
+                );
+                assert_eq!(last_error(), ERROR_NOT_SUPPORTED.0, "{label}");
+            }
+        });
+
+        assert_eq!(
+            overlapped_refusal_events(),
+            refusals_before + 2,
+            "each refused overlapped open increments the counter once"
+        );
+        let recorded = lock(&events);
+        assert_eq!(
+            recorded.len(),
+            2,
+            "one event per refused open: {recorded:?}"
+        );
+        for event in recorded.iter() {
             assert!(
-                handle.is_invalid(),
-                "{label}: an overlapped open is refused before any write refusal"
+                event.contains("class=open;"),
+                "the event carries only the class token: {event}"
             );
-            assert_eq!(last_error(), ERROR_NOT_SUPPORTED.0, "{label}");
+            for leaked in ["a.bin", "G:", "base", "overlay", "read-only"] {
+                assert!(
+                    !event.contains(leaked),
+                    "the event must not carry path text: {event}"
+                );
+            }
         }
-
+        drop(recorded);
         assert_eq!(
             tree.manifest(""),
             before,
@@ -3641,6 +3947,91 @@ mod tests {
         assert!(
             !tree.join("overlay/data/a.bin").exists(),
             "a refused overlapped open publishes no copy-up"
+        );
+    }
+
+    #[test]
+    fn overlapped_read_and_write_are_counted_refusals() {
+        let tree = TempTree::new("file-hooks-overlapped-io");
+        tree.file("base/a.bin", b"base");
+        let hooks = hooks_for(&tree);
+        let handle = opened(
+            &hooks,
+            r"G:\a.bin",
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            0,
+            OPEN_EXISTING.0,
+        );
+        let before = tree.manifest("");
+        let refusals_before = overlapped_refusal_events();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = EventLog {
+            events: Arc::clone(&events),
+        };
+
+        tracing::subscriber::with_default(subscriber, || {
+            let mut buffer = [0u8; 4];
+            let mut count = 9u32;
+            let mut overlapped = [0u64; 8];
+            // SAFETY: the buffer and count are live; the non-null OVERLAPPED-shaped storage is only inspected for null.
+            let ok = unsafe {
+                hooks.read_file(
+                    handle,
+                    buffer.as_mut_ptr(),
+                    1,
+                    &mut count,
+                    overlapped.as_mut_ptr().cast(),
+                )
+            };
+            assert_eq!((ok, count), (0, 0), "an overlapped read is refused");
+            assert_eq!(last_error(), ERROR_NOT_SUPPORTED.0);
+
+            let mut count = 9u32;
+            // SAFETY: the byte literal and count are live; the OVERLAPPED-shaped storage is only inspected for null.
+            let ok = unsafe {
+                hooks.write_file(
+                    handle,
+                    b"Z".as_ptr(),
+                    1,
+                    &mut count,
+                    overlapped.as_mut_ptr().cast(),
+                )
+            };
+            assert_eq!((ok, count), (0, 0), "an overlapped write is refused");
+            assert_eq!(last_error(), ERROR_NOT_SUPPORTED.0);
+        });
+
+        assert_eq!(
+            overlapped_refusal_events(),
+            refusals_before + 2,
+            "each refused overlapped call increments the counter once"
+        );
+        let recorded = lock(&events);
+        assert_eq!(recorded.len(), 2, "one event per refusal: {recorded:?}");
+        assert!(
+            recorded[0].contains("class=read;"),
+            "the read refusal names its class: {}",
+            recorded[0]
+        );
+        assert!(
+            recorded[1].contains("class=write;"),
+            "the write refusal names its class: {}",
+            recorded[1]
+        );
+        for event in recorded.iter() {
+            for leaked in ["a.bin", "G:", "base"] {
+                assert!(
+                    !event.contains(leaked),
+                    "the event must not carry path text: {event}"
+                );
+            }
+        }
+        drop(recorded);
+        assert_eq!(hooks.close_handle(handle), 1);
+        assert_eq!(
+            tree.manifest(""),
+            before,
+            "a refused overlapped read or write changes neither tree"
         );
     }
 

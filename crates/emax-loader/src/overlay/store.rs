@@ -316,7 +316,6 @@ impl Session {
     }
 }
 
-#[allow(dead_code)] // Consumed by the resolver, writer and directory tasks.
 impl Session {
     /// The verified base and overlay roots.
     pub(crate) fn roots(&self) -> &CheckedRoots {

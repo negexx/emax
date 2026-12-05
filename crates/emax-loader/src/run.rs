@@ -808,33 +808,30 @@ fn prepare_with_reader(
 
     // The hooks are published before any import is bound: a mount failure returns here, with the reservation still
     // uncommitted, so no title callback or entry can observe a half-mounted view.
+    //
+    // A parentless descriptor (`C:\`) names no title directory, and a relative image (`game.exe`) names only an empty
+    // parent — an empty root would resolve every read against the process's working directory. Both are refused like
+    // any other backing that cannot be a title root, in both boot modes and before anything is installed.
+    let base = match path.parent() {
+        Some(base) if !base.as_os_str().is_empty() => base,
+        _ => {
+            return Err(LoaderError::Overlay(OverlayError::UnsupportedBacking {
+                path: path.to_path_buf(),
+                fault: crate::overlay::BackingFault::NotDirectory,
+            }));
+        }
+    };
     let overlay_hooks = match overlay_root {
         Some(overlay_root) => {
-            // A descriptor names an absolute image, so it always has a parent; the guard keeps a directly-called API
-            // from mounting over the process's working directory.
-            let Some(base) = path.parent() else {
-                return Err(LoaderError::Overlay(OverlayError::UnsupportedBacking {
-                    path: path.to_path_buf(),
-                    fault: crate::overlay::BackingFault::NotDirectory,
-                }));
-            };
             let hooks = mount_overlay(base, overlay_root)?;
             install_hooks(hooks, overlay_root)?;
             true
         }
         None => {
             // Without an overlay, the image's parent directory is the read-only root the translated paths are opened
-            // under. A parentless descriptor (`C:\`) names no title directory to map under, and an empty root would
-            // resolve every read against the process's working directory, so it is refused like any other backing
-            // that cannot be a title root.
-            let Some(root) = path.parent() else {
-                return Err(LoaderError::Overlay(OverlayError::UnsupportedBacking {
-                    path: path.to_path_buf(),
-                    fault: crate::overlay::BackingFault::NotDirectory,
-                }));
-            };
+            // under.
             let hooks = FileHooks::new(Mode::ReadOnly {
-                root: root.to_path_buf(),
+                root: base.to_path_buf(),
             });
             if !crate::file_hooks::install(hooks) {
                 // This process publishes one hook table. A real second boot is refused before preparation; the
@@ -2234,9 +2231,12 @@ mod tests {
         base_policy: BasePolicy,
         scratch: &std::path::Path,
     ) -> Result<Runnable, LoaderError> {
+        // An absolute descriptor, because a relative image has no usable title directory and preparation refuses it
+        // before the stages these tests exercise.
+        let image = std::env::temp_dir().join("emax-preparation-test.exe");
         prepare_with_reader(
             BootOptions {
-                image: std::path::Path::new("emax-preparation-test.exe"),
+                image: &image,
                 scratch,
                 base_policy,
             },
@@ -2587,6 +2587,55 @@ mod tests {
                 })
             ),
             "{error:?}"
+        );
+        assert_eq!(
+            state_at(base),
+            MEM_FREE,
+            "the refusal released the image reservation"
+        );
+        assert!(sink.events().is_empty(), "nothing was reported");
+    }
+
+    #[test]
+    fn read_only_boot_refuses_a_relative_image() {
+        // A relative image (`game.exe`) has `Some("")` as its parent, which installs no usable root: every relative
+        // title path would resolve against the process's working directory. The refusal is the same typed backing
+        // error a parentless image takes, and nothing is published.
+        let spare = spare_range(0x2000);
+        let base = spare as usize as u64;
+        let bytes = text_image_at(base, 0x6000_0020, 0x1000);
+        let mut reader = FakeReader::new(bytes);
+        release(spare);
+        let sink: &'static RecordingSink = Box::leak(Box::new(RecordingSink::new()));
+        let published_before = crate::file_hooks::installed();
+
+        let error = prepare_with_reader(
+            BootOptions {
+                image: std::path::Path::new("emax-relative-probe.exe"),
+                scratch: &std::env::temp_dir(),
+                base_policy: BasePolicy::AllowRelocate,
+            },
+            &mut reader,
+            sink,
+            BootChannels::detached(),
+            None,
+        )
+        .expect_err("a relative image names no usable title directory");
+
+        assert!(
+            matches!(
+                error,
+                LoaderError::Overlay(OverlayError::UnsupportedBacking {
+                    fault: BackingFault::NotDirectory,
+                    ..
+                })
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            crate::file_hooks::installed(),
+            published_before,
+            "the refusal publishes no hook table"
         );
         assert_eq!(
             state_at(base),

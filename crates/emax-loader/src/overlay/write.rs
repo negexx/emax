@@ -28,7 +28,7 @@ use crate::overlay::error::OverlayError;
 use crate::overlay::path::OverlayPath;
 use crate::overlay::resolve::{FileAccess, OverlayFile, ResolvedEntry, resolve, resolve_base};
 use crate::overlay::store::{Overlay, Session};
-use crate::overlay::winfs::{EntryAccess, open_checked};
+use crate::overlay::winfs::{EntryAccess, open_checked, probe_live_handle};
 
 /// The fixed working storage a first copy-up streams with.
 const COPY_BUFFER_LEN: usize = 64 * 1024;
@@ -283,7 +283,8 @@ fn rename_locked(
         ResolvedEntry::Whiteout | ResolvedEntry::Missing => return Err(not_found(from)),
     };
     require_rename_file(source_kind, from)?;
-    match resolve(session, to)? {
+    let target = resolve(session, to)?;
+    match target {
         ResolvedEntry::Overlay { kind } | ResolvedEntry::Base { kind } => {
             require_rename_file(kind, to)?;
             if !replace && !same_file {
@@ -293,6 +294,8 @@ fn rename_locked(
         ResolvedEntry::Whiteout | ResolvedEntry::Missing => {}
     }
     require_rename_parent(session, to)?;
+    probe_rename_target(session, &source, from)?;
+    probe_rename_target(session, &target, to)?;
     if matches!(source, ResolvedEntry::Base { .. }) {
         drop(copy_up(session, from)?);
     }
@@ -303,6 +306,23 @@ fn rename_locked(
     let data_from = session.data().join(from.as_relative_path());
     let data_to = session.data().join(to.as_relative_path());
     move_data_file(&data_from, &data_to, to, replace)
+}
+
+/// Refuses a rename whose visible source or destination still has a live native handle.
+///
+/// A rename moves the name away from, or onto, one exact file; a live handle without sharing delete makes native
+/// Windows report `ERROR_SHARING_VIOLATION`. A whiteout or missing entry holds no file to probe.
+fn probe_rename_target(
+    session: &Session,
+    entry: &ResolvedEntry,
+    path: &OverlayPath,
+) -> Result<(), OverlayError> {
+    let root = match entry {
+        ResolvedEntry::Overlay { .. } => session.data(),
+        ResolvedEntry::Base { .. } => session.roots().base(),
+        ResolvedEntry::Whiteout | ResolvedEntry::Missing => return Ok(()),
+    };
+    probe_live_handle(root, path.as_relative_path(), path)
 }
 
 /// The unchanged-spelling rename source check: a visible regular file, or the typed refusal.
@@ -1845,6 +1865,128 @@ mod tests {
             b"winner bytes",
             "a losing publication never replaces the winner"
         );
+    }
+
+    #[test]
+    fn rename_refuses_a_live_stream() {
+        // The destination's data file is protected while a plain native handle holds it, as native Windows does.
+        let tree = TempTree::new("write-rename-live-stream");
+        let base = tree.dir("base");
+        tree.file("base/source.bin", b"base source");
+        let overlay_dir = tree.dir("overlay");
+        let base_before = tree.manifest("base");
+
+        let overlay = open(&base, &overlay_dir);
+        write_new(&overlay, "held.bin", b"held bytes");
+        let mut held = match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(tree.join("overlay/data/held.bin"))
+        {
+            Ok(file) => file,
+            Err(error) => panic!("the fixture opens the destination directly: {error}"),
+        };
+        let data_before = tree.manifest("overlay/data");
+        let whiteouts_before = tree.manifest("overlay/whiteouts");
+        let staging_before = tree.manifest("overlay/staging");
+
+        match rename(&overlay, "source.bin", "held.bin", true) {
+            Err(OverlayError::Busy { path }) => assert_eq!(
+                path,
+                Path::new("held.bin"),
+                "the busy result names the destination"
+            ),
+            other => panic!("a live destination stream must make the rename busy, got {other:?}"),
+        }
+        assert_eq!(
+            read_file(&overlay, "source.bin"),
+            b"base source",
+            "the refused rename leaves the source visible"
+        );
+        assert_eq!(
+            tree.manifest("overlay/data"),
+            data_before,
+            "the refused rename publishes no data entry"
+        );
+        assert_eq!(
+            tree.manifest("overlay/whiteouts"),
+            whiteouts_before,
+            "the refused rename publishes no whiteout"
+        );
+        assert_eq!(
+            tree.manifest("overlay/staging"),
+            staging_before,
+            "the refused rename stages nothing"
+        );
+        if let Err(error) = held.write_all(b" after") {
+            panic!("the destination stream still writes: {error}");
+        }
+        if let Err(error) = held.flush() {
+            panic!("the destination stream still flushes: {error}");
+        }
+        drop(held);
+
+        renamed(&overlay, "source.bin", "held.bin", true);
+        assert_eq!(
+            read_file(&overlay, "held.bin"),
+            b"base source",
+            "the rename succeeds once the destination stream closes"
+        );
+        absent(&overlay, "source.bin");
+        drop(overlay);
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the refused and the completed rename leave the base unchanged"
+        );
+    }
+
+    #[test]
+    fn rename_refuses_a_live_source_stream() {
+        let tree = TempTree::new("write-rename-live-source");
+        let base = tree.dir("base");
+        tree.file("base/seed.bin", b"seed");
+        let overlay_dir = tree.dir("overlay");
+        let base_before = tree.manifest("base");
+
+        let overlay = open(&base, &overlay_dir);
+        write_new(&overlay, "live-source.bin", b"live source");
+        let source = match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(tree.join("overlay/data/live-source.bin"))
+        {
+            Ok(file) => file,
+            Err(error) => panic!("the fixture opens the source directly: {error}"),
+        };
+        let data_before = tree.manifest("overlay/data");
+        let whiteouts_before = tree.manifest("overlay/whiteouts");
+
+        match rename(&overlay, "live-source.bin", "moved.bin", false) {
+            Err(OverlayError::Busy { path }) => assert_eq!(path, Path::new("live-source.bin")),
+            other => panic!("a live source stream must make the rename busy, got {other:?}"),
+        }
+        assert_eq!(
+            tree.manifest("overlay/data"),
+            data_before,
+            "the refused rename publishes no data entry"
+        );
+        assert_eq!(
+            tree.manifest("overlay/whiteouts"),
+            whiteouts_before,
+            "the refused rename publishes no whiteout"
+        );
+        drop(source);
+
+        renamed(&overlay, "live-source.bin", "moved.bin", false);
+        assert_eq!(
+            read_file(&overlay, "moved.bin"),
+            b"live source",
+            "the rename succeeds once the source stream closes"
+        );
+        absent(&overlay, "live-source.bin");
+        drop(overlay);
+        assert_eq!(tree.manifest("base"), base_before);
     }
 
     fn rename(overlay: &Overlay, from: &str, to: &str, replace: bool) -> Result<(), OverlayError> {

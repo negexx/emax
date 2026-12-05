@@ -28,7 +28,7 @@ use crate::overlay::resolve::{
 };
 use crate::overlay::store::scan_probe::{self, ScanArea};
 use crate::overlay::store::{Overlay, Session};
-use crate::overlay::winfs::{EntryAccess, open_checked};
+use crate::overlay::winfs::{EntryAccess, open_checked, probe_live_handle};
 
 const ERROR_GEN_FAILURE: i32 = 31;
 const ERROR_ALREADY_EXISTS: i32 = 183;
@@ -73,6 +73,7 @@ impl Overlay {
                     return Err(unsupported(path, "directory deletion is not supported"));
                 }
                 validate_overlay_file(session, path)?;
+                probe_live_handle(session.data(), path.as_relative_path(), path)?;
                 if resolve_base(session, path)? == Some(EntryKind::File) {
                     publish_whiteout(session, path)?;
                     crash_point("after_shadow_whiteout");
@@ -87,6 +88,7 @@ impl Overlay {
                 if kind != EntryKind::File {
                     return Err(unsupported(path, "directory deletion is not supported"));
                 }
+                probe_live_handle(session.roots().base(), path.as_relative_path(), path)?;
                 publish_whiteout(session, path)
             }
             ResolvedEntry::Whiteout | ResolvedEntry::Missing => Err(not_found(path)),
@@ -661,6 +663,7 @@ fn injected_removal_failure(_data_file: &std::path::Path) -> Option<OverlayError
 
 #[cfg(test)]
 mod tests {
+    use std::fs::OpenOptions;
     use std::io::{Read, Write};
     use std::path::Path;
 
@@ -1313,6 +1316,96 @@ mod tests {
         absent(&overlay, "other.bin");
         drop(overlay);
 
+        assert_eq!(tree.manifest("base"), base_before);
+    }
+
+    #[test]
+    fn delete_refuses_a_live_stream() {
+        // A CRT stream holds only a plain native handle, so the overlay's leases never see it. The data file must still
+        // be protected while that stream is open, exactly as native Windows protects it.
+        let tree = TempTree::new("directory-delete-live-stream");
+        let base = tree.dir("base");
+        tree.file("base/seed.bin", b"seed");
+        let overlay_dir = tree.dir("overlay");
+        let base_before = tree.manifest("base");
+
+        let overlay = open(&base, &overlay_dir);
+        write_new(&overlay, "stream.bin", b"stream bytes");
+        // A plain native handle, as UCRT's duplicate is: it holds no overlay lease.
+        let mut stream = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(tree.join("overlay/data/stream.bin"))
+        {
+            Ok(file) => file,
+            Err(error) => panic!("the fixture opens the data file directly: {error}"),
+        };
+
+        match delete(&overlay, "stream.bin") {
+            Err(OverlayError::Busy { path }) => assert_eq!(path, Path::new("stream.bin")),
+            other => panic!("a live stream must make the delete busy, got {other:?}"),
+        }
+        assert!(
+            tree.join("overlay/data/stream.bin").is_file(),
+            "the refused delete leaves the data file in place"
+        );
+        if let Err(error) = stream.write_all(b" after") {
+            panic!("the stream still writes after the refused delete: {error}");
+        }
+        if let Err(error) = stream.flush() {
+            panic!("the stream still flushes after the refused delete: {error}");
+        }
+        drop(stream);
+
+        deleted(&overlay, "stream.bin");
+        assert!(
+            !tree.join("overlay/data/stream.bin").exists(),
+            "the delete succeeds once the stream closes"
+        );
+        absent(&overlay, "stream.bin");
+        assert_eq!(
+            tree.manifest("base"),
+            base_before,
+            "the refused and the completed delete leave the base unchanged"
+        );
+    }
+
+    #[test]
+    fn delete_succeeds_after_the_stream_closes() {
+        let tree = TempTree::new("directory-delete-after-close");
+        let base = tree.dir("base");
+        tree.file("base/seed.bin", b"seed");
+        let overlay_dir = tree.dir("overlay");
+        let base_before = tree.manifest("base");
+
+        let overlay = open(&base, &overlay_dir);
+        write_new(&overlay, "closed.bin", b"closed bytes");
+        // A live handle first refuses the delete, and the same path then succeeds once the handle is gone.
+        let stream = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(tree.join("overlay/data/closed.bin"))
+        {
+            Ok(file) => file,
+            Err(error) => panic!("the fixture opens the data file directly: {error}"),
+        };
+        match delete(&overlay, "closed.bin") {
+            Err(OverlayError::Busy { .. }) => {}
+            other => panic!("a live stream must make the delete busy, got {other:?}"),
+        }
+        drop(stream);
+
+        deleted(&overlay, "closed.bin");
+        assert!(
+            !tree.join("overlay/data/closed.bin").exists(),
+            "the delete removes the data file once the stream has closed"
+        );
+        assert!(
+            tree.manifest("overlay/whiteouts").is_empty(),
+            "an overlay-only delete publishes no marker"
+        );
+        absent(&overlay, "closed.bin");
+        drop(overlay);
         assert_eq!(tree.manifest("base"), base_before);
     }
 
