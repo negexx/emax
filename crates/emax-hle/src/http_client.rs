@@ -539,6 +539,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn first_call_emits_once_per_api() {
+        // Under nextest each test runs in its own process, so `first_call`'s set starts empty and each API's first
+        // call below is its first.
+        let captured = Arc::new(Mutex::new(String::new()));
+        let subscriber = Capture(Arc::clone(&captured));
+        let mut level = 7u32;
+        tracing::subscriber::with_default(subscriber, || {
+            // SAFETY: `level` is a writable `u32` the getter writes zero to; the ETW toggle never reads its
+            // argument.
+            unsafe {
+                assert_eq!(HCSettingsGetTraceLevel(&mut level), S_OK, "first get");
+                assert_eq!(HCSettingsGetTraceLevel(&mut level), S_OK, "second get");
+                HCTraceSetEtwEnabled(1);
+            }
+        });
+
+        // `first_call` reports once per API, and each event carries the API name as the `api` field's value, which
+        // the capture renders verbatim; no other event in this test emits either name. Counting the name's
+        // occurrences therefore counts the events: the two calls of `HCSettingsGetTraceLevel` must leave one
+        // occurrence and the single call of `HCTraceSetEtwEnabled` one more.
+        let captured = captured.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(
+            captured.matches("HCSettingsGetTraceLevel").count(),
+            1,
+            "the same API is reported once, not once per call"
+        );
+        assert_eq!(
+            captured.matches("HCTraceSetEtwEnabled").count(),
+            1,
+            "a different API is reported once"
+        );
+    }
+
     /// A minimal subscriber that appends every event field's debug rendering to one shared string.
     struct Capture(Arc<Mutex<String>>);
 
