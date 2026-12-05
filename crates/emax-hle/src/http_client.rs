@@ -159,6 +159,9 @@ pub(crate) unsafe fn read_c_string(ptr: *const c_char, cap: usize) -> Result<Vec
         let byte = unsafe { *ptr.add(index) } as u8;
         bytes.push(byte);
         if byte == 0 {
+            // The reserve keeps the loop allocation-free; shrinking stops a stored string from holding the whole
+            // cap until close.
+            bytes.shrink_to_fit();
             return Ok(bytes);
         }
     }
@@ -365,6 +368,22 @@ mod tests {
         // SAFETY: `source` is a readable, NUL-terminated 8-byte buffer, and the cap covers it.
         let read = unsafe { read_c_string(source.as_ptr().cast(), 8) };
         assert_eq!(read, Ok(b"abcdefg\0".to_vec()));
+    }
+
+    #[test]
+    fn read_c_string_returns_no_more_capacity_than_the_string_needs() {
+        let source = b"abc\0";
+        // SAFETY: `source` is a readable, NUL-terminated 4-byte buffer, shorter than the cap.
+        let read = unsafe { read_c_string(source.as_ptr().cast(), 4096) };
+        assert_eq!(read, Ok(b"abc\0".to_vec()));
+        let capacity = match &read {
+            Ok(bytes) => bytes.capacity(),
+            Err(_) => 0,
+        };
+        assert!(
+            capacity < 4096,
+            "a stored string must not keep the whole cap as capacity"
+        );
     }
 
     #[test]
