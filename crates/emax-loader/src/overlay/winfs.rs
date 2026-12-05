@@ -388,7 +388,9 @@ fn is_absence(error: &OverlayError) -> bool {
 /// Refuses a mutation whose exact visible file still has a live handle.
 ///
 /// The overlay's own leases cover its handles, but a CRT stream holds only a plain native handle, so `root/relative` —
-/// the winning layer's exact file — is opened with `DELETE` access and an empty share mode. Only
+/// the winning layer's exact file — is opened with `DELETE` access and an empty share mode. `FILE_FLAG_OPEN_REPARSE_POINT`
+/// makes the open land on the entry itself, never on a reparse target: every other overlay open refuses reparse points,
+/// and following one here would test (and briefly open with delete access) a file outside both roots. Only
 /// `ERROR_SHARING_VIOLATION` is a live-handle signal, so a missing or denied name proceeds as before, and the probe's
 /// own handle closes on every path.
 ///
@@ -408,7 +410,8 @@ pub(crate) fn probe_live_handle(
     let wide = verbatim_wide_path(&target);
     // SAFETY: `wide` is a null-terminated UTF-16 copy of a live path that outlives the call, the optional pointers are
     // null, and the empty share mode refuses a live handle whether or not it shares delete. `DELETE` access is the
-    // right native Windows checks for the delete and rename; requesting it mutates nothing.
+    // right native Windows checks for the delete and rename; requesting it mutates nothing. The reparse flag opens the
+    // link itself, so a symlink or junction entry is never followed to a target outside the roots.
     let handle = unsafe {
         kernel32::CreateFileW(
             wide.as_ptr(),
@@ -416,7 +419,7 @@ pub(crate) fn probe_live_handle(
             0,
             ptr::null(),
             OPEN_EXISTING.0,
-            0,
+            FILE_FLAG_OPEN_REPARSE_POINT.0,
             HANDLE(ptr::null_mut()),
         )
     };
@@ -1119,5 +1122,42 @@ mod tests {
             }
             other => panic!("a short-name ancestor must be refused, got {other}"),
         }
+    }
+
+    #[test]
+    fn probe_live_handle_does_not_follow_a_symlink() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let tree = TempTree::new("probe-symlink");
+        let base = tree.dir("base");
+        tree.file("outside/target.bin", b"outside target bytes");
+        if !tree.try_symlink_file("outside/target.bin", "base/link.bin") {
+            eprintln!(
+                "probe_live_handle_does_not_follow_a_symlink: not exercised (no privilege to create a file symlink)"
+            );
+            return;
+        }
+
+        // An independent share-0 holder on the symlink's target: the case the probe must not see through the link.
+        let held = match std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(tree.join("outside/target.bin"))
+        {
+            Ok(file) => file,
+            Err(error) => panic!("holding the symlink target should succeed: {error}"),
+        };
+
+        assert!(
+            probe_live_handle(&base, Path::new("link.bin"), &parse("link.bin")).is_ok(),
+            "nothing holds the symlink itself, so the probe must not follow it to the target"
+        );
+
+        drop(held);
+        assert_eq!(
+            tree.read("outside/target.bin"),
+            b"outside target bytes",
+            "the probe never deletes or changes anything outside the tree"
+        );
     }
 }
