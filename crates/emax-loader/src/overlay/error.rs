@@ -6,6 +6,12 @@ use std::error::Error;
 use std::fmt;
 use std::path::PathBuf;
 
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_DIR_NOT_EMPTY, ERROR_FILE_EXISTS,
+    ERROR_FILE_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE, ERROR_GEN_FAILURE, ERROR_INVALID_NAME,
+    ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_SHARING_VIOLATION,
+};
+
 use crate::overlay::winfs::RootIdentity;
 
 /// Why a title-relative path is not accepted by the overlay namespace.
@@ -85,6 +91,12 @@ pub enum OverlayError {
     /// The name is visible in the merged view where absence was required, or publishing a staged file found its
     /// destination already occupied.
     AlreadyExists { path: PathBuf },
+    /// A rename destination is visible in the merged view and the caller did not ask to replace it.
+    TargetExists { path: PathBuf },
+    /// A directory cannot be removed because its merged view still holds children.
+    DirectoryNotEmpty { path: PathBuf },
+    /// An operation argument is outside the values this version accepts. `detail` names the rejected argument.
+    InvalidParameter { path: PathBuf, detail: &'static str },
     /// A component of the requested path is a regular file, so the name cannot be followed as a directory.
     NotADirectory { path: PathBuf },
     /// The visible entry is a directory; this operation opens regular files only.
@@ -114,6 +126,42 @@ pub enum OverlayError {
         path: PathBuf,
         code: i32,
     },
+}
+
+impl OverlayError {
+    /// The Win32 error a file hook reports for this failure.
+    ///
+    /// Every variant maps to the code the contract's callers expect: a missing name is `ERROR_FILE_NOT_FOUND`, a
+    /// create-new collision stays `ERROR_FILE_EXISTS` (80), a rename destination that the caller did not allow
+    /// replacing is `ERROR_ALREADY_EXISTS` (183), and an I/O failure keeps its own Win32 code.
+    pub(crate) fn win32(&self) -> u32 {
+        match self {
+            Self::InvalidPath {
+                fault: PathFault::TooLong,
+                ..
+            } => ERROR_FILENAME_EXCED_RANGE.0,
+            Self::InvalidPath { .. } | Self::UnsupportedName { .. } => ERROR_INVALID_NAME.0,
+            Self::NotFound { .. } => ERROR_FILE_NOT_FOUND.0,
+            Self::AlreadyExists { .. } => ERROR_FILE_EXISTS.0,
+            Self::TargetExists { .. } => ERROR_ALREADY_EXISTS.0,
+            Self::DirectoryNotEmpty { .. } => ERROR_DIR_NOT_EMPTY.0,
+            Self::InvalidParameter { .. } | Self::NotADirectory { .. } | Self::NotAFile { .. } => {
+                ERROR_INVALID_PARAMETER.0
+            }
+            Self::Busy { .. } => ERROR_SHARING_VIOLATION.0,
+            Self::Unsupported { .. } => ERROR_NOT_SUPPORTED.0,
+            // Every I/O failure carries a Win32 code, with `ERROR_GEN_FAILURE` as the documented fallback.
+            Self::Io { code, .. } => u32::try_from(*code).unwrap_or(ERROR_GEN_FAILURE.0),
+            Self::ShortNameAlias { .. }
+            | Self::RootOverlap { .. }
+            | Self::UnsupportedBacking { .. }
+            | Self::BaseMismatch { .. }
+            | Self::UnsupportedFormat { .. }
+            | Self::ReparseEntry { .. }
+            | Self::MultiLink { .. }
+            | Self::StagingEntry { .. } => ERROR_ACCESS_DENIED.0,
+        }
+    }
 }
 
 impl fmt::Display for PathFault {
@@ -168,6 +216,13 @@ impl fmt::Display for OverlayError {
             }
             Self::NotFound { .. } => f.write_str("a title name is not visible in the overlay"),
             Self::AlreadyExists { .. } => f.write_str("a title name already exists in the overlay"),
+            Self::TargetExists { .. } => {
+                f.write_str("a rename destination already exists in the overlay")
+            }
+            Self::DirectoryNotEmpty { .. } => f.write_str("a directory still has visible children"),
+            Self::InvalidParameter { detail, .. } => {
+                write!(f, "an operation argument is not accepted: {detail}")
+            }
             Self::NotADirectory { .. } => {
                 f.write_str("a title path traverses a component that is a regular file")
             }
@@ -221,6 +276,12 @@ impl fmt::Debug for OverlayError {
             Self::Busy { .. } => f.debug_struct("Busy").finish(),
             Self::NotFound { .. } => f.debug_struct("NotFound").finish(),
             Self::AlreadyExists { .. } => f.debug_struct("AlreadyExists").finish(),
+            Self::TargetExists { .. } => f.debug_struct("TargetExists").finish(),
+            Self::DirectoryNotEmpty { .. } => f.debug_struct("DirectoryNotEmpty").finish(),
+            Self::InvalidParameter { detail, .. } => f
+                .debug_struct("InvalidParameter")
+                .field("detail", detail)
+                .finish(),
             Self::NotADirectory { .. } => f.debug_struct("NotADirectory").finish(),
             Self::NotAFile { .. } => f.debug_struct("NotAFile").finish(),
             Self::Unsupported { detail, .. } => f

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::overlay::EntryKind;
+use crate::overlay::directory::directory_marker_present;
 use crate::overlay::error::OverlayError;
 use crate::overlay::lease::Lease;
 use crate::overlay::path::OverlayPath;
@@ -199,9 +200,9 @@ pub(crate) fn resolve_base(
 
 /// Whether an exact whiteout marker exists for `path`, validating a regular marker's shape.
 ///
-/// A directory at the exact whiteout path is a parent container for nested markers, not a marker for this name, so
-/// it reports no whiteout and lets the base entry show (v1 has no directory whiteouts). A non-empty file, a file with
-/// more than one hard link, or a reparse point at the exact path is not a state this format produces and is refused.
+/// A directory at the exact whiteout path is the parent container for nested child markers; it is a marker for the
+/// directory itself only when its internal sentinel is present. A non-empty file, a file with more than one hard
+/// link, or a reparse point at the exact path is not a state this format produces and is refused.
 pub(crate) fn whiteout_marker(session: &Session, path: &OverlayPath) -> Result<bool, OverlayError> {
     let marker = session.whiteouts().join(path.as_relative_path());
     match open_checked(
@@ -211,7 +212,7 @@ pub(crate) fn whiteout_marker(session: &Session, path: &OverlayPath) -> Result<b
     ) {
         Ok(entry) => {
             if entry.kind() == EntryKind::Directory {
-                return Ok(false);
+                return directory_marker_present(session, path);
             }
             let size = entry
                 .file()

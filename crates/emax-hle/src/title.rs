@@ -8,6 +8,7 @@
 //!
 //! The path is the operator's local title path: it may be handed back to the title, never logged or reported.
 
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -99,6 +100,51 @@ pub fn module() -> Option<&'static TitleModule> {
     TITLE.get()
 }
 
+/// The loader's hooked file entry points, so the CRT streams in [`crate::crt`] and the module queries in
+/// [`crate::kernelx`] open, close and query title files through the same copy-on-write or read-only policy as every
+/// other file call.
+///
+/// All four pointers take and return the Win32 x64 ABI's raw handle or path shapes; the loader installs its hook
+/// wrappers here before it binds the image. `overlay` records which boot published the table, for diagnostics and
+/// tests; no entry point changes behaviour on it. `GetProcAddress("CloseHandle")` answers the hook in both boot modes
+/// because a read-only boot still owns registry handles, so nothing should start branching on `overlay` without
+/// revisiting that decision.
+#[derive(Clone, Copy)]
+pub struct FileApi {
+    /// The hooked `CreateFileW`: `(name, access, share, security, disposition, flags, template)`.
+    pub create_file_w: unsafe extern "system" fn(
+        *const u16,
+        u32,
+        u32,
+        *const c_void,
+        u32,
+        u32,
+        *mut c_void,
+    ) -> *mut c_void,
+    /// The hooked `CloseHandle`, which releases a hooked file handle's lease.
+    pub close_handle: unsafe extern "system" fn(*mut c_void) -> i32,
+    /// The hooked `DeleteFileW`.
+    pub delete_file_w: unsafe extern "system" fn(*const u16) -> i32,
+    /// The hooked `GetFileAttributesExW` at `GetFileExInfoStandard`.
+    pub get_file_attributes_ex_w: unsafe extern "system" fn(*const u16, i32, *mut c_void) -> i32,
+    /// Whether this boot mounted a copy-on-write overlay rather than a read-only title tree. Informational: it records
+    /// which boot published the table, for diagnostics and tests, and no entry point changes behaviour on it.
+    pub overlay: bool,
+}
+
+static FILE_API: OnceLock<FileApi> = OnceLock::new();
+
+/// Publishes the loader's file entry points. Returns `false`, keeping the first table, when one was already published:
+/// a process hosts one boot's hooks.
+pub fn publish_file_api(api: FileApi) -> bool {
+    FILE_API.set(api).is_ok()
+}
+
+/// The published file entry points, or `None` before the loader publishes them.
+pub fn file_api() -> Option<&'static FileApi> {
+    FILE_API.get()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,5 +219,59 @@ mod tests {
         let text = format!("{module:?}");
         assert!(!text.contains("secret"), "{text}");
         assert!(!text.contains("game.exe"), "{text}");
+    }
+
+    #[test]
+    fn publish_file_api_keeps_the_first_publication() {
+        unsafe extern "system" fn create(
+            _name: *const u16,
+            _access: u32,
+            _share: u32,
+            _security: *const std::ffi::c_void,
+            _disposition: u32,
+            _flags: u32,
+            _template: *mut std::ffi::c_void,
+        ) -> *mut std::ffi::c_void {
+            std::ptr::null_mut()
+        }
+        unsafe extern "system" fn close(_handle: *mut std::ffi::c_void) -> i32 {
+            0
+        }
+        unsafe extern "system" fn delete(_name: *const u16) -> i32 {
+            0
+        }
+        unsafe extern "system" fn attributes(
+            _name: *const u16,
+            _level: i32,
+            _info: *mut std::ffi::c_void,
+        ) -> i32 {
+            0
+        }
+
+        assert!(
+            file_api().is_none(),
+            "this test process has published no file API"
+        );
+
+        let first = FileApi {
+            create_file_w: create,
+            close_handle: close,
+            delete_file_w: delete,
+            get_file_attributes_ex_w: attributes,
+            overlay: true,
+        };
+        assert!(publish_file_api(first), "the first publication is accepted");
+        let second = FileApi {
+            overlay: false,
+            ..first
+        };
+        assert!(!publish_file_api(second), "a second publication is refused");
+
+        let published = file_api().expect("the first API is published");
+        assert!(published.overlay, "the first publication wins");
+        assert_eq!(
+            published.close_handle as usize, first.close_handle as usize,
+            "the slot keeps the first function table"
+        );
     }
 }

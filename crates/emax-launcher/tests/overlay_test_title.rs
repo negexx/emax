@@ -23,7 +23,7 @@ use serde_json::Value;
 /// the shipped command line.
 const LAUNCHER: &str = env!("CARGO_BIN_EXE_emax-launcher");
 
-/// The six KERNELBASE imports the overlay-enabled boot resolves to the file hooks.
+/// The six KERNELBASE imports every boot resolves to the file hooks.
 const KERNELBASE_IMPORTS: [&str; 6] = [
     "CreateFileW",
     "ReadFile",
@@ -323,7 +323,7 @@ fn exit_code(report: &Value, field: &str) -> u32 {
     u32::try_from(raw).expect("the report's codes are u32")
 }
 
-/// The claims both successful overlay launches make: a complete, mapped run whose title returned `0x45` after its own
+/// The claims every successful file-hook launch makes: a complete, mapped run whose title returned `0x45` after its own
 /// checks, with all six KERNELBASE imports bound to the file hooks rather than the default trap.
 fn assert_overlay_run(report: &Value, mode: &str) {
     assert_eq!(report["outcome"], "returned", "{mode}: {report:#?}");
@@ -549,11 +549,11 @@ fn run_test_title_overlay_mount_failure_precedes_title() {
 
 #[test]
 #[ignore = "needs cargo xtask gen-test-title"]
-fn run_test_title_overlay_withheld_option_traps_at_the_file_import() {
-    // The same overlay-enabled image through the launcher's default profile: every KERNELBASE file import is the
-    // binder's trap thunk, so the workload's first file call ends the process with the unresolved-import status before
-    // any file is opened. A run that passed here would have routed its file calls around the hooks.
-    let mut fixture = Fixture::new("withheld");
+fn run_test_title_default_profile_serves_file_calls_read_only() {
+    // The same overlay-enabled image through the launcher's default profile: every boot binds the file hooks, so reads
+    // go natively to the read-only install and every write, create and delete is refused. The install ACL is the
+    // independent barrier, so a hook that routed a write around itself would fail instead of changing the install.
+    let mut fixture = Fixture::new("read-only");
     fixture.stage_install();
     fixture.enforce_read_only();
 
@@ -562,65 +562,25 @@ fn run_test_title_overlay_withheld_option_traps_at_the_file_import() {
 
     let report = launch(
         &fixture,
-        "withheld",
+        "read-only",
         &fixture.install,
         None,
-        &["--emax-mode=overlay-write"],
+        &["--emax-mode=read-only"],
     );
-
-    assert_eq!(report["outcome"], "trapped", "{report:#?}");
-    assert_eq!(report["protocol_complete"], true, "{report:#?}");
-    assert_eq!(
-        report["mapped"], true,
-        "the image mapped, and the unbound import trapped after it: {report:#?}"
-    );
-    assert_eq!(
-        exit_code(&report, "exit_code"),
-        ExitCode::UnresolvedImport as u32,
-        "{report:#?}"
-    );
-    assert_eq!(
-        exit_code(&report, "child_exit_code"),
-        ExitCode::UnresolvedImport as u32,
-        "{report:#?}"
-    );
-    for import in KERNELBASE_IMPORTS {
-        let row = kernelbase_row(&report, import)
-            .unwrap_or_else(|| panic!("KERNELBASE!{import} is not in the report: {report:#?}"));
-        assert_eq!(
-            row["rule"], "trap",
-            "the default profile keeps the unresolved-import fallback for KERNELBASE!{import}: {report:#?}"
-        );
-    }
-    let trap = &report["first_trap"];
-    assert_eq!(trap["kind"], "unresolved_import", "{report:#?}");
-    assert_eq!(trap["name"], "CreateFileW", "{report:#?}");
-    assert!(
-        trap["dll"]
-            .as_str()
-            .is_some_and(|dll| dll.eq_ignore_ascii_case("KERNELBASE.dll")),
-        "{report:#?}"
-    );
-    let id = trap["import"]
-        .as_u64()
-        .expect("the trap names an import id");
-    let row = report["imports"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|row| row["id"].as_u64() == Some(id))
-        .expect("the trap's import id names a manifest row");
-    assert_eq!(row["import"], "CreateFileW", "{report:#?}");
-    assert_eq!(row["rule"], "trap", "{report:#?}");
+    assert_overlay_run(&report, "read-only");
 
     assert_eq!(
         manifest(&fixture.install),
         install_before,
-        "no native write reached the read-only install"
+        "a default boot changed no install byte"
     );
     assert!(
         !fixture.install.join("new.dat").exists(),
-        "the trap ended the workload before its create"
+        "the refused create published nothing"
+    );
+    assert!(
+        manifest(&fixture.overlay).is_empty(),
+        "a default boot mounts no overlay"
     );
     assert_eq!(
         manifest(&fixture.outside),

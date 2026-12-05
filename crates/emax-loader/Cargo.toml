@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 emax-hle = { workspace = true }
 emax-pe = { workspace = true }
+tracing = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Globalization",

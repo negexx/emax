@@ -3,7 +3,7 @@
 //! The namespace is a validated relative title path with one Windows-compatible case-insensitive name identity.
 //! Roots are verified by filesystem identity before any state exists, and every entry is opened through a checked
 //! path that refuses reparse points and mutable multi-link files. Session state, resolution, leases, copy-up,
-//! whiteouts and enumeration build on these primitives in later tasks.
+//! whiteouts and enumeration build on these primitives.
 
 mod directory;
 mod error;
@@ -14,8 +14,8 @@ mod recovery_tests;
 mod resolve;
 mod store;
 #[cfg(test)]
-mod test_support;
-#[allow(dead_code)] // Consumed by the session, resolver, writer and directory tasks.
+pub(crate) mod test_support;
+#[allow(dead_code)] // The pinned root handle and an overlay open only the unit tests call.
 mod winfs;
 mod write;
 
@@ -24,7 +24,7 @@ pub use error::{BackingFault, BaseIdentity, OverlayError, PathFault};
 pub use path::OverlayPath;
 pub use resolve::OverlayFile;
 pub use store::Overlay;
-pub use write::{WriteAccess, WriteDisposition};
+pub use write::{FileInfo, WriteAccess, WriteDisposition};
 
 /// What a visible entry is: a regular file or a directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

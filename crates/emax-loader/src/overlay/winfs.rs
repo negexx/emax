@@ -11,18 +11,20 @@ use std::fs::{File, OpenOptions};
 use std::mem::size_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE};
+use windows::Win32::Foundation::{
+    ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
+};
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_CASE_SENSITIVE_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, FileCaseSensitiveInfo, GETFINALPATHNAMEBYHANDLE_FLAGS,
     GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-    VOLUME_NAME_DOS,
+    OPEN_EXISTING, VOLUME_NAME_DOS,
 };
 use windows::core::Error as WindowsError;
 
@@ -37,6 +39,8 @@ const FILE_CS_FLAG_CASE_SENSITIVE_DIR: u32 = 0x0000_0001;
 const ERROR_GEN_FAILURE: i32 = 31;
 const SEPARATOR: u16 = b'\\' as u16;
 const ALT_SEPARATOR: u16 = b'/' as u16;
+/// `DELETE` (`winnt.h`): the access `DeleteFileW` and `MoveFileExW` request of the target they move or remove.
+const FILE_DELETE_ACCESS: u32 = 0x0001_0000;
 const VERBATIM_PREFIX: [u16; 4] = [SEPARATOR, SEPARATOR, b'?' as u16, SEPARATOR];
 /// `\\?\UNC\`: the verbatim form of a UNC root. Stripping only [`VERBATIM_PREFIX`] would leave the relative
 /// `UNC\server\share`, so the double separator must be restored in its place.
@@ -379,6 +383,107 @@ fn strip_verbatim(units: &[u16]) -> Vec<u16> {
 /// Whether a failed checked open means the requested name is absent.
 fn is_absence(error: &OverlayError) -> bool {
     matches!(error, OverlayError::Io { code: 2 | 3, .. })
+}
+
+/// Refuses a mutation whose exact visible file still has a live handle.
+///
+/// The overlay's own leases cover its handles, but a CRT stream holds only a plain native handle, so `root/relative` —
+/// the winning layer's exact file — is opened with `DELETE` access and an empty share mode. `FILE_FLAG_OPEN_REPARSE_POINT`
+/// makes the open land on the entry itself, never on a reparse target: every other overlay open refuses reparse points,
+/// and following one here would test (and briefly open with delete access) a file outside both roots. Only
+/// `ERROR_SHARING_VIOLATION` is a live-handle signal, so a missing or denied name proceeds as before, and the probe's
+/// own handle closes on every path.
+///
+/// The probe is deliberately stricter than native for a holder that shares delete. Native `DeleteFileW` opens the name
+/// sharing read, write and delete, so a `GENERIC_READ` handle opened with
+/// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` is deleted successfully; the probe's share-0 `DELETE` open
+/// against that same holder fails with 32. Every overlay CRT stream is such a share-read/write/delete holder: the
+/// hooked original is closed at open and UCRT's duplicate inherits the overlay's share mode. Losing a stream's later
+/// writes is judged worse than refusing, so the stricter probe is an owner-approved deviation and its share mode must
+/// not be relaxed to match native.
+pub(crate) fn probe_live_handle(
+    root: &Path,
+    relative: &Path,
+    path: &OverlayPath,
+) -> Result<(), OverlayError> {
+    let target = root.join(relative);
+    let wide = verbatim_wide_path(&target);
+    // SAFETY: `wide` is a null-terminated UTF-16 copy of a live path that outlives the call, the optional pointers are
+    // null, and the empty share mode refuses a live handle whether or not it shares delete. `DELETE` access is the
+    // right native Windows checks for the delete and rename; requesting it mutates nothing. The reparse flag opens the
+    // link itself, so a symlink or junction entry is never followed to a target outside the roots.
+    let handle = unsafe {
+        kernel32::CreateFileW(
+            wide.as_ptr(),
+            FILE_DELETE_ACCESS,
+            0,
+            ptr::null(),
+            OPEN_EXISTING.0,
+            FILE_FLAG_OPEN_REPARSE_POINT.0,
+            HANDLE(ptr::null_mut()),
+        )
+    };
+    if handle.is_invalid() {
+        // SAFETY: GetLastError reads only the calling thread's error code.
+        let code = unsafe { GetLastError() }.0 as i32;
+        if code == ERROR_SHARING_VIOLATION.0 as i32 {
+            return Err(OverlayError::Busy {
+                path: path.as_relative_path().to_path_buf(),
+            });
+        }
+        return Ok(());
+    }
+    // SAFETY: `CreateFileW` just returned a live handle this call owns; `OwnedHandle` becomes its only owner and
+    // dropping it closes the handle exactly once.
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+    drop(handle);
+    Ok(())
+}
+
+/// A null-terminated `\\?\` path, so a root longer than `MAX_PATH` is still addressed by the probe.
+fn verbatim_wide_path(path: &Path) -> Vec<u16> {
+    const VERBATIM: [u16; 4] = [SEPARATOR, SEPARATOR, b'?' as u16, SEPARATOR];
+    let units: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .map(|unit| {
+            if unit == ALT_SEPARATOR {
+                SEPARATOR
+            } else {
+                unit
+            }
+        })
+        .collect();
+    let mut wide = Vec::with_capacity(units.len() + VERBATIM.len() + 6);
+    if units.starts_with(&VERBATIM) {
+        wide.extend_from_slice(&units);
+    } else if units.starts_with(&[SEPARATOR, SEPARATOR]) {
+        wide.extend_from_slice(&VERBATIM);
+        wide.extend_from_slice(&[b'U' as u16, b'N' as u16, b'C' as u16, SEPARATOR]);
+        wide.extend_from_slice(&units[2..]);
+    } else {
+        wide.extend_from_slice(&VERBATIM);
+        wide.extend_from_slice(&units);
+    }
+    wide.push(0);
+    wide
+}
+
+/// The raw `CreateFileW` the probe uses, which the `OpenOptions`-based checked open cannot express with share mode 0.
+mod kernel32 {
+    use std::ffi::c_void;
+
+    use windows::Win32::Foundation::HANDLE;
+
+    windows::core::link!("kernel32.dll" "system" fn CreateFileW(
+        lpfilename: *const u16,
+        dwdesiredaccess: u32,
+        dwsharemode: u32,
+        lpsecurityattributes: *const c_void,
+        dwcreationdisposition: u32,
+        dwflagsandattributes: u32,
+        htemplatefile: HANDLE,
+    ) -> HANDLE);
 }
 
 /// Validates the long-name identity of every existing ancestor of an absent final path.
@@ -1017,5 +1122,42 @@ mod tests {
             }
             other => panic!("a short-name ancestor must be refused, got {other}"),
         }
+    }
+
+    #[test]
+    fn probe_live_handle_does_not_follow_a_symlink() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let tree = TempTree::new("probe-symlink");
+        let base = tree.dir("base");
+        tree.file("outside/target.bin", b"outside target bytes");
+        if !tree.try_symlink_file("outside/target.bin", "base/link.bin") {
+            eprintln!(
+                "probe_live_handle_does_not_follow_a_symlink: not exercised (no privilege to create a file symlink)"
+            );
+            return;
+        }
+
+        // An independent share-0 holder on the symlink's target: the case the probe must not see through the link.
+        let held = match std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(tree.join("outside/target.bin"))
+        {
+            Ok(file) => file,
+            Err(error) => panic!("holding the symlink target should succeed: {error}"),
+        };
+
+        assert!(
+            probe_live_handle(&base, Path::new("link.bin"), &parse("link.bin")).is_ok(),
+            "nothing holds the symlink itself, so the probe must not follow it to the target"
+        );
+
+        drop(held);
+        assert_eq!(
+            tree.read("outside/target.bin"),
+            b"outside target bytes",
+            "the probe never deletes or changes anything outside the tree"
+        );
     }
 }

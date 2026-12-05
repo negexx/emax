@@ -40,8 +40,9 @@ pub enum LoaderError {
     Carrier(CarrierError),
     /// Binding the import table failed.
     Bind(BindError),
-    /// A boot opted into an overlay and the mount, or the publication of its file hooks, failed. The inner error keeps
-    /// the typed detail; [`Display`](fmt::Display) names the failure kind without the operator's path.
+    /// A boot opted into an overlay and the mount, or the publication of its overlay file hooks, failed. The inner
+    /// error keeps the typed detail; [`Display`](fmt::Display) names the failure kind without the operator's path. A
+    /// boot without an overlay publishes read-only hooks and has no mount to fail.
     Overlay(crate::overlay::OverlayError),
     /// The image's structurally valid load config asks for a feature this loader does not support.
     LoadConfig(emax_pe::UnsupportedLoadConfig),
@@ -136,9 +137,6 @@ pub enum BindError {
     /// this is the one passthrough failure no stub can paper over. The module name stays in `dll`; it is title text,
     /// so neither `Display` nor `Debug` repeats it.
     SystemDll { dll: String, code: i32 },
-    /// An overlay boot's image imports `symbol` from `dll`, which the overlay cannot bind until slice F routes the
-    /// handle contract through the file hooks. Nothing was bound.
-    OverlayUnsupportedImport { dll: String, symbol: String },
     /// Reserving or protecting the thunk page failed (`code` is the Win32 error). Never a size limit: the page is
     /// sized from the thunks it must hold.
     ThunkPage(i32),
@@ -166,7 +164,6 @@ impl fmt::Debug for BindError {
             Self::SystemDll { code, .. } => {
                 f.debug_struct("SystemDll").field("code", code).finish()
             }
-            Self::OverlayUnsupportedImport { .. } => f.write_str("OverlayUnsupportedImport"),
             Self::ThunkPage(code) => f.debug_tuple("ThunkPage").field(code).finish(),
             Self::ThunkSetTooLarge { thunks } => f
                 .debug_struct("ThunkSetTooLarge")
@@ -269,10 +266,6 @@ impl fmt::Display for BindError {
                 f,
                 "cannot name the System32 directory to look for a system DLL (Win32 error {code})"
             ),
-            Self::OverlayUnsupportedImport { dll, symbol } => write!(
-                f,
-                "the overlay boot cannot import {dll}!{symbol}: slice F must route the handle contract through the file hooks first"
-            ),
             Self::ThunkPage(code) => {
                 write!(f, "cannot build the thunk page (Win32 error {code})")
             }
@@ -372,6 +365,9 @@ fn overlay_fault(error: &crate::overlay::OverlayError) -> &'static str {
         OverlayError::Busy { .. } => "another session or lease holds the overlay",
         OverlayError::NotFound { .. } => "a title name is not visible in the overlay",
         OverlayError::AlreadyExists { .. } => "a title name already exists in the overlay",
+        OverlayError::TargetExists { .. } => "a rename destination already exists in the overlay",
+        OverlayError::DirectoryNotEmpty { .. } => "a directory still has visible children",
+        OverlayError::InvalidParameter { .. } => "an overlay operation argument is not accepted",
         OverlayError::NotADirectory { .. } => "a title path component is a regular file",
         OverlayError::NotAFile { .. } => "a title path names a directory, not a file",
         OverlayError::Unsupported { .. } => "the requested overlay operation is not supported",
@@ -391,7 +387,6 @@ impl Error for BindError {
         match self {
             Self::ImportTable(error) => Some(error),
             Self::SystemDll { .. }
-            | Self::OverlayUnsupportedImport { .. }
             | Self::ThunkPage(_)
             | Self::ThunkSetTooLarge { .. }
             | Self::IatOutOfRange { .. }
@@ -539,14 +534,6 @@ mod tests {
             BindError::SystemDll {
                 dll: "xaudio2_9.dll".to_owned(),
                 code: 2,
-            }
-            .source()
-            .is_none()
-        );
-        assert!(
-            BindError::OverlayUnsupportedImport {
-                dll: "api-ms-win-core-handle-l1-1-0".to_owned(),
-                symbol: "CloseHandle".to_owned(),
             }
             .source()
             .is_none()
@@ -770,13 +757,6 @@ mod tests {
         assert!(retained.to_string().contains("67108864"), "{retained}");
         let plan = BindError::Allocate { size: 0x1000 };
         assert!(plan.to_string().contains("0x1000"), "{plan}");
-        let overlay = BindError::OverlayUnsupportedImport {
-            dll: "api-ms-win-core-handle-l1-1-0".to_owned(),
-            symbol: "CloseHandle".to_owned(),
-        };
-        assert!(overlay.to_string().contains("CloseHandle"), "{overlay}");
-        assert!(overlay.to_string().contains("overlay"), "{overlay}");
-        assert!(overlay.to_string().contains("slice F"), "{overlay}");
     }
 
     #[test]
@@ -874,6 +854,16 @@ mod tests {
             },
             OverlayError::AlreadyExists {
                 path: secret_path(),
+            },
+            OverlayError::TargetExists {
+                path: secret_path(),
+            },
+            OverlayError::DirectoryNotEmpty {
+                path: secret_path(),
+            },
+            OverlayError::InvalidParameter {
+                path: secret_path(),
+                detail: "the argument",
             },
             OverlayError::NotADirectory {
                 path: secret_path(),

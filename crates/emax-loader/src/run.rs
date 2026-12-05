@@ -42,6 +42,7 @@ use crate::events::{
     WireError, flush_stdout, terminate_without_detach,
 };
 use crate::exit::TerminalKind;
+use crate::file_hooks::{FileHooks, Mode};
 use crate::map::{BasePolicy, MappedImage, ReservedImage, protection_length};
 use crate::overlay::{Overlay, OverlayError};
 use crate::tls::{TlsCallback, install, set_title_callbacks};
@@ -266,12 +267,12 @@ pub unsafe fn boot_with_channels(
 
 /// [`boot_with_channels`] with an optional copy-on-write overlay mounted over the image's parent directory.
 ///
-/// With `overlay_root` set, the overlay is mounted once after the image is parsed and validated, its hook state is
-/// published before any import is bound, and the six supported `kernelbase` imports resolve to the file hooks for
-/// this boot. A mount or publication failure returns [`LoaderError::Overlay`] and writes the bounded
+/// In every boot the file hooks are published before any import is bound. With `overlay_root` set, the overlay is
+/// mounted once after the image is parsed and validated and the six supported `kernelbase` imports resolve to the
+/// hooks for this boot. A mount or publication failure returns [`LoaderError::Overlay`] and writes the bounded
 /// [`RefusalReason::OverlayUnavailable`] refusal in place of `Mapped`, so no title code runs against an unavailable
-/// view. `None` keeps the exact behaviour of the other entry points: no overlay, no hook publication, and the
-/// shipped import table only.
+/// view. Without an overlay, the hooks are installed over the image's parent directory and every read is served
+/// natively while every write is refused, so a run without `--overlay` can still start the title.
 ///
 /// # Safety
 ///
@@ -805,25 +806,47 @@ fn prepare_with_reader(
             .map_err(LoaderError::LoadConfig)?;
     }
 
-    // The overlay mounts only once the image itself is parsed and validated, and its hooks are published before any
-    // import is bound: a mount failure returns here, with the reservation still uncommitted, so no title callback or
-    // entry can observe a half-mounted view.
+    // The hooks are published before any import is bound: a mount failure returns here, with the reservation still
+    // uncommitted, so no title callback or entry can observe a half-mounted view.
+    //
+    // A parentless descriptor (`C:\`) names no title directory, and a relative image (`game.exe`) names only an empty
+    // parent — an empty root would resolve every read against the process's working directory. Both are refused like
+    // any other backing that cannot be a title root, in both boot modes and before anything is installed.
+    let base = match path.parent() {
+        Some(base) if !base.as_os_str().is_empty() => base,
+        _ => {
+            return Err(LoaderError::Overlay(OverlayError::UnsupportedBacking {
+                path: path.to_path_buf(),
+                fault: crate::overlay::BackingFault::NotDirectory,
+            }));
+        }
+    };
     let overlay_hooks = match overlay_root {
         Some(overlay_root) => {
-            // A descriptor names an absolute image, so it always has a parent; the guard keeps a directly-called API
-            // from mounting over the process's working directory.
-            let Some(base) = path.parent() else {
-                return Err(LoaderError::Overlay(OverlayError::UnsupportedBacking {
-                    path: path.to_path_buf(),
-                    fault: crate::overlay::BackingFault::NotDirectory,
-                }));
-            };
             let hooks = mount_overlay(base, overlay_root)?;
             install_hooks(hooks, overlay_root)?;
             true
         }
-        None => false,
+        None => {
+            // Without an overlay, the image's parent directory is the read-only root the translated paths are opened
+            // under.
+            let hooks = FileHooks::new(Mode::ReadOnly {
+                root: base.to_path_buf(),
+            });
+            if !crate::file_hooks::install(hooks) {
+                // This process publishes one hook table. A real second boot is refused before preparation; the
+                // private preparation seam can run more than once in a test process, and each later run keeps the
+                // first read-only table.
+                tracing::debug!("the file hooks are already published");
+            }
+            false
+        }
     };
+
+    // The hooks are the process's one file table at this point. Publish the same entry points to `emax-hle` before
+    // binding, so the CRT's `fopen`/`_Fiopen` and the module queries below open through this boot's overlay or
+    // read-only policy. The slot is set-once; a repeated preparation keeps the first table.
+    let _ = emax_hle::title::publish_file_api(crate::file_hooks::api(overlay_hooks));
 
     let writable = Writable {
         image: reserved.commit(&pe)?,
@@ -838,12 +861,17 @@ fn prepare_with_reader(
 ///
 /// This is the exact mount [`boot_with_channels_and_overlay`] takes, kept as a narrow seam so the refusal cases can be
 /// tested without a second process-global boot: every failure is `LoaderError::Overlay` with the core's typed detail.
+/// `base` is the title directory as the descriptor spelled it, which is the prefix the title builds its own absolute
+/// paths from; the mounted overlay supplies the same directory's verified long spelling as the second root.
 fn mount_overlay(
     base: &Path,
     overlay_root: &Path,
 ) -> Result<crate::file_hooks::FileHooks, LoaderError> {
     let overlay = Overlay::open(base, overlay_root).map_err(LoaderError::Overlay)?;
-    Ok(crate::file_hooks::FileHooks::new(overlay))
+    Ok(crate::file_hooks::FileHooks::new(Mode::Overlay {
+        overlay,
+        root: base.to_path_buf(),
+    }))
 }
 
 /// Publishes the mounted hook state for the process's life.
@@ -2203,9 +2231,12 @@ mod tests {
         base_policy: BasePolicy,
         scratch: &std::path::Path,
     ) -> Result<Runnable, LoaderError> {
+        // An absolute descriptor, because a relative image has no usable title directory and preparation refuses it
+        // before the stages these tests exercise.
+        let image = std::env::temp_dir().join("emax-preparation-test.exe");
         prepare_with_reader(
             BootOptions {
-                image: std::path::Path::new("emax-preparation-test.exe"),
+                image: &image,
                 scratch,
                 base_policy,
             },
@@ -2520,6 +2551,98 @@ mod tests {
             MEM_FREE,
             "the preferred range held during the choice was released"
         );
+    }
+
+    #[test]
+    fn read_only_boot_refuses_a_parentless_image() {
+        // `C:\` has no parent, so there is no title directory to resolve translated reads under. An empty root would
+        // silently resolve every relative title path against the process's working directory, so the boot refuses
+        // with the same typed backing error an overlay mount uses for a non-directory.
+        let spare = spare_range(0x2000);
+        let base = spare as usize as u64;
+        let bytes = text_image_at(base, 0x6000_0020, 0x1000);
+        let mut reader = FakeReader::new(bytes);
+        release(spare);
+        let sink: &'static RecordingSink = Box::leak(Box::new(RecordingSink::new()));
+
+        let error = prepare_with_reader(
+            BootOptions {
+                image: std::path::Path::new(r"C:\"),
+                scratch: &std::env::temp_dir(),
+                base_policy: BasePolicy::AllowRelocate,
+            },
+            &mut reader,
+            sink,
+            BootChannels::detached(),
+            None,
+        )
+        .expect_err("a parentless image names no title directory");
+
+        assert!(
+            matches!(
+                error,
+                LoaderError::Overlay(OverlayError::UnsupportedBacking {
+                    fault: BackingFault::NotDirectory,
+                    ..
+                })
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            state_at(base),
+            MEM_FREE,
+            "the refusal released the image reservation"
+        );
+        assert!(sink.events().is_empty(), "nothing was reported");
+    }
+
+    #[test]
+    fn read_only_boot_refuses_a_relative_image() {
+        // A relative image (`game.exe`) has `Some("")` as its parent, which installs no usable root: every relative
+        // title path would resolve against the process's working directory. The refusal is the same typed backing
+        // error a parentless image takes, and nothing is published.
+        let spare = spare_range(0x2000);
+        let base = spare as usize as u64;
+        let bytes = text_image_at(base, 0x6000_0020, 0x1000);
+        let mut reader = FakeReader::new(bytes);
+        release(spare);
+        let sink: &'static RecordingSink = Box::leak(Box::new(RecordingSink::new()));
+        let published_before = crate::file_hooks::installed();
+
+        let error = prepare_with_reader(
+            BootOptions {
+                image: std::path::Path::new("emax-relative-probe.exe"),
+                scratch: &std::env::temp_dir(),
+                base_policy: BasePolicy::AllowRelocate,
+            },
+            &mut reader,
+            sink,
+            BootChannels::detached(),
+            None,
+        )
+        .expect_err("a relative image names no usable title directory");
+
+        assert!(
+            matches!(
+                error,
+                LoaderError::Overlay(OverlayError::UnsupportedBacking {
+                    fault: BackingFault::NotDirectory,
+                    ..
+                })
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            crate::file_hooks::installed(),
+            published_before,
+            "the refusal publishes no hook table"
+        );
+        assert_eq!(
+            state_at(base),
+            MEM_FREE,
+            "the refusal released the image reservation"
+        );
+        assert!(sink.events().is_empty(), "nothing was reported");
     }
 
     #[test]

@@ -275,9 +275,13 @@ impl Overlay {
     }
 
     /// The session shared with the file handles opened from this overlay.
-    #[allow(dead_code)] // Consumed by the resolver and writable-open tasks.
     pub(crate) fn session(&self) -> &Arc<Session> {
         &self.session
+    }
+
+    /// The verified base installation directory: the title directory every title path is relative to.
+    pub(crate) fn base(&self) -> &Path {
+        self.session.roots().base()
     }
 }
 
@@ -312,7 +316,6 @@ impl Session {
     }
 }
 
-#[allow(dead_code)] // Consumed by the resolver, writer and directory tasks.
 impl Session {
     /// The verified base and overlay roots.
     pub(crate) fn roots(&self) -> &CheckedRoots {

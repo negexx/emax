@@ -822,6 +822,34 @@ unsafe fn get_proc_address_for(
     // SAFETY: the caller guarantees a non-ordinal name is a readable NUL-terminated ANSI string.
     let symbol = unsafe { std::ffi::CStr::from_ptr(name.cast()) }.to_bytes();
     let symbol = std::str::from_utf8(symbol).ok();
+    // A boot that published the file hooks owns every handle its close hook issued, so `CloseHandle` must reach that
+    // hook rather than the raw export — under an overlay and in a read-only boot, which still owns registry handles.
+    // The forwarded answer doubles as the real-export check: a module that does not export the name keeps Win32's
+    // null answer, exactly as for every other owned name.
+    //
+    // This by-name lookup is the only one redirected. An ordinal lookup takes the branch above and still returns
+    // kernel32's raw export, because `resolve_forwarded` maps only the HLE-owned names. That path would close a
+    // registry handle behind the registry. No title has been seen importing `CloseHandle` by ordinal through
+    // `GetProcAddress`, so this is a known gap rather than a supported path.
+    if symbol == Some("CloseHandle")
+        && let Some(api) = crate::title::file_api()
+    {
+        // SAFETY: the caller upholds `GetProcAddress`'s contract.
+        let forwarded = unsafe { kernel32::GetProcAddress(module, name) };
+        if !forwarded.is_null() {
+            // The event below may run a subscriber that touches the error slot, so the forwarded call's answer is
+            // captured and restored around it: the caller sees the error the forwarded lookup left.
+            // SAFETY: `GetLastError` only reads the calling thread's error slot.
+            let error = unsafe { kernel32::GetLastError() };
+            tracing::debug!(
+                symbol,
+                "GetProcAddress answered the file-hooks close entry point"
+            );
+            // SAFETY: `SetLastError` only writes the calling thread's error slot.
+            unsafe { kernel32::SetLastError(error) };
+            return api.close_handle as usize as *mut c_void;
+        }
+    }
     if let Some(symbol) = symbol
         && let Some(address) = imports::hle_owner(symbol)
         // Win32 returns NULL for a name the module does not export; answering the HLE entry would invent one.

@@ -126,7 +126,6 @@ impl Session {
     }
 
     /// Takes the exclusive lease on a title path through the session's table.
-    #[allow(dead_code)] // Consumed by the writable-open and deletion tasks.
     pub(crate) fn try_write_lease(&self, path: &OverlayPath) -> Result<Lease, OverlayError> {
         LeaseTable::try_write(self.leases(), path)
     }

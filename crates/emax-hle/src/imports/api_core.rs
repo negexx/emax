@@ -578,8 +578,7 @@ pub(super) static ROWS: RuleTable = RuleTable(&[
             symbol: "SetThreadGroupAffinity",
         },
     },
-    // These two pure time conversions under the file contract forward; every other listed file call keeps the trap for
-    // slice F.
+    // These two pure time conversions under the file contract forward unchanged.
     ImportRule {
         dll: "api-ms-win-core-file-l1-1-0",
         key: Key::Name("FileTimeToLocalFileTime"),
@@ -594,6 +593,56 @@ pub(super) static ROWS: RuleTable = RuleTable(&[
         rule: Rule::RequiredSystemDll {
             dll: "kernel32.dll",
             symbol: "LocalFileTimeToFileTime",
+        },
+    },
+    // The handle-class file calls forward to Kernel32: the file hooks issue real native handles, so the native calls
+    // work on them (`2026-12-04-phase1-file-io-design.md`, goal 3).
+    ImportRule {
+        dll: "api-ms-win-core-file-l1-1-0",
+        key: Key::Name("FlushFileBuffers"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "FlushFileBuffers",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-file-l1-1-0",
+        key: Key::Name("GetFileSizeEx"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "GetFileSizeEx",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-file-l1-1-0",
+        key: Key::Name("GetFileTime"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "GetFileTime",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-file-l1-1-0",
+        key: Key::Name("SetEndOfFile"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "SetEndOfFile",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-file-l1-1-0",
+        key: Key::Name("SetFilePointerEx"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "SetFilePointerEx",
+        },
+    },
+    ImportRule {
+        dll: "api-ms-win-core-file-l1-1-0",
+        key: Key::Name("SetFileTime"),
+        rule: Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "SetFileTime",
         },
     },
     // `VirtualQueryEx` is a query, not a mutation, so it forwards; the memory mutations stay kernelx HLE rows above or
@@ -635,9 +684,9 @@ pub(super) static ROWS: RuleTable = RuleTable(&[
             symbol: "GetCommandLineA",
         },
     },
-    // Under `--overlay` this forward can close an overlay-registry handle; slice F routes it through the hooks before
-    // any overlay observation. `bind_imports_with_overlay` refuses a boot that imports this row, so the forward is
-    // never reached under an overlay until slice F lands.
+    // A fallback the loader overrides: under either boot mode the loader's file-hook bridge answers the contract name
+    // with the close hook before this table is consulted, and the close hook closes a handle the registry does not own
+    // natively. The row is kept so the table still describes the Win32 export.
     ImportRule {
         dll: "api-ms-win-core-handle-l1-1-0",
         key: Key::Name("CloseHandle"),
@@ -998,8 +1047,8 @@ mod tests {
     }
 
     /// The reviewed core forward roster: API-set contract, exact symbol, and the System32 DLL export the row names, in
-    /// table order with the HLE and stub rows omitted. 54 rows target `kernel32.dll`; 7 target `combase.dll`.
-    const CORE_FORWARDS: [(&str, &str, &str); 61] = [
+    /// table order with the HLE and stub rows omitted. 60 rows target `kernel32.dll`; 7 target `combase.dll`.
+    const CORE_FORWARDS: [(&str, &str, &str); 67] = [
         (
             "api-ms-win-core-processthreads-l1-1-2",
             "SetProcessPriorityBoost",
@@ -1234,6 +1283,28 @@ mod tests {
             "kernel32.dll",
         ),
         (
+            "api-ms-win-core-file-l1-1-0",
+            "FlushFileBuffers",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-file-l1-1-0",
+            "GetFileSizeEx",
+            "kernel32.dll",
+        ),
+        ("api-ms-win-core-file-l1-1-0", "GetFileTime", "kernel32.dll"),
+        (
+            "api-ms-win-core-file-l1-1-0",
+            "SetEndOfFile",
+            "kernel32.dll",
+        ),
+        (
+            "api-ms-win-core-file-l1-1-0",
+            "SetFilePointerEx",
+            "kernel32.dll",
+        ),
+        ("api-ms-win-core-file-l1-1-0", "SetFileTime", "kernel32.dll"),
+        (
             "api-ms-win-core-memory-l1-1-0",
             "VirtualQueryEx",
             "kernel32.dll",
@@ -1287,8 +1358,9 @@ mod tests {
         ),
     ];
 
-    /// The traps this slice deliberately keeps: the two console stop calls, plus the file calls slice F owns.
-    const KEPT_AND_FILE_TRAPS: [(&str, &str); 23] = [
+    /// Names with no `api_core` rule row; the loader's file hooks bind most of them before this table is
+    /// consulted. The two console stop calls stay traps.
+    const KEPT_AND_FILE_TRAPS: [(&str, &str); 18] = [
         ("api-ms-win-core-processthreads-l1-1-0", "TerminateProcess"),
         (
             "api-ms-win-core-errorhandling-l1-1-0",
@@ -1300,19 +1372,14 @@ mod tests {
         ("api-ms-win-core-file-l1-1-0", "FindClose"),
         ("api-ms-win-core-file-l1-1-0", "FindFirstFileW"),
         ("api-ms-win-core-file-l1-1-0", "FindNextFileW"),
-        ("api-ms-win-core-file-l1-1-0", "FlushFileBuffers"),
         ("api-ms-win-core-file-l1-1-0", "GetDiskFreeSpaceExW"),
         ("api-ms-win-core-file-l1-1-0", "GetFileAttributesA"),
         ("api-ms-win-core-file-l1-1-0", "GetFileAttributesExW"),
         ("api-ms-win-core-file-l1-1-0", "GetFileAttributesW"),
-        ("api-ms-win-core-file-l1-1-0", "GetFileSizeEx"),
-        ("api-ms-win-core-file-l1-1-0", "GetFileTime"),
+        ("api-ms-win-core-file-l1-1-0", "GetFileType"),
         ("api-ms-win-core-file-l1-1-0", "ReadFile"),
         ("api-ms-win-core-file-l1-1-0", "RemoveDirectoryW"),
-        ("api-ms-win-core-file-l1-1-0", "SetEndOfFile"),
         ("api-ms-win-core-file-l1-1-0", "SetFileAttributesW"),
-        ("api-ms-win-core-file-l1-1-0", "SetFilePointerEx"),
-        ("api-ms-win-core-file-l1-1-0", "SetFileTime"),
         ("api-ms-win-core-file-l1-1-0", "WriteFile"),
         ("api-ms-win-core-file-l2-1-0", "MoveFileExW"),
     ];
@@ -1349,7 +1416,7 @@ mod tests {
                 "{target}!{symbol} is a documented export"
             );
         }
-        assert_eq!((kernel32, combase), (54, 7));
+        assert_eq!((kernel32, combase), (60, 7));
     }
 
     #[test]
@@ -1489,6 +1556,66 @@ mod tests {
                 None,
                 "{contract}!{symbol} must keep the unknown-import trap"
             );
+        }
+        assert_eq!(
+            lookup("api-ms-win-core-file-l1-1-0", ImportKey::Ordinal(1)),
+            None,
+            "an ordinal from the file contract stays unbound"
+        );
+    }
+
+    #[test]
+    fn handle_contract_close_is_a_kernel32_fallback_the_loader_overrides() {
+        const HANDLE: &str = "api-ms-win-core-handle-l1-1-0";
+        // The shipped row stays a required Kernel32 forward: it is the answer for a process that installed no file
+        // hooks. Under either boot mode the loader's bridge answers the contract name first with its close hook, so
+        // this row never drops an overlay-registry handle.
+        let expected = Rule::RequiredSystemDll {
+            dll: "kernel32.dll",
+            symbol: "CloseHandle",
+        };
+        for variant in [
+            HANDLE.to_owned(),
+            format!("{HANDLE}.dll"),
+            HANDLE.to_ascii_uppercase(),
+            format!("{}.DLL", HANDLE.to_ascii_uppercase()),
+        ] {
+            let source = lookup(&variant, ImportKey::Name("CloseHandle"))
+                .unwrap_or_else(|| panic!("{variant}!CloseHandle resolves"));
+            assert_eq!(source.kind, RuleKind::SystemDll, "{variant}");
+            assert_eq!(source.rule, expected, "{variant}");
+        }
+        assert!(
+            system_export("kernel32.dll", "CloseHandle").is_some(),
+            "kernel32.dll!CloseHandle is a documented export"
+        );
+        assert_eq!(
+            lookup(HANDLE, ImportKey::Ordinal(1)),
+            None,
+            "an ordinal from the handle contract has no row and keeps the trap"
+        );
+    }
+
+    #[test]
+    fn handle_forwards_are_required_kernel32() {
+        const HANDLE_FORWARDS: [&str; 6] = [
+            "FlushFileBuffers",
+            "GetFileSizeEx",
+            "GetFileTime",
+            "SetEndOfFile",
+            "SetFilePointerEx",
+            "SetFileTime",
+        ];
+
+        for symbol in HANDLE_FORWARDS {
+            let expected = Rule::RequiredSystemDll {
+                dll: "kernel32.dll",
+                symbol,
+            };
+            let source = lookup("api-ms-win-core-file-l1-1-0", ImportKey::Name(symbol))
+                .unwrap_or_else(|| panic!("api-ms-win-core-file-l1-1-0!{symbol} resolves"));
+            assert_eq!(source.kind, RuleKind::SystemDll, "{symbol}");
+            assert_eq!(source.rule, expected, "{symbol}");
         }
     }
 
@@ -1675,6 +1802,12 @@ mod tests {
             ),
             k32("api-ms-win-core-file-l1-1-0", "FileTimeToLocalFileTime"),
             k32("api-ms-win-core-file-l1-1-0", "LocalFileTimeToFileTime"),
+            k32("api-ms-win-core-file-l1-1-0", "FlushFileBuffers"),
+            k32("api-ms-win-core-file-l1-1-0", "GetFileSizeEx"),
+            k32("api-ms-win-core-file-l1-1-0", "GetFileTime"),
+            k32("api-ms-win-core-file-l1-1-0", "SetEndOfFile"),
+            k32("api-ms-win-core-file-l1-1-0", "SetFilePointerEx"),
+            k32("api-ms-win-core-file-l1-1-0", "SetFileTime"),
             k32("api-ms-win-core-memory-l1-1-0", "VirtualQueryEx"),
             k32(
                 "api-ms-win-core-namedpipe-l1-1-0",
