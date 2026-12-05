@@ -105,7 +105,10 @@ pub fn module() -> Option<&'static TitleModule> {
 /// other file call.
 ///
 /// All four pointers take and return the Win32 x64 ABI's raw handle or path shapes; the loader installs its hook
-/// wrappers here before it binds the image. `overlay` says whether this boot mounted a copy-on-write overlay.
+/// wrappers here before it binds the image. `overlay` records which boot published the table, for diagnostics and
+/// tests; no entry point changes behaviour on it. `GetProcAddress("CloseHandle")` answers the hook in both boot modes
+/// because a read-only boot still owns registry handles, so nothing should start branching on `overlay` without
+/// revisiting that decision.
 #[derive(Clone, Copy)]
 pub struct FileApi {
     /// The hooked `CreateFileW`: `(name, access, share, security, disposition, flags, template)`.
@@ -124,7 +127,8 @@ pub struct FileApi {
     pub delete_file_w: unsafe extern "system" fn(*const u16) -> i32,
     /// The hooked `GetFileAttributesExW` at `GetFileExInfoStandard`.
     pub get_file_attributes_ex_w: unsafe extern "system" fn(*const u16, i32, *mut c_void) -> i32,
-    /// Whether this boot mounted a copy-on-write overlay rather than a read-only title tree.
+    /// Whether this boot mounted a copy-on-write overlay rather than a read-only title tree. Informational: it records
+    /// which boot published the table, for diagnostics and tests, and no entry point changes behaviour on it.
     pub overlay: bool,
 }
 
