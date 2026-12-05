@@ -98,18 +98,15 @@ Never drive a main session on Haiku 5.5. Never skip either review step to save t
 
 ## Code discovery
 
-The main session and every subagent use the codebase-memory knowledge graph (`/codebase-memory`, `codebase-memory-mcp` tools) instead of Grep/Glob/bulk Read whenever possible:
+Three tools, each for what it answers best. The main session and every subagent follow this; full rules in `.claude/rules/code-navigation.md`.
 
 | Need | Tool |
 |------|------|
-| Find a function/class/route | `search_graph` |
-| Callers, callees, data flow | `trace_path` |
-| Exact source of a symbol | `get_code_snippet` |
-| Project structure | `get_architecture` |
-| Text search in code | `search_code` (not Grep) |
-| Complex patterns | `query_graph` |
+| Definition, references, implementations of a Rust symbol; type at a position; incoming/outgoing calls | `LSP` tool (rust-analyzer, plugin `rust-analyzer-lsp`): compiler-accurate |
+| Where is X when you don't know the name; crate structure; cross-crate impact; dead code | codebase-memory graph: `search_graph`, `get_architecture`, `trace_path`, `query_graph`, `get_code_snippet` |
+| Exact text: import names in rule tables, `EMAX_*`, error strings, config, markdown, lockfiles | ripgrep (`Grep` tool) |
 
-If `index_status` says the project isn't indexed, run `index_repository` first. Grep/Glob only for non-code files (configs, markdown, lockfiles) or when the graph returns nothing. Always Read a file before editing it.
+Before changing or removing a `pub` item, take its references from `LSP`, never from the graph alone: the graph misses uses through function pointers, the import `ROWS` tables, vtables and macros. Always Read a file before editing it.
 
 ## Skills — when to invoke
 

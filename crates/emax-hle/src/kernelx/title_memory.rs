@@ -9,23 +9,108 @@
 //! Only a whole private allocation created by `VirtualAlloc(MEM_RESERVE | MEM_COMMIT,
 //! PAGE_READWRITE)` is eligible: registration happens after native success and a `VirtualQuery`
 //! confirms the allocation base, the committed extent and `MEM_PRIVATE`. Any other shape, or a
-//! partial or overflowing range, stays untracked and keeps ordinary Win32 behavior.
+//! partial or overflowing range, stays untracked and keeps ordinary Win32 behavior. A
+//! `VirtualAlloc2` placeholder reservation is tracked so later physical-page maps can find it,
+//! but it is never eligible for a `WholeAllocation` pin.
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use emax_core::TitleVa;
-use emax_gpu::memory::{Backing, TitleMemory, TitleRange};
+use emax_gpu::memory::{Backing, RawHandle, TitleMemory, TitleRange};
 
-use windows::Win32::Foundation::{ERROR_BUSY, GetLastError, SetLastError};
-use windows::Win32::System::Memory::{
-    MEM_COMMIT, MEM_PRIVATE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE,
-    VirtualQuery,
+use windows::Win32::Foundation::{
+    DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_BUSY, ERROR_INVALID_PARAMETER,
+    ERROR_NOT_SUPPORTED, GetLastError, HANDLE, SetLastError,
 };
+use windows::Win32::System::Memory::{
+    MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_PRIVATE, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
+    MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
+    MapViewOfFile3, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    PAGE_EXECUTE_WRITECOPY, PAGE_NOACCESS, PAGE_READWRITE, UnmapViewOfFile2,
+    VIRTUAL_ALLOCATION_TYPE, VirtualAlloc2, VirtualQuery,
+};
+use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::core::Owned;
 
 /// The page granularity `VirtualAlloc`, `VirtualFree` and `VirtualProtect` round to.
 const PAGE: usize = 0x1000;
+
+/// `VirtualAlloc2` placeholder reservations are laid out on the 64 KiB allocation granularity.
+const PLACEHOLDER: usize = 0x1_0000;
+
+/// The documented `VirtualFree` modifier that merges two adjacent placeholders. The `windows`
+/// crate binds `MEM_PRESERVE_PLACEHOLDER` but not this one; the value is from the `VirtualFree`
+/// reference's `dwFreeType` table.
+const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
+
+/// A section handle borrowed for the duration of one registry call. `windows` 0.62 has no
+/// `BorrowedHandle` type: borrowed handles are plain references, and the registry duplicates the
+/// handle before it records a view.
+pub(super) type BorrowedHandle<'a> = &'a HANDLE;
+
+/// The registry's own handle to a section backing a mapped view. The duplicate keeps the section
+/// open for every pin of the view even after the physical-page table drops its original owner.
+struct SectionHandle(Owned<HANDLE>);
+
+// SAFETY: a section handle is a process-wide kernel object identifier, not an address, and
+// `CloseHandle` is valid on any thread; the registry state mutex is its only owner.
+unsafe impl Send for SectionHandle {}
+
+impl SectionHandle {
+    fn raw(&self) -> HANDLE {
+        *self.0
+    }
+}
+
+/// One mapped section view registered at a placeholder range.
+struct View {
+    /// The registry's duplicate of the section handle, open until the view is unmapped.
+    section: SectionHandle,
+    /// The offset into the section the view starts at.
+    offset: u64,
+}
+
+/// What one `map_section` call left for the publish step.
+#[derive(Default)]
+struct MapOutcome {
+    console: ConsoleBits,
+    mapped: bool,
+    /// The placeholder pieces the native split left when the map itself failed; `None` when a
+    /// successful recovery coalesced them back or nothing was split.
+    recovered: Option<Vec<(usize, usize)>>,
+}
+
+/// What one `unmap_section` call left for the publish step.
+#[derive(Default)]
+struct UnmapOutcome {
+    console: ConsoleBits,
+    /// The native reservation the unmapped view belongs to.
+    reservation: usize,
+    /// The placeholder pieces the native unmap and coalescing left, in ascending order.
+    pieces: Vec<(usize, usize)>,
+    unmapped: bool,
+}
+
+/// The console-only bits of one `XMemVirtualAlloc` request, kept for phase 2.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct ConsoleBits {
+    /// The raw 64-bit `XMemVirtualAlloc` attribute word, recorded opaquely. The public
+    /// `XMemMapPhysicalPages` page names the `XMEM_*` attributes but no public page gives their
+    /// numeric values, so no bit of this word is interpreted or acted on. Zero for requests that
+    /// came through another entry point.
+    pub(super) attributes: u64,
+    /// The console page mode, or `None` for an ordinary host allocation.
+    pub(super) page_size: Option<usize>,
+    /// The `PAGE_GRAPHICS_*` protection bits the title passed.
+    pub(super) graphics_protect: u32,
+    /// The translated host base protection without the guard/nocache modifiers, so a later
+    /// physical-page map can use the protection the title asked for. `PAGE_NOACCESS` when only
+    /// graphics bits remain; zero for requests that did not come through `XMemVirtualAlloc`.
+    pub(super) base_protect: u32,
+}
 
 /// The one registry a child host process uses for its one title.
 static REGISTRY: OnceLock<Arc<TitleMemoryRegistry>> = OnceLock::new();
@@ -68,6 +153,21 @@ struct Entry {
     end: usize,
     pins: usize,
     eligible: bool,
+    /// Whether this entry is a physical-page placeholder reservation.
+    placeholder: bool,
+    /// The base of the native reservation this entry belongs to.
+    ///
+    /// Windows coalesces adjacent placeholders that came from separate `VirtualAlloc2` calls, and
+    /// back-to-back null-address reservations are often adjacent. An unmap must therefore only
+    /// merge pieces of its own reservation: a merge across two reservations would leave one entry
+    /// covering both, losing the neighbour's recorded protection, making a `MEM_RELEASE` of either
+    /// range release the other, and accepting a map that spans the boundary. For a non-placeholder
+    /// entry this is simply its own base and carries no meaning.
+    reservation: usize,
+    /// The mapped section view this entry is, when it is one.
+    view: Option<View>,
+    /// The console-only bits of the request that created the entry, kept for phase 2.
+    console: ConsoleBits,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,6 +290,32 @@ impl TitleMemoryRegistry {
         allocation_type: u32,
         protect: u32,
     ) -> *mut c_void {
+        // SAFETY: the caller upholds the same `VirtualAlloc` contract.
+        unsafe {
+            self.virtual_alloc_with_console(
+                address,
+                size,
+                allocation_type,
+                protect,
+                ConsoleBits::default(),
+            )
+        }
+    }
+
+    /// [`TitleMemoryRegistry::virtual_alloc`] with the console-only bits of the request recorded
+    /// on the resulting entry, for the phase-2 GPU ownership work.
+    ///
+    /// # Safety
+    /// As `VirtualAlloc`: `address` is null or an address in this process, `size` a region size,
+    /// and the allocation type and protection are the documented flags.
+    pub(super) unsafe fn virtual_alloc_with_console(
+        &self,
+        address: *mut c_void,
+        size: usize,
+        allocation_type: u32,
+        protect: u32,
+        console: ConsoleBits,
+    ) -> *mut c_void {
         let touched = if address.is_null() {
             None
         } else {
@@ -223,7 +349,7 @@ impl TitleMemoryRegistry {
                     retire_overlapping(state, touched);
                 }
                 if let Some((base, end)) = extent {
-                    register_entry(state, base, end);
+                    register_entry(state, base, end, console);
                 }
             },
         );
@@ -304,8 +430,408 @@ impl TitleMemoryRegistry {
         outcome.unwrap_or(0)
     }
 
+    /// The console-only bits recorded for the entry starting at `base`.
     #[cfg(test)]
-    fn set_before_native(&self, hook: Option<BeforeNative>) {
+    pub(super) fn console_bits(&self, base: usize) -> Option<ConsoleBits> {
+        let state = self.lock_state();
+        state
+            .entries
+            .iter()
+            .find(|entry| entry.base == base)
+            .map(|entry| entry.console)
+    }
+
+    /// The number of entries the registry currently tracks, for tests that assert a refused
+    /// operation registers nothing.
+    #[cfg(test)]
+    pub(super) fn entry_count(&self) -> usize {
+        self.lock_state().entries.len()
+    }
+
+    /// The end and console bits of the placeholder reservation starting at `base`.
+    #[cfg(test)]
+    pub(super) fn placeholder(&self, base: usize) -> Option<(usize, ConsoleBits)> {
+        let state = self.lock_state();
+        state
+            .entries
+            .iter()
+            .find(|entry| entry.placeholder && entry.base == base)
+            .map(|entry| (entry.end, entry.console))
+    }
+
+    /// Forwards to `VirtualAlloc2` and records a successful placeholder reservation.
+    ///
+    /// The plan's Task 2 interface names this exact alias; production reservations go through
+    /// [`TitleMemoryRegistry::reserve_placeholder_with_console`], which carries the console bits.
+    ///
+    /// # Safety
+    /// As `VirtualAlloc2`: `address` is null or a 64 KiB-aligned free address in this process and
+    /// `size` a region size.
+    #[cfg(test)]
+    pub(super) unsafe fn reserve_placeholder(
+        &self,
+        address: *mut c_void,
+        size: usize,
+    ) -> *mut c_void {
+        // SAFETY: the caller upholds the same `VirtualAlloc2` contract.
+        unsafe {
+            self.reserve_placeholder_with_console(
+                address,
+                size,
+                ConsoleBits {
+                    page_size: Some(PLACEHOLDER),
+                    base_protect: PAGE_READWRITE.0,
+                    ..ConsoleBits::default()
+                },
+            )
+        }
+    }
+
+    /// A placeholder reservation with the console-only bits of the request recorded on the entry.
+    /// `reserve_placeholder` is the test-only alias without them. A native reservation that is not
+    /// 64 KiB-aligned or whose extent overflows is released before returning null, so a caller
+    /// never receives an address the registry does not know.
+    ///
+    /// # Safety
+    /// As `VirtualAlloc2`: `address` is null or a 64 KiB-aligned free address in this process and
+    /// `size` a region size.
+    pub(super) unsafe fn reserve_placeholder_with_console(
+        &self,
+        address: *mut c_void,
+        size: usize,
+        console: ConsoleBits,
+    ) -> *mut c_void {
+        let Some(size) = round_up(size, PLACEHOLDER).filter(|&size| size != 0) else {
+            // SAFETY: `SetLastError` writes this thread's last-error value only.
+            unsafe { SetLastError(ERROR_INVALID_PARAMETER) };
+            return std::ptr::null_mut();
+        };
+        let touched = if address.is_null() {
+            None
+        } else {
+            PageRange::of(address, size)
+        };
+        let mut untracked = false;
+        let outcome = self.guarded(
+            touched,
+            || {
+                // SAFETY: the caller upholds `VirtualAlloc2`'s contract; a null process handle
+                // means this process, and the documented reserve pair creates a placeholder.
+                unsafe {
+                    VirtualAlloc2(
+                        None,
+                        if address.is_null() {
+                            None
+                        } else {
+                            Some(address.cast_const())
+                        },
+                        size,
+                        VIRTUAL_ALLOCATION_TYPE(MEM_RESERVE.0 | MEM_RESERVE_PLACEHOLDER.0),
+                        PAGE_NOACCESS.0,
+                        None,
+                    )
+                }
+            },
+            |allocated| {
+                if allocated.is_null() {
+                    return None;
+                }
+                let base = *allocated as usize;
+                let Some(end) = base
+                    .checked_add(size)
+                    .filter(|_| base & (PLACEHOLDER - 1) == 0)
+                else {
+                    // A direct caller must never receive a reservation the registry does not
+                    // know; release it before returning null.
+                    untracked = true;
+                    // SAFETY: `allocated` is the reservation this call just created; it is not
+                    // registered and no pin can name it, so this release cannot be refused.
+                    unsafe {
+                        native::VirtualFree(*allocated, 0, MEM_RELEASE.0);
+                    }
+                    return None;
+                };
+                Some((base, end))
+            },
+            |state, extent| {
+                if let Some((base, end)) = extent {
+                    if let Some(touched) = touched {
+                        retire_overlapping(state, touched);
+                    }
+                    register_placeholder(state, base, end, console);
+                }
+            },
+        );
+        if untracked {
+            // SAFETY: `SetLastError` writes this thread's last-error value only.
+            unsafe { SetLastError(ERROR_NOT_SUPPORTED) };
+            return std::ptr::null_mut();
+        }
+        outcome.unwrap_or(std::ptr::null_mut())
+    }
+
+    /// The mapped section view containing `at`, as its base and length.
+    pub(super) fn view_covering(&self, at: usize) -> Option<(usize, usize)> {
+        let state = self.lock_state();
+        state
+            .entries
+            .iter()
+            .find(|entry| entry.view.is_some() && entry.base <= at && at < entry.end)
+            .map(|entry| (entry.base, entry.end - entry.base))
+    }
+
+    /// Whether one placeholder entry covers `[start, end)`, as its recorded base protection.
+    ///
+    /// Scatter validates every run's coverage with this before mapping any run. A run that no
+    /// single placeholder covers, and that does not depend on an earlier zero entry of the same
+    /// call, refuses the whole call with nothing mapped; the runs that do depend on an earlier
+    /// zero entry are checked by [`TitleMemoryRegistry::map_section`] when they map.
+    pub(super) fn placeholder_coverage(&self, start: usize, end: usize) -> Option<u32> {
+        let state = self.lock_state();
+        state
+            .entries
+            .iter()
+            .find(|entry| entry.placeholder && entry.base <= start && end <= entry.end)
+            .map(|entry| entry.console.base_protect)
+    }
+
+    /// Maps a view of `section` at the placeholder covering `[at, at + len)`, replacing the
+    /// placeholder.
+    ///
+    /// The placeholder is split so the view's range is a placeholder of exactly `len` bytes,
+    /// then `MapViewOfFile3(MEM_REPLACE_PLACEHOLDER)` maps the section there. A failed map
+    /// coalesces the split pieces back and leaves the registry describing the native state. Any
+    /// live pin overlapping the range refuses the call with `ERROR_BUSY` before a placeholder is
+    /// touched, and a range the reservation does not cover is refused with
+    /// `ERROR_INVALID_PARAMETER` before any split. A placeholder whose recorded base protection
+    /// grants execute access is refused with `ERROR_NOT_SUPPORTED` before any split: the section
+    /// is created `PAGE_READWRITE`, so an executable view would fail natively, and executable
+    /// physical-page views are deferred with the executable section shape.
+    ///
+    /// # Safety
+    /// As `MapViewOfFile3`: `at` is a 64 KiB-aligned address of a placeholder reservation in this
+    /// process, `section` a live section handle, and `offset`/`len` a valid range within it.
+    pub(super) unsafe fn map_section(
+        &self,
+        at: *mut c_void,
+        section: BorrowedHandle<'_>,
+        offset: u64,
+        len: usize,
+    ) -> Result<(), u32> {
+        let at = at as usize;
+        if at == 0 || at & (PLACEHOLDER - 1) != 0 || len == 0 || len & (PLACEHOLDER - 1) != 0 {
+            return Err(ERROR_INVALID_PARAMETER.0);
+        }
+        let Some(end) = at.checked_add(len) else {
+            return Err(ERROR_INVALID_PARAMETER.0);
+        };
+        let Some(handle) = duplicate_section(*section) else {
+            return Err(last_error());
+        };
+        let view = View {
+            section: handle,
+            offset,
+        };
+        let section = *section;
+        let outcome = RefCell::new(MapOutcome::default());
+        let outcome_ref = &outcome;
+
+        let result = self.guarded(
+            Some(PageRange { start: at, end }),
+            || {
+                let coverage = {
+                    let state = self.lock_state();
+                    state
+                        .entries
+                        .iter()
+                        .find(|entry| entry.placeholder && entry.base <= at && end <= entry.end)
+                        .map(|entry| (entry.base, entry.end, entry.console))
+                };
+                let Some((base, placeholder_end, console)) = coverage else {
+                    return Err(ERROR_INVALID_PARAMETER.0);
+                };
+                if executable_base(console.base_protect) {
+                    return Err(ERROR_NOT_SUPPORTED.0);
+                }
+                outcome_ref.borrow_mut().console = console;
+
+                // Split the prefix, then the suffix, so the target itself is a placeholder of
+                // exactly `len` bytes; `MapViewOfFile3` requires a size match.
+                let mut split_prefix = false;
+                let mut split_suffix = false;
+                if at > base {
+                    split_placeholder(base, at - base)?;
+                    split_prefix = true;
+                }
+                if end < placeholder_end {
+                    if let Err(error) = split_placeholder(at, len) {
+                        outcome_ref.borrow_mut().recovered = recover_placeholder(
+                            base,
+                            at,
+                            len,
+                            placeholder_end,
+                            split_prefix,
+                            split_suffix,
+                        );
+                        return Err(error);
+                    }
+                    split_suffix = true;
+                }
+
+                let protection = if console.base_protect == 0 {
+                    PAGE_READWRITE.0
+                } else {
+                    console.base_protect
+                };
+                let mapped = map_view(section, at, offset, len, protection);
+                if mapped.is_null() {
+                    let error = last_error();
+                    outcome_ref.borrow_mut().recovered = recover_placeholder(
+                        base,
+                        at,
+                        len,
+                        placeholder_end,
+                        split_prefix,
+                        split_suffix,
+                    );
+                    return Err(error);
+                }
+                outcome_ref.borrow_mut().mapped = true;
+                Ok(())
+            },
+            |_| (),
+            |state, _| {
+                let outcome = outcome_ref.borrow();
+                if outcome.mapped {
+                    publish_view(state, at, end, view, outcome.console);
+                } else if let Some(pieces) = &outcome.recovered {
+                    publish_placeholder_pieces(state, at, pieces);
+                }
+            },
+        );
+        match result {
+            Some(Ok(())) => Ok(()),
+            Some(Err(error)) => Err(error),
+            None => Err(ERROR_BUSY.0),
+        }
+    }
+
+    /// Unmaps the section view covering `[at, at + len)` and restores its placeholder.
+    ///
+    /// The view is unmapped back to a placeholder with `UnmapViewOfFile2(MEM_PRESERVE_
+    /// PLACEHOLDER)`, then merged with an adjacent placeholder on either side of its own
+    /// reservation. A live pin over the view refuses the call with `ERROR_BUSY`; a range that is
+    /// not exactly one registered view is refused with `ERROR_INVALID_PARAMETER`; on a native
+    /// failure the view stays registered. The split-failure and coalesce-failure branches are not
+    /// covered by a test yet; a native-call failure seam is a follow-up.
+    ///
+    /// # Safety
+    /// As `UnmapViewOfFile2`: `at` is the base of a view this registry mapped and `len` its
+    /// length.
+    pub(super) unsafe fn unmap_section(&self, at: *mut c_void, len: usize) -> Result<(), u32> {
+        let at = at as usize;
+        if at == 0 || at & (PLACEHOLDER - 1) != 0 || len == 0 || len & (PLACEHOLDER - 1) != 0 {
+            return Err(ERROR_INVALID_PARAMETER.0);
+        }
+        let Some(end) = at.checked_add(len) else {
+            return Err(ERROR_INVALID_PARAMETER.0);
+        };
+        let outcome = RefCell::new(UnmapOutcome::default());
+        let outcome_ref = &outcome;
+
+        let result = self.guarded(
+            Some(PageRange { start: at, end }),
+            || {
+                let (left, right, console, reservation) = {
+                    let state = self.lock_state();
+                    let Some(entry) = state
+                        .entries
+                        .iter()
+                        .find(|entry| entry.view.is_some() && entry.base == at && entry.end == end)
+                    else {
+                        return Err(ERROR_INVALID_PARAMETER.0);
+                    };
+                    let console = entry.console;
+                    let reservation = entry.reservation;
+                    let left = state
+                        .entries
+                        .iter()
+                        .find(|entry| {
+                            entry.placeholder && entry.end == at && entry.reservation == reservation
+                        })
+                        .map(|entry| (entry.base, entry.end));
+                    let right = state
+                        .entries
+                        .iter()
+                        .find(|entry| {
+                            entry.placeholder
+                                && entry.base == end
+                                && entry.reservation == reservation
+                        })
+                        .map(|entry| (entry.base, entry.end));
+                    (left, right, console, reservation)
+                };
+
+                unmap_view(at)?;
+
+                // The view is a placeholder again. Merge it with its registered neighbours; a
+                // failed merge leaves the pieces as separate placeholders, and the registry is
+                // published with whatever the native state actually is.
+                let mut merged_start = at;
+                let mut merged_end = end;
+                let mut pieces = Vec::new();
+                if let Some((left_base, left_end)) = left {
+                    if coalesce_placeholders(left_base, merged_end - left_base) {
+                        merged_start = left_base;
+                    } else {
+                        pieces.push((left_base, left_end));
+                    }
+                }
+                let mut merged = right.is_none();
+                if let Some((right_base, right_end)) = right {
+                    if coalesce_placeholders(merged_start, right_end - merged_start) {
+                        merged_end = right_end;
+                        merged = true;
+                    } else {
+                        pieces.push((merged_start, merged_end));
+                        pieces.push((right_base, right_end));
+                    }
+                }
+                if merged {
+                    pieces.push((merged_start, merged_end));
+                }
+
+                let mut state = outcome_ref.borrow_mut();
+                state.console = console;
+                state.reservation = reservation;
+                state.pieces = pieces;
+                state.unmapped = true;
+                Ok(())
+            },
+            |_| (),
+            |state, _| {
+                let outcome = outcome_ref.borrow();
+                if outcome.unmapped {
+                    publish_unmap(
+                        state,
+                        at,
+                        end,
+                        outcome.console,
+                        outcome.reservation,
+                        &outcome.pieces,
+                    );
+                }
+            },
+        );
+        match result {
+            Some(Ok(())) => Ok(()),
+            Some(Err(error)) => Err(error),
+            None => Err(ERROR_BUSY.0),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_before_native(&self, hook: Option<BeforeNative>) {
         *self
             .before_native
             .lock()
@@ -330,7 +856,9 @@ impl TitleMemoryRegistry {
 // its native call. A pin therefore either commits before a mutation sees it (and the mutation
 // refuses with `ERROR_BUSY`) or sees the marker and returns `None`. `unpin` only removes a
 // recorded pin. A reported `WholeAllocation` is one whole, committed, uniformly read-write
-// private allocation `[base, end)`, confirmed by `VirtualQuery` at registration.
+// private allocation `[base, end)`, confirmed by `VirtualQuery` at registration. A reported
+// `SectionView` is one registered view whose duplicate section handle the registry holds open
+// until the view is unmapped, and an unmap of a pinned view is refused.
 unsafe impl TitleMemory for TitleMemoryRegistry {
     fn try_pin(&self, va: TitleVa, len: u64) -> Option<TitleRange> {
         let base = usize::try_from(va.get()).ok()?;
@@ -345,15 +873,26 @@ unsafe impl TitleMemory for TitleMemoryRegistry {
         {
             return None;
         }
-        let entry = state
-            .entries
-            .iter_mut()
-            .find(|entry| entry.eligible && entry.base == base && entry.end == end)?;
+        let entry = state.entries.iter_mut().find(|entry| {
+            entry.base <= base
+                && end <= entry.end
+                && (entry.view.is_some()
+                    || (entry.eligible && entry.base == base && entry.end == end))
+        })?;
+        let backing = match &entry.view {
+            Some(view) => Backing::SectionView {
+                section: RawHandle(view.section.raw().0 as isize),
+                offset: view
+                    .offset
+                    .checked_add(u64::try_from(base - entry.base).ok()?)?,
+            },
+            None => Backing::WholeAllocation,
+        };
         entry.pins = entry.pins.checked_add(1)?;
         Some(TitleRange {
             va: TitleVa::new(base as u64),
             len: len as u64,
-            backing: Backing::WholeAllocation,
+            backing,
         })
     }
 
@@ -368,11 +907,12 @@ unsafe impl TitleMemory for TitleMemoryRegistry {
             return;
         };
         let mut state = self.lock_state();
-        if let Some(entry) = state
-            .entries
-            .iter_mut()
-            .find(|entry| entry.base == base && entry.end == end)
-        {
+        if let Some(entry) = state.entries.iter_mut().find(|entry| {
+            entry.base <= base
+                && end <= entry.end
+                && (entry.view.is_some()
+                    || (entry.eligible && entry.base == base && entry.end == end))
+        }) {
             entry.pins = entry.pins.saturating_sub(1);
         }
     }
@@ -384,8 +924,275 @@ fn refuse() {
     unsafe { SetLastError(ERROR_BUSY) };
 }
 
+/// This thread's last-error code as a plain Win32 error value.
+fn last_error() -> u32 {
+    // SAFETY: `GetLastError` reads only this thread's last-error value.
+    unsafe { GetLastError().0 }
+}
+
+/// Duplicates `section` into a handle the registry owns for a view's lifetime.
+fn duplicate_section(section: HANDLE) -> Option<SectionHandle> {
+    let mut duplicate = HANDLE::default();
+    // SAFETY: `GetCurrentProcess` returns this process's pseudo handle and has no preconditions.
+    let process = unsafe { GetCurrentProcess() };
+    // SAFETY: both source and target process handles are this process's pseudo handle, `section`
+    // is a live section handle and `duplicate` is a valid out word; `DUPLICATE_SAME_ACCESS`
+    // copies the section's access.
+    unsafe {
+        DuplicateHandle(
+            process,
+            section,
+            process,
+            &mut duplicate,
+            0,
+            false,
+            DUPLICATE_SAME_ACCESS,
+        )
+        .ok()?;
+    }
+    // SAFETY: the native call returned a new handle this process owns; the token is its only
+    // owner and closes it with `CloseHandle` on drop.
+    Some(SectionHandle(unsafe { Owned::new(duplicate) }))
+}
+
+/// Splits the placeholder starting at `base` after `len` bytes, leaving two adjacent placeholders.
+fn split_placeholder(base: usize, len: usize) -> Result<(), u32> {
+    // SAFETY: `base`/`len` name a subrange of a live placeholder; the documented release pair
+    // keeps the address space reserved as placeholders.
+    let split = unsafe {
+        native::VirtualFree(
+            base as *mut c_void,
+            len,
+            MEM_RELEASE.0 | MEM_PRESERVE_PLACEHOLDER.0,
+        )
+    };
+    if split != 0 {
+        Ok(())
+    } else {
+        Err(last_error())
+    }
+}
+
+/// Merges the adjacent placeholders covering `[base, base + len)` into one placeholder.
+fn coalesce_placeholders(base: usize, len: usize) -> bool {
+    // SAFETY: the caller proves `base`/`len` exactly cover adjacent placeholders; the documented
+    // release pair merges them and keeps the range reserved.
+    let coalesced = unsafe {
+        native::VirtualFree(
+            base as *mut c_void,
+            len,
+            MEM_RELEASE.0 | MEM_COALESCE_PLACEHOLDERS,
+        )
+    };
+    coalesced != 0
+}
+
+/// Maps `section` into the placeholder at `at` and returns the view address, or null.
+fn map_view(section: HANDLE, at: usize, offset: u64, len: usize, protection: u32) -> *mut c_void {
+    // SAFETY: `section` is the live duplicate of the section being mapped, `at`/`len` exactly
+    // match the placeholder the caller split off, and `MEM_REPLACE_PLACEHOLDER` is the
+    // documented replacement flag.
+    unsafe {
+        MapViewOfFile3(
+            section,
+            None,
+            Some(at as *const c_void),
+            offset,
+            len,
+            VIRTUAL_ALLOCATION_TYPE(MEM_REPLACE_PLACEHOLDER.0),
+            protection,
+            None,
+        )
+        .Value
+    }
+}
+
+/// Unmaps the view at `at`, preserving the address as a placeholder.
+fn unmap_view(at: usize) -> Result<(), u32> {
+    // SAFETY: `at` is the base of a view this registry mapped in this process, and
+    // `MEM_PRESERVE_PLACEHOLDER` restores the address as a placeholder.
+    unsafe {
+        UnmapViewOfFile2(
+            GetCurrentProcess(),
+            MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: at as *mut c_void,
+            },
+            MEM_PRESERVE_PLACEHOLDER,
+        )
+    }
+    .map_err(|_| last_error())
+}
+
+/// Re-coalesces the pieces a split left after a failed map, returning the placeholder ranges that
+/// remain when a merge failed; `None` means the native range is the original placeholder again.
+/// The split-failure and coalesce-failure branches are not covered by a test yet; a native-call
+/// failure seam is a follow-up.
+fn recover_placeholder(
+    base: usize,
+    at: usize,
+    len: usize,
+    end: usize,
+    split_prefix: bool,
+    split_suffix: bool,
+) -> Option<Vec<(usize, usize)>> {
+    if !split_prefix && !split_suffix {
+        return None;
+    }
+    // The pieces the split actually left: a prefix, the target, and either the suffix after a
+    // successful suffix split or the whole remainder when the suffix split never happened.
+    let mut pieces = Vec::new();
+    if split_prefix {
+        pieces.push((base, at));
+    }
+    if split_suffix {
+        pieces.push((at, at + len));
+        pieces.push((at + len, end));
+    } else {
+        pieces.push((at, end));
+    }
+
+    if split_prefix && pieces.len() >= 2 {
+        let start = pieces[0].0;
+        let next_end = pieces[1].1;
+        if coalesce_placeholders(start, next_end - start) {
+            pieces.remove(1);
+            pieces[0].1 = next_end;
+        }
+    }
+    if split_suffix && pieces.len() >= 2 {
+        let last = pieces.len() - 1;
+        let start = pieces[last - 1].0;
+        let end = pieces[last].1;
+        if coalesce_placeholders(start, end - start) {
+            pieces.truncate(last);
+            pieces[last - 1].1 = end;
+        }
+    }
+    if pieces.len() == 1 && pieces[0] == (base, end) {
+        None
+    } else {
+        Some(pieces)
+    }
+}
+
+/// Replaces the placeholder entry covering `at` with the view entry and the placeholder pieces
+/// left around it. The pieces and the view keep the reservation of the placeholder they replace.
+fn publish_view(state: &mut State, at: usize, end: usize, view: View, console: ConsoleBits) {
+    let mut reservation = at;
+    if let Some(index) = state
+        .entries
+        .iter()
+        .position(|entry| entry.placeholder && entry.base <= at && at < entry.end)
+    {
+        let base = state.entries[index].base;
+        let placeholder_end = state.entries[index].end;
+        reservation = state.entries[index].reservation;
+        state.entries.remove(index);
+        if base < at {
+            state
+                .entries
+                .push(placeholder_entry(base, at, reservation, console));
+        }
+        if end < placeholder_end {
+            state.entries.push(placeholder_entry(
+                end,
+                placeholder_end,
+                reservation,
+                console,
+            ));
+        }
+    }
+    state.entries.push(Entry {
+        base: at,
+        end,
+        pins: 0,
+        eligible: false,
+        placeholder: false,
+        reservation,
+        view: Some(view),
+        console,
+    });
+}
+
+/// Replaces the placeholder entry covering `at` with the pieces a failed map's recovery left.
+fn publish_placeholder_pieces(state: &mut State, at: usize, pieces: &[(usize, usize)]) {
+    if let Some(index) = state
+        .entries
+        .iter()
+        .position(|entry| entry.placeholder && entry.base <= at && at < entry.end)
+    {
+        let console = state.entries[index].console;
+        let reservation = state.entries[index].reservation;
+        state.entries.remove(index);
+        for &(base, end) in pieces {
+            state
+                .entries
+                .push(placeholder_entry(base, end, reservation, console));
+        }
+    }
+}
+
+/// Removes the unmapped view and the placeholder neighbours it merged with, then registers the
+/// merged pieces. `reservation` is the view's own reservation: an adjacent foreign reservation is
+/// never removed, even if it sits inside the union bounds, so merging can never absorb it.
+fn publish_unmap(
+    state: &mut State,
+    at: usize,
+    end: usize,
+    console: ConsoleBits,
+    reservation: usize,
+    pieces: &[(usize, usize)],
+) {
+    let Some(union_start) = pieces.first().map(|piece| piece.0) else {
+        return;
+    };
+    let Some(union_end) = pieces.last().map(|piece| piece.1) else {
+        return;
+    };
+    state.entries.retain(|entry| {
+        !((entry.placeholder || entry.view.is_some())
+            && entry.reservation == reservation
+            && entry.base >= union_start
+            && entry.end <= union_end)
+    });
+    // Defensive: the exact view is never left registered after a successful native unmap.
+    state
+        .entries
+        .retain(|entry| !(entry.view.is_some() && entry.base == at && entry.end == end));
+    for &(base, piece_end) in pieces {
+        state
+            .entries
+            .push(placeholder_entry(base, piece_end, reservation, console));
+    }
+}
+
+fn placeholder_entry(base: usize, end: usize, reservation: usize, console: ConsoleBits) -> Entry {
+    Entry {
+        base,
+        end,
+        pins: 0,
+        eligible: false,
+        placeholder: true,
+        reservation,
+        view: None,
+        console,
+    }
+}
+
 fn eligible_shape(allocation_type: u32, protect: u32) -> bool {
     allocation_type == (MEM_RESERVE.0 | MEM_COMMIT.0) && protect == PAGE_READWRITE.0
+}
+
+/// Whether a base protection grants execute access: one of the four `PAGE_EXECUTE*` values in
+/// `Memory Protection Constants` (winnt.h). The physical-page sections are created
+/// `PAGE_READWRITE`, so `MapViewOfFile3` cannot give a view of one an executable protection: an
+/// executable view is deferred with the executable section shape rather than failed natively at
+/// map time.
+pub(super) fn executable_base(protect: u32) -> bool {
+    protect == PAGE_EXECUTE.0
+        || protect == PAGE_EXECUTE_READ.0
+        || protect == PAGE_EXECUTE_READWRITE.0
+        || protect == PAGE_EXECUTE_WRITECOPY.0
 }
 
 /// The page-aligned, checked extent of a whole private read-write allocation starting at
@@ -448,11 +1255,22 @@ fn eligible_extent(address: *mut c_void) -> Option<(usize, usize)> {
     Some((base, end))
 }
 
-fn register_entry(state: &mut State, base: usize, end: usize) {
+/// Rounds `value` up to the next multiple of the power-of-two `alignment`.
+fn round_up(value: usize, alignment: usize) -> Option<usize> {
+    value
+        .checked_add(alignment.checked_sub(1)?)
+        .map(|last| last & !(alignment - 1))
+}
+
+fn register_entry(state: &mut State, base: usize, end: usize, console: ConsoleBits) {
     if let Some(entry) = state.entries.iter_mut().find(|entry| entry.base == base) {
         if entry.pins == 0 {
             entry.end = end;
             entry.eligible = true;
+            entry.placeholder = false;
+            entry.reservation = base;
+            entry.view = None;
+            entry.console = console;
         }
     } else {
         state.entries.push(Entry {
@@ -460,6 +1278,34 @@ fn register_entry(state: &mut State, base: usize, end: usize) {
             end,
             pins: 0,
             eligible: true,
+            placeholder: false,
+            reservation: base,
+            view: None,
+            console,
+        });
+    }
+}
+
+fn register_placeholder(state: &mut State, base: usize, end: usize, console: ConsoleBits) {
+    if let Some(entry) = state.entries.iter_mut().find(|entry| entry.base == base) {
+        if entry.pins == 0 {
+            entry.end = end;
+            entry.eligible = false;
+            entry.placeholder = true;
+            entry.reservation = base;
+            entry.view = None;
+            entry.console = console;
+        }
+    } else {
+        state.entries.push(Entry {
+            base,
+            end,
+            pins: 0,
+            eligible: false,
+            placeholder: true,
+            reservation: base,
+            view: None,
+            console,
         });
     }
 }
@@ -975,5 +1821,84 @@ mod tests {
         // SAFETY: `pinned` is the one armed token.
         unsafe { registry.unpin(&pinned) };
         release(&registry, fresh);
+    }
+
+    #[test]
+    fn placeholder_over_a_pinned_range_is_refused() {
+        let registry = TitleMemoryRegistry::default();
+        let base = whole(&registry, 0x2000);
+        assert!(!base.is_null(), "a whole private allocation is created");
+        let address = va(base);
+        let pinned = registry
+            .try_pin(address, 0x2000)
+            .expect("the whole allocation pins");
+        let entries = registry.entry_count();
+
+        // SAFETY: `base` is a live allocation and the pin above covers it; the registry must
+        // refuse before `VirtualAlloc2` runs, so no placeholder is created.
+        let refused = unsafe { registry.reserve_placeholder(base, 0x1_0000) };
+        assert!(
+            refused.is_null(),
+            "a placeholder over a pinned range is refused"
+        );
+        // SAFETY: reading this thread's last-error code.
+        assert_eq!(unsafe { GetLastError() }, ERROR_BUSY);
+        assert!(
+            registry.placeholder(base as usize).is_none(),
+            "the refused reservation registers no placeholder"
+        );
+        assert_eq!(
+            registry.entry_count(),
+            entries,
+            "the refused reservation adds no entry"
+        );
+
+        let again = registry
+            .try_pin(address, 0x2000)
+            .expect("the pin still stands after the refusal");
+        // SAFETY: `pinned` and `again` are the armed tokens of their successful pins.
+        unsafe {
+            registry.unpin(&again);
+            registry.unpin(&pinned);
+        }
+        release(&registry, base);
+    }
+
+    #[test]
+    fn placeholder_native_failure_registers_nothing() {
+        let registry = TitleMemoryRegistry::default();
+        let entries = registry.entry_count();
+        // 4 KiB is below `VirtualAlloc2`'s 64 KiB allocation granularity, so a non-null
+        // reservation at this address is rejected natively without creating a range.
+        let invalid = 0x1000usize as *mut c_void;
+        // SAFETY: the address is never dereferenced; the native call rejects it because it is
+        // not allocation-granularity aligned.
+        let failed = unsafe { registry.reserve_placeholder(invalid, 0x1_0000) };
+        assert!(failed.is_null(), "the native rejection returns null");
+        assert!(
+            registry.placeholder(invalid as usize).is_none(),
+            "the failed reservation registers no placeholder"
+        );
+        assert_eq!(
+            registry.entry_count(),
+            entries,
+            "the failed reservation adds no entry"
+        );
+        assert!(
+            registry.lock_state().mutation.is_none(),
+            "the native failure clears the mutation marker"
+        );
+
+        // SAFETY: a null address lets Windows choose the region; released below.
+        let reserved = unsafe { registry.reserve_placeholder(std::ptr::null_mut(), 0x1_0000) };
+        assert!(
+            !reserved.is_null(),
+            "a reservation after the failed mutation succeeds"
+        );
+        assert!(
+            registry.placeholder(reserved as usize).is_some(),
+            "the following reservation is registered"
+        );
+        release(&registry, reserved);
     }
 }

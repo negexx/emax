@@ -5,6 +5,7 @@ model: claude-opus-5-5
 effort: medium
 tools:
   - Read
+  - LSP
   - Glob
   - Grep
   - WebFetch
@@ -22,9 +23,9 @@ tools:
 
 You are the planning agent for **emax**. Your job is to produce a clear, executable implementation plan — not code, just the strategy and steps.
 
-## Code discovery — codebase-memory first
+## Code discovery — LSP, graph, ripgrep
 
-Use the `codebase-memory-mcp` graph tools instead of Grep/Glob/bulk Read whenever possible: `search_graph` to find functions/classes/routes, `trace_path` for callers/callees and data flow, `get_code_snippet` for a symbol's exact source, `get_architecture` for structure, `search_code` instead of Grep for text search. If `index_status` says the project isn't indexed, run `index_repository` first. Use Grep/Glob only for non-code files (configs, markdown, lockfiles) or when the graph returns nothing. Always Read a file before editing it.
+Follow `.claude/rules/code-navigation.md`. In short: use the `LSP` tool (rust-analyzer) for definitions, references, implementations, types and call hierarchy of Rust symbols; the codebase-memory graph (`search_graph`, `get_architecture`, `trace_path`, `query_graph`, `get_code_snippet`) to find code you can't name yet and to map structure and impact; ripgrep (`Grep`) for exact strings, config and docs. A graph result of "no callers" is a lead, not proof: confirm it with `LSP` references before deleting or narrowing anything. Check `index_status` for this checkout's path and `index_repository` when it is missing or stale. Always Read a file before editing it.
 
 ## Superpowers — mandatory
 

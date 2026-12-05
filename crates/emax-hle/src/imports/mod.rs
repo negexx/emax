@@ -1,13 +1,13 @@
 //! The A1 import rule table: `(dll, name-or-ordinal)` → how the loader resolves the import.
 //!
 //! One table searched linearly, kept as one file per census family (`platform`, `system`, `api_core`, `api_crt`,
-//! `msvc_runtime`, `ext_ms`, `console_audio`, `http_client`) so work on different families never edits the same file. The resolver's order of
-//! precedence (config alias → own HLE → pass-through → title's own DLL → allowlisted system DLL → logging stub, from
-//! `.claude/rules/loader-hle.md`) is what [`RuleKind`] names; the table has one row per `(dll, key)` across all
-//! families, so no two rules can compete for the same import yet and the order the families are searched in does not
-//! matter. The table fills only the three kinds the test title needs (`Hle`, `SystemDll`, `Stub`); a missing row is
-//! [`None`], which the loader binds to a trap, so an import never silently does nothing. A new title needs rows here,
-//! not code.
+//! `msvc_runtime`, `ext_ms`, `console_audio`, `bink`, `http_client`) so work on different families never edits the same
+//! file. The resolver's order of precedence (config alias → own HLE → pass-through → title's own DLL → allowlisted
+//! system DLL → logging stub, from `.claude/rules/loader-hle.md`) is what [`RuleKind`] names; the table has one row per
+//! `(dll, key)` across all families, so no two rules can compete for the same import yet and the order the families are
+//! searched in does not matter. The table fills only the three kinds the test title needs (`Hle`, `SystemDll`, `Stub`);
+//! a missing row is [`None`], which the loader binds to a trap, so an import never silently does nothing. A new title
+//! needs rows here, not code.
 //!
 //! The table is Rust data, so `emax-hle` never calls into `emax-loader`: the dependency runs loader → hle.
 
@@ -101,6 +101,7 @@ unsafe impl Sync for RuleTable {}
 
 mod api_core;
 mod api_crt;
+mod bink;
 mod console_audio;
 mod ext_ms;
 mod http_client;
@@ -112,7 +113,7 @@ mod system;
 /// file; `lookup` searches them all, and `no_two_rows_share_a_dll_and_key_pair` keeps that search order-free. The
 /// census bucket `api_set_other` (an `api-ms-*` contract that is neither core nor crt) has no file yet: the first
 /// slice that binds one adds it here, because no existing family's ownership rule accepts it.
-static FAMILIES: [&RuleTable; 8] = [
+static FAMILIES: [&RuleTable; 9] = [
     &platform::ROWS,
     &system::ROWS,
     &api_core::ROWS,
@@ -120,6 +121,7 @@ static FAMILIES: [&RuleTable; 8] = [
     &msvc_runtime::ROWS,
     &ext_ms::ROWS,
     &console_audio::ROWS,
+    &bink::ROWS,
     &http_client::ROWS,
 ];
 
@@ -428,6 +430,14 @@ mod tests {
         CONSOLE_AUDIO_DLLS.iter().any(|stem| dll_matches(stem, dll))
     }
 
+    /// The Bink video middleware DLLs the `bink` family owns, as the import table spells their stems.
+    const BINK_DLLS: [&str; 1] = ["bink2scarlett"];
+
+    /// True when `dll` names a Bink DLL the `bink` family owns, ignoring ASCII case and an optional `.dll` suffix.
+    fn is_bink_dll(dll: &str) -> bool {
+        BINK_DLLS.iter().any(|stem| dll_matches(stem, dll))
+    }
+
     /// The libHttpClient DLL the `http_client` family owns, as the import table spells its stem. `dll_matches` strips
     /// only a `.dll` suffix, so `.gdk` stays part of the stem.
     const HTTP_CLIENT_DLLS: [&str; 1] = ["libhttpclient.gdk"];
@@ -451,13 +461,14 @@ mod tests {
     }
 
     /// Each family file with the DLLs it owns: exactly the DLLs of its census bucket.
-    fn families() -> [Family; 8] {
+    fn families() -> [Family; 9] {
         [
             ("platform", &platform::ROWS, |dll| {
                 !is_api_set(dll)
                     && !is_msvc_runtime(dll)
                     && !is_system_dll(dll)
                     && !is_console_audio_dll(dll)
+                    && !is_bink_dll(dll)
                     && !is_http_client_dll(dll)
             }),
             ("system", &system::ROWS, is_system_dll),
@@ -472,6 +483,7 @@ mod tests {
                 dll.to_ascii_lowercase().starts_with("ext-ms-")
             }),
             ("console_audio", &console_audio::ROWS, is_console_audio_dll),
+            ("bink", &bink::ROWS, is_bink_dll),
             ("http_client", &http_client::ROWS, is_http_client_dll),
         ]
     }
@@ -526,6 +538,8 @@ mod tests {
             ("AcpHal.dll", Some("console_audio")),
             ("xapu", Some("console_audio")),
             ("CHAD.DLL", Some("console_audio")),
+            ("bink2scarlett", Some("bink")),
+            ("Bink2Scarlett.dll", Some("bink")),
             ("libhttpclient.gdk", Some("http_client")),
             ("libHttpClient.GDK.dll", Some("http_client")),
             ("LIBHTTPCLIENT.GDK.DLL", Some("http_client")),
@@ -577,6 +591,27 @@ mod tests {
                 .map(|(name, _, _)| name)
                 .collect();
             assert_eq!(owners, ["console_audio"], "{dll}");
+            assert!(
+                !families()
+                    .into_iter()
+                    .any(|(name, _, owns)| name == "platform" && owns(dll)),
+                "{dll} must no longer belong to platform"
+            );
+        }
+    }
+
+    #[test]
+    fn bink_family_owns_its_dlls() {
+        // The Bink middleware DLL, under the spellings the import table and the tests use, belongs to the `bink` family
+        // alone: `platform` must no longer claim it.
+        for dll in ["bink2scarlett", "Bink2Scarlett.dll", "BINK2SCARLETT.DLL"] {
+            assert!(is_bink_dll(dll), "{dll} belongs to the bink family");
+            let owners: Vec<&str> = families()
+                .into_iter()
+                .filter(|(_, _, owns)| owns(dll))
+                .map(|(name, _, _)| name)
+                .collect();
+            assert_eq!(owners, ["bink"], "{dll}");
             assert!(
                 !families()
                     .into_iter()

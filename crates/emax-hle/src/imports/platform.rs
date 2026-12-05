@@ -1,6 +1,7 @@
-//! Rows for console platform DLLs and the test title's synthetic DLLs: `kernelx`, `xaudio2_9`, `xgameruntime`,
-//! `d3d12_xs` and the `emax_synthetic_*` fixtures. Every DLL here is named directly, never through an API-set
-//! contract (`api-ms-*`/`ext-ms-*`), and none is a C or C++ runtime DLL; `family_ownership` in `mod.rs` checks it.
+//! Rows for console platform DLLs and the test title's synthetic DLLs: `kernelx`, `xmem`, `xaudio2_9`,
+//! `xgameruntime`, `d3d12_xs` and the `emax_synthetic_*` fixtures. Every DLL here is named directly, never through an
+//! API-set contract (`api-ms-*`/`ext-ms-*`), and none is a C or C++ runtime DLL; `family_ownership` in `mod.rs`
+//! checks it.
 
 use super::{E_NOTIMPL, ImportRule, Key, Rule, RuleTable};
 use crate::kernelx;
@@ -33,6 +34,68 @@ pub(super) static ROWS: RuleTable = RuleTable(&[
         dll: "kernelx",
         key: Key::Name("WaitForSingleObject"),
         rule: Rule::Hle(kernelx::WaitForSingleObject as *const ()),
+    },
+    // The title's twelve xmem.dll imports. All are HLE so the ABI is fixed here: the allocator pair is implemented in
+    // `kernelx::xmem`, and the remaining entry points answer with their documented failure value.
+    ImportRule {
+        dll: "xmem",
+        key: Key::Name("XMemAlloc"),
+        rule: Rule::Hle(kernelx::xmem::XMemAlloc as *const ()),
+    },
+    ImportRule {
+        dll: "xmem",
+        key: Key::Name("XMemAllocDefault"),
+        rule: Rule::Hle(kernelx::xmem::XMemAllocDefault as *const ()),
+    },
+    ImportRule {
+        dll: "xmem",
+        key: Key::Name("XMemAllocatePhysicalPages"),
+        rule: Rule::Hle(kernelx::xmem::XMemAllocatePhysicalPages as *const ()),
+    },
+    ImportRule {
+        dll: "xmem",
+        key: Key::Name("XMemFree"),
+        rule: Rule::Hle(kernelx::xmem::XMemFree as *const ()),
+    },
+    ImportRule {
+        dll: "xmem",
+        key: Key::Name("XMemFreeDefault"),
+        rule: Rule::Hle(kernelx::xmem::XMemFreeDefault as *const ()),
+    },
+    ImportRule {
+        dll: "xmem",
+        key: Key::Name("XMemFreePhysicalPages"),
+        rule: Rule::Hle(kernelx::xmem::XMemFreePhysicalPages as *const ()),
+    },
+    ImportRule {
+        dll: "xmem",
+        key: Key::Name("XMemGetWorkingSetStatistics"),
+        rule: Rule::Hle(kernelx::xmem::XMemGetWorkingSetStatistics as *const ()),
+    },
+    ImportRule {
+        dll: "xmem",
+        key: Key::Name("XMemIsToolsMemAvailable"),
+        rule: Rule::Hle(kernelx::xmem::XMemIsToolsMemAvailable as *const ()),
+    },
+    ImportRule {
+        dll: "xmem",
+        key: Key::Name("XMemMapPhysicalPages"),
+        rule: Rule::Hle(kernelx::xmem::XMemMapPhysicalPages as *const ()),
+    },
+    ImportRule {
+        dll: "xmem",
+        key: Key::Name("XMemMapPhysicalPagesScatter"),
+        rule: Rule::Hle(kernelx::xmem::XMemMapPhysicalPagesScatter as *const ()),
+    },
+    ImportRule {
+        dll: "xmem",
+        key: Key::Name("XMemTransferMemory"),
+        rule: Rule::Hle(kernelx::xmem::XMemTransferMemory as *const ()),
+    },
+    ImportRule {
+        dll: "xmem",
+        key: Key::Name("XMemVirtualAlloc"),
+        rule: Rule::Hle(kernelx::xmem::XMemVirtualAlloc as *const ()),
     },
     // The PC's own XAudio2.9, loaded from System32 by the loader.
     ImportRule {
@@ -103,6 +166,68 @@ pub(super) static ROWS: RuleTable = RuleTable(&[
 mod tests {
     use crate::imports::{E_NOTIMPL, ImportKey, Rule, RuleKind, lookup};
     use crate::kernelx;
+
+    #[test]
+    fn xmem_rows_are_hle() {
+        for (name, address) in [
+            ("XMemAlloc", crate::kernelx::xmem::XMemAlloc as *const ()),
+            (
+                "XMemAllocDefault",
+                crate::kernelx::xmem::XMemAllocDefault as *const (),
+            ),
+            (
+                "XMemAllocatePhysicalPages",
+                crate::kernelx::xmem::XMemAllocatePhysicalPages as *const (),
+            ),
+            ("XMemFree", crate::kernelx::xmem::XMemFree as *const ()),
+            (
+                "XMemFreeDefault",
+                crate::kernelx::xmem::XMemFreeDefault as *const (),
+            ),
+            (
+                "XMemFreePhysicalPages",
+                crate::kernelx::xmem::XMemFreePhysicalPages as *const (),
+            ),
+            (
+                "XMemGetWorkingSetStatistics",
+                crate::kernelx::xmem::XMemGetWorkingSetStatistics as *const (),
+            ),
+            (
+                "XMemIsToolsMemAvailable",
+                crate::kernelx::xmem::XMemIsToolsMemAvailable as *const (),
+            ),
+            (
+                "XMemMapPhysicalPages",
+                crate::kernelx::xmem::XMemMapPhysicalPages as *const (),
+            ),
+            (
+                "XMemMapPhysicalPagesScatter",
+                crate::kernelx::xmem::XMemMapPhysicalPagesScatter as *const (),
+            ),
+            (
+                "XMemTransferMemory",
+                crate::kernelx::xmem::XMemTransferMemory as *const (),
+            ),
+            (
+                "XMemVirtualAlloc",
+                crate::kernelx::xmem::XMemVirtualAlloc as *const (),
+            ),
+        ] {
+            let source = lookup("xmem", ImportKey::Name(name))
+                .unwrap_or_else(|| panic!("xmem!{name} is in the table"));
+            assert_eq!(source.kind, RuleKind::Hle, "{name}");
+            assert_eq!(source.rule, Rule::Hle(address), "{name}");
+        }
+
+        // A host name under the console DLL, a misspelling and an ordinal all keep the unknown-import trap.
+        for key in [
+            ImportKey::Name("VirtualAlloc"),
+            ImportKey::Name("XMemAloc"),
+            ImportKey::Ordinal(1),
+        ] {
+            assert_eq!(lookup("xmem", key), None, "xmem!{key:?} traps");
+        }
+    }
 
     #[test]
     fn xgameruntime_calls_are_stubs_returning_e_notimpl() {
