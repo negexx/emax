@@ -4,6 +4,7 @@
 pub mod audio;
 pub mod bink;
 pub mod crt;
+pub mod http_client;
 pub mod imports;
 pub mod kernelx;
 pub mod offline;
