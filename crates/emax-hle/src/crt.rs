@@ -16,7 +16,8 @@
 //! delete through the loader-published [`crate::title::FileApi`], so a title file stream obeys the same copy-on-write
 //! or read-only policy as every other file call. UCRT receives a `DuplicateHandle` of the hooked handle through
 //! `_open_osfhandle` and `_fdopen`; the hooked original closes as soon as that duplicate is live, so the overlay path
-//! lease is released at open and the stream itself holds only a plain native handle.
+//! lease is released at open and the stream itself holds only a plain native handle. `OpenMode::open_tuple` records how
+//! that changes what a live stream shares with the rest of the process.
 
 use std::ffi::{CString, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
@@ -625,8 +626,17 @@ enum OpenDisposition {
 }
 
 impl OpenMode {
-    /// The `CreateFileW` access and sharing the stream's access needs. A read-only stream shares the file with other
-    /// readers; a writable one takes the exclusive lease `fclose` releases.
+    /// The `CreateFileW` access and sharing the stream's access needs.
+    ///
+    /// The tuple is one the hook accepts, and it governs only the open itself: the hooked handle owns the overlay path
+    /// lease and closes as soon as UCRT's duplicate is live, so the requested sharing lasts no longer than the open.
+    /// The live stream's sharing is the duplicate's own — the overlay's read, write and delete in an overlay boot, the
+    /// native open's in a read-only boot. Native UCRT `fopen` shares read and write instead. That is a deliberate
+    /// difference: the stricter live-handle probe is what protects a live stream from a delete or rename while it is
+    /// open.
+    ///
+    /// A known difference: a `"r"` stream opened on a file that exists only in the base keeps reading the base bytes
+    /// after a later writable open copies the file up, where native Windows would show the new bytes.
     fn open_tuple(self) -> (u32, u32) {
         match self.access {
             OpenAccess::Read => (GENERIC_READ, FILE_SHARE_READ),
